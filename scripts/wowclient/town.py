@@ -48,6 +48,54 @@ ZALDIMAR_SCAN_POINTS = (
     (900, 520), (1200, 520),
 )
 
+# Sentinel Hill Quartermaster Lewis / outdoor merchant scan points (all screen y <= 600).
+QUARTERMASTER_LEWIS_SCAN_POINTS = (
+    (960, 520), (960, 460), (1020, 520), (900, 520),
+    (1080, 520), (840, 520), (960, 580), (1040, 460),
+    (880, 460), (1160, 540), (760, 540), (960, 400),
+)
+
+THARYNN_SCAN_POINTS = (
+    (960, 520), (1020, 520), (900, 520), (960, 460),
+    (1080, 540), (840, 540), (960, 580), (1140, 520),
+)
+
+# Standard 3.3.5a bag bar button names for bags 0..4 (Backpack + 4 equipped bags).
+BAG_BAR_BUTTON_NAMES = (
+    'MainMenuBarBackpackButton',
+    'CharacterBag0Slot',
+    'CharacterBag1Slot',
+    'CharacterBag2Slot',
+    'CharacterBag3Slot',
+)
+
+# Explicit hard-protected item IDs (Hearthstone + Conjured Water/Food ranks).
+# Even though these are non-grey or zero sell price, keeping an explicit whitelist
+# guarantees they can never be sold even if client item metadata is anomalous.
+DEFAULT_PROTECTED_ITEM_IDS = frozenset({
+    6948,   # Hearthstone
+    # Conjured Water (all ranks)
+    5350, 2288, 2136, 3772, 8077, 8078, 8079, 30703, 43518, 43523,
+    # Conjured Food (all ranks)
+    5349, 1113, 1114, 1487, 8075, 8076, 22895, 34062,
+})
+
+# Bitmask flags encoded by the read-only Lua bag scanner.
+ITEM_FLAG_QUEST = 1 << 0
+ITEM_FLAG_BOUND = 1 << 1
+ITEM_FLAG_CONSUMABLE = 1 << 2
+ITEM_FLAG_LOCKED = 1 << 3
+ITEM_FLAG_READABLE = 1 << 4
+ITEM_FLAG_EQUIPPED = 1 << 5
+
+# Read-only top-center micro-strip protocol (Cyan-Yellow-Red header + Cyan trailer,
+# distinct from WowProbeLive's RGB + Magenta strip at bottom-left y=664..672).
+RO_STRIP_MAGIC = 0x5A
+RO_STRIP_KIND_MERCHANT_STATUS = 1
+RO_STRIP_KIND_BAG_PAGE = 2
+RO_STRIP_KIND_BAG_BAR = 3
+RO_STRIP_DEFAULT_ROWS = range(2, 64)
+
 
 def _strip_nudge(runtime):
     return lambda dx, dy: runtime.move_mouse_rel(dx, dy, require_fresh=False)
@@ -133,11 +181,12 @@ def click_named_button(runtime, target_xy, button_name, *, button='left',
     """Aim via closed-loop relative cursor servo, verify `mouse_focus_hash`, and click once."""
     expected_hash = name_hash(button_name)
     cur_state = _read_advancing(runtime)
-    raw_xy = (
-        uiparent_to_raw_ui(*target_xy, cur_state)
-        if coord_space == 'uiparent'
-        else screen_to_raw_ui(*target_xy)
-    )
+    if coord_space == 'uiparent':
+        raw_xy = uiparent_to_raw_ui(*target_xy, cur_state)
+    elif coord_space == 'raw':
+        raw_xy = (float(target_xy[0]), float(target_xy[1]))
+    else:
+        raw_xy = screen_to_raw_ui(*target_xy)
     res = aim_and_click(
         raw_xy,
         read=lambda: _read_advancing(runtime),
@@ -499,4 +548,861 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
     total_spent = sum(t['spent'] for t in rec['trained'] if t['spent'] > 0)
     rec['total_spent'] = total_spent
     rec['result'] = 'trained' if total_spent > 0 else 'no_purchase_delta'
+    return rec
+
+
+def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS):
+    """Strict whitelist/protection check for vendor junk selling.
+
+    Only Poor (quality == 0) bag items with positive vendor sell price and zero
+    protection flags are allowed. Explicitly rejects:
+      - Uncommon/Common/Rare/Epic/Legendary (quality != 0)
+      - Quest items (flag or field)
+      - Bound / Soulbound / Conjured items (tooltip flag or field)
+      - Consumables / Food / Water
+      - Protected item IDs (Hearthstone, Conjured Food/Water, caller overrides)
+      - Equipped items or non-container slots
+      - Locked, readable, empty-stack, or zero-sell-price items
+    """
+    if not isinstance(item, dict):
+        return False, 'invalid_item_record'
+    bag = item.get('bag')
+    slot = item.get('slot')
+    if bag not in (0, 1, 2, 3, 4) or not isinstance(slot, int) or slot < 1:
+        return False, 'invalid_bag_slot'
+
+    flags = int(item.get('flags', 0) or 0)
+    if item.get('is_equipped') or (flags & ITEM_FLAG_EQUIPPED):
+        return False, 'equipped_item'
+
+    quality = item.get('quality')
+    if quality != 0:
+        return False, f'quality_{quality}_protected'
+
+    item_id = int(item.get('item_id', 0) or 0)
+    if item_id <= 0 or item_id in protected_item_ids:
+        return False, 'protected_item_id'
+
+    if item.get('is_quest') or (flags & ITEM_FLAG_QUEST):
+        return False, 'quest_item'
+
+    if item.get('is_bound') or (flags & ITEM_FLAG_BOUND):
+        return False, 'bound_or_conjured_item'
+
+    if item.get('is_consumable') or (flags & ITEM_FLAG_CONSUMABLE):
+        return False, 'consumable_food_water'
+
+    if item.get('is_conjured'):
+        return False, 'conjured_item'
+
+    if item.get('locked') or (flags & ITEM_FLAG_LOCKED):
+        return False, 'locked_item'
+
+    if item.get('readable') or (flags & ITEM_FLAG_READABLE):
+        return False, 'readable_item'
+
+    count = int(item.get('count', 0) or 0)
+    if count < 1:
+        return False, 'empty_stack'
+
+    unit_price = int(item.get('unit_sell_price', 0) or 0)
+    if unit_price <= 0:
+        return False, 'zero_sell_price'
+
+    return True, 'eligible_poor_junk'
+
+
+def _ro_strip_checksum(raw_bytes):
+    checksum = sum(raw_bytes) % 256
+    weighted = sum((idx + 1) * val for idx, val in enumerate(raw_bytes)) % 65521
+    return checksum, weighted % 256
+
+
+def encode_town_strip_bytes(kind, seq, payload):
+    """Build checksummed byte payload for the read-only top-center town micro-strip."""
+    body = bytes(int(b) & 0xFF for b in payload)
+    header = bytes((RO_STRIP_MAGIC, int(kind) & 0xFF, int(seq) & 0xFF, len(body) & 0xFF))
+    data = header + body
+    c, w = _ro_strip_checksum(data)
+    return data + bytes((c, w))
+
+
+def _strip_marker(pixel, kind):
+    r, g, b = pixel[:3]
+    if kind == 'cyan':
+        return r < 60 and g > 190 and b > 190
+    if kind == 'yellow':
+        return r > 190 and g > 190 and b < 60
+    if kind == 'red':
+        return r > 190 and g < 60 and b < 60
+    return False
+
+
+def decode_town_strip_image(image, *, rows=RO_STRIP_DEFAULT_ROWS):
+    """Decode the read-only Cyan-Yellow-Red ... Cyan micro-strip from a desktop capture.
+
+    Returns `(kind, seq, payload_bytes)` or raises `ValueError` if absent or checksum fails.
+    """
+    pixels = image.load()
+    width, height = image.size
+    search_rows = [y for y in rows if 0 <= y < height] if rows is not None else range(2, min(height - 2, 120))
+
+    for y in search_rows:
+        x = 0
+        while x < width - 16:
+            if not _strip_marker(pixels[x, y], 'cyan'):
+                x += 1
+                continue
+            # Require start of cyan run.
+            if x > 0 and _strip_marker(pixels[x - 1, y], 'cyan'):
+                x += 1
+                continue
+            yellow = red = None
+            for xx in range(x + 1, min(width, x + 64)):
+                if yellow is None and _strip_marker(pixels[xx, y], 'yellow'):
+                    yellow = xx
+                elif yellow is not None and _strip_marker(pixels[xx, y], 'red'):
+                    red = xx
+                    break
+            if yellow is None or red is None:
+                x += 1
+                continue
+
+            pitch = (red - x) / 2.0
+            if not (4.0 <= pitch <= 24.0):
+                x += 1
+                continue
+            if abs((yellow - x) - pitch) > max(2.0, pitch * 0.35):
+                x += 1
+                continue
+
+            def sample_byte(cell_index, p):
+                sx = int(round(x + (3 + cell_index + 0.5) * p))
+                if not (0 <= sx < width):
+                    return None
+                r, g, b = pixels[sx, y][:3]
+                if max(abs(r - g), abs(g - b), abs(r - b)) > 24:
+                    return None
+                return int(round((r + g + b) / 3.0))
+
+            hdr = [sample_byte(i, pitch) for i in range(4)]
+            if any(v is None for v in hdr) or hdr[0] != RO_STRIP_MAGIC:
+                x += 1
+                continue
+            kind, seq, payload_len = hdr[1], hdr[2], hdr[3]
+            total_bytes = 4 + payload_len + 2
+            approx_trailer = int(round(x + (3 + total_bytes) * pitch))
+            if approx_trailer >= width:
+                x += 1
+                continue
+
+            # Locate exact left edge of trailing Cyan marker near expected offset.
+            trailer_left = None
+            search_lo = max(red + 1, approx_trailer - int(round(pitch * 2.5)))
+            search_hi = min(width - 1, approx_trailer + int(round(pitch * 2.5)))
+            for tx in range(search_lo, search_hi + 1):
+                if _strip_marker(pixels[tx, y], 'cyan') and (tx == 0 or not _strip_marker(pixels[tx - 1, y], 'cyan')):
+                    trailer_left = tx
+                    break
+            if trailer_left is None:
+                x += 1
+                continue
+
+            refined_pitch = (trailer_left - x) / float(3 + total_bytes)
+            if not (4.0 <= refined_pitch <= 24.0):
+                x += 1
+                continue
+
+            raw = []
+            valid = True
+            for i in range(total_bytes):
+                val = sample_byte(i, refined_pitch)
+                if val is None:
+                    valid = False
+                    break
+                raw.append(val)
+            if not valid:
+                x += 1
+                continue
+
+            body = bytes(raw[:-2])
+            c, w = _ro_strip_checksum(body)
+            if raw[-2] == c and raw[-1] == w:
+                return kind, seq, body[4:]
+            x += 1
+
+    raise ValueError('town read-only micro-strip not found or checksum invalid')
+
+
+def _parse_u16(buf, off):
+    return int.from_bytes(buf[off:off + 2], 'little'), off + 2
+
+
+def _parse_u32(buf, off):
+    return int.from_bytes(buf[off:off + 4], 'little'), off + 4
+
+
+class ReadOnlyLuaMerchantScanner:
+    """Read-only Lua `/run` micro-strip scanner for merchant & bag slot inspection.
+
+    Strictly read-only: never invokes any protected/action API (no UseContainerItem,
+    no RepairAllItems, no OpenAllBags, no CastSpell, no SendChatMessage). Every `/run`
+    line is kept <= 240 chars so WoW 3.3.5a's 255-char chat box never truncates it.
+    """
+
+    SETUP_COMMANDS = (
+        '/run if not _WF then _WF=CreateFrame("Frame",nil,UIParent)_WF:SetFrameStrata("TOOLTIP")_WF:EnableMouse(false)_WF:SetPoint("TOP",0,-8)_WF:SetWidth(760)_WF:SetHeight(8)_WT={}end _WF:Show()',
+        '/run function _WS(i,r,g,b) local t=_WT[i]if not t then t=_WF:CreateTexture(nil,"OVERLAY")t:SetWidth(8)t:SetHeight(8)t:SetPoint("TOPLEFT",(i-1)*8,0)_WT[i]=t end t:SetTexture(r,g,b,1)t:Show()end',
+        '/run function _WP(t,v,n) v=math.floor(tonumber(v)or 0)for _=1,n do t[#t+1]=v%256 v=math.floor(v/256)end end function _WH() for i=1,#_WT do _WT[i]:Hide()end end',
+        '/run function _WCK(b) local c,w=0,0 for i=1,#b do c=(c+b[i])%256 w=(w+i*b[i])%65521 end b[#b+1]=c b[#b+1]=w%256 end',
+        '/run function _WD(k,q,p) _WH()local b={90,k,q,#p}for i=1,#p do b[#b+1]=p[i]end _WCK(b)_WS(1,0,1,1)_WS(2,1,1,0)_WS(3,1,0,0)for i=1,#b do local v=b[i]/255 _WS(i+3,v,v,v)end _WS(#b+4,0,1,1)end',
+        '/run if not _WG then _WG=CreateFrame("GameTooltip","_WG",nil,"GameTooltipTemplate")end function _WTX(t) return t==ITEM_SOULBOUND or t==ITEM_BIND_QUEST or t==ITEM_CONJURED end',
+        '/run function _WB(b,s) _WG:SetOwner(WorldFrame,"ANCHOR_NONE")_WG:SetBagItem(b,s)for i=1,_WG:NumLines()do local l=_G["_WGTextLeft"..i]if l and _WTX(l:GetText()or"")then return 1 end end return 0 end',
+        '/run function _WC(f) if not f or not f:IsVisible()then return 0,0 end local x,y=f:GetCenter()local s=f:GetEffectiveScale()if not x or not y or not s then return 0,0 end return math.floor(x*s+.5),math.floor(y*s+.5)end',
+        '/run function _WBF(b) for i=1,5 do local f=_G["ContainerFrame"..i]if f and f:IsShown()and f:GetID()==b then return i end end return 0 end',
+        '/run function _WBM() local m=0 for b=0,4 do if _WBF(b)>0 then m=m+2^b end end return m end',
+        '/run function _WFL(b,s,it,lk,rd) local iq=GetContainerItemQuestInfo and GetContainerItemQuestInfo(b,s)return ((iq or it=="Quest")and 1 or 0)+(_WB(b,s)==1 and 2 or 0)+(it=="Consumable"and 4 or 0)+(lk and 8 or 0)+(rd and 16 or 0)end',
+        '/run function _WXY(f,i) if f>0 then return _WC(_G["ContainerFrame"..f.."Item"..i])end return 0,0 end',
+        '/run function _WPA(p,f,s,i,id,c,v,fl) local x,y=_WXY(f,i)_WP(p,s,1)_WP(p,i,1)_WP(p,x,2)_WP(p,y,2)_WP(p,id,4)_WP(p,c or 1,1)_WP(p,v or 0,4)_WP(p,0,1)_WP(p,fl,1)end',
+        '/run function _WPI(p,b,s,n,f,l) local _,c,k,_,d=GetContainerItemInfo(b,s)local _,_,q,_,_,t,_,_,_,_,v=GetItemInfo(l)if q~=0 then return 0 end _WPA(p,f,s,n+1-s,l:match("item:(%d+)"),c,v,_WFL(b,s,t,k,d))return 1 end',
+        '/run function _WSH(b) local f=_WBF(b)local x,y=0,0 if f>0 then x,y=_WC(_G["ContainerFrame"..f.."CloseButton"])end local p={b,f,0,0,0,0}_WP(p,x,2)_WP(p,y,2)return p,GetContainerNumSlots(b)or 0,f end',
+        '/run function _WSM(p,x,k,g,q) p[3]=x p[4]=k p[5]=k+g p[6]=g _WD(2,q,p)end',
+        '/run function _WSB(b,s0,q) local p,n,f=_WSH(b)local k,x,g=0,0,0 for s=s0,n do local l=GetContainerItemLink(b,s)if l then if _WPI(p,b,s,n,f,l)==1 then k=k+1 if k>2 and s<n then x=s+1 break end else g=g+1 end end end _WSM(p,x,k,g,q)end',
+    )
+
+    TEARDOWN_COMMAND = '/run if _WF then _WH()_WF:Hide()end'
+
+    def __init__(self, runtime, *, decode_strip=decode_town_strip_image):
+        self.runtime = runtime
+        self.decode_strip = decode_strip
+        self._seq = 0
+        self._installed = False
+
+    def _next_seq(self):
+        self._seq = (self._seq % 250) + 1
+        return self._seq
+
+    @staticmethod
+    def merchant_status_command(seq):
+        return (
+            '/run local p,c={},MerchantFrame '
+            '_WP(p,c and c:IsShown()and 1 or 0,1)'
+            '_WP(p,CanMerchantRepair()and 1 or 0,1)'
+            '_WP(p,GetRepairAllCost(),4)'
+            '_WP(p,_WBM(),1)'
+            'for b=0,4 do _WP(p,GetContainerNumSlots(b),1)end '
+            f'_WD({RO_STRIP_KIND_MERCHANT_STATUS},{seq},p)'
+        )
+
+    @staticmethod
+    def bag_bar_command(seq):
+        return (
+            '/run local p={}for _,n in ipairs({'
+            '"MainMenuBarBackpackButton","CharacterBag0Slot","CharacterBag1Slot",'
+            '"CharacterBag2Slot","CharacterBag3Slot"})do '
+            'local x,y=_WC(_G[n])_WP(p,x,2)_WP(p,y,2)end '
+            f'_WD({RO_STRIP_KIND_BAG_BAR},{seq},p)'
+        )
+
+    @staticmethod
+    def scan_bag_command(bag_idx, start_slot, seq):
+        return f'/run _WSB({int(bag_idx)},{int(start_slot)},{int(seq)})'
+
+    def setup(self):
+        if self._installed:
+            return dict(ok=True, commands=0)
+        for idx, cmd in enumerate(self.SETUP_COMMANDS):
+            res = send_chat_command(self.runtime, cmd, wait_after_s=0.12)
+            if not res['ok']:
+                return dict(ok=False, reason=f'setup_cmd_{idx}_' + res['reason'], state=res.get('state'))
+        self._installed = True
+        return dict(ok=True, commands=len(self.SETUP_COMMANDS))
+
+    def teardown(self):
+        if not self._installed:
+            return
+        try:
+            st = self.runtime.latest
+            if st and not st.get('dead') and not st.get('combat') and not st.get('game_menu'):
+                send_chat_command(self.runtime, self.TEARDOWN_COMMAND, wait_after_s=0.10)
+        except Exception:
+            pass
+
+    def _query_strip(self, cmd, expected_kind, expected_seq, timeout=1.5):
+        res = send_chat_command(self.runtime, cmd, wait_after_s=0.15)
+        if not res['ok']:
+            raise RuntimeError('chat_query_' + res['reason'])
+        deadline = self.runtime.clock() + timeout
+        last_err = None
+        while self.runtime.running and self.runtime.clock() < deadline:
+            _read_advancing(self.runtime)
+            img = self.runtime.last_image
+            if img is not None:
+                try:
+                    kind, seq, payload = self.decode_strip(img)
+                    if kind == expected_kind and seq == expected_seq:
+                        return payload
+                except ValueError as exc:
+                    last_err = exc
+            self.runtime.sleep(0.06)
+        raise RuntimeError(f'town_strip_timeout(kind={expected_kind},seq={expected_seq},err={last_err})')
+
+    def read_merchant_status(self):
+        seq = self._next_seq()
+        payload = self._query_strip(
+            self.merchant_status_command(seq),
+            RO_STRIP_KIND_MERCHANT_STATUS,
+            seq,
+        )
+        if len(payload) < 12:
+            raise RuntimeError(f'short_merchant_status_payload:{len(payload)}')
+        merchant_shown = bool(payload[0])
+        can_repair = bool(payload[1])
+        repair_cost, off = _parse_u32(payload, 2)
+        open_bags_mask = payload[off]
+        bag_slots = [payload[off + 1 + b] for b in range(5)]
+        return dict(
+            merchant_shown=merchant_shown,
+            can_repair=can_repair,
+            repair_cost=repair_cost,
+            open_bags_mask=open_bags_mask,
+            bag_slots=bag_slots,
+        )
+
+    def read_bag_bar_coords(self):
+        seq = self._next_seq()
+        payload = self._query_strip(
+            self.bag_bar_command(seq),
+            RO_STRIP_KIND_BAG_BAR,
+            seq,
+        )
+        if len(payload) < 20:
+            raise RuntimeError(f'short_bag_bar_payload:{len(payload)}')
+        coords = {}
+        off = 0
+        for bag_idx in range(5):
+            rx, off = _parse_u16(payload, off)
+            ry, off = _parse_u16(payload, off)
+            coords[bag_idx] = (rx, ry)
+        return coords
+
+    def scan_bag(self, bag_idx):
+        items = []
+        frame_idx = 0
+        close_xy = (0, 0)
+        total_non_empty = 0
+        non_grey_count = 0
+        start_slot = 1
+        for _page in range(20):
+            seq = self._next_seq()
+            payload = self._query_strip(
+                self.scan_bag_command(bag_idx, start_slot, seq),
+                RO_STRIP_KIND_BAG_PAGE,
+                seq,
+            )
+            if len(payload) < 10:
+                raise RuntimeError(f'short_bag_page_payload:{len(payload)}')
+            p_bag = payload[0]
+            if p_bag != bag_idx:
+                raise RuntimeError(f'bag_page_mismatch:{p_bag}!={bag_idx}')
+            frame_idx = payload[1]
+            next_slot = payload[2]
+            item_count = payload[3]
+            total_non_empty += payload[4]
+            non_grey_count += payload[5]
+            cx, off = _parse_u16(payload, 6)
+            cy, off = _parse_u16(payload, off)
+            close_xy = (cx, cy)
+            for _ in range(item_count):
+                if off + 17 > len(payload):
+                    raise RuntimeError('truncated_bag_item_entry')
+                slot = payload[off]
+                item_idx = payload[off + 1]
+                rx, off = _parse_u16(payload, off + 2)
+                ry, off = _parse_u16(payload, off)
+                item_id, off = _parse_u32(payload, off)
+                cnt = payload[off]
+                val, off = _parse_u32(payload, off + 1)
+                qual = payload[off]
+                flags = payload[off + 1]
+                off += 2
+                items.append(dict(
+                    bag=bag_idx,
+                    slot=slot,
+                    frame_idx=frame_idx,
+                    item_idx=item_idx,
+                    raw_x=rx,
+                    raw_y=ry,
+                    item_id=item_id,
+                    count=cnt,
+                    unit_sell_price=val,
+                    quality=qual,
+                    flags=flags,
+                    is_quest=bool(flags & ITEM_FLAG_QUEST),
+                    is_bound=bool(flags & ITEM_FLAG_BOUND),
+                    is_consumable=bool(flags & ITEM_FLAG_CONSUMABLE),
+                    locked=bool(flags & ITEM_FLAG_LOCKED),
+                    readable=bool(flags & ITEM_FLAG_READABLE),
+                    is_equipped=bool(flags & ITEM_FLAG_EQUIPPED),
+                ))
+            if next_slot == 0 or next_slot <= start_slot:
+                break
+            start_slot = next_slot
+        return dict(
+            bag=bag_idx,
+            frame_idx=frame_idx,
+            close_xy=close_xy,
+            total_non_empty=total_non_empty,
+            non_grey_count=non_grey_count,
+            items=items,
+        )
+
+
+def _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, *, budget=4.5):
+    xy_pt = bag_bar_coords.get(bag_idx)
+    if not xy_pt or (xy_pt[0] == 0 and xy_pt[1] == 0):
+        return dict(ok=False, reason='bag_bar_coord_unavailable', bag=bag_idx)
+    btn_name = BAG_BAR_BUTTON_NAMES[bag_idx]
+    res = click_named_button(runtime, xy_pt, btn_name, button='left', coord_space='raw', budget=budget)
+    runtime.sleep(0.28)
+    return res
+
+
+def _close_bag_frame(runtime, bag_idx, frame_idx, close_xy, bag_bar_coords, *, budget=4.0):
+    if frame_idx and close_xy and (close_xy[0] > 0 or close_xy[1] > 0):
+        res = click_named_button(
+            runtime,
+            close_xy,
+            f'ContainerFrame{frame_idx}CloseButton',
+            button='left',
+            coord_space='raw',
+            budget=budget,
+        )
+        if res['ok']:
+            runtime.sleep(0.25)
+            return res
+    return _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, budget=budget)
+
+
+def _wait_sale_confirmation(runtime, pre_money, pre_bags, *, timeout_s=1.6):
+    """Wait for advancing frames confirming money increase and (when refreshed) bag_items decrease.
+
+    Note: `WowProbeLive.lua` updates `money` every tick (~0.1s) and `bag_items` every
+    10 ticks (~1.0s), so polling up to ~1.6s captures both post-conditions reliably.
+    """
+    deadline = runtime.clock() + timeout_s
+    latest = _read_advancing(runtime)
+    while runtime.running and runtime.clock() < deadline:
+        latest = _read_advancing(runtime)
+        if latest.get('dead') or latest.get('combat'):
+            return latest, 'combat_or_dead'
+        money_delta = latest.get('money', 0) - pre_money
+        bag_delta = pre_bags - latest.get('bag_items', pre_bags)
+        if money_delta > 0 and bag_delta >= 1:
+            return latest, 'money_and_bag'
+        runtime.sleep(0.08)
+    money_delta = latest.get('money', 0) - pre_money
+    bag_delta = pre_bags - latest.get('bag_items', pre_bags)
+    if money_delta > 0 and bag_delta >= 1:
+        return latest, 'money_and_bag'
+    if money_delta > 0:
+        return latest, 'money_only'
+    if bag_delta >= 1:
+        return latest, 'bag_only'
+    return latest, 'no_delta'
+
+
+def vendor_sell_junk(
+    runtime,
+    *,
+    npc_name='Kurran Steele',
+    face_heading=1.10,
+    scan_points=KURRAN_SCAN_POINTS,
+    already_open=False,
+    do_repair=True,
+    close_after=True,
+    max_sales=64,
+    max_slot_retries=2,
+    budget_s=120.0,
+    confirm_timeout_s=1.6,
+    protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
+    scanner=None,
+    lease_type=TimedKey,
+):
+    """Sell Poor (quality == 0) junk items at a WotLK 3.3.5a merchant, then repair & audit.
+
+    WotLK 3.3.5a has no native `MerchantSellAllJunkButton`, so selling proceeds by:
+      1. Opening the verified merchant window (unless `already_open=True`).
+      2. Scanning bags 0..4 via read-only Lua (`GetItemInfo`, `GetContainerItemQuestInfo`,
+         hidden read-only tooltip Soulbound/Quest/Conjured check) — never guessing by color.
+      3. Enforcing Python-side `is_sellable_junk_item` protection (never sells green+,
+         white/common, quest, food/water/consumables, conjured, bound, or equipped items).
+      4. Opening one junk-bearing bag at a time in `ContainerFrame1` (bottom-right, strictly
+         below the 7px telemetry strip), right-clicking each verified `ContainerFrame<F>Item<I>`
+         with `mouse_focus_hash` confirmation, and dual-verifying `money` + `bag_items` deltas.
+      5. Reusing `MerchantRepairAllButton` repair-all and read-only durability audit.
+    """
+    started = runtime.clock()
+    deadline = started + budget_s
+    rec = dict(
+        result='init',
+        npc_name=npc_name,
+        interact=None,
+        merchant_status=None,
+        money_before=0,
+        bag_items_before=0,
+        money_after_sell=0,
+        bag_items_after_sell=0,
+        sell_money_delta=0,
+        sell_bag_delta=0,
+        non_grey_count=0,
+        sold=[],
+        skipped=[],
+        failed_slots=[],
+        repair=None,
+        money_after_repair=0,
+        repair_cost_delta=0,
+        audit_queries=[],
+        close=None,
+        elapsed_s=0.0,
+    )
+
+    state = _read_advancing(runtime)
+    if state.get('dead') or state.get('combat') or state.get('game_menu'):
+        rec['result'] = 'unsafe_state'
+        rec['final'] = state
+        rec['elapsed_s'] = round(runtime.clock() - started, 2)
+        return rec
+
+    if not already_open:
+        inter = rec['interact'] = interact_with_target_npc(
+            runtime,
+            npc_name,
+            face_heading=face_heading,
+            scan_points=scan_points,
+            lease_type=lease_type,
+        )
+        if not inter['ok']:
+            rec['result'] = 'interact_' + inter['reason']
+            rec['final'] = inter.get('state', runtime.latest)
+            rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            return rec
+        state = inter['state']
+        runtime.io.capture(runtime.telemetry.capture, 'sell_merchant_opened.png')
+
+    rec['money_before'] = state.get('money', 0)
+    rec['bag_items_before'] = state.get('bag_items', 0)
+
+    sc = scanner or ReadOnlyLuaMerchantScanner(runtime)
+    aborted_reason = None
+    try:
+        runtime.phase('town_sell_scan')
+        setup_res = sc.setup()
+        if not setup_res.get('ok'):
+            rec['result'] = 'scanner_' + setup_res.get('reason', 'setup_failed')
+            rec['final'] = _read_advancing(runtime)
+            rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            return rec
+
+        mstatus = sc.read_merchant_status()
+        rec['merchant_status'] = mstatus
+        if not mstatus.get('merchant_shown'):
+            rec['result'] = 'merchant_not_open'
+            rec['final'] = _read_advancing(runtime)
+            rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            return rec
+
+        bag_bar_coords = sc.read_bag_bar_coords()
+        bag_slots = mstatus.get('bag_slots', [16, 0, 0, 0, 0])
+
+        # Survey all bags read-only first so we only open bags that actually hold eligible grey junk.
+        bags_with_junk = []
+        for bag_idx in range(5):
+            if bag_idx >= len(bag_slots) or bag_slots[bag_idx] <= 0:
+                continue
+            if runtime.clock() >= deadline:
+                aborted_reason = 'budget_exhausted'
+                break
+            scan = sc.scan_bag(bag_idx)
+            rec['non_grey_count'] += int(scan.get('non_grey_count', 0))
+            eligible_in_bag = []
+            for item in scan.get('items', ()):
+                ok, reason = is_sellable_junk_item(item, protected_item_ids=protected_item_ids)
+                if ok:
+                    eligible_in_bag.append(item)
+                else:
+                    rec['skipped'].append(dict(
+                        bag=item.get('bag'),
+                        slot=item.get('slot'),
+                        item_id=item.get('item_id'),
+                        quality=item.get('quality'),
+                        count=item.get('count'),
+                        unit_sell_price=item.get('unit_sell_price'),
+                        reason=reason,
+                    ))
+            if eligible_in_bag:
+                bags_with_junk.append(bag_idx)
+
+        # Process already-open junk bag first (usually Bag 0 auto-opened with MerchantFrame).
+        open_mask = int(mstatus.get('open_bags_mask', 0))
+        bags_with_junk.sort(key=lambda b: (0 if (open_mask & (1 << b)) else 1, b))
+
+        # Close any currently open bags that do NOT have junk so ContainerFrame1 stays clear.
+        for b in range(5):
+            if (open_mask & (1 << b)) and (not bags_with_junk or b != bags_with_junk[0]):
+                if runtime.clock() >= deadline:
+                    break
+                _toggle_bag_via_bar(runtime, b, bag_bar_coords, budget=min(4.0, max(0.5, deadline - runtime.clock())))
+
+        runtime.phase('town_sell_junk')
+        for bag_idx in bags_with_junk:
+            if aborted_reason is not None:
+                break
+            if not runtime.running:
+                aborted_reason = 'interrupted'
+                break
+            if runtime.clock() >= deadline:
+                aborted_reason = 'budget_exhausted'
+                break
+            if len(rec['sold']) >= max_sales:
+                aborted_reason = 'max_sales_reached'
+                break
+
+            cur_status = sc.read_merchant_status()
+            if not cur_status.get('merchant_shown'):
+                aborted_reason = 'merchant_closed_mid_sell'
+                break
+
+            cur_open = int(cur_status.get('open_bags_mask', 0))
+            # Close other open bags before opening `bag_idx` so it anchors in ContainerFrame1 (below telemetry strip).
+            for other_b in range(5):
+                if other_b != bag_idx and (cur_open & (1 << other_b)):
+                    _toggle_bag_via_bar(
+                        runtime,
+                        other_b,
+                        bag_bar_coords,
+                        budget=min(4.0, max(0.5, deadline - runtime.clock())),
+                    )
+
+            opened_here = False
+            if not (cur_open & (1 << bag_idx)):
+                open_res = _toggle_bag_via_bar(
+                    runtime,
+                    bag_idx,
+                    bag_bar_coords,
+                    budget=min(4.5, max(0.5, deadline - runtime.clock())),
+                )
+                if not open_res.get('ok'):
+                    rec['failed_slots'].append(dict(bag=bag_idx, slot=None, reason='bag_open_' + open_res.get('reason', 'failed')))
+                    continue
+                opened_here = True
+
+            bag_scan = sc.scan_bag(bag_idx)
+            frame_idx = bag_scan.get('frame_idx', 0)
+            close_xy = bag_scan.get('close_xy', (0, 0))
+            if not frame_idx:
+                rec['failed_slots'].append(dict(bag=bag_idx, slot=None, reason='bag_frame_not_visible'))
+                continue
+
+            for item in bag_scan.get('items', ()):
+                if not runtime.running:
+                    aborted_reason = 'interrupted'
+                    break
+                if runtime.clock() >= deadline:
+                    aborted_reason = 'budget_exhausted'
+                    break
+                if len(rec['sold']) >= max_sales:
+                    aborted_reason = 'max_sales_reached'
+                    break
+
+                ok, reason = is_sellable_junk_item(item, protected_item_ids=protected_item_ids)
+                if not ok:
+                    continue
+
+                raw_xy = (item.get('raw_x', 0), item.get('raw_y', 0))
+                item_idx = item.get('item_idx', 0)
+                if not item_idx or (raw_xy[0] == 0 and raw_xy[1] == 0):
+                    rec['failed_slots'].append(dict(
+                        bag=bag_idx,
+                        slot=item.get('slot'),
+                        item_id=item.get('item_id'),
+                        reason='slot_coord_unavailable',
+                    ))
+                    continue
+
+                btn_name = f'ContainerFrame{frame_idx}Item{item_idx}'
+                expected_gain = int(item['unit_sell_price']) * int(item['count'])
+                sold_entry = None
+                last_fail_reason = 'no_delta'
+
+                for attempt in range(1, max_slot_retries + 1):
+                    rem = deadline - runtime.clock()
+                    if rem <= 0.4:
+                        aborted_reason = 'budget_exhausted'
+                        break
+
+                    pre_st = _read_advancing(runtime)
+                    if pre_st.get('dead') or pre_st.get('combat'):
+                        aborted_reason = 'combat_or_dead'
+                        break
+                    pre_money = pre_st.get('money', 0)
+                    pre_bags = pre_st.get('bag_items', 0)
+
+                    click_res = click_named_button(
+                        runtime,
+                        raw_xy,
+                        btn_name,
+                        button='right',
+                        coord_space='raw',
+                        budget=min(4.5, rem),
+                        tolerance=5.0,
+                    )
+                    if not click_res['ok']:
+                        last_fail_reason = 'click_' + click_res['reason']
+                        if click_res.get('state') and (click_res['state'].get('dead') or click_res['state'].get('combat')):
+                            aborted_reason = 'combat_or_dead'
+                            break
+                        continue
+
+                    post_st, verified = _wait_sale_confirmation(
+                        runtime,
+                        pre_money,
+                        pre_bags,
+                        timeout_s=min(confirm_timeout_s, max(0.3, deadline - runtime.clock())),
+                    )
+                    if verified == 'combat_or_dead':
+                        aborted_reason = 'combat_or_dead'
+                        break
+
+                    money_delta = post_st.get('money', 0) - pre_money
+                    bag_delta = pre_bags - post_st.get('bag_items', pre_bags)
+                    if verified in ('money_and_bag', 'money_only', 'bag_only'):
+                        sold_entry = dict(
+                            bag=bag_idx,
+                            slot=item['slot'],
+                            item_id=item['item_id'],
+                            quality=item['quality'],
+                            count=item['count'],
+                            unit_sell_price=item['unit_sell_price'],
+                            expected_gain=expected_gain,
+                            money_before=pre_money,
+                            money_after=post_st.get('money', 0),
+                            money_delta=money_delta,
+                            bag_items_before=pre_bags,
+                            bag_items_after=post_st.get('bag_items', pre_bags),
+                            bag_delta=bag_delta,
+                            button_name=btn_name,
+                            verified=verified,
+                            attempts=attempt,
+                        )
+                        rec['sold'].append(sold_entry)
+                        break
+
+                    last_fail_reason = 'no_money_or_bag_delta'
+                    # Verify merchant window is still open before retrying.
+                    chk = sc.read_merchant_status()
+                    if not chk.get('merchant_shown'):
+                        aborted_reason = 'merchant_closed_mid_sell'
+                        break
+
+                if aborted_reason is not None:
+                    break
+                if sold_entry is None:
+                    rec['failed_slots'].append(dict(
+                        bag=bag_idx,
+                        slot=item['slot'],
+                        item_id=item['item_id'],
+                        button_name=btn_name,
+                        reason=last_fail_reason,
+                    ))
+
+            # Always close the bag frame we processed so the next bag opens cleanly in ContainerFrame1.
+            if aborted_reason not in ('combat_or_dead', 'interrupted') and (opened_here or len(bags_with_junk) > 1 or close_after):
+                if runtime.clock() < deadline:
+                    _close_bag_frame(
+                        runtime,
+                        bag_idx,
+                        frame_idx,
+                        close_xy,
+                        bag_bar_coords,
+                        budget=min(4.0, max(0.5, deadline - runtime.clock())),
+                    )
+
+        # Allow one final bag_count tick (~1.1s) after selling so bag_items_after_sell is fresh.
+        if rec['sold'] and aborted_reason not in ('combat_or_dead', 'interrupted'):
+            if any(s['verified'] == 'money_only' for s in rec['sold'][-1:]):
+                runtime.sleep(1.1)
+        after_sell_st = _read_advancing(runtime)
+        rec['money_after_sell'] = after_sell_st.get('money', 0)
+        rec['bag_items_after_sell'] = after_sell_st.get('bag_items', 0)
+        rec['sell_money_delta'] = rec['money_after_sell'] - rec['money_before']
+        rec['sell_bag_delta'] = rec['bag_items_before'] - rec['bag_items_after_sell']
+        runtime.io.capture(runtime.telemetry.capture, 'sell_after_junk.png')
+
+        # Post-sale repair-all + durability audit (reusing verified repair_and_audit_at_merchant pattern).
+        if do_repair and aborted_reason not in ('combat_or_dead', 'interrupted', 'merchant_closed_mid_sell'):
+            runtime.phase('town_repair_after_sell')
+            rep_status = sc.read_merchant_status()
+            if rep_status.get('merchant_shown') and rep_status.get('can_repair') and rep_status.get('repair_cost', 0) > 0:
+                money_before_rep = _read_advancing(runtime).get('money', 0)
+                rep = None
+                for rep_xy in (UIPARENT_MERCHANT_REPAIR_ALL, UIPARENT_MERCHANT_REPAIR_ALL_ALT, (152, 492)):
+                    rep = click_named_button(
+                        runtime,
+                        rep_xy,
+                        'MerchantRepairAllButton',
+                        button='left',
+                        budget=min(5.0, max(1.0, deadline - runtime.clock())),
+                    )
+                    if rep['ok']:
+                        break
+                runtime.sleep(0.45)
+                after_rep = _read_advancing(runtime)
+                rec['repair'] = rep
+                rec['money_after_repair'] = after_rep.get('money', 0)
+                rec['repair_cost_delta'] = money_before_rep - rec['money_after_repair']
+                runtime.io.capture(runtime.telemetry.capture, 'sell_after_repair.png')
+            else:
+                reason = 'no_repair_needed' if rep_status.get('can_repair') else 'merchant_cannot_repair'
+                rec['repair'] = dict(ok=True, reason=reason, repair_cost=rep_status.get('repair_cost', 0))
+                rec['money_after_repair'] = rec['money_after_sell']
+                rec['repair_cost_delta'] = 0
+
+            # Read-only durability audit print for screenshot evidence.
+            if not after_sell_st.get('dead') and not after_sell_st.get('combat'):
+                q_dur = send_chat_command(
+                    runtime,
+                    '/run local t={};for s=1,19 do local c,m=GetInventoryItemDurability(s);if m then t[#t+1]=s..":"..c.."/"..m end end;print("DUR",table.concat(t," "))',
+                    wait_after_s=0.35,
+                )
+                rec['audit_queries'].append(dict(kind='durability', ok=q_dur['ok']))
+                runtime.io.capture(runtime.telemetry.capture, 'sell_audit_durability.png')
+        else:
+            rec['money_after_repair'] = rec['money_after_sell']
+
+        if close_after and aborted_reason not in ('combat_or_dead', 'interrupted', 'merchant_closed_mid_sell'):
+            rec['close'] = click_named_button(runtime, UIPARENT_MERCHANT_CLOSE, 'MerchantFrameCloseButton', budget=4.5)
+            runtime.sleep(0.25)
+
+    except Exception as exc:
+        aborted_reason = f'scanner_error:{exc}'
+    finally:
+        sc.teardown()
+
+    final_state = _read_advancing(runtime)
+    rec['final'] = final_state
+    rec['elapsed_s'] = round(runtime.clock() - started, 2)
+
+    if aborted_reason in ('combat_or_dead', 'interrupted', 'merchant_closed_mid_sell') or (
+        isinstance(aborted_reason, str) and aborted_reason.startswith('scanner_error:')
+    ):
+        rec['result'] = aborted_reason
+    elif aborted_reason in ('budget_exhausted', 'max_sales_reached'):
+        rec['result'] = 'partial_' + aborted_reason if rec['sold'] else aborted_reason
+    elif rec['failed_slots']:
+        rec['result'] = 'partial_with_failures' if rec['sold'] else 'sell_failed'
+    elif rec['sold']:
+        rec['result'] = 'sold_junk'
+    else:
+        rec['result'] = 'no_junk_found'
     return rec

@@ -3231,5 +3231,603 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
                 self.assertGreaterEqual(nudges[0], 1)
 
 
+class VendorSellJunkTests(unittest.TestCase):
+    def test_is_sellable_junk_item_policy(self):
+        from wowclient.town import (
+            ITEM_FLAG_BOUND,
+            ITEM_FLAG_CONSUMABLE,
+            ITEM_FLAG_EQUIPPED,
+            ITEM_FLAG_LOCKED,
+            ITEM_FLAG_QUEST,
+            ITEM_FLAG_READABLE,
+            is_sellable_junk_item,
+        )
+
+        base = dict(
+            bag=0,
+            slot=3,
+            item_id=3299,
+            quality=0,
+            count=4,
+            unit_sell_price=48,
+            flags=0,
+        )
+        ok, reason = is_sellable_junk_item(base)
+        self.assertTrue(ok, reason)
+        self.assertEqual(reason, 'eligible_poor_junk')
+
+        # Non-grey qualities (white/green/blue/epic/None) strictly protected.
+        for q in (1, 2, 3, 4, None):
+            ok, reason = is_sellable_junk_item({**base, 'quality': q})
+            self.assertFalse(ok)
+            self.assertIn('quality_', reason)
+
+        # Quest, bound, consumable/food/water, conjured, equipped, locked, readable.
+        for patch, expected in (
+            ({'is_quest': True}, 'quest_item'),
+            ({'flags': ITEM_FLAG_QUEST}, 'quest_item'),
+            ({'is_bound': True}, 'bound_or_conjured_item'),
+            ({'flags': ITEM_FLAG_BOUND}, 'bound_or_conjured_item'),
+            ({'is_consumable': True}, 'consumable_food_water'),
+            ({'flags': ITEM_FLAG_CONSUMABLE}, 'consumable_food_water'),
+            ({'is_conjured': True}, 'conjured_item'),
+            ({'is_equipped': True}, 'equipped_item'),
+            ({'flags': ITEM_FLAG_EQUIPPED}, 'equipped_item'),
+            ({'locked': True}, 'locked_item'),
+            ({'flags': ITEM_FLAG_LOCKED}, 'locked_item'),
+            ({'readable': True}, 'readable_item'),
+            ({'flags': ITEM_FLAG_READABLE}, 'readable_item'),
+            ({'item_id': 6948}, 'protected_item_id'),   # Hearthstone
+            ({'item_id': 5350}, 'protected_item_id'),   # Conjured Water
+            ({'item_id': 5349}, 'protected_item_id'),   # Conjured Food
+            ({'unit_sell_price': 0}, 'zero_sell_price'),
+            ({'count': 0}, 'empty_stack'),
+            ({'bag': -1}, 'invalid_bag_slot'),
+        ):
+            ok, reason = is_sellable_junk_item({**base, **patch})
+            self.assertFalse(ok, f'expected reject for {patch}')
+            self.assertEqual(reason, expected)
+
+        # Custom caller whitelist also respected.
+        ok, reason = is_sellable_junk_item(base, protected_item_ids=frozenset({3299}))
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'protected_item_id')
+
+    def test_town_ro_strip_roundtrip_and_corruption_rejection(self):
+        from client_live_state import decode as decode_live
+        from wowclient.town import (
+            RO_STRIP_KIND_BAG_PAGE,
+            RO_STRIP_KIND_MERCHANT_STATUS,
+            decode_town_strip_image,
+            encode_town_strip_bytes,
+        )
+
+        def render_strip_image(raw_bytes, *, x0=420, y0=12, pitch=10.24):
+            img = Image.new('RGB', (1920, 1080), (25, 30, 35))
+            px = img.load()
+            cells = [(0, 255, 255), (255, 255, 0), (255, 0, 0)]
+            cells.extend((b, b, b) for b in raw_bytes)
+            cells.append((0, 255, 255))
+            for idx, color in enumerate(cells):
+                lo = int(round(x0 + idx * pitch))
+                hi = int(round(x0 + (idx + 1) * pitch))
+                for yy in range(y0, y0 + 10):
+                    for xx in range(lo, hi):
+                        if 0 <= xx < 1920:
+                            px[xx, yy] = color
+            return img
+
+        payload = bytes([1, 1, 137, 0, 0, 0, 0x01, 16, 16, 16, 16, 16])
+        raw = encode_town_strip_bytes(RO_STRIP_KIND_MERCHANT_STATUS, 7, payload)
+        img = render_strip_image(raw)
+        kind, seq, out = decode_town_strip_image(img)
+        self.assertEqual((kind, seq, out), (RO_STRIP_KIND_MERCHANT_STATUS, 7, payload))
+
+        # Must never be confused with WowProbeLive v19 strip.
+        with self.assertRaises(ValueError):
+            decode_live(img)
+
+        # Corrupted byte must fail checksum.
+        bad = bytearray(raw)
+        bad[5] ^= 0xFF
+        bad_img = render_strip_image(bytes(bad))
+        with self.assertRaises(ValueError):
+            decode_town_strip_image(bad_img)
+
+        # Variable-length bag page roundtrip.
+        page_payload = bytes([2, 1, 0, 1, 4, 3]) + (1200).to_bytes(2, 'little') + (240).to_bytes(2, 'little')
+        raw2 = encode_town_strip_bytes(RO_STRIP_KIND_BAG_PAGE, 19, page_payload)
+        k2, s2, out2 = decode_town_strip_image(render_strip_image(raw2, x0=512, y0=16, pitch=8.0))
+        self.assertEqual((k2, s2, out2), (RO_STRIP_KIND_BAG_PAGE, 19, page_payload))
+
+    def test_read_only_lua_commands_length_safety_and_cli_parse(self):
+        import re
+        from probe_wotlk_static_check import FORBIDDEN
+        from wowclient.cli import build_parser
+        from wowclient.cursor import TELEMETRY_STRIP_AVOID_Y
+        from wowclient.town import (
+            QUARTERMASTER_LEWIS_SCAN_POINTS,
+            THARYNN_SCAN_POINTS,
+            ReadOnlyLuaMerchantScanner,
+        )
+
+        cmds = [
+            *ReadOnlyLuaMerchantScanner.SETUP_COMMANDS,
+            ReadOnlyLuaMerchantScanner.TEARDOWN_COMMAND,
+            ReadOnlyLuaMerchantScanner.merchant_status_command(250),
+            ReadOnlyLuaMerchantScanner.bag_bar_command(250),
+            ReadOnlyLuaMerchantScanner.scan_bag_command(4, 16, 250),
+        ]
+        for cmd in cmds:
+            self.assertLessEqual(len(cmd), 245, f'chat command too long ({len(cmd)}): {cmd}')
+            for pat in FORBIDDEN:
+                self.assertIsNone(re.search(pat, cmd), f'forbidden API {pat} in {cmd}')
+
+        lo, hi = TELEMETRY_STRIP_AVOID_Y
+        for pt in (*QUARTERMASTER_LEWIS_SCAN_POINTS, *THARYNN_SCAN_POINTS):
+            _, ry = screen_to_raw_ui(*pt)
+            self.assertFalse(lo <= ry <= hi, f'scan point {pt} -> raw_y={ry:.1f} inside strip {(lo, hi)}')
+
+        parser = build_parser()
+        a = parser.parse_args([
+            'sell-junk', '--enter-first', '--merchant', 'lewis',
+            '--no-repair', '--max-sales', '20', '--budget', '90',
+        ])
+        self.assertEqual(a.command, 'sell-junk')
+        self.assertTrue(a.enter_first)
+        self.assertEqual(a.merchant, 'lewis')
+        self.assertTrue(a.no_repair)
+        self.assertEqual(a.max_sales, 20)
+        self.assertEqual(a.budget, 90.0)
+        self.assertEqual(a.after, 'logout')
+
+    def _make_vendor_harness(self, tmp, *, items_by_bag, repair_cost=137,
+                             merchant_shown=True, open_bags_mask=1,
+                             money_start=95953, bags_start=48,
+                             fail_sell_slots=(), close_after_sales=None,
+                             combat=False, dead=False):
+        from client_live_state import name_hash
+        from wowclient.cursor import uiparent_to_raw_ui
+        from wowclient.town import (
+            BAG_BAR_BUTTON_NAMES,
+            UIPARENT_MERCHANT_CLOSE,
+            UIPARENT_MERCHANT_REPAIR_ALL,
+        )
+
+        now = [0.0]
+        seq = [1]
+        money = [money_start]
+        bag_count = [bags_start]
+        open_mask = [open_bags_mask]
+        merchant_open = [merchant_shown]
+        rep_cost = [repair_cost]
+        chat_open = [False]
+        teardown_called = [0]
+        sales_count = [0]
+        clicked_buttons = []
+
+        # Button registry: name -> raw_xy
+        bag_bar_coords = {
+            0: (1320.0, 42.0),
+            1: (1285.0, 42.0),
+            2: (1250.0, 42.0),
+            3: (1215.0, 42.0),
+            4: (1180.0, 42.0),
+        }
+        close_xy = (1345.0, 250.0)
+        rep_raw = uiparent_to_raw_ui(*UIPARENT_MERCHANT_REPAIR_ALL, {'ui_height': 843})
+        mclose_raw = uiparent_to_raw_ui(*UIPARENT_MERCHANT_CLOSE, {'ui_height': 843})
+
+        cursor = [600.0, 500.0]
+        # Track active buttons dynamically based on open bag.
+        bag_items_mut = {b: [dict(it) for it in lst] for b, lst in items_by_bag.items()}
+
+        def current_buttons():
+            btns = {}
+            for b, xy_pt in bag_bar_coords.items():
+                btns[BAG_BAR_BUTTON_NAMES[b]] = xy_pt
+            if merchant_open[0]:
+                btns['MerchantRepairAllButton'] = rep_raw
+                btns['MerchantFrameCloseButton'] = mclose_raw
+            for b in range(5):
+                if open_mask[0] & (1 << b):
+                    btns['ContainerFrame1CloseButton'] = close_xy
+                    for it in bag_items_mut.get(b, ()):
+                        if it.get('raw_x') and it.get('item_idx'):
+                            btns[f"ContainerFrame1Item{it['item_idx']}"] = (float(it['raw_x']), float(it['raw_y']))
+            return btns
+
+        def focused_button_name():
+            for bname, (bx, by) in current_buttons().items():
+                if abs(cursor[0] - bx) <= 8.0 and abs(cursor[1] - by) <= 8.0:
+                    return bname
+            return 'WorldFrame'
+
+        class MockBackend:
+            def send_key(self, vk, down):
+                if vk == 0x0D and not down:
+                    chat_open[0] = not chat_open[0]
+
+            def type_text(self, _text, **_kw):
+                pass
+
+            def move_mouse_rel(self, dx, dy):
+                cursor[0] = max(0.0, min(1365.0, cursor[0] + dx * 1.5))
+                cursor[1] = max(0.0, min(768.0, cursor[1] - dy * 1.5))
+
+            def mouse_button(self, btn, down):
+                if down:
+                    return
+                bname = focused_button_name()
+                clicked_buttons.append((btn, bname))
+                if btn == 'left':
+                    if bname in BAG_BAR_BUTTON_NAMES:
+                        b_idx = BAG_BAR_BUTTON_NAMES.index(bname)
+                        open_mask[0] ^= (1 << b_idx)
+                    elif bname == 'ContainerFrame1CloseButton':
+                        open_mask[0] = 0
+                    elif bname == 'MerchantRepairAllButton' and merchant_open[0]:
+                        money[0] -= rep_cost[0]
+                        rep_cost[0] = 0
+                    elif bname == 'MerchantFrameCloseButton':
+                        merchant_open[0] = False
+                elif btn == 'right' and bname.startswith('ContainerFrame1Item') and merchant_open[0]:
+                    i_idx = int(bname.replace('ContainerFrame1Item', ''))
+                    for b in range(5):
+                        if not (open_mask[0] & (1 << b)):
+                            continue
+                        for it in list(bag_items_mut.get(b, ())):
+                            if it.get('item_idx') == i_idx:
+                                if (b, it['slot']) not in fail_sell_slots:
+                                    money[0] += int(it['unit_sell_price']) * int(it['count'])
+                                    bag_count[0] -= 1
+                                    bag_items_mut[b].remove(it)
+                                    sales_count[0] += 1
+                                    if close_after_sales is not None and sales_count[0] >= close_after_sales:
+                                        merchant_open[0] = False
+                                break
+
+            def modifier_held(self):
+                return False
+
+        class FakeScanner:
+            def setup(self):
+                return dict(ok=True, commands=0)
+
+            def teardown(self):
+                teardown_called[0] += 1
+
+            def read_merchant_status(self):
+                return dict(
+                    merchant_shown=merchant_open[0],
+                    can_repair=True,
+                    repair_cost=rep_cost[0],
+                    open_bags_mask=open_mask[0],
+                    bag_slots=[16, 16, 16, 16, 16],
+                )
+
+            def read_bag_bar_coords(self):
+                return dict(bag_bar_coords)
+
+            def scan_bag(self, bag_idx):
+                is_open = bool(open_mask[0] & (1 << bag_idx))
+                out = []
+                for it in bag_items_mut.get(bag_idx, ()):
+                    entry = dict(it)
+                    entry['frame_idx'] = 1 if is_open else 0
+                    out.append(entry)
+                return dict(
+                    bag=bag_idx,
+                    frame_idx=1 if is_open else 0,
+                    close_xy=close_xy if is_open else (0, 0),
+                    total_non_empty=len(out) + 2,
+                    non_grey_count=2,
+                    items=out,
+                )
+
+        def decode_fake(_im):
+            seq[0] += 1
+            now[0] += 0.1
+            bname = focused_button_name()
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000) + 1000,
+                combat=combat,
+                dead=dead,
+                money=money[0],
+                bag_items=bag_count[0],
+                ui_height=843,
+                ui_cursor_x=int(round(cursor[0])),
+                ui_cursor_y=int(round(cursor[1])),
+                mouse_focus_hash=name_hash(bname),
+                chat_open=chat_open[0],
+            )
+
+        tel = TelemetryReader(
+            capture=lambda: Image.new('RGB', (16, 16), (10, 10, 10)),
+            display_check=lambda: dict(ready=True),
+            decode_fn=decode_fake,
+            clock=lambda: now[0],
+        )
+        rt = ClientRuntime(
+            run_name='sell_junk_test',
+            run_dir=Path(tmp) / 'run',
+            telemetry=tel,
+            input_backend=MockBackend(),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        )
+        return rt, FakeScanner(), clicked_buttons, teardown_called
+
+    def test_vendor_sell_junk_sells_only_grey_verifies_money_bags_and_repairs(self):
+        from wowclient.town import ITEM_FLAG_BOUND, ITEM_FLAG_QUEST, vendor_sell_junk
+
+        items_by_bag = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=3299, quality=0, count=2, unit_sell_price=48, flags=0),
+                dict(bag=0, slot=1, item_idx=16, raw_x=1205, raw_y=210, item_id=6948, quality=1, count=1, unit_sell_price=0, flags=0),
+                dict(bag=0, slot=4, item_idx=13, raw_x=1310, raw_y=210, item_id=9571, quality=0, count=1, unit_sell_price=5, flags=ITEM_FLAG_QUEST),
+                dict(bag=0, slot=5, item_idx=12, raw_x=1205, raw_y=170, item_id=2288, quality=0, count=10, unit_sell_price=1, flags=0, is_consumable=True),
+            ],
+            1: [
+                dict(bag=1, slot=3, item_idx=14, raw_x=1275, raw_y=210, item_id=3300, quality=0, count=5, unit_sell_price=9, flags=0),
+                dict(bag=1, slot=4, item_idx=13, raw_x=1310, raw_y=210, item_id=4111, quality=2, count=1, unit_sell_price=250, flags=0),
+                dict(bag=1, slot=6, item_idx=11, raw_x=1240, raw_y=170, item_id=4112, quality=0, count=1, unit_sell_price=12, flags=ITEM_FLAG_BOUND),
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, clicked, teardown_called = self._make_vendor_harness(
+                tmp, items_by_bag=items_by_bag, repair_cost=137, money_start=95953, bags_start=48,
+            )
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner)
+
+            self.assertEqual(rec['result'], 'sold_junk', rec)
+            self.assertEqual(len(rec['sold']), 2)
+            self.assertEqual([s['item_id'] for s in rec['sold']], [3299, 3300])
+            self.assertTrue(all(s['verified'] == 'money_and_bag' for s in rec['sold']))
+            # 2*48 + 5*9 = 141 copper earned; 2 bag slots freed (48 -> 46).
+            self.assertEqual(rec['sell_money_delta'], 141)
+            self.assertEqual(rec['sell_bag_delta'], 2)
+            self.assertEqual(rec['bag_items_after_sell'], 46)
+            # Protected items were skipped, never right-clicked.
+            skipped_ids = {s['item_id'] for s in rec['skipped']}
+            self.assertTrue({6948, 9571, 2288, 4111, 4112}.issubset(skipped_ids))
+            right_clicks = [b for btn, b in clicked if btn == 'right']
+            self.assertEqual(right_clicks, ['ContainerFrame1Item15', 'ContainerFrame1Item14'])
+            # Repair-all executed after sell (-137c) and merchant closed.
+            self.assertTrue(rec['repair']['ok'])
+            self.assertEqual(rec['repair_cost_delta'], 137)
+            self.assertEqual(rec['money_after_repair'], 95953 + 141 - 137)
+            self.assertTrue(rec['close']['ok'])
+            self.assertEqual(teardown_called[0], 1)
+
+    def test_vendor_sell_junk_bounded_retries_max_sales_and_budget(self):
+        from wowclient.town import vendor_sell_junk
+
+        # 1) Stuck slot with 0 money/bag delta must retry boundedly and return sell_failed.
+        stuck_items = {
+            0: [dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=3299, quality=0, count=1, unit_sell_price=48, flags=0)],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, clicked, _ = self._make_vendor_harness(
+                tmp, items_by_bag=stuck_items, fail_sell_slots={(0, 2)}, repair_cost=0,
+            )
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner, max_slot_retries=2, confirm_timeout_s=0.3)
+            self.assertEqual(rec['result'], 'sell_failed', rec)
+            self.assertEqual(len(rec['sold']), 0)
+            self.assertEqual(len(rec['failed_slots']), 1)
+            self.assertEqual(rec['failed_slots'][0]['reason'], 'no_money_or_bag_delta')
+            right_clicks = [b for btn, b in clicked if btn == 'right']
+            self.assertEqual(len(right_clicks), 2)
+
+        # 2) max_sales=1 caps sales cleanly.
+        multi_items = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=3299, quality=0, count=1, unit_sell_price=10, flags=0),
+                dict(bag=0, slot=3, item_idx=14, raw_x=1275, raw_y=210, item_id=3300, quality=0, count=1, unit_sell_price=20, flags=0),
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, _clicked, _ = self._make_vendor_harness(tmp, items_by_bag=multi_items, repair_cost=0)
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner, max_sales=1)
+            self.assertEqual(rec['result'], 'partial_max_sales_reached', rec)
+            self.assertEqual(len(rec['sold']), 1)
+            self.assertEqual(rec['sell_money_delta'], 10)
+
+        # 3) Tiny budget stops cleanly without infinite loop.
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, _clicked, _ = self._make_vendor_harness(tmp, items_by_bag=multi_items, repair_cost=0)
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner, budget_s=0.05)
+            self.assertIn(rec['result'], ('budget_exhausted', 'partial_budget_exhausted'), rec)
+
+    def test_vendor_sell_junk_structured_failures_and_no_junk(self):
+        from wowclient.town import vendor_sell_junk
+
+        # 1) Merchant not open -> structured failure, zero bag clicks.
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, clicked, teardown_called = self._make_vendor_harness(
+                tmp, items_by_bag={}, merchant_shown=False,
+            )
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner)
+            self.assertEqual(rec['result'], 'merchant_not_open')
+            self.assertEqual(clicked, [])
+            self.assertEqual(teardown_called[0], 1)
+
+        # 2) Combat / dead -> unsafe_state immediately.
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, clicked, _ = self._make_vendor_harness(tmp, items_by_bag={}, combat=True)
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner)
+            self.assertEqual(rec['result'], 'unsafe_state')
+            self.assertEqual(clicked, [])
+
+        # 3) No grey junk -> clean no_junk_found, zero right-clicks.
+        only_protected = {
+            0: [dict(bag=0, slot=1, item_idx=16, raw_x=1205, raw_y=210, item_id=6948, quality=1, count=1, unit_sell_price=0, flags=0)],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, clicked, teardown_called = self._make_vendor_harness(
+                tmp, items_by_bag=only_protected, repair_cost=0,
+            )
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner)
+            self.assertEqual(rec['result'], 'no_junk_found', rec)
+            self.assertEqual([b for btn, b in clicked if btn == 'right'], [])
+            self.assertEqual(teardown_called[0], 1)
+
+        # 4) Merchant closes mid-sell -> stops cleanly without infinite retry.
+        two_items = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=3299, quality=0, count=1, unit_sell_price=10, flags=0),
+                dict(bag=0, slot=3, item_idx=14, raw_x=1275, raw_y=210, item_id=3300, quality=0, count=1, unit_sell_price=20, flags=0),
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, scanner, _clicked, teardown_called = self._make_vendor_harness(
+                tmp, items_by_bag=two_items, close_after_sales=1, repair_cost=0,
+            )
+            with rt:
+                rt.wait_ready(allow_ui_open=True)
+                rec = vendor_sell_junk(rt, already_open=True, scanner=scanner, confirm_timeout_s=0.3)
+            self.assertEqual(rec['result'], 'merchant_closed_mid_sell', rec)
+            self.assertEqual(len(rec['sold']), 1)
+            self.assertEqual(teardown_called[0], 1)
+
+    def test_read_only_lua_scanner_binary_unpack_and_pagination(self):
+        from wowclient.town import (
+            ITEM_FLAG_BOUND,
+            RO_STRIP_KIND_BAG_BAR,
+            RO_STRIP_KIND_BAG_PAGE,
+            RO_STRIP_KIND_MERCHANT_STATUS,
+            ReadOnlyLuaMerchantScanner,
+        )
+
+        # Build exact binary payloads matching the Lua _WP/_WSB packers.
+        status_payload = (
+            bytes([1, 1])
+            + (245).to_bytes(4, 'little')
+            + bytes([0x03, 16, 16, 16, 16, 16])
+        )
+        bar_payload = b''.join(
+            x.to_bytes(2, 'little') + y.to_bytes(2, 'little')
+            for x, y in ((1320, 40), (1285, 40), (1250, 40), (1215, 40), (1180, 40))
+        )
+
+        def pack_item(slot, ii, rx, ry, item_id, cnt, val, q, fl):
+            return (
+                bytes([slot, ii])
+                + rx.to_bytes(2, 'little')
+                + ry.to_bytes(2, 'little')
+                + item_id.to_bytes(4, 'little')
+                + bytes([cnt])
+                + val.to_bytes(4, 'little')
+                + bytes([q, fl])
+            )
+
+        page1 = (
+            bytes([2, 1, 5, 1, 3, 2])
+            + (1340).to_bytes(2, 'little')
+            + (255).to_bytes(2, 'little')
+            + pack_item(3, 14, 1260, 210, 3299, 4, 48, 0, 0)
+        )
+        page2 = (
+            bytes([2, 1, 0, 1, 2, 1])
+            + (1340).to_bytes(2, 'little')
+            + (255).to_bytes(2, 'little')
+            + pack_item(8, 9, 1295, 175, 4112, 1, 15, 0, ITEM_FLAG_BOUND)
+        )
+
+        responses = iter([
+            (RO_STRIP_KIND_MERCHANT_STATUS, 1, status_payload),
+            (RO_STRIP_KIND_BAG_BAR, 2, bar_payload),
+            (RO_STRIP_KIND_BAG_PAGE, 3, page1),
+            (RO_STRIP_KIND_BAG_PAGE, 4, page2),
+        ])
+        current_resp = [None]
+        chat_open = [False]
+        now = [0.0]
+        seq = [1]
+
+        class StubBackend:
+            def __init__(self):
+                self.buf = []
+
+            def send_key(self, vk, down):
+                if vk == 0x0D and not down:
+                    if chat_open[0]:
+                        line = ''.join(self.buf)
+                        self.buf.clear()
+                        if ('_WD(' in line) or line.startswith('/run _WSB('):
+                            current_resp[0] = next(responses)
+                    chat_open[0] = not chat_open[0]
+
+            def type_text(self, text, **_kw):
+                self.buf.append(text)
+
+            def move_mouse_rel(self, _dx, _dy):
+                pass
+
+            def modifier_held(self):
+                return False
+
+        def decode_fake(_im):
+            seq[0] += 1
+            now[0] += 0.1
+            return make_state(seq=seq[0], game_ms=int(now[0] * 1000) + 1000, chat_open=chat_open[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (16, 16), (10, 10, 10)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='scanner_unpack_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=StubBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rt.wait_ready(allow_ui_open=True)
+                sc = ReadOnlyLuaMerchantScanner(rt, decode_strip=lambda _im: current_resp[0])
+                sc._installed = True
+                st = sc.read_merchant_status()
+                self.assertTrue(st['merchant_shown'])
+                self.assertTrue(st['can_repair'])
+                self.assertEqual(st['repair_cost'], 245)
+                self.assertEqual(st['open_bags_mask'], 3)
+                self.assertEqual(st['bag_slots'], [16, 16, 16, 16, 16])
+
+                bar = sc.read_bag_bar_coords()
+                self.assertEqual(bar[0], (1320, 40))
+                self.assertEqual(bar[4], (1180, 40))
+
+                bag_res = sc.scan_bag(2)
+                self.assertEqual(bag_res['frame_idx'], 1)
+                self.assertEqual(bag_res['close_xy'], (1340, 255))
+                self.assertEqual(bag_res['total_non_empty'], 5)
+                self.assertEqual(bag_res['non_grey_count'], 3)
+                self.assertEqual(len(bag_res['items']), 2)
+                self.assertEqual(bag_res['items'][0]['item_id'], 3299)
+                self.assertEqual(bag_res['items'][0]['unit_sell_price'], 48)
+                self.assertFalse(bag_res['items'][0]['is_bound'])
+                self.assertEqual(bag_res['items'][1]['item_id'], 4112)
+                self.assertTrue(bag_res['items'][1]['is_bound'])
+
+
 if __name__ == '__main__':
     unittest.main()

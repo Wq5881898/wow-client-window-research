@@ -81,8 +81,12 @@ from .recovery import (
 )
 from .spellbook import bind_spells_to_bar, inspect_spellbook
 from .town import (
+    KURRAN_SCAN_POINTS,
+    QUARTERMASTER_LEWIS_SCAN_POINTS,
+    THARYNN_SCAN_POINTS,
     repair_and_audit_at_merchant,
     train_at_mage_trainer,
+    vendor_sell_junk,
 )
 from .telemetry import (
     check_display_ready,
@@ -512,6 +516,63 @@ def cmd_town(args):
         return 0 if rec['result'] == 'completed' else 1
 
 
+def cmd_sell_junk(args):
+    presets = {
+        'kurran': ('Kurran Steele', 1.10, KURRAN_SCAN_POINTS, 'elwynn'),
+        'lewis': ('Quartermaster Lewis', None, QUARTERMASTER_LEWIS_SCAN_POINTS, 'westfall'),
+        'tharynn': ('Tharynn Bouden', None, THARYNN_SCAN_POINTS, 'elwynn'),
+        'custom': (args.npc or 'Kurran Steele', None, QUARTERMASTER_LEWIS_SCAN_POINTS, 'westfall'),
+    }
+    npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
+    if args.npc:
+        npc_name = args.npc
+    face_heading = args.face_heading if args.face_heading is not None else default_heading
+    zone_mode = args.zone or default_zone
+    bounds_fn = westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds
+    heading_fn = (
+        westfall_plains_escape_heading
+        if zone_mode == 'westfall'
+        else (lambda s: heading_to(xy(s), (0.430, 0.650)))
+    )
+
+    with ClientRuntime.live(
+        run_prefix='sell_junk',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = vendor_sell_junk(
+                rt,
+                npc_name=npc_name,
+                face_heading=face_heading,
+                scan_points=scan_pts,
+                already_open=args.already_open,
+                do_repair=not args.no_repair,
+                close_after=not args.keep_open,
+                max_sales=args.max_sales,
+                budget_s=args.budget,
+            )
+            rt.report['sell_junk'] = rec
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        ok_results = {'sold_junk', 'no_junk_found'}
+        return 0 if rec and rec['result'] in ok_results else 1
+
+
 def _digit_vk(digit):
     if digit is None:
         return None
@@ -841,6 +902,19 @@ def build_parser():
     p_town.add_argument('--walk-timeout', type=float, default=120.0)
     p_town.add_argument('--max-trains', type=int, default=10)
     p_town.set_defaults(func=cmd_town)
+
+    p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
+    p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'tharynn', 'custom'), default='kurran')
+    p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
+    p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
+    p_sell.add_argument('--zone', choices=('elwynn', 'westfall'), default='', help='Zone context for safe finish')
+    p_sell.add_argument('--already-open', action='store_true', help='Skip NPC interact if MerchantFrame is already open')
+    p_sell.add_argument('--no-repair', action='store_true', help='Skip MerchantRepairAllButton click after selling')
+    p_sell.add_argument('--keep-open', action='store_true', help='Do not close MerchantFrame after selling')
+    p_sell.add_argument('--max-sales', type=int, default=64, help='Upper bound on sold junk slots per run')
+    p_sell.add_argument('--budget', type=float, default=120.0, help='Total time budget in seconds')
+    p_sell.set_defaults(func=cmd_sell_junk)
 
     p_esc = sub.add_parser('escape-drill', help='Controlled live verification of hotkey Frost Nova + W disengage')
     p_esc.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
