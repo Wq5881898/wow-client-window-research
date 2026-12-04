@@ -480,6 +480,11 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             xp=res.xp_gain,
             fireball_started=fireball_started,
             fire_blast=fb_attempts,
+            fire_blast_event_spells=[
+                c.get('event_spell', 0)
+                for c in res.casts
+                if c.get('spell') == 'fire_blast' and c.get('result') == 'succeeded'
+            ],
             facing_turns=len(res.facing_turns),
             hp_before=cur_state.get('health'),
             hp_after=after.get('health'),

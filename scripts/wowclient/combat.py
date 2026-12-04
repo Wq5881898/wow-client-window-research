@@ -423,7 +423,12 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 sleep=sleep,
                 lease_type=lease_type,
             )
-            casts.append(dict(spell='fire_blast', result=fb_res))
+            casts.append(dict(
+                spell='fire_blast',
+                result=fb_res,
+                event_spell=fb_state.get('event_spell', 0),
+                event_kind=fb_state.get('event_kind', 0),
+            ))
             state = fb_state
             if fb_res == 'succeeded':
                 fire_blast_cd_until = clock() + bar.fire_blast_cooldown_s
