@@ -311,6 +311,7 @@ EXPRESSION_NAMES = {
     'last.error_reason': 'last_error_reason',
     'math.floor(spell_bits)': 'spell_bits',
     'classification': 'target_class',
+    'has_frost_armor()': 'frost_armor',
     'UnitBuff("player", GetSpellInfo(168)) and 1 or 0': 'frost_armor',
     'chat_open()': 'chat_open',
     'name_hash(UnitName("target") or "")': 'target_name_hash',

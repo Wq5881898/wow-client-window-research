@@ -1,7 +1,9 @@
-"""Static guard for the WotLK baseline probe (WowProbeWotLK).
+"""Static guard for the WotLK baseline probe (WowProbeWotLK + WowProbeLive).
 
-Same forbidden-action list as the Forever probe. Fails if the Lua source
-contains control/action APIs the probe is not allowed to call.
+Enforces read-only boundaries (no protected/action/chat-send APIs) across BOTH
+`WowProbeWotLK.lua` and `WowProbeLive.lua`, plus structural regression guards
+for `WowProbeLive.lua` (Frost Armor multi-return bug, duplicate `local last`,
+idempotent `spell_bits`, and Lua/Python `KNOWN_SPELLS` synchronization).
 Does not load the addon or talk to a WoW client.
 """
 
@@ -13,11 +15,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PROBE = ROOT / "probes" / "WowProbeWotLK" / "WowProbeWotLK.lua"
+LIVE_PROBE = ROOT / "probes" / "WowProbeWotLK" / "WowProbeLive.lua"
 
 FORBIDDEN = [
     r"\bTargetNearestEnemy\b",
     r"\bTargetNearest\b",
     r"\bTargetUnit\b",
+    r"\bTargetLastTarget\b",
+    r"\bClearTarget\b",
     r"\bAttackTarget\b",
     r"\bAssistUnit\b",
     r"\bFocusUnit\b",
@@ -25,9 +30,14 @@ FORBIDDEN = [
     r"\bCastSpellByID\b",
     r"\bCastSpell\b",
     r"\bUseAction\b",
+    r"\bUseItemByName\b",
     r"\bMoveForwardStart\b",
+    r"\bMoveBackwardStart\b",
     r"\bJumpOrAscendStart\b",
     r"\bStrafeLeftStart\b",
+    r"\bStrafeRightStart\b",
+    r"\bTurnLeftStart\b",
+    r"\bTurnRightStart\b",
     r"\bTurnOrActionStart\b",
     r"\bInteractUnit\b",
     r"\bConfirmationInteraction\b",
@@ -35,10 +45,16 @@ FORBIDDEN = [
     r"\bSendAddonMessage\b",
     r"\bSetTracking\b",
     r"\bUseContainerItem\b",
+    r"\bPickupContainerItem\b",
+    r"\bRepairAllItems\b",
     r"\bRunMacroText\b",
     r"\bRunMacro\b",
     r"\bCameraOrSelectOrMoveStart\b",
     r"\bSpellStopCasting\b",
+    r"\bAcceptResurrect\b",
+    r"\bRepopMe\b",
+    r"\bLogout\b",
+    r"\bQuit\b",
 ]
 
 REQUIRED = [
@@ -52,20 +68,86 @@ REQUIRED = [
     "PLAYER_TARGET_CHANGED",
 ]
 
+LIVE_ANTI_PATTERNS = [
+    (
+        "frost_armor_multi_return_bug",
+        r'UnitBuff\s*\(\s*["\']player["\']\s*,\s*GetSpellInfo\s*\(',
+    ),
+    (
+        "non_idempotent_spell_bits_loop",
+        r'if\s+name\s*==\s*GetSpellInfo\s*\(\s*id\s*\)\s*then\s*\n\s*spell_bits\s*=\s*spell_bits\s*\+\s*2\s*\^\s*bit',
+    ),
+]
+
+
+def parse_lua_known_spells(live_text: str) -> dict[int, int]:
+    """Extract `[spell_id] = bit_index` pairs from `local KNOWN_SPELLS = { ... }`."""
+    m = re.search(r"local\s+KNOWN_SPELLS\s*=\s*\{(.*?)\}", live_text, re.S)
+    if not m:
+        return {}
+    return {
+        int(sid): int(bit_idx)
+        for sid, bit_idx in re.findall(r"\[(\d+)\]\s*=\s*(\d+)", m.group(1))
+    }
+
+
+def check_live_source(live_text: str) -> list[str]:
+    """Validate WowProbeLive.lua read-only safety and P1-1 regression invariants."""
+    issues: list[str] = []
+    for pat in FORBIDDEN:
+        if re.search(pat, live_text):
+            issues.append(f"FORBIDDEN_LIVE {pat}")
+    for label, pat in LIVE_ANTI_PATTERNS:
+        if re.search(pat, live_text, re.M):
+            issues.append(f"ANTI_PATTERN {label}")
+    if len(re.findall(r"^\s*local\s+last\s*=", live_text, re.M)) > 1:
+        issues.append("DUPLICATE_DECLARATION local last")
+    if "seen_bits" not in live_text and "bit.bor" not in live_text:
+        issues.append("MISSING_IDEMPOTENT_SPELL_BITS")
+    known = parse_lua_known_spells(live_text)
+    for req_id in (116, 122, 133, 168, 2136, 1459):
+        if req_id not in known:
+            issues.append(f"MISSING_KNOWN_SPELL {req_id}")
+    if len(set(known.values())) != len(known):
+        issues.append("DUPLICATE_SPELL_BIT_INDEX")
+    # Ensure spell_id() covers Fire Blast (2136) and Arcane Intellect (1459).
+    sid_match = re.search(r"local\s+function\s+spell_id\b(.*?)^end\b", live_text, re.S | re.M)
+    sid_body = sid_match.group(1) if sid_match else ""
+    for req_id in (133, 168, 116, 122, 2136, 1459):
+        if f"GetSpellInfo({req_id})" not in sid_body:
+            issues.append(f"MISSING_SPELL_ID_BRANCH {req_id}")
+    # Sync check against Python decoder SPELL_BIT_ORDER when importable.
+    try:
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from client_live_state import SPELL_BIT_ORDER
+        expected = {sid: idx for idx, sid in enumerate(SPELL_BIT_ORDER)}
+        if known != expected:
+            issues.append(f"KNOWN_SPELLS_PYTHON_MISMATCH lua={known} py={expected}")
+    except Exception as exc:
+        issues.append(f"PYTHON_SYNC_IMPORT_ERROR {exc!r}")
+    return issues
+
 
 def main() -> int:
     text = PROBE.read_text(encoding="utf-8")
-    live_text = (PROBE.parent / 'WowProbeLive.lua').read_text(encoding='utf-8')
-    hits = [pat for pat in FORBIDDEN if re.search(pat, text + '\n' + live_text)]
+    live_text = LIVE_PROBE.read_text(encoding="utf-8")
+    hits = [pat for pat in FORBIDDEN if re.search(pat, text + "\n" + live_text)]
     missing = [name for name in REQUIRED if name not in text]
+    live_issues = check_live_source(live_text)
     print(f"probe: {PROBE}")
+    print(f"live_probe: {LIVE_PROBE}")
     print(f"forbidden_hits: {len(hits)}")
     for h in hits:
         print(f"  FORBIDDEN {h}")
     print(f"missing_required: {len(missing)}")
     for m in missing:
         print(f"  MISSING {m}")
-    if hits or missing:
+    print(f"live_issues: {len(live_issues)}")
+    for issue in live_issues:
+        print(f"  LIVE_ISSUE {issue}")
+    if hits or missing or live_issues:
         return 1
     print("ok")
     return 0

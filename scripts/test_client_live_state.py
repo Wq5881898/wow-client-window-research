@@ -163,6 +163,57 @@ class LiveStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode(Image.new('RGB', (1920, 1080)))
 
+    def test_v19_spell_bits_and_fire_blast_event_decode(self):
+        from client_live_layout import V19_LAYOUT
+        from client_live_state import SPELL_BIT_ORDER, SPELL_BITS
+
+        # Verify bit order matches canonical 3.3.5a Mage spell IDs.
+        self.assertEqual(SPELL_BIT_ORDER, (116, 120, 122, 133, 168, 2136, 1459, 6143))
+        self.assertEqual(set(SPELL_BITS.keys()), set(SPELL_BIT_ORDER))
+
+        # Encode Frostbolt(116), Frost Nova(122), Fireball(133), Frost Armor(168),
+        # Fire Blast(2136), Arcane Intellect(1459) -> bits 0,2,3,4,5,6 = 0b01111101 = 125.
+        bits = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6)
+        data = build_payload(V19_LAYOUT, {
+            'protocol': 19, 'length': 194, 'sequence': 12, 'game_ms': 42000,
+            'health': 232, 'max_health': 232, 'power': 531, 'spell_range': 1,
+            'spell_learned': 1, 'spell_bits': bits, 'frost_armor': 1,
+            'event_serial': 5, 'cast_succeeded': 1, 'last_kind': 2,
+            'last_spell': 2136, 'last_at': 41950,
+        })
+        state = decode(build_strip(data, pitch=8.0, trailer=True))
+        self.assertEqual(state['protocol'], 19)
+        self.assertTrue(state['frost_armor'])
+        self.assertEqual(state['spell_bits'], bits)
+        self.assertEqual(state['known_spells'], [116, 122, 133, 168, 1459, 2136])
+        self.assertEqual(state['event_kind'], 2)
+        self.assertEqual(state['event_spell'], 2136)
+
+    def test_probe_live_static_guard_passes_and_rejects_p11_regressions(self):
+        from probe_wotlk_static_check import LIVE_PROBE, check_live_source
+
+        src = LIVE_PROBE.read_text(encoding='utf-8')
+        self.assertEqual(check_live_source(src), [])
+
+        # Regression 1: passing GetSpellInfo(168) directly into UnitBuff().
+        bad_buff = src.replace(
+            'number(has_frost_armor(), 1)',
+            'number(UnitBuff("player", GetSpellInfo(168)) and 1 or 0, 1)',
+        )
+        self.assertTrue(any('frost_armor_multi_return_bug' in e for e in check_live_source(bad_buff)))
+
+        # Regression 2: duplicate `local last =` dead declaration.
+        bad_dup = src.replace(
+            'local last = {kind = 0',
+            'local last = {kind = 0, spell = 0}\nlocal last = {kind = 0',
+            1,
+        )
+        self.assertTrue(any('DUPLICATE_DECLARATION local last' in e for e in check_live_source(bad_dup)))
+
+        # Regression 3: protected API call introduced in WowProbeLive.lua.
+        bad_api = src + '\nCastSpellByName("Fireball")\n'
+        self.assertTrue(any('FORBIDDEN_LIVE' in e for e in check_live_source(bad_api)))
+
 
 if __name__ == '__main__':
     unittest.main()

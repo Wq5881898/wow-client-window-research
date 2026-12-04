@@ -66,16 +66,18 @@ V12_OFFSETS, V12_TOTAL = offsets(V12_LAYOUT)
 V13_OFFSETS, V13_TOTAL = offsets(V13_LAYOUT)
 V14_OFFSETS, V14_TOTAL = offsets(V14_LAYOUT)
 
-# The spells the probe reports in the spell_bits field.
+# Canonical 3.3.5a Mage spells reported in the 16-bit spell_bits field
+# (synchronized with KNOWN_SPELLS in probes/WowProbeWotLK/WowProbeLive.lua).
+SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143)
 SPELL_BITS = {
-    123: 'Frostbolt',
-    116: 'Frost Nova',
-    120: 'Frost Ward',
-    122: 'Frost Shock',
+    116: 'Frostbolt',
+    120: 'Cone of Cold',
+    122: 'Frost Nova',
     133: 'Fireball',
     168: 'Frost Armor',
-    213: 'Fireball rank 2',
-    212: 'Fireball rank 3',
+    2136: 'Fire Blast',
+    1459: 'Arcane Intellect',
+    6143: 'Frost Ward',
 }
 
 # The classification of the target as reported by the client.
@@ -279,8 +281,7 @@ def _decode_v7(data):
 
 def _spell_bit(spell_id):
     """The bit position of a spell inside the spell_bits field."""
-    order = [123, 116, 120, 122, 133, 168, 213, 212]
-    return order.index(spell_id)
+    return SPELL_BIT_ORDER.index(spell_id)
 
 
 def _decode_v8(data):

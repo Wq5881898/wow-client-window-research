@@ -29,7 +29,6 @@ local sequence, elapsed = 0, 0
 local incoming = {guid = "0x0000000000000000", at = 0, serial = 0}
 frame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
 local events = {serial = 0, started = 0, succeeded = 0, failed = 0, errors = 0}
-local last = {kind = 0, spell = 0, at = 0, reason = 0}
 -- The reason of the newest UI error. It survives the spell events that
 -- would otherwise overwrite last.reason with zero.
 local last = {kind = 0, spell = 0, at = 0, reason = 0, error_reason = 0}
@@ -42,14 +41,30 @@ local kinds = {
 }
 for event in pairs(kinds) do frame:RegisterEvent(event) end
 
+-- Match localized spell name to canonical 3.3.5a base spell ID (all ranks share name).
+-- Capture only GetSpellInfo's first return value so rank strings are never passed onward.
 local function spell_id(name)
   if not name then return 0 end
-  if name == GetSpellInfo(133) then return 133 end
-  if name == GetSpellInfo(168) then return 168 end
-  if name == GetSpellInfo(123) then return 123 end
-  if name == GetSpellInfo(116) then return 116 end
-  if name == GetSpellInfo(213) then return 213 end
-  if name == GetSpellInfo(122) then return 122 end
+  local s
+  s = GetSpellInfo(133);  if s and name == s then return 133 end   -- Fireball
+  s = GetSpellInfo(168);  if s and name == s then return 168 end   -- Frost Armor
+  s = GetSpellInfo(116);  if s and name == s then return 116 end   -- Frostbolt
+  s = GetSpellInfo(122);  if s and name == s then return 122 end   -- Frost Nova
+  s = GetSpellInfo(2136); if s and name == s then return 2136 end  -- Fire Blast
+  s = GetSpellInfo(1459); if s and name == s then return 1459 end  -- Arcane Intellect
+  s = GetSpellInfo(120);  if s and name == s then return 120 end   -- Cone of Cold
+  s = GetSpellInfo(6143); if s and name == s then return 6143 end  -- Frost Ward
+  return 0
+end
+
+-- Check Frost Armor (any rank, e.g. Rank 1=168, Rank 2=7300) or Ice Armor (7302).
+-- IMPORTANT: capture only the first return value of GetSpellInfo so "Rank 1" is
+-- never forwarded as the rank filter argument to UnitBuff().
+local function has_frost_armor()
+  local fa = GetSpellInfo(168)
+  if fa and UnitBuff("player", fa) then return 1 end
+  local ia = GetSpellInfo(7302)
+  if ia and UnitBuff("player", ia) then return 1 end
   return 0
 end
 
@@ -144,7 +159,7 @@ end
 -- against the client itself. The table is written into the text of the
 -- panel and the byte strip is not touched, so the protocol does not
 -- change.
-local SPELL_CHECKS = {116, 120, 122, 123, 133, 168, 212, 213}
+local SPELL_CHECKS = {116, 120, 122, 133, 168, 2136, 1459, 6143}
 
 -- The table is read once, when the addon loads. GetSpellInfo raises an
 -- error for an id the client does not know, so every single call is
@@ -182,31 +197,6 @@ end
 -- The zone and the subzone of the character, and the map it is on. The
 -- names are reported as hashes, because the byte strip of the panel carries
 -- numbers only.
-local function zone_hash()
-  local ok, name = pcall(GetRealZoneText)
-  if not ok or not name then return name_hash("") end
-  return name_hash(name)
-end
-
-local function subzone_hash()
-  local ok, name = pcall(GetSubZoneText)
-  if not ok or not name then return name_hash("") end
-  return name_hash(name)
-end
-
-local function map_id()
-  -- On this client GetPlayerMapPosition answers with the position only,
-  -- the map id has its own function.
-  if not GetPlayerMapID then return 0 end
-  local ok, id = pcall(GetPlayerMapID, "player")
-  if not ok or not id then return 0 end
-  return id
-end
-
--- The zone and the subzone of the character, and the map it is on. The
--- names travel as hashes, because the byte strip of the panel carries
--- numbers only. The driver needs them, because the coordinates of the
--- probe belong to the area the character is in.
 local function zone_hash()
   local ok, name = pcall(GetRealZoneText)
   if not ok or not name then return name_hash("") end
@@ -282,18 +272,18 @@ frame:SetScript("OnEvent", function(_, event, ...)
   end
 end)
 
--- Spells the driver cares about. The bits of this list build the
--- spell_bits field, so the driver can see which spells the character has
--- without asking the client with a cast.
+-- Canonical 3.3.5a Mage spells tracked in the 16-bit spell_bits field.
+-- Each bit is set idempotently (boolean dedup) so multiple ranks of the same
+-- spell (e.g. Fireball 133/143/145 or Frost Armor 168/7300) never overflow.
 local KNOWN_SPELLS = {
-  [123] = 0,   -- Frostbolt
-  [116] = 1,   -- Frost Nova
-  [120] = 2,   -- Frost Ward
-  [122] = 3,   -- Frost Shock
-  [133] = 4,   -- Fireball
-  [168] = 5,   -- Frost Armor
-  [213] = 6,   -- Fireball, second rank
-  [212] = 7,   -- Fireball, higher rank
+  [116]  = 0,  -- Frostbolt
+  [120]  = 1,  -- Cone of Cold
+  [122]  = 2,  -- Frost Nova
+  [133]  = 3,  -- Fireball
+  [168]  = 4,  -- Frost Armor
+  [2136] = 5,  -- Fire Blast
+  [1459] = 6,  -- Arcane Intellect
+  [6143] = 7,  -- Frost Ward
 }
 
 local function corpse_popup(focus)
@@ -346,17 +336,22 @@ local function update()
       if cx ~= 0 or cy ~= 0 then corpse_exists = 1 end
     end
   end
+  local seen_bits = {}
   local i = 1
   while true do
     local name = GetSpellName(i, BOOKTYPE_SPELL)
     if not name then break end
     if name == spell then learned = 1 end
-    for id, bit in pairs(KNOWN_SPELLS) do
-      if name == GetSpellInfo(id) then
-        spell_bits = spell_bits + 2 ^ bit
+    for id, bit_idx in pairs(KNOWN_SPELLS) do
+      local known_name = GetSpellInfo(id)
+      if known_name and name == known_name then
+        seen_bits[bit_idx] = true
       end
     end
     i = i + 1
+  end
+  for bit_idx in pairs(seen_bits) do
+    spell_bits = spell_bits + 2 ^ bit_idx
   end
   local bytes = {}
   local function number(value, count)
@@ -414,7 +409,7 @@ local function update()
   number(last.error_reason, 1)
   number(math.floor(spell_bits), 2)
   number(classification, 1)
-  number(UnitBuff("player", GetSpellInfo(168)) and 1 or 0, 1)
+  number(has_frost_armor(), 1)
   number(chat_open(), 1)
   number(math.floor(target_distance() * 10), 2)
   for index = 1, QUEUE do
