@@ -1,0 +1,23 @@
+{
+  "id": "eastvale_eastern_prowler_candidate_v1",
+  "status": "search_trials_passed_continuous_safety_failed_quarantined",
+  "zone": "Elwynn Forest",
+  "map_coordinates": "normalized zone x,y; percentages divided by 100",
+  "source": "https://wowgaming.altervista.org/aowow/?npc=118",
+  "source_version": "Wotlk Database",
+  "npc": {"entry": 118, "name": "Prowler", "level_min": 9, "level_max": 10, "health_min": 176, "health_max": 198},
+  "fence": {"x_min": 0.855, "x_max": 0.890, "y_min": 0.630, "y_max": 0.728},
+  "public_spawn_points_percent": [[85.9,72.3],[88.0,72.1],[87.3,68.5],[86.8,66.0],[88.7,68.5],[88.7,70.8],[87.7,63.7],[86.3,64.2],[86.3,63.7],[87.3,68.8],[87.1,69.2]],
+  "coverage": {
+    "kind": "alternating_east_west_lanes_with_continuous_turns",
+    "lane_x_min": 0.860,
+    "lane_x_max": 0.885,
+    "lane_y_south_to_north": [0.715,0.700,0.685,0.670,0.655,0.640],
+    "strict_waypoint_heading": false,
+    "resume_from_interrupted_lane": true,
+    "max_search_trial_seconds": 30,
+    "max_unsuccessful_trials": 2
+  },
+  "deployment": {"enabled": false, "entry_script": ".cache/desktop-check/fence_sweep_1119.py", "trial_run": "1795041752329763300", "continuous_run": "1795042003655780400", "reason": "search passed; 9-level 220HP unhandled attacker caused death; recovery also failed; no unsupervised restart"},
+  "limitations": ["Public spawn markers are not current live positions", "Rectangle interior has not been proved obstacle-free", "No claim that local server has identical spawns", "No claim of 30-second target supply before live trials"]
+}

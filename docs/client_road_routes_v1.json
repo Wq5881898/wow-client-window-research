@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "client_build": 12340,
+  "coordinate_frame": "Elwynn Forest zone map normalized 0..1; x east, y south",
+  "zone_hash": 48885,
+  "policy": {
+    "start_anchor_required": true,
+    "max_anchor_distance": 0.002,
+    "arrival_radius": 0.00065,
+    "collision_attempt_limit": 2,
+    "segment_deadline_seconds": 40,
+    "reverse_requires_separate_validation": true,
+    "combat_requires_active_input_owner": true,
+    "forbid_shortcut_between_nonadjacent_nodes": true
+  },
+  "routes": [
+    {
+      "id": "NS_ABBEY_GS_OUTBOUND_V1",
+      "status": "walked_segments_with_survey_corrections_not_continuous_replay",
+      "direction": "Northshire Abbey to Goldshire north anchor",
+      "nodes": [
+        {"id":"NS_ABBEY_FRONT","xy":[0.478,0.420],"landmark":"Abbey front doorway, outdoors"},
+        {"id":"NS_FENCE_N","xy":[0.477,0.435]},
+        {"id":"NS_FENCE_E","xy":[0.480,0.438],"note":"mandatory fence bypass"},
+        {"id":"NS_FENCE_SE","xy":[0.480,0.447]},
+        {"id":"NS_ROAD_BEND_1","xy":[0.472,0.450]},
+        {"id":"NS_ROAD_BEND_2","xy":[0.464,0.452]},
+        {"id":"NS_TREE_E","xy":[0.454,0.452]},
+        {"id":"NS_TREE_S","xy":[0.455,0.459],"note":"mandatory tree bypass"},
+        {"id":"NS_WEST_ROAD_1","xy":[0.449,0.461]},
+        {"id":"NS_WEST_ROAD_2","xy":[0.443,0.464]},
+        {"id":"NS_GATE_NW_APPROACH","xy":[0.441,0.469]},
+        {"id":"NS_GATE_BEND","xy":[0.441,0.475]},
+        {"id":"NS_GATE_CHANNEL","xy":[0.450,0.474],"note":"validated from correction start .4442,.4784; exact previous-node edge requires replay"},
+        {"id":"NS_GATE_OUT","xy":[0.454,0.480]},
+        {"id":"NS_ROAD_OUT","xy":[0.454,0.490]},
+        {"id":"NS_SOUTH_ROAD_1","xy":[0.461,0.505]},
+        {"id":"NS_SOUTH_ROAD_2","xy":[0.467,0.520]},
+        {"id":"NS_SOUTH_ROAD_3","xy":[0.476,0.535]},
+        {"id":"NS_SOUTH_ROAD_4","xy":[0.477,0.550]},
+        {"id":"GS_NORTH_ROAD_1","xy":[0.470,0.565]},
+        {"id":"GS_NORTH_ROAD_2","xy":[0.465,0.580]},
+        {"id":"GS_NORTH_ROAD_3","xy":[0.455,0.600]},
+        {"id":"GS_FENCE_BYPASS","xy":[0.452,0.600],"note":"insert before southbound turn"},
+        {"id":"GS_NORTH_ROAD_4","xy":[0.447,0.610]},
+        {"id":"GS_NORTH_ANCHOR","xy":[0.448,0.620]}
+      ],
+      "evidence_runs": ["1795112872847084400","1795113138397751100","1795114088004044300","1795114340483832700","1795114556284693000","1795114853326220200"],
+      "forbidden_edges": ["NS_FENCE_N->NS_ROAD_BEND_1", "NS_TREE_E->NS_WEST_ROAD_1", "NS_GATE_BEND->(.447,.485)", "GS_NORTH_ROAD_3->GS_NORTH_ANCHOR"]
+    },
+    {
+      "id":"GS_EASTVALE_HISTORICAL_V1",
+      "status":"historical_live_pass_from_anchor_only_2026-11-18",
+      "start_anchor":[0.498924,0.719905],
+      "nodes":[[0.503,0.728],[0.520,0.733],[0.540,0.730],[0.566,0.714],[0.590,0.722],[0.615,0.729],[0.638,0.738],[0.660,0.727],[0.684,0.713],[0.709,0.717],[0.734,0.728],[0.757,0.707],[0.777,0.674],[0.800,0.650],[0.818,0.632]],
+      "evidence":".cache/desktop-check/fourway_continuous_1794957837384672500/report.json",
+      "note":"Does not prove Goldshire-to-start-anchor connector, reverse route, or current safety. Prefer research of main east road over off-road connector."
+    }
+  ],
+  "corrections_2026_11_20": {
+    "fence_bypass": [[0.628,0.729],[0.634,0.728],[0.640,0.732],[0.650,0.730]],
+    "eastvale_building_south_bypass": [[0.785,0.684],[0.797,0.684],[0.803,0.669]],
+    "eastvale_log_approach": [[0.816,0.652],[0.820,0.642]],
+    "status": "separate_live_segments_only_connectors_and_continuous_replay_unverified",
+    "eastvale_reached": true,
+    "old_exact_anchor_reached": false,
+    "last_observed_position": [0.8178,0.6379]
+  },
+  "quarantined": [{"edge":[[0.480,0.670],[0.483,0.687]],"reason":"combat followed by death 2026-11-20; combat ownership/handoff incomplete in survey entry"}, {"edge":[[0.780,0.685],[0.790,0.670]],"reason":"building collision"}, {"edge":[[0.820,0.642],[0.818,0.632]],"reason":"log pile blocks old exact anchor approach"}]
+}
