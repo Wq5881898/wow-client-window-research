@@ -27,6 +27,7 @@ from client_walk import walk_to
 from client_action_guard import (ActionCancelled, ActionGuard, STOP_READING,
                                  STOP_STALE)
 from client_survival_watch import SurvivalWatch
+from client_combat_handoff import resolve_combat
 from client_parent_run import stamp
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -274,15 +275,18 @@ def main():
             # The desktop is shared with the user: another window can be in
             # front, and then the picture is not of the game.
             d.restore_foreground(hwnd)
-            return decode(assert_real_frame(grab_desktop()))
+            state = decode(assert_real_frame(grab_desktop()))
+            if state.get('player_guid') != '0x0000000000000008':
+                raise ValueError('unexpected player identity')
+            return state
 
         def note(phase, detail):
             result['timeline'].append({'phase': phase, 'host_monotonic': time.monotonic(),
                                        'detail': detail})
 
         start = reader()
-        if start['protocol'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
-            raise ValueError('protocol 4 to 12 required, got ' + str(start['protocol']))
+        if start['protocol'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+            raise ValueError('protocol 4 to 15 required, got ' + str(start['protocol']))
         if start['dead'] or start['combat']:
             raise ValueError('must start alive and out of combat')
         evidence.capture('01-start', start)
@@ -299,11 +303,11 @@ def main():
             prefer_hash = name_hash(target_name)
             result['target_name_hash'] = prefer_hash
         state = None
-        if target_name and prefer_hash is None:
-            state = send_command(hwnd, '/target ' + target_name, reader)
+        if target_name:
+            state = send_command(hwnd, '/targetexact ' + target_name, reader)
         else:
             state = tab_target(hwnd, reader, prefer_hash=prefer_hash)
-            if state is None:
+            if state is None and '--no-sweep' not in sys.argv:
                 # The creatures roam, so the character walks over the places
                 # where they were seen before and looks again. The places
                 # are relative to the character: the coordinates of the
@@ -348,7 +352,7 @@ def main():
                                  'distance': state['target_distance'],
                                  'range': state['spell_range']})
 
-        controller = CombatController(target_guid, FIREBALL, max_attempts=4, timeout=2.5)
+        controller = CombatController(target_guid, FIREBALL, max_attempts=8, timeout=2.5)
         binding = controller.bind_target(state)
         if binding['decision'] != 'BOUND':
             raise ValueError('target binding failed: ' + str(binding))
@@ -629,6 +633,19 @@ def main():
         result['outcome'] = final
     except Exception as exc:
         result['error'] = repr(exc)
+        # A failed task still owns recovery. In particular, entry rejection
+        # while already in combat must not strand the character.
+        if hwnd and 'reader' in locals():
+            try:
+                current = reader()
+                if current['combat'] and not current['dead']:
+                    ensure_chat_closed(hwnd, reader)
+                    result['failure_handoff'] = resolve_combat(
+                        reader, lambda: d.post_key(hwnd, 0x31),
+                        lambda vk, seconds: hold(vk, seconds))
+                result['failure_final'] = reader()
+            except Exception as recovery_exc:
+                result['failure_handoff_error'] = repr(recovery_exc)
     finally:
         evidence.capture('06-final')
         path = evidence.write(result)

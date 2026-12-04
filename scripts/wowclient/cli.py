@@ -1,0 +1,910 @@
+"""Unified CLI for common WoW 3.3.5a client operations.
+
+Subcommands:
+  status       Read-only desktop + live telemetry snapshot and state classification (no input).
+  enter        Log in from selected character screen with preflight + 3 advancing frames.
+  popup-check  Dry-run closed-loop cursor servo on `Resurrect now?` Accept button (no click).
+  recover      Full ghost corpse run -> pre-align -> closed-loop accept -> exit -> 32s certify.
+  logout       Safe non-Esc menu logout (`MainMenuMicroButton` -> `GameMenuButtonLogout`).
+  patrol       Bounded open-field patrol using a named route profile.
+"""
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from PIL import Image
+
+from .constants import (
+    ActionBarConfig,
+    DEFAULT_OWNER_PORT,
+    HASH_EMPTY,
+    HASH_SUBZONE_TOWER_OF_AZORA,
+    HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_WESTFALL,
+    PLAYER_GUID_PROBEHUMAN,
+    VK_0,
+)
+from .navigation import (
+    EASTVALE_GRASS_TO_WEST_EXIT,
+    EASTVALE_GY_TO_GRASS_WAYPOINTS,
+    EASTVALE_TO_GOLDSHIRE_WAYPOINTS,
+    GOLDSHIRE_BLACKSMITH_DOOR_IN,
+    GOLDSHIRE_BLACKSMITH_TO_ROAD,
+    GOLDSHIRE_INN_LANDING_TO_TRAINER,
+    GOLDSHIRE_INN_STAIRS_UP,
+    GOLDSHIRE_INN_TRAINER_TO_ROAD,
+    GOLDSHIRE_ROAD_TO_BLACKSMITH,
+    GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH,
+    GOLDSHIRE_ROAD_TO_INN_DOOR,
+    GOLDSHIRE_ROAD_TO_INN_TRAINER,
+    GOLDSHIRE_ROAD_TO_THARYNN,
+    GOLDSHIRE_THARYNN_TO_ROAD,
+    eastvale_safe_escape_bounds,
+    eastvale_safe_escape_heading,
+    elwynn_open_road_bounds,
+    elwynn_or_westfall_bounds,
+    heading_to,
+    westfall_open_bounds,
+    westfall_plains_escape_bounds,
+    westfall_plains_escape_heading,
+    xy,
+)
+from .owner import ClientRuntime
+from .patrol import (
+    EASTVALE_DEFAULT_BOX,
+    EASTVALE_GRIND_BOX,
+    EASTVALE_GRIND_LOOP,
+    EASTVALE_SQUARE_30,
+    EASTVALE_SQUARE_35,
+    EASTVALE_WIDE_BOX,
+    EASTVALE_WIDE_LOOP,
+    WESTFALL_PLAINS_BOX,
+    WESTFALL_PLAINS_LOOP,
+    WESTFALL_SOUTH_SWEEP,
+    WESTFALL_EAST_EXTENSION,
+    WESTFALL_VALIDATED_PERIMETER,
+    PatrolConfig,
+    drill_nova_escape,
+    run_patrol,
+)
+from .recovery import (
+    accept_corpse_popup_servo,
+    certify_quiet_survival,
+    ensure_safe_finish,
+    enter_world_from_selection,
+    guard_standby,
+    logout_via_menu,
+    recover_corpse_and_revive,
+    release_spirit_servo,
+    walk_route_guarded,
+)
+from .spellbook import bind_spells_to_bar, inspect_spellbook
+from .town import (
+    repair_and_audit_at_merchant,
+    train_at_mage_trainer,
+)
+from .telemetry import (
+    check_display_ready,
+    classify_world_state,
+    decode_live_frame,
+    session_desktop_state,
+)
+
+
+def _default_cache_dir():
+    return Path(__file__).resolve().parents[2] / '.cache' / 'desktop-check'
+
+
+def _load_reference_image(path_str='', default_name='park_before.png'):
+    ref_path = Path(path_str) if path_str else (_default_cache_dir() / default_name)
+    if not ref_path.is_file():
+        return None
+    with Image.open(ref_path) as raw_ref:
+        return raw_ref.convert('RGB')
+
+
+def _maybe_enter_first(rt, args, *, expect_ghost=False):
+    if not getattr(args, 'enter_first', False):
+        return None
+    default_name = 'pilgrim_logout_state.png' if expect_ghost else 'park_before.png'
+    ref = _load_reference_image(getattr(args, 'reference', '') or getattr(args, 'logout_reference', ''), default_name)
+    entry = enter_world_from_selection(rt, reference_image=ref, expect_ghost=expect_ghost)
+    rt.report['enter'] = entry
+    return entry
+
+
+def _run_safe_finish(rt, args, action_bar=None, *,
+                     escape_heading_fn=eastvale_safe_escape_heading,
+                     escape_bounds_fn=eastvale_safe_escape_bounds):
+    after = getattr(args, 'after', 'logout')
+    ref = _load_reference_image(getattr(args, 'logout_reference', ''), 'park_before.png')
+    fin = ensure_safe_finish(
+        rt,
+        after=after,
+        selection_reference=ref,
+        action_bar=action_bar,
+        guard_duration_s=getattr(args, 'guard_seconds', 120.0),
+        escape_heading_fn=escape_heading_fn,
+        escape_bounds_fn=escape_bounds_fn,
+    )
+    rt.report['safe_finish'] = fin
+    return fin
+
+
+def _emit(payload, out_arg=''):
+    text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    if out_arg:
+        out_path = Path(out_arg)
+        if not out_path.is_absolute():
+            out_path = _default_cache_dir() / out_path
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding='utf-8')
+    print(text)
+
+
+def cmd_status(args):
+    """Read-only inspection: never acquires input mutex or sends any input."""
+    import lab_driver5 as d
+    from client_capture import grab_desktop
+
+    desktop = session_desktop_state()
+    hwnd = d.game_window()
+    display = check_display_ready(hwnd) if hwnd else dict(ready=False, game=dict(hwnd=0))
+    image = grab_desktop()
+    saved = None
+    if args.save_shot:
+        out = _default_cache_dir() / args.save_shot
+        out.parent.mkdir(parents=True, exist_ok=True)
+        image.save(out)
+        saved = str(out)
+    state = None
+    decode_error = None
+    try:
+        state = decode_live_frame(image)
+    except Exception as exc:
+        decode_error = repr(exc)
+    payload = dict(
+        desktop=desktop,
+        display_ready=display.get('ready', False),
+        game_window=display.get('game'),
+        world_class=classify_world_state(state),
+        decode_error=decode_error,
+        saved_screenshot=saved,
+        state=state,
+    )
+    _emit(payload, args.out)
+    return 0
+
+
+def cmd_enter(args):
+    ref_path = Path(args.reference) if args.reference else (
+        _default_cache_dir() / ('pilgrim_logout_state.png' if args.ghost else 'park_before.png')
+    )
+    ref = Image.open(ref_path).convert('RGB') if ref_path.is_file() else None
+    try:
+        with ClientRuntime.live(
+            run_prefix='enter',
+            expected_player_guid=args.player_guid,
+            port=args.port,
+            restore_foreground=args.restore_foreground,
+        ) as rt:
+            rec = enter_world_from_selection(
+                rt,
+                reference_image=ref,
+                expect_ghost=args.ghost,
+                timeout=args.timeout,
+            )
+            rt.report['enter'] = rec
+            _emit(rec, args.out)
+            return 0 if rec['result'].startswith('entered_') else 1
+    finally:
+        if ref is not None:
+            ref.close()
+
+
+def cmd_popup_check(args):
+    with ClientRuntime.live(
+        run_prefix='popup_check',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = accept_corpse_popup_servo(rt, inspect=True)
+        rt.report['popup_check'] = rec
+        rt.io.capture(rt.telemetry.capture, 'popup_check.png')
+        _emit(rec, args.out)
+        return 0 if rec['result'] == 'accept_ready' else 1
+
+
+def _parse_xy_list(text):
+    return tuple(
+        tuple(float(v.strip()) for v in pair.split(','))
+        for pair in text.split(';')
+        if pair.strip()
+    )
+
+
+def cmd_recover(args):
+    if args.waypoints:
+        waypoints = _parse_xy_list(args.waypoints)
+    else:
+        waypoints = () if args.no_walk else EASTVALE_GY_TO_GRASS_WAYPOINTS
+    if args.exit_waypoints:
+        exit_waypoints = _parse_xy_list(args.exit_waypoints)
+    else:
+        exit_waypoints = () if args.no_exit else EASTVALE_GRASS_TO_WEST_EXIT
+    bounds_fn = westfall_open_bounds if args.zone == 36615 else eastvale_safe_escape_bounds
+    heading_fn = (
+        (lambda s: heading_to(xy(s), exit_waypoints[-1])) if exit_waypoints
+        else (eastvale_safe_escape_heading if args.zone != 36615 else (lambda s: 1.57))
+    )
+    with ClientRuntime.live(
+        run_prefix='recover',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=True)
+            if entry is not None and entry['result'] != 'entered_ghost':
+                _emit(entry, args.out)
+                return 1
+
+            if args.release_only:
+                rec = release_spirit_servo(rt)
+                rt.report['release'] = rec
+                _emit(rec, args.out)
+                return 0 if rec['result'] in ('released_to_graveyard', 'already_released_ghost') else 1
+
+            rel_rec = None
+            if args.release_first:
+                rel_rec = release_spirit_servo(rt)
+                rt.report['release'] = rel_rec
+                if rel_rec['result'] not in ('released_to_graveyard', 'already_released_ghost'):
+                    _emit(rel_rec, args.out)
+                    return 1
+
+            rec = recover_corpse_and_revive(
+                rt,
+                waypoints=waypoints,
+                exit_waypoints=exit_waypoints,
+                expected_zone_hash=args.zone,
+                inspect_only=args.inspect_only,
+                certify_seconds=args.certify_seconds,
+                exit_heading_fn=heading_fn,
+                in_bounds=bounds_fn,
+            )
+            if rel_rec is not None:
+                rec['release'] = rel_rec
+            rt.report['recovery'] = rec
+            rt.io.capture(rt.telemetry.capture, 'recovery_final.png')
+        finally:
+            if not args.inspect_only and not args.release_only:
+                fin = _run_safe_finish(
+                    rt,
+                    args,
+                    escape_heading_fn=heading_fn,
+                    escape_bounds_fn=bounds_fn,
+                )
+                if rec is not None:
+                    rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        ok_results = {'revived_safe', 'revived_unverified', 'accept_ready'}
+        return 0 if rec and rec['result'] in ok_results else 1
+
+
+def cmd_walk(args):
+    routes = {
+        'eastvale-grass': EASTVALE_GY_TO_GRASS_WAYPOINTS,
+        'eastvale-west-exit': EASTVALE_GRASS_TO_WEST_EXIT,
+        'eastvale-goldshire': EASTVALE_TO_GOLDSHIRE_WAYPOINTS,
+        'goldshire-blacksmith': GOLDSHIRE_ROAD_TO_BLACKSMITH,
+        'blacksmith-road': GOLDSHIRE_BLACKSMITH_TO_ROAD,
+        'goldshire-trainer': GOLDSHIRE_ROAD_TO_INN_TRAINER,
+        'trainer-road': GOLDSHIRE_INN_TRAINER_TO_ROAD,
+        'goldshire-tharynn': GOLDSHIRE_ROAD_TO_THARYNN,
+        'tharynn-road': GOLDSHIRE_THARYNN_TO_ROAD,
+    }
+    indoor_routes = {'goldshire-blacksmith', 'blacksmith-road', 'goldshire-trainer', 'trainer-road'}
+    if args.waypoints:
+        route_pts = tuple(
+            tuple(float(v.strip()) for v in pair.split(','))
+            for pair in args.waypoints.split(';')
+            if pair.strip()
+        )
+        route_tag = 'custom'
+        is_road_transit = True
+        is_indoor = False
+    else:
+        if not args.route:
+            raise SystemExit('walk requires --route or --waypoints')
+        route_pts = routes[args.route]
+        route_tag = args.route.replace('-', '_')
+        is_road_transit = args.route not in ('eastvale-grass', 'eastvale-west-exit')
+        is_indoor = args.route in indoor_routes
+    bounds_fn = elwynn_or_westfall_bounds if is_road_transit else eastvale_safe_escape_bounds
+    heading_fn = (lambda s: heading_to(xy(s), route_pts[-1])) if is_road_transit else eastvale_safe_escape_heading
+    stop_if = (lambda s: s.get('zone_hash') == args.stop_zone) if args.stop_zone is not None else None
+    with ClientRuntime.live(
+        run_prefix='walk_' + route_tag,
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = walk_route_guarded(
+                rt,
+                route_pts,
+                cast_armor=not is_indoor,
+                arrival_radius=0.00042 if is_indoor else 0.00095,
+                max_step_s=0.42 if is_indoor else 0.85,
+                detour_strafe=not is_indoor,
+                trim_start=not args.no_trim,
+                stop_if=stop_if,
+                snap_every=args.snap_every,
+                timeout=args.timeout,
+                in_bounds=bounds_fn,
+            )
+            rt.report['walk'] = rec
+            rt.io.capture(rt.telemetry.capture, 'walk_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        ok_res = {'completed', 'stop_condition'} if args.stop_zone is not None else {'completed'}
+        return 0 if rec and rec['result'] in ok_res else 1
+
+
+def cmd_town(args):
+    action_map = {
+        'repair-audit': (GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH, GOLDSHIRE_BLACKSMITH_DOOR_IN, GOLDSHIRE_BLACKSMITH_TO_ROAD),
+        'train-mage': (GOLDSHIRE_ROAD_TO_INN_DOOR, GOLDSHIRE_INN_STAIRS_UP, GOLDSHIRE_INN_TRAINER_TO_ROAD),
+    }
+    outdoor_in_pts, indoor_in_pts, walk_out_pts = action_map[args.action]
+    bounds_fn = elwynn_open_road_bounds
+    heading_fn = lambda s: heading_to(xy(s), (0.430, 0.650))
+    with ClientRuntime.live(
+        run_prefix='town_' + args.action.replace('-', '_'),
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(action=args.action, result='init', walk_in_outdoor=None, walk_in=None, service=None, walk_out=None)
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            walk_in_ok = True
+            if not args.skip_walk_in:
+                cur = rt.wait_ready()
+                # If resuming on Lion's Pride Inn mid-staircase landing, go straight upstairs to Zaldimar.
+                if (args.action == 'train-mage'
+                        and 0.4365 <= cur['pos_x'] <= 0.4400
+                        and 0.6625 <= cur['pos_y'] <= 0.6650):
+                    rec['walk_in'] = walk_route_guarded(
+                        rt,
+                        GOLDSHIRE_INN_LANDING_TO_TRAINER,
+                        cast_armor=False,
+                        arrival_radius=0.00042,
+                        max_step_s=0.42,
+                        detour_strafe=False,
+                        trim_start=False,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                    walk_in_ok = rec['walk_in']['result'] == 'completed'
+                    if not walk_in_ok:
+                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
+                elif (args.action == 'train-mage'
+                        and 0.4335 <= cur['pos_x'] <= 0.4355
+                        and 0.6595 <= cur['pos_y'] <= 0.6620):
+                    rec['walk_in'] = walk_route_guarded(
+                        rt,
+                        ((0.4349, 0.6608), (0.4348, 0.6635), *GOLDSHIRE_INN_LANDING_TO_TRAINER),
+                        cast_armor=False,
+                        arrival_radius=0.00042,
+                        max_step_s=0.42,
+                        detour_strafe=False,
+                        trim_start=False,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                    walk_in_ok = rec['walk_in']['result'] == 'completed'
+                    if not walk_in_ok:
+                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
+                else:
+                    # If resuming next to the blacksmith east/south exterior wall, clear south first before rounding SW corner.
+                    out_pts = outdoor_in_pts
+                    trim_out = True
+                    if args.action == 'repair-audit' and 0.4125 <= cur['pos_x'] <= 0.4178 and 0.6595 <= cur['pos_y'] <= 0.6635:
+                        out_pts = (
+                            (cur['pos_x'], 0.6635),
+                            (0.4126, 0.6617),
+                            (0.4116, 0.6603),
+                            (0.4108, 0.6578),
+                            (0.4101, 0.6571),
+                        )
+                        trim_out = False
+                    elif args.action == 'train-mage' and 0.4305 <= cur['pos_x'] <= 0.4325 and 0.6575 <= cur['pos_y'] <= 0.6605:
+                        out_pts = ((0.4323, 0.6592), (0.4323, 0.6606))
+                        trim_out = False
+                    rec['walk_in_outdoor'] = walk_route_guarded(
+                        rt,
+                        out_pts,
+                        cast_armor=False,
+                        arrival_radius=0.00050,
+                        max_step_s=0.55,
+                        detour_strafe=False,
+                        trim_start=trim_out,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                    if rec['walk_in_outdoor']['result'] != 'completed':
+                        walk_in_ok = False
+                        rec['result'] = 'walk_in_outdoor_' + rec['walk_in_outdoor']['result']
+                    else:
+                        rec['walk_in'] = walk_route_guarded(
+                            rt,
+                            indoor_in_pts,
+                            cast_armor=False,
+                            arrival_radius=0.00042,
+                            max_step_s=0.42,
+                            detour_strafe=False,
+                            trim_start=False,
+                            timeout=args.walk_timeout,
+                            in_bounds=bounds_fn,
+                        )
+                        walk_in_ok = rec['walk_in']['result'] == 'completed'
+                        if not walk_in_ok:
+                            rec['result'] = 'walk_in_' + rec['walk_in']['result']
+            if not walk_in_ok:
+                rt.io.capture(rt.telemetry.capture, 'town_walk_in_stopped.png')
+                rt.report['town'] = rec
+            else:
+                if args.action == 'repair-audit':
+                    rec['service'] = repair_and_audit_at_merchant(rt)
+                    service_ok = rec['service']['result'] == 'repaired_and_audited'
+                else:
+                    rec['service'] = train_at_mage_trainer(rt, max_trains=args.max_trains)
+                    service_ok = rec['service']['result'] in ('trained', 'no_purchase_delta')
+
+                if not args.skip_walk_out:
+                    rec['walk_out'] = walk_route_guarded(
+                        rt,
+                        walk_out_pts,
+                        cast_armor=False,
+                        arrival_radius=0.00042,
+                        max_step_s=0.42,
+                        detour_strafe=False,
+                        trim_start=False,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                walk_out_ok = args.skip_walk_out or (rec['walk_out'] and rec['walk_out']['result'] == 'completed')
+                rec['result'] = 'completed' if (service_ok and walk_out_ok) else (
+                    rec['service']['result'] if not service_ok else ('walk_out_' + rec['walk_out']['result'])
+                )
+                rt.report['town'] = rec
+                rt.io.capture(rt.telemetry.capture, 'town_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec['result'] == 'completed' else 1
+
+
+def _digit_vk(digit):
+    if digit is None:
+        return None
+    if not (0 <= digit <= 9):
+        raise SystemExit(f'key slot must be 0..9, got {digit}')
+    return VK_0 + digit
+
+
+def cmd_escape_drill(args):
+    bar = ActionBarConfig(
+        frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
+        fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
+    )
+    cfg = PatrolConfig(waypoints=EASTVALE_SQUARE_35, time_budget_s=args.budget, action_bar=bar)
+    with ClientRuntime.live(
+        run_prefix='escape_drill',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = drill_nova_escape(rt, cfg, search_budget_s=args.budget)
+            rt.report['escape_drill'] = rec
+            rt.io.capture(rt.telemetry.capture, 'escape_drill_final.png')
+        finally:
+            fin = _run_safe_finish(rt, args, action_bar=bar)
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec and rec['result'] == 'nova_escape_certified' else 1
+
+
+def cmd_certify(args):
+    with ClientRuntime.live(
+        run_prefix='certify',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = certify_quiet_survival(
+                rt,
+                required_s=args.seconds,
+                max_wait_s=max(args.seconds + 35.0, 65.0),
+                require_full_hp=not args.allow_partial_hp,
+            )
+            rt.report['certification'] = rec
+            rt.io.capture(rt.telemetry.capture, 'certify_final.png')
+        finally:
+            fin = _run_safe_finish(rt, args)
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec and rec['passed'] else 1
+
+
+def cmd_guard(args):
+    bar = ActionBarConfig(
+        frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
+        fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
+    )
+    ref = _load_reference_image(args.logout_reference, 'park_before.png')
+    with ClientRuntime.live(
+        run_prefix='guard',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        entry = _maybe_enter_first(rt, args, expect_ghost=False)
+        if entry is not None and not entry['result'].startswith('entered_'):
+            _emit(entry, args.out)
+            return 1
+        rec = guard_standby(
+            rt,
+            duration_s=args.seconds,
+            action_bar=bar,
+            logout_on_exit=not args.no_logout_on_exit,
+            selection_reference=ref,
+            enable_loot=not args.no_loot,
+            auto_loot=args.auto_loot,
+        )
+        rt.report['guard'] = rec
+        _emit(rec, args.out)
+        ok = {'character_selection_confirmed', 'guard_completed', 'stopped_by_command'}
+        return 0 if rec['result'] in ok else 1
+
+
+def cmd_logout(args):
+    ref = _load_reference_image(args.reference or args.logout_reference, 'park_before.png')
+    if ref is None:
+        raise SystemExit(f'missing selection reference image: {args.reference or args.logout_reference or "park_before.png"}')
+    with ClientRuntime.live(
+        run_prefix='logout',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = logout_via_menu(
+            rt,
+            selection_reference=ref,
+            allow_open_menu=args.allow_open_menu,
+            defend_on_combat=not args.no_defend,
+        )
+        rt.report['logout'] = rec
+        _emit(rec, args.out)
+        return 0 if rec['result'] == 'character_selection_confirmed' else 1
+
+
+def cmd_spellbook(args):
+    with ClientRuntime.live(
+        run_prefix='spellbook',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = inspect_spellbook(rt)
+            rt.report['spellbook'] = rec
+        finally:
+            fin = _run_safe_finish(rt, args)
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec and rec['result'] == 'completed' else 1
+
+
+def cmd_bind_spells(args):
+    bindings = []
+    for spec in args.bind:
+        parts = spec.split(':')
+        if len(parts) < 3:
+            raise SystemExit(f'invalid --bind spec {spec!r}; expected tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
+        item = dict(tab=int(parts[0]), spell_button=int(parts[1]), slot=int(parts[2]))
+        if len(parts) >= 4 and parts[3]:
+            item['tab_xy'] = [int(v) for v in parts[3].split(',')]
+        if len(parts) >= 5 and parts[4]:
+            item['spell_xy'] = [int(v) for v in parts[4].split(',')]
+        if len(parts) >= 6 and parts[5]:
+            item['slot_xy'] = [int(v) for v in parts[5].split(',')]
+        bindings.append(item)
+    with ClientRuntime.live(
+        run_prefix='bind_spells',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = bind_spells_to_bar(rt, bindings)
+            rt.report['bind_spells'] = rec
+        finally:
+            fin = _run_safe_finish(rt, args)
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec and rec['result'] == 'bound' else 1
+
+
+def cmd_patrol(args):
+    from .targeting import TargetPolicy
+
+    profiles = {
+        'eastvale30': (EASTVALE_SQUARE_30, EASTVALE_DEFAULT_BOX),
+        'eastvale35': (EASTVALE_SQUARE_35, EASTVALE_DEFAULT_BOX),
+        'eastvale-wide': (EASTVALE_WIDE_LOOP, EASTVALE_WIDE_BOX),
+        'eastvale-grind': (EASTVALE_GRIND_LOOP, EASTVALE_GRIND_BOX),
+        'westfall-plains': (WESTFALL_PLAINS_LOOP, WESTFALL_PLAINS_BOX),
+        'westfall-south': (WESTFALL_SOUTH_SWEEP, WESTFALL_PLAINS_BOX),
+        'westfall-east': (WESTFALL_EAST_EXTENSION, WESTFALL_PLAINS_BOX),
+        'westfall-perimeter': (WESTFALL_VALIDATED_PERIMETER, WESTFALL_PLAINS_BOX),
+    }
+    wps, box = profiles[args.profile]
+    is_westfall = args.profile in ('westfall-plains', 'westfall-south', 'westfall-east', 'westfall-perimeter')
+    zone_hash = HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST
+    allowed_subzones = None if is_westfall else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
+    esc_bounds = westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds
+    esc_heading = westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading
+    bar = ActionBarConfig(
+        frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
+        fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
+    )
+    min_lvl = args.min_level if args.min_level is not None else (9 if is_westfall else 7)
+    max_lvl = args.max_level if args.max_level is not None else (12 if is_westfall else 10)
+    max_hp = args.max_target_hp if args.max_target_hp is not None else (255 if is_westfall else 180)
+    policy = TargetPolicy(
+        min_level=min_lvl,
+        max_level=max_lvl,
+        max_health=max_hp,
+        min_player_hp_pct=args.min_hp_pct,
+        min_player_mana=args.min_mana,
+    )
+    cfg = PatrolConfig(
+        waypoints=wps,
+        bounds_box=box,
+        zone_hash=zone_hash,
+        allowed_subzones=allowed_subzones,
+        time_budget_s=args.budget,
+        no_gain_limit_s=args.no_gain_limit,
+        enable_loot=not args.no_loot,
+        auto_loot=args.auto_loot,
+        use_consumables=args.consumables,
+        target_policy=policy,
+        action_bar=bar,
+        stop_at_level=args.stop_at_level,
+    )
+    with ClientRuntime.live(
+        run_prefix='patrol_' + args.profile.replace('-', '_'),
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = run_patrol(rt, cfg, escape_heading_fn=esc_heading, escape_bounds_fn=esc_bounds)
+            rt.report['patrol'] = rec
+            rt.io.capture(rt.telemetry.capture, 'patrol_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                action_bar=bar,
+                escape_heading_fn=esc_heading,
+                escape_bounds_fn=esc_bounds,
+            )
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        ok_results = ('time_budget_complete', 'stopped_by_command', 'target_level_reached')
+        return 0 if rec and rec['result'] in ok_results else 1
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--player-guid', default=PLAYER_GUID_PROBEHUMAN)
+    parser.add_argument('--port', type=int, default=DEFAULT_OWNER_PORT)
+    parser.add_argument('--restore-foreground', action='store_true')
+    parser.add_argument('--out', default='', help='Optional JSON output file (under .cache/desktop-check/ if relative)')
+    parser.add_argument(
+        '--after',
+        choices=('logout', 'guard', 'none'),
+        default='logout',
+        help='Mandatory post-task safety action after draining combat (default: logout safely to char-select)',
+    )
+    parser.add_argument('--logout-reference', default='', help='Reference PNG for safe post-task logout (default park_before.png)')
+    parser.add_argument('--guard-seconds', type=float, default=120.0, help='Standby guard duration when --after guard')
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    p_status = sub.add_parser('status', help='Read-only status & telemetry classification')
+    p_status.add_argument('--save-shot', default='', help='Optional filename under .cache/desktop-check/')
+    p_status.set_defaults(func=cmd_status)
+
+    p_enter = sub.add_parser('enter', help='Enter world from selected character screen')
+    p_enter.add_argument('--ghost', action='store_true', help='Expect released ghost after Enter')
+    p_enter.add_argument('--reference', default='', help='Path to character-select reference PNG')
+    p_enter.add_argument('--timeout', type=float, default=15.0)
+    p_enter.set_defaults(func=cmd_enter)
+
+    p_popup = sub.add_parser('popup-check', help='Dry-run cursor servo on Resurrect now? (no click)')
+    p_popup.set_defaults(func=cmd_popup_check)
+
+    p_rec = sub.add_parser('recover', help='Ghost corpse run -> servo accept -> live exit -> 32s certify')
+    p_rec.add_argument('--enter-first', action='store_true', help='Send Enter from ghost char-select first')
+    p_rec.add_argument('--reference', default='', help='Reference PNG when --enter-first is set')
+    p_rec.add_argument('--release-only', action='store_true', help='Click Release Spirit when dead_unreleased and capture graveyard state')
+    p_rec.add_argument('--release-first', action='store_true', help='Click Release Spirit first if dead_unreleased, then run full recovery')
+    p_rec.add_argument('--zone', type=int, default=48885, help='Expected zone_hash (48885=Elwynn, 36615=Westfall)')
+    p_rec.add_argument('--waypoints', default='', help='Custom ghost waypoints x,y;x,y')
+    p_rec.add_argument('--exit-waypoints', default='', help='Custom post-revive live exit waypoints x,y;x,y')
+    p_rec.add_argument('--no-walk', action='store_true', help='Skip graveyard waypoints (already near corpse)')
+    p_rec.add_argument('--no-exit', action='store_true', help='Skip live exit route after resurrection')
+    p_rec.add_argument('--inspect-only', action='store_true', help='Verify popup hover without clicking')
+    p_rec.add_argument('--certify-seconds', type=float, default=32.0)
+    p_rec.set_defaults(func=cmd_recover)
+
+    p_walk = sub.add_parser('walk', help='Walk a verified live route with Frost Armor & ambush defense')
+    p_walk.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_walk.add_argument(
+        '--route',
+        choices=(
+            'eastvale-grass',
+            'eastvale-west-exit',
+            'eastvale-goldshire',
+            'goldshire-blacksmith',
+            'blacksmith-road',
+            'goldshire-trainer',
+            'trainer-road',
+            'goldshire-tharynn',
+            'tharynn-road',
+        ),
+        default='',
+    )
+    p_walk.add_argument('--waypoints', default='', help='Custom semicolon-separated x,y waypoints (e.g. 0.425,0.646;0.410,0.646)')
+    p_walk.add_argument('--stop-zone', type=int, default=None, help='Stop cleanly as soon as zone_hash equals this value')
+    p_walk.add_argument('--snap-every', type=int, default=0, help='Capture wp_NN.png every N reached waypoints')
+    p_walk.add_argument('--no-trim', action='store_true', help='Do not trim prefix waypoints')
+    p_walk.add_argument('--timeout', type=float, default=120.0)
+    p_walk.set_defaults(func=cmd_walk)
+
+    p_town = sub.add_parser('town', help='Goldshire town services: repair+bag audit or Mage spell training')
+    p_town.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_town.add_argument('--action', choices=('repair-audit', 'train-mage'), required=True)
+    p_town.add_argument('--skip-walk-in', action='store_true')
+    p_town.add_argument('--skip-walk-out', action='store_true')
+    p_town.add_argument('--walk-timeout', type=float, default=120.0)
+    p_town.add_argument('--max-trains', type=int, default=10)
+    p_town.set_defaults(func=cmd_town)
+
+    p_esc = sub.add_parser('escape-drill', help='Controlled live verification of hotkey Frost Nova + W disengage')
+    p_esc.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_esc.add_argument('--budget', type=float, default=75.0)
+    p_esc.add_argument('--nova-key', type=int, default=None, help='Action bar digit (e.g. 7) bound to Frost Nova')
+    p_esc.add_argument('--fire-blast-key', type=int, default=None, help='Action bar digit (e.g. 8) bound to Fire Blast')
+    p_esc.set_defaults(func=cmd_escape_drill)
+
+    p_cert = sub.add_parser('certify', help='Certify continuous quiet out-of-combat survival (with ambush defense)')
+    p_cert.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_cert.add_argument('--seconds', type=float, default=32.0)
+    p_cert.add_argument('--allow-partial-hp', action='store_true')
+    p_cert.set_defaults(func=cmd_certify)
+
+    p_guard = sub.add_parser('guard', help='Active wilderness guardian: counterattack ambushes first, then safe logout')
+    p_guard.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_guard.add_argument('--seconds', type=float, default=180.0, help='Guard duration before safe logout (0/None via API)')
+    p_guard.add_argument('--no-logout-on-exit', action='store_true', help='Do not auto-logout when guard duration finishes')
+    p_guard.add_argument('--no-loot', action='store_true')
+    p_guard.add_argument('--auto-loot', action='store_true')
+    p_guard.add_argument('--nova-key', type=int, default=None)
+    p_guard.add_argument('--fire-blast-key', type=int, default=None)
+    p_guard.set_defaults(func=cmd_guard)
+
+    p_out = sub.add_parser('logout', help='Safe UI-button logout without Esc (auto-defends if ambushed)')
+    p_out.add_argument('--reference', default='', help='Path to expected char-select PNG')
+    p_out.add_argument('--allow-open-menu', action='store_true')
+    p_out.add_argument('--no-defend', action='store_true', help='Disable automatic counterattack if ambushed during logout')
+    p_out.set_defaults(func=cmd_logout)
+
+    p_sb = sub.add_parser('spellbook', help='Open Spellbook, capture tabs, and close cleanly')
+    p_sb.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_sb.set_defaults(func=cmd_spellbook)
+
+    p_bind = sub.add_parser('bind-spells', help='Drag Spellbook buttons onto ActionBar slots via verified focus')
+    p_bind.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_bind.add_argument('--bind', action='append', required=True, help='tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
+    p_bind.set_defaults(func=cmd_bind_spells)
+
+    p_pat = sub.add_parser('patrol', help='Run bounded open-field patrol')
+    p_pat.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_pat.add_argument('--profile', choices=('eastvale30', 'eastvale35', 'eastvale-wide', 'eastvale-grind', 'westfall-plains', 'westfall-south', 'westfall-east', 'westfall-perimeter'), default='eastvale-grind')
+    p_pat.add_argument('--budget', type=float, default=90.0)
+    p_pat.add_argument('--no-gain-limit', type=float, default=480.0)
+    p_pat.add_argument('--stop-at-level', type=int, default=None, help='Explicitly stop & safe-finish upon reaching this level')
+    p_pat.add_argument('--min-level', type=int, default=None, help='Minimum ordinary target level (profile default: 7 Eastvale / 9 Westfall)')
+    p_pat.add_argument('--max-level', type=int, default=None, help='Maximum ordinary target level (profile default: 10 Eastvale / 12 Westfall)')
+    p_pat.add_argument('--max-target-hp', type=int, default=None, help='Maximum ordinary target max_health (profile default: 180 Eastvale / 255 Westfall)')
+    p_pat.add_argument('--min-hp-pct', type=int, default=90)
+    p_pat.add_argument('--min-mana', type=int, default=260)
+    p_pat.add_argument('--no-loot', action='store_true')
+    p_pat.add_argument('--auto-loot', action='store_true')
+    p_pat.add_argument('--consumables', action='store_true')
+    p_pat.add_argument('--nova-key', type=int, default=None, help='Action bar digit (e.g. 7) bound to Frost Nova')
+    p_pat.add_argument('--fire-blast-key', type=int, default=None, help='Action bar digit (e.g. 8) bound to Fire Blast')
+    p_pat.set_defaults(func=cmd_patrol)
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

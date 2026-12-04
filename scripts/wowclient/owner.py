@@ -1,0 +1,502 @@
+"""Unique input owner runtime: kernel mutex, isolated IO, TimedKey input, and HTTP control.
+
+Replaces the legacy `exec()`-patched `fourway_continuous.py` / `eastvale_forward_owner_1120.py`
+prefix with a single composable context manager (`ClientRuntime`) whose hardware hooks can be
+injected cleanly for deterministic offline tests.
+"""
+import collections
+import ctypes
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import threading
+import time
+import uuid
+
+from client_frame_guard import FrameGuard
+from client_timed_key import TimedKey
+
+from .constants import (
+    DEFAULT_MUTEX_NAME,
+    DEFAULT_OWNER_PORT,
+    MODIFIER_KEYS,
+    MOVEMENT_KEYS,
+    PLAYER_GUID_PROBEHUMAN,
+    ZERO_GUID,
+)
+from .telemetry import TelemetryReader, check_display_ready, decode_live_frame, wait_advancing_frames
+
+
+class OwnerIO:
+    """Atomic JSON/image evidence writer. IO errors are logged and never kill control."""
+
+    def __init__(self, directory, replace=os.replace):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.replace = replace
+        self.errors = collections.deque(maxlen=128)
+        self.events = collections.deque(maxlen=512)
+        self.lock = threading.RLock()
+        self.sequence = 0
+
+    def note(self, source, error):
+        with self.lock:
+            self.errors.append(dict(time=time.time(), source=source, error=repr(error)))
+
+    def write(self, name, value):
+        tmp = self.directory / f'{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp'
+        try:
+            tmp.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+            self.replace(tmp, self.directory / name)
+            return True
+        except Exception as exc:
+            self.note('write:' + name, exc)
+            return False
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception as exc:
+                self.note('temporary_cleanup', exc)
+
+    def capture(self, image_provider, name):
+        try:
+            img = image_provider()
+            if img is None:
+                return False
+            img.save(self.directory / name)
+            return True
+        except Exception as exc:
+            self.note('evidence_capture', exc)
+            return False
+
+    def event(self, phase, reason):
+        with self.lock:
+            self.sequence += 1
+            self.events.append(dict(sequence=self.sequence, time=time.time(), phase=phase, reason=reason))
+
+
+class UniqueOwnerMutex:
+    """Windows named kernel mutex guaranteeing at most one active input owner per character."""
+
+    def __init__(self, name=DEFAULT_MUTEX_NAME):
+        self.name = name
+        self.kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        self.kernel.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        self.kernel.CreateMutexW.restype = wintypes.HANDLE
+        self.kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.handle = self.kernel.CreateMutexW(None, True, name)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+            raise RuntimeError(f'unique owner already exists ({name}); input prohibited')
+
+    def close(self):
+        if self.handle:
+            self.kernel.ReleaseMutex(self.handle)
+            self.kernel.CloseHandle(self.handle)
+            self.handle = None
+
+
+class NullMutex:
+    """No-op lock for offline tests and read-only tools."""
+
+    def close(self):
+        pass
+
+
+class WindowsInputBackend:
+    """Thin external-input backend using SendInput (keys) and user32 mouse_event."""
+
+    def __init__(self):
+        import lab_driver5 as d
+        self._d = d
+
+    def send_key(self, vk, down):
+        inp = self._d.INPUT()
+        inp.type = 1
+        inp.union.ki = self._d.KEYBDINPUT(vk, 0, 0 if down else 2, 0, None)
+        if self._d.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp)) != 1:
+            raise RuntimeError(f'SendInput failed for vk={vk:#x} down={down}')
+
+    def move_mouse_rel(self, dx, dy):
+        self._d.u.mouse_event(1, int(dx), int(dy), 0, 0)
+
+    def mouse_button(self, button, down):
+        flags = {
+            ('left', True): 0x0002,
+            ('left', False): 0x0004,
+            ('right', True): 0x0008,
+            ('right', False): 0x0010,
+        }
+        self._d.u.mouse_event(flags[(button, bool(down))], 0, 0, 0, 0)
+
+    def modifier_held(self):
+        return any(
+            ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000
+            for vk in MODIFIER_KEYS
+        )
+
+    def type_text(self, text, *, delay=0.002, hwnd=None):
+        self._d.type_text2(text, delay=delay, hwnd=hwnd)
+
+
+class ControlServer:
+    """Local HTTP control surface (/status, /run, /pause, /stop) compatible with existing watchers."""
+
+    def __init__(self, status_fn, command_fn, host='127.0.0.1', port=DEFAULT_OWNER_PORT):
+        self._status_fn = status_fn
+        self._command_fn = command_fn
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                body = json.dumps(status_fn(), ensure_ascii=False).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                cmd = self.path.strip('/')
+                if cmd not in ('run', 'pause', 'stop', 'logout'):
+                    self.send_error(400)
+                    return
+                accepted = command_fn(cmd)
+                body = json.dumps(
+                    dict(accepted=accepted, safe_boundary=True, logout=(cmd == 'logout')),
+                    ensure_ascii=False,
+                ).encode('utf-8')
+                self.send_response(202)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer((host, port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ClientRuntime:
+    """Single owner runtime unifying telemetry, guarded input, attacker tracking, and persistence."""
+
+    def __init__(self, *, run_name, run_dir, telemetry, input_backend,
+                 mutex=None, status_dir=None, port=None,
+                 clock=time.monotonic, sleep=time.sleep,
+                 allow_live_window_ops=False, hwnd=0):
+        self.run_name = run_name
+        self.io = OwnerIO(run_dir)
+        self.status_io = OwnerIO(status_dir) if status_dir else None
+        self.telemetry = telemetry
+        self.input_backend = input_backend
+        self.mutex = mutex if mutex is not None else NullMutex()
+        self.clock = clock
+        self.sleep = sleep
+        self.allow_live_window_ops = allow_live_window_ops
+        self.hwnd = hwnd
+
+        self.started = clock()
+        self.started_wall = time.time()
+        self.command = 'run'
+        self.handed_off = False
+        self.phase_name = 'initial'
+        self.phase_at = self.started
+        self.phase_seconds = {}
+        self.last_persist = 0.0
+
+        self.attackers = {}
+        self.deaths = 0
+        self.was_dead = None
+        self.last_gain = None
+        self.alerts = []
+        self.errors = []
+        self.report = dict(
+            run=run_name,
+            pid=os.getpid(),
+            phase=self.phase_name,
+            started_wall=self.started_wall,
+            alerts=self.alerts,
+            errors=self.errors,
+            deaths=0,
+        )
+        self.server = None
+        if port is not None:
+            self.server = ControlServer(self.status, self._set_command, port=port)
+
+    @classmethod
+    def live(cls, *, run_prefix='wowclient', base_dir=None,
+             expected_player_guid=PLAYER_GUID_PROBEHUMAN,
+             port=DEFAULT_OWNER_PORT, mutex_name=DEFAULT_MUTEX_NAME,
+             restore_foreground=False):
+        """Construct a live Session-1 owner attached to the active WoW 3.3.5a client."""
+        import win32process
+        import lab_driver5 as d
+        from client_capture import grab_desktop
+
+        root = Path(__file__).resolve().parents[2]
+        cache_dir = Path(base_dir) if base_dir else (root / '.cache' / 'desktop-check')
+        run_name = f'{run_prefix}_{time.time_ns()}'
+        run_dir = cache_dir / run_name
+        mutex = UniqueOwnerMutex(mutex_name)
+        try:
+            hwnd = d.game_window()
+            if not hwnd:
+                raise RuntimeError('game window not found')
+            if restore_foreground:
+                d.restore_foreground(hwnd)
+            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+            io_holder = []
+
+            def save_failure(count, meta, before_img, failed_img):
+                if count <= 3 and io_holder:
+                    owner_io = io_holder[0]
+                    tag = f'capture_failure_{count}'
+                    owner_io.write(tag + '.json', meta)
+                    if before_img is not None:
+                        owner_io.capture(lambda: before_img, tag + '_before.png')
+                    if failed_img is not None:
+                        owner_io.capture(lambda: failed_img, tag + '_failed.png')
+
+            telemetry = TelemetryReader(
+                capture=grab_desktop,
+                display_check=lambda: check_display_ready(hwnd, pid),
+                decode_fn=decode_live_frame,
+                frame_guard=FrameGuard(),
+                expected_player_guid=expected_player_guid,
+                on_failure=save_failure,
+            )
+            runtime = cls(
+                run_name=run_name,
+                run_dir=run_dir,
+                telemetry=telemetry,
+                input_backend=WindowsInputBackend(),
+                mutex=mutex,
+                status_dir=cache_dir,
+                port=port,
+                allow_live_window_ops=True,
+                hwnd=hwnd,
+            )
+            io_holder.append(runtime.io)
+            return runtime
+        except Exception:
+            mutex.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def _set_command(self, cmd):
+        if self.command != 'stop':
+            self.command = cmd
+        return self.command
+
+    @property
+    def running(self):
+        return self.command == 'run'
+
+    @property
+    def latest(self):
+        return self.telemetry.latest
+
+    @property
+    def last_image(self):
+        return self.telemetry.last_image
+
+    def phase(self, name):
+        now = self.clock()
+        self.phase_seconds[self.phase_name] = self.phase_seconds.get(self.phase_name, 0.0) + (now - self.phase_at)
+        self.phase_name = name
+        self.phase_at = now
+        self.report['phase'] = name
+        self.io.event(name, 'transition')
+
+    def can_send_input(self, *, require_fresh=True):
+        if self.handed_off or self.command == 'stop':
+            return False
+        if not self.telemetry.display_check()['ready']:
+            return False
+        if require_fresh and not self.telemetry.is_fresh():
+            return False
+        return True
+
+    def read(self, *, allow_ui_open=False, retry_decode_s=0.0):
+        """Read one validated advancing frame and update attacker/death trackers."""
+        deadline = self.clock() + retry_decode_s
+        while True:
+            try:
+                state = self.telemetry.read()
+                break
+            except ValueError:
+                if self.clock() >= deadline:
+                    raise
+                self.sleep(0.04)
+
+        if state.get('attacker_serial'):
+            age_ms = (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32)
+            if age_ms < 2200 and state.get('attacker_guid', ZERO_GUID) != ZERO_GUID:
+                self.attackers[state['attacker_guid']] = self.clock()
+        if self.was_dead is not None and state.get('dead') and not self.was_dead:
+            self.deaths += 1
+            self.report['deaths'] = self.deaths
+        self.was_dead = bool(state.get('dead'))
+
+        if not (allow_ui_open or self.handed_off) and (state.get('chat_open') or state.get('game_menu')):
+            raise RuntimeError('focus')
+        return state
+
+    def wait_ready(self, *, count=2, timeout=3.5, allow_ui_open=False, running=None):
+        """Prime FrameGuard on a fresh runtime (or return immediately if already fresh).
+
+        If a prior UI interaction left the WoW cursor parked on the 7px telemetry strip
+        (`capture interrupted`), nudges the cursor upward off the strip once so reading recovers.
+        """
+        if self.telemetry.is_fresh():
+            return self.read(allow_ui_open=allow_ui_open)
+        nudged = [False]
+
+        def read_with_strip_recovery():
+            try:
+                return self.read(allow_ui_open=allow_ui_open)
+            except RuntimeError as exc:
+                if str(exc) == 'capture interrupted' and not nudged[0] and self.telemetry.display_check()['ready']:
+                    nudged[0] = True
+                    self.input_backend.move_mouse_rel(0, -60)
+                    self.sleep(0.08)
+                    return self.read(allow_ui_open=allow_ui_open)
+                raise
+
+        frames, err = wait_advancing_frames(
+            read_with_strip_recovery,
+            count=count,
+            timeout=timeout,
+            running=running or (lambda: self.running),
+            clock=self.clock,
+            sleep=self.sleep,
+        )
+        if err is not None or not frames:
+            raise RuntimeError('world_frame_unavailable_' + (err or 'empty'))
+        return frames[-1]
+
+    def multiple_attackers(self, _state, guid, window_s=6.0):
+        now = self.clock()
+        return any(other != guid and (now - seen_at) < window_s for other, seen_at in self.attackers.items())
+
+    def clear_attackers(self):
+        self.attackers.clear()
+
+    def send_key(self, vk, down, *, require_fresh=True):
+        if down and not self.can_send_input(require_fresh=require_fresh):
+            raise RuntimeError('input prohibited without fresh foreground observation')
+        self.input_backend.send_key(vk, down)
+
+    def tap_key(self, vk, duration=0.065, *, require_fresh=True):
+        with TimedKey(lambda d: self.send_key(vk, d, require_fresh=require_fresh), duration):
+            self.sleep(duration)
+
+    def type_text(self, text, *, delay=0.002, require_fresh=True):
+        if not self.can_send_input(require_fresh=require_fresh):
+            raise RuntimeError('text input prohibited without fresh foreground observation')
+        self.input_backend.type_text(text, delay=delay, hwnd=self.hwnd)
+
+    def hold_key(self, vk, duration, *, poll_s=0.045, allow_ui_open=False):
+        with TimedKey(lambda d: self.send_key(vk, d), duration) as lease:
+            while not lease.expired.wait(poll_s):
+                self.read(allow_ui_open=allow_ui_open)
+
+    def move_mouse_rel(self, dx, dy, *, require_fresh=True):
+        if not self.can_send_input(require_fresh=require_fresh):
+            raise RuntimeError('mouse input prohibited without fresh foreground observation')
+        self.input_backend.move_mouse_rel(dx, dy)
+
+    def click_mouse(self, button='left', *, shift=False, hold_s=0.05):
+        if not self.can_send_input():
+            raise RuntimeError('mouse click prohibited without fresh foreground observation')
+        if shift:
+            self.send_key(0x10, True)
+        try:
+            self.input_backend.mouse_button(button, True)
+            try:
+                self.sleep(hold_s)
+            finally:
+                self.input_backend.mouse_button(button, False)
+        finally:
+            if shift:
+                self.send_key(0x10, False)
+
+    def release_all_keys(self):
+        for vk in MOVEMENT_KEYS + (0x10,):
+            try:
+                self.input_backend.send_key(vk, False)
+            except Exception:
+                pass
+
+    def status(self):
+        now = self.clock()
+        durations = dict(self.phase_seconds)
+        durations[self.phase_name] = durations.get(self.phase_name, 0.0) + (now - self.phase_at)
+        sample = self.latest
+        changed = self.telemetry.frame_guard.changed
+        return dict(
+            run=self.run_name,
+            pid=os.getpid(),
+            process='stopped' if self.phase_name == 'released' else 'running',
+            heartbeat=time.time(),
+            phase=self.phase_name,
+            command=self.command,
+            sample=sample,
+            observation_age=(now - self.telemetry.observed_at) if self.telemetry.observed_at else None,
+            telemetry_progress_age=(now - changed) if changed is not None else None,
+            elapsed=now - self.started,
+            phase_seconds=durations,
+            last_gain=self.last_gain,
+            deaths=self.deaths,
+            capture_failures=self.telemetry.failure_count,
+            alerts=self.alerts[-10:],
+            io_errors=list(self.io.errors),
+            safe_to_handoff=bool(
+                self.handed_off
+                and sample
+                and not sample.get('combat')
+                and not sample.get('casting')
+                and changed is not None
+                and (now - changed) < 1.5
+            ),
+            report=str(self.io.directory / 'report.json'),
+        )
+
+    def persist(self, force=False):
+        now = self.clock()
+        if not force and (now - self.last_persist) < 2.0:
+            return
+        self.report['phase_seconds'] = dict(self.phase_seconds)
+        self.report['final'] = self.latest
+        self.io.write('report.json', self.report)
+        if self.status_io is not None:
+            self.status_io.write('wowclient_current.json', self.status())
+        self.last_persist = now
+
+    def close(self):
+        self.handed_off = False
+        self.release_all_keys()
+        self.phase('released')
+        self.persist(force=True)
+        if self.server is not None:
+            try:
+                self.server.close()
+            except Exception:
+                pass
+            self.server = None
+        self.mutex.close()

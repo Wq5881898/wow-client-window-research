@@ -249,9 +249,26 @@ V15_LAYOUT = V14_LAYOUT[:-2] + [
     ('game_menu', 1),
 ] + V14_LAYOUT[-2:]
 
-CURRENT_LAYOUT = V15_LAYOUT
+V16_LAYOUT = V15_LAYOUT[:-2] + [('target_level', 1)] + V15_LAYOUT[-2:]
+V17_LAYOUT = V16_LAYOUT[:-2] + [
+    ('mouseover_guid', 8), ('mouseover_exists', 1), ('mouseover_dead', 1),
+    ('loot_shown', 1),
+] + V16_LAYOUT[-2:]
+V18_LAYOUT = V17_LAYOUT[:-2] + [
+    ('attacker_guid', 8), ('attacker_at', 4), ('attacker_serial', 2),
+    ('target_attacking_player', 1),
+] + V17_LAYOUT[-2:]
+V19_LAYOUT = V18_LAYOUT[:-2] + [
+    ('corpse_popup_state', 1), ('corpse_popup_x', 2), ('corpse_popup_y', 2),
+    ('corpse_popup_focused', 1),
+] + V18_LAYOUT[-2:]
+CURRENT_LAYOUT = V19_LAYOUT
 
 EXPRESSION_NAMES = {
+    'UnitExists("mouseover") and 1 or 0': 'mouseover_exists',
+    'UnitIsDeadOrGhost("mouseover") and 1 or 0': 'mouseover_dead',
+    'LootFrame and LootFrame:IsShown() and 1 or 0': 'loot_shown',
+    'math.max(0, UnitLevel("target") or 0)': 'target_level',
     'PROTOCOL': 'protocol',
     '103': 'length',
     '106': 'length',
@@ -316,6 +333,13 @@ EXPRESSION_NAMES = {
     'math.floor(target_distance() * 10)': 'target_distance',
     'checksum': 'checksum',
     'weighted % 256': 'weighted',
+    'incoming.at': 'attacker_at',
+    'incoming.serial': 'attacker_serial',
+    'UnitIsUnit("targettarget", "player") and 1 or 0': 'target_attacking_player',
+    'popup_state': 'corpse_popup_state',
+    'popup_x': 'corpse_popup_x',
+    'popup_y': 'corpse_popup_y',
+    'popup_focused': 'corpse_popup_focused',
 }
 
 GUID_LOOP = re.compile(r'for j = 3, 18, 2 do.*?end', re.S)
@@ -336,7 +360,7 @@ def parse_lua_layout(source=None):
         if chunk == 'GUID':
             # The first GUID is the target, the second one the player.
             guid_count += 1
-            layout.append(('target_guid' if guid_count == 1 else 'player_guid', 8))
+            layout.append((('target_guid', 'player_guid', 'mouseover_guid', 'attacker_guid')[guid_count - 1], 8))
             continue
         if chunk == 'QUEUE':
             layout.append(('event_queue', 40))

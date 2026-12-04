@@ -11,10 +11,10 @@ local text = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
 text:SetPoint("TOPLEFT", 0, -18)
 text:SetJustifyH("LEFT")
 
-local CELL = 8
-local PROTOCOL = 15
+local CELL = 7
+local PROTOCOL = 19
 local QUEUE = 4
-local DATA_BYTES = 161
+local DATA_BYTES = 194
 local CELLS = 3 + DATA_BYTES + 1
 local cells = {}
 for i = 1, CELLS do
@@ -26,6 +26,8 @@ for i = 1, CELLS do
 end
 
 local sequence, elapsed = 0, 0
+local incoming = {guid = "0x0000000000000000", at = 0, serial = 0}
+frame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
 local events = {serial = 0, started = 0, succeeded = 0, failed = 0, errors = 0}
 local last = {kind = 0, spell = 0, at = 0, reason = 0}
 -- The reason of the newest UI error. It survives the spell events that
@@ -236,6 +238,25 @@ local function push(kind, id, reason)
 end
 
 frame:SetScript("OnEvent", function(_, event, ...)
+  if event == "COMBAT_LOG_EVENT_UNFILTERED" then
+    -- 3.3.5a combat-log arguments (no modern hideCaster field).
+    local args = {...}
+    local subevent = args[2]
+    -- Some compatible clients expose hideCaster at index 3. Accept only
+    -- the explicit boolean shape, never shift indices based on a GUID guess.
+    local shift = type(args[3]) == "boolean" and 1 or 0
+    local sourceGUID, destGUID = args[3 + shift], args[6 + shift]
+    if destGUID == UnitGUID("player") and sourceGUID
+       and sourceGUID ~= destGUID
+       and (subevent == "SWING_DAMAGE" or subevent == "SWING_MISSED"
+         or subevent == "SPELL_DAMAGE" or subevent == "SPELL_PERIODIC_DAMAGE"
+         or subevent == "RANGE_DAMAGE") then
+      incoming.guid = sourceGUID
+      incoming.at = math.floor(GetTime() * 1000) % 4294967296
+      incoming.serial = (incoming.serial + 1) % 65536
+    end
+    return
+  end
   if event == "UI_ERROR_MESSAGE" then
     local message = ...
     local reason = reason_code(message)
@@ -274,6 +295,26 @@ local KNOWN_SPELLS = {
   [213] = 6,   -- Fireball, second rank
   [212] = 7,   -- Fireball, higher rank
 }
+
+local function corpse_popup(focus)
+  for i = 1, STATICPOPUP_NUMDIALOGS or 4 do
+    local popup = _G['StaticPopup' .. i]
+    if popup and popup:IsVisible() and popup.which == 'RECOVER_CORPSE' then
+      local button = popup.button1 or _G[popup:GetName() .. 'Button1']
+      if (popup.startDelay or 0) > 0 or not button or not button:IsVisible()
+         or not button:IsEnabled() or button:IsEnabled() == 0 then
+        return 1, 0, 0, 0
+      end
+      local x, y = button:GetCenter()
+      local scale = button:GetEffectiveScale()
+      if not x or not y or not scale or scale <= 0 or x <= 0 or y <= 0 then
+        return 1, 0, 0, 0
+      end
+      return 2, math.floor(x * scale + .5), math.floor(y * scale + .5), focus == button and 1 or 0
+    end
+  end
+  return 0, 0, 0, 0
+end
 
 local function update()
   sequence = (sequence + 1) % 65536
@@ -421,6 +462,22 @@ local function update()
   number(math.floor(GetScreenHeight()), 2)
   number(name_hash(focus_name), 2)
   number(GameMenuFrame and GameMenuFrame:IsShown() and 1 or 0, 1)
+  number(math.max(0, UnitLevel("target") or 0), 1)
+  local mouseover_guid = UnitGUID("mouseover") or "0x0000000000000000"
+  for j = 3, 18, 2 do number(tonumber(string.sub(mouseover_guid, j, j + 1), 16) or 0, 1) end
+  number(UnitExists("mouseover") and 1 or 0, 1)
+  number(UnitIsDeadOrGhost("mouseover") and 1 or 0, 1)
+  number(LootFrame and LootFrame:IsShown() and 1 or 0, 1)
+  local attacker_guid = incoming.guid
+  for j = 3, 18, 2 do number(tonumber(string.sub(attacker_guid, j, j + 1), 16) or 0, 1) end
+  number(incoming.at, 4)
+  number(incoming.serial, 2)
+  number(UnitIsUnit("targettarget", "player") and 1 or 0, 1)
+  local popup_state, popup_x, popup_y, popup_focused = corpse_popup(focus)
+  number(popup_state, 1)
+  number(popup_x, 2)
+  number(popup_y, 2)
+  number(popup_focused, 1)
   local checksum = 0
   local weighted = 0
   for j = 1, #bytes do

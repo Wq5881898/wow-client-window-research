@@ -1,0 +1,300 @@
+"""Target eligibility filtering, acquisition (Tab / macro / visual hover), looting, and resting."""
+from dataclasses import dataclass, field
+import time
+
+from client_frame_guard import FrameGuard
+from client_timed_key import TimedKey
+
+from .constants import (
+    ActionBarConfig,
+    HASH_DUST_DEVIL,
+    HASH_WILD_TURKEY,
+    HASH_WORLD_FRAME,
+    VK_TAB,
+    ZERO_GUID,
+)
+from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
+from .navigation import xy
+
+# Candidate loot screen points (1920x1080) strictly OUTSIDE the 7px telemetry strip
+# band (screen y~637..742 / raw UI y~240..315) so cursor hover never occludes telemetry.
+DEFAULT_LOOT_SCREEN_POINTS = (
+    (960, 615),
+    (1020, 610),
+    (960, 565),
+    (900, 610),
+    (960, 520),
+    (1025, 575),
+    (895, 575),
+    (960, 755),
+    (850, 558),
+    (1070, 558),
+)
+
+
+@dataclass(frozen=True)
+class TargetPolicy:
+    """Criteria defining a safe proactive pull target."""
+    min_level: int = 7
+    max_level: int = 10
+    max_health: int = 180
+    require_ordinary: bool = True
+    require_in_range: bool = True
+    excluded_name_hashes: frozenset = field(default_factory=lambda: frozenset({HASH_WILD_TURKEY, HASH_DUST_DEVIL}))
+    min_player_hp_pct: int = 95
+    min_player_mana: int = 300
+
+
+def is_eligible_target(state, policy=None, *, blacklist=None, now=None):
+    """True when `state`'s currently selected unit satisfies `policy` and is not blacklisted."""
+    p = policy or TargetPolicy()
+    guid = state.get('target_guid', ZERO_GUID)
+    if not guid or guid == ZERO_GUID:
+        return False
+    if blacklist is not None:
+        t = time.monotonic() if now is None else now
+        if blacklist.get(guid, -1e9) > t:
+            return False
+    if not (state.get('target_exists') and state.get('target_attackable') and not state.get('target_dead')):
+        return False
+    if p.require_ordinary and state.get('target_class') != 1:
+        return False
+    if not (p.min_level <= state.get('target_level', 0) <= p.max_level):
+        return False
+    if not (0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= p.max_health):
+        return False
+    if p.require_in_range and state.get('spell_range') != 1:
+        return False
+    if state.get('target_name_hash') in p.excluded_name_hashes:
+        return False
+    return True
+
+
+def player_ready_to_pull(state, policy=None):
+    p = policy or TargetPolicy()
+    max_hp = state.get('max_health', 0)
+    return bool(
+        max_hp > 0
+        and not state.get('combat')
+        and not state.get('dead')
+        and not state.get('casting')
+        and not state.get('chat_open')
+        and not state.get('game_menu')
+        and state.get('health', 0) * 100 >= p.min_player_hp_pct * max_hp
+        and state.get('power', 0) >= p.min_player_mana
+    )
+
+
+def red_name_probes(image, *, region=(140, 255, 1840, 475), offsets=(45, 64), max_labels=2):
+    """Locate candidate screen `(x, y)` body points below red hostile labels/nameplates.
+
+    Pixel color NEVER authorizes a click; callers must verify `mouseover_guid` from telemetry.
+    """
+    import numpy as np
+
+    if image is None or image.size != (1920, 1080):
+        return []
+    x0, y0, x1, y1 = region
+    rgb = np.asarray(image.crop(region).convert('RGB'), dtype=np.int16)
+    r, g, b = np.moveaxis(rgb, -1, 0)
+    red = (r > 125) & (g < 85) & (b < 85) & (r > 2 * g) & (r > 2 * b)
+    groups = []
+    for top in range(0, red.shape[0] - 10, 5):
+        cols = red[top:top + 10].sum(axis=0)
+        xs = np.flatnonzero(cols)
+        for run in np.split(xs, np.where(np.diff(xs) > 12)[0] + 1):
+            if len(run) < 12 or not 18 <= run[-1] - run[0] <= 135:
+                continue
+            weight = int(cols[run].sum())
+            if weight >= 19:
+                groups.append((weight, int((run[0] + run[-1]) // 2) + x0, top + y0 + 5))
+    labels = []
+    for _, x, y in sorted(groups, reverse=True):
+        if all(abs(x - a) > 85 or abs(y - b) > 24 for a, b in labels):
+            labels.append((x, y))
+        if len(labels) == max_labels:
+            break
+    return [(x, y + dy) for x, y in labels for dy in offsets]
+
+
+def tab_or_macro_select(send, state, *, action_bar=None, prefer_macro=False,
+                        tap_s=0.065, sleep=time.sleep, lease_type=TimedKey):
+    """Send either a configured `/targetexact` macro hotkey or standard Tab (`0x09`)."""
+    bar = action_bar or ActionBarConfig()
+    key = bar.target_macro_key if (prefer_macro and bar.target_macro_key is not None) else VK_TAB
+    with lease_type(lambda down: send(key, down), tap_s):
+        sleep(tap_s)
+    return 'macro' if key != VK_TAB else 'tab'
+
+
+def probe_visual_target(runtime, image, *, expected_name_hash=None,
+                        region=(140, 255, 1840, 475), budget=1.2):
+    """Use red labels/nameplates as search hints, confirm live hover GUID via servo, then left-click."""
+    points = red_name_probes(image, region=region)
+    if not points:
+        return dict(selected=False, reason='no_red_labels', guid=None, state=runtime.latest)
+
+    def hover_ok(s):
+        guid = s.get('mouseover_guid', ZERO_GUID)
+        if not (guid and guid != ZERO_GUID and s.get('mouseover_exists') and not s.get('mouseover_dead')):
+            return False
+        if s.get('mouse_focus_hash') != HASH_WORLD_FRAME:
+            return False
+        if expected_name_hash is not None and s.get('cursor_name_hash') != expected_name_hash:
+            return False
+        return not s.get('combat') and not s.get('dead')
+
+    deadline = runtime.clock() + budget
+    for pt in points:
+        remaining = deadline - runtime.clock()
+        if remaining <= 0 or not runtime.running:
+            break
+        res = aim_and_click(
+            screen_to_raw_ui(*pt),
+            read=runtime.read,
+            move_rel=runtime.move_mouse_rel,
+            click=lambda: runtime.click_mouse('left', hold_s=0.045),
+            active=lambda: runtime.running and runtime.can_send_input(),
+            focus_check=hover_ok,
+            strip_nudge=lambda dx, dy: runtime.move_mouse_rel(dx, dy, require_fresh=False),
+            tolerance=14.0,
+            max_steps=8,
+            budget=min(0.45, remaining),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+        )
+        if res.ok and res.clicked:
+            guid = res.state.get('mouseover_guid')
+            return dict(selected=True, reason='hover_clicked', guid=guid, state=runtime.read())
+    return dict(selected=False, reason='no_confirmed_hover', guid=None, state=runtime.latest)
+
+
+def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_POINTS,
+                        auto_loot=False, budget=8.0):
+    """Locate a dead corpse matching exact `guid` via unified relative cursor servo and right-click."""
+    runtime.phase('loot')
+    started = runtime.clock()
+    deadline = started + budget
+    before = runtime.read()
+    rec = dict(
+        guid=guid,
+        baseline_money=before['money'],
+        baseline_bag=before['bag_items'],
+        result='corpse_not_found',
+        clicked=False,
+    )
+
+    def can_loot(s):
+        return bool(
+            runtime.running
+            and runtime.can_send_input()
+            and not s['dead']
+            and not s['combat']
+            and not s['casting']
+            and not s['speed']
+            and not s['chat_open']
+            and not s['game_menu']
+        )
+
+    if not can_loot(before):
+        rec['result'] = 'gate_closed'
+        return rec
+
+    def is_corpse_hover(s):
+        return (
+            s.get('mouseover_guid') == guid
+            and bool(s.get('mouseover_exists'))
+            and bool(s.get('mouseover_dead'))
+        )
+
+    for pt in candidate_points:
+        remaining = deadline - runtime.clock()
+        if remaining <= 0 or not runtime.running:
+            rec['result'] = 'budget_exhausted'
+            break
+        res = aim_ui_point(
+            screen_to_raw_ui(*pt),
+            read=runtime.read,
+            move_rel=runtime.move_mouse_rel,
+            active=lambda: can_loot(runtime.latest or before),
+            focus_check=is_corpse_hover,
+            strip_nudge=lambda dx, dy: runtime.move_mouse_rel(dx, dy, require_fresh=False),
+            tolerance=18.0,
+            max_steps=16,
+            budget=min(1.4, remaining),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+        )
+        state = res.state
+        if not can_loot(state):
+            rec['result'] = 'aborted_gate'
+            return rec
+        if not is_corpse_hover(state):
+            continue
+
+        loot_origin = xy(state)
+        runtime.click_mouse('right', shift=not auto_loot, hold_s=0.05)
+        rec['clicked'] = True
+
+        # Wait briefly for loot window, money, or bag delta.
+        receipt_end = min(deadline + 1.2, runtime.clock() + 1.2)
+        after = state
+        while runtime.running and runtime.clock() < receipt_end:
+            runtime.sleep(0.08)
+            after = runtime.read()
+            if after['combat'] or after['dead']:
+                break
+            if abs(after['pos_x'] - loot_origin[0]) + abs(after['pos_y'] - loot_origin[1]) > 0.00012:
+                # Cancel accidental walk-to-loot if corpse was slightly out of reach.
+                runtime.tap_key(0x53)
+                rec['walk_cancelled'] = True
+                break
+            if (after['money'] > rec['baseline_money'] or after['bag_items'] > rec['baseline_bag']) and not after['speed']:
+                break
+
+        rec['money_delta'] = after['money'] - rec['baseline_money']
+        rec['bag_delta'] = after['bag_items'] - rec['baseline_bag']
+        if rec['money_delta'] > 0 or rec['bag_delta'] > 0:
+            rec['result'] = 'success_receipt'
+        else:
+            rec['result'] = 'clicked_no_slot_or_money_delta'
+        rec['after'] = after
+        return rec
+
+    rec['after'] = runtime.latest
+    return rec
+
+
+def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
+                     use_consumables=False, action_bar=None,
+                     timeout=45.0):
+    """Recover HP/MP while staying immediately interruptible by combat or death."""
+    bar = action_bar or ActionBarConfig()
+    state = runtime.read()
+    if state['dead'] or state['combat']:
+        return state
+    if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= min_mana:
+        return state
+
+    runtime.phase('rest')
+    deadline = runtime.clock() + timeout
+    ate = False
+    drank = False
+
+    while runtime.running and runtime.clock() < deadline:
+        state = runtime.read()
+        if state['dead'] or state['combat']:
+            return state
+        need_hp = state['health'] * 100 < min_hp_pct * state['max_health']
+        need_mp = state['power'] < min_mana
+        if not need_hp and not need_mp:
+            return state
+        if use_consumables and not state['speed'] and not state['casting']:
+            if need_hp and not ate and bar.food_key is not None:
+                runtime.tap_key(bar.food_key)
+                ate = True
+            if need_mp and not drank and bar.water_key is not None:
+                runtime.tap_key(bar.water_key)
+                drank = True
+        runtime.sleep(0.15)
+    return runtime.read()

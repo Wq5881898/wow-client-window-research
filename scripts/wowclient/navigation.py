@@ -1,0 +1,574 @@
+"""Navigation geometry, bounded turning, waypoint following, and verified retreat tracks.
+
+Unifies aspect-ratio-aware map math (`ELWYNN_XY_RATIO = 0.666`), advancing-frame
+turn confirmation (`client_facing_cast.turn_and_confirm`), obstacle-aware waypoint
+following, and boundary retrace (`boundary_retrace` from `grass_combat_priority.py`).
+"""
+from dataclasses import dataclass, field
+import math
+import time
+
+from client_facing_cast import turn_and_confirm
+from client_forward_escape import angle_error
+from client_four_directions import wrap as wrap_angle
+from client_frame_guard import FrameGuard
+from client_timed_key import TimedKey
+
+from .constants import (
+    DEFAULT_GHOST_Y_RATE,
+    DEFAULT_WALK_Y_RATE,
+    ELWYNN_XY_RATIO,
+    HASH_EMPTY,
+    HASH_SUBZONE_TOWER_OF_AZORA,
+    HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_WESTFALL,
+    VK_A,
+    VK_D,
+    VK_W,
+)
+
+
+def xy(state):
+    """Extract normalized `(pos_x, pos_y)` tuple from telemetry state."""
+    return (state['pos_x'], state['pos_y'])
+
+
+def heading_to(origin, goal, xy_ratio=ELWYNN_XY_RATIO):
+    """WoW facing angle (CCW from North) pointing from `origin` to `goal`."""
+    dx = goal[0] - origin[0]
+    dy = goal[1] - origin[1]
+    return math.atan2(-dx / xy_ratio, -dy) % math.tau
+
+
+def forward_vector(facing, xy_ratio=ELWYNN_XY_RATIO):
+    """Normalized map `(dx, dy)` step direction for a given WoW facing angle."""
+    return (-xy_ratio * math.sin(facing), -math.cos(facing))
+
+
+def world_dist(a, b, xy_ratio=ELWYNN_XY_RATIO):
+    """Aspect-ratio-corrected distance between two normalized map points."""
+    return math.hypot((b[0] - a[0]) / xy_ratio, b[1] - a[1])
+
+
+def project_segment(point, start, end):
+    """Project `point` onto segment `start -> end`; returns `(along, cross, length)`."""
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = math.hypot(dx, dy)
+    if length <= 1e-12:
+        return 0.0, math.dist(point, start), 0.0
+    ux, uy = dx / length, dy / length
+    rx, ry = point[0] - start[0], point[1] - start[1]
+    along = rx * ux + ry * uy
+    cross = abs(rx * uy - ry * ux)
+    return along, cross, length
+
+
+def signed_offset(point, start, end):
+    """Signed lateral offset from directed segment `start -> end`."""
+    length = math.dist(start, end)
+    if length <= 1e-12:
+        return 0.0
+    return ((point[1] - start[1]) * (end[0] - start[0])
+            - (point[0] - start[0]) * (end[1] - start[1])) / length
+
+
+def trim_waypoints_from_position(waypoints, position, arrival_radius=0.0005, xy_ratio=ELWYNN_XY_RATIO):
+    """Trim already-passed prefix waypoints when resuming mid-route.
+
+    Finds the closest waypoint along the ordered sequence; if the character is
+    already near or past that waypoint toward the next one, resumes from the
+    forward segment instead of walking backward.
+    """
+    pts = list(waypoints)
+    if len(pts) <= 1:
+        return pts
+    closest_idx = min(range(len(pts)), key=lambda i: world_dist(position, pts[i], xy_ratio))
+    if closest_idx + 1 < len(pts):
+        along, _, length = project_segment(position, pts[closest_idx], pts[closest_idx + 1])
+        if world_dist(position, pts[closest_idx], xy_ratio) <= arrival_radius or (length > 0 and along > 0):
+            return pts[closest_idx + 1:]
+    return pts[closest_idx:]
+
+
+def turn_to(goal_facing, state, *, read, send, allowed,
+            tolerance=0.12, timeout=2.0, clock=time.monotonic,
+            lease_type=TimedKey):
+    """Turn to `goal_facing` and verify actual heading on an advancing post-release frame."""
+    return turn_and_confirm(
+        goal_facing % math.tau,
+        state,
+        read=read,
+        send=send,
+        allowed=allowed,
+        deadline=clock() + timeout,
+        clock=clock,
+        lease_type=lease_type,
+        tolerance=tolerance,
+    )
+
+
+@dataclass
+class WalkResult:
+    reached: bool
+    reason: str
+    state: dict
+    steps: list = field(default_factory=list)
+    first_displacement_mono: float = None
+    first_displacement_pos: tuple = None
+
+
+def walk_to_waypoint(goal, state, *, read, send, allowed,
+                     arrival_radius=0.00050, heading_tolerance=0.12,
+                     stop_if=None, max_stalls=2, detour_strafe=True,
+                     max_step_s=1.4, timeout=35.0, xy_ratio=ELWYNN_XY_RATIO,
+                     ghost=False, clock=time.monotonic, sleep=time.sleep,
+                     lease_type=TimedKey):
+    """Bounded waypoint follower with live stop predicate and local obstacle detour.
+
+    Parameters
+    ----------
+    stop_if : callable(state) -> bool, optional
+        Evaluated continuously during turns and movement (e.g., stop immediately
+        when `corpse_popup_state in (1, 2)`, when `combat` begins, or when a
+        valid hunt target is found).
+    """
+    deadline = clock() + timeout
+    rate = DEFAULT_GHOST_Y_RATE if ghost else DEFAULT_WALK_Y_RATE
+    origin = xy(state)
+    result = WalkResult(reached=False, reason='timeout', state=state)
+    stalls = 0
+    strafe_side = 0
+
+    while clock() < deadline:
+        if stop_if is not None and stop_if(state):
+            result.reached = True
+            result.reason = 'stop_condition'
+            result.state = state
+            return result
+        if not allowed(state):
+            result.reason = 'gate_closed'
+            result.state = state
+            return result
+        dist_now = world_dist(xy(state), goal, xy_ratio)
+        if dist_now <= arrival_radius:
+            result.reached = True
+            result.reason = 'arrived'
+            result.state = state
+            return result
+
+        target_angle = heading_to(xy(state), goal, xy_ratio)
+        err = angle_error(target_angle, state['facing'])
+        if abs(err) > heading_tolerance:
+            confirmed, _ = turn_to(
+                target_angle,
+                state,
+                read=read,
+                send=send,
+                allowed=lambda s: allowed(s) and not (stop_if and stop_if(s)),
+                tolerance=heading_tolerance,
+                timeout=min(2.0, max(0.25, deadline - clock())),
+                clock=clock,
+                lease_type=lease_type,
+            )
+            state = read()
+            result.steps.append(state)
+            result.state = state
+            if stop_if is not None and stop_if(state):
+                result.reached = True
+                result.reason = 'stop_condition'
+                return result
+            if confirmed is None:
+                if not allowed(state):
+                    result.reason = 'gate_closed'
+                    return result
+                continue
+
+        start_pos = xy(state)
+        dist_now = world_dist(start_pos, goal, xy_ratio)
+        step_s = min(max_step_s, max(0.16, (dist_now - arrival_radius * 0.4) / rate), max(0.05, deadline - clock()))
+        with lease_type(lambda down: send(VK_W, down), step_s) as lease:
+            while not lease.expired.wait(0.035):
+                cur = read()
+                result.steps.append(cur)
+                if (result.first_displacement_mono is None and cur.get('speed')
+                        and world_dist(origin, goal, xy_ratio) - world_dist(xy(cur), goal, xy_ratio) > 0.00008):
+                    result.first_displacement_mono = clock()
+                    result.first_displacement_pos = xy(cur)
+                if (not allowed(cur)
+                        or (stop_if is not None and stop_if(cur))
+                        or world_dist(xy(cur), goal, xy_ratio) <= arrival_radius):
+                    break
+
+        sleep(0.08)
+        state = read()
+        result.steps.append(state)
+        result.state = state
+
+        if stop_if is not None and stop_if(state):
+            result.reached = True
+            result.reason = 'stop_condition'
+            return result
+        if not allowed(state):
+            result.reason = 'gate_closed'
+            return result
+
+        moved = world_dist(start_pos, xy(state), xy_ratio)
+        if moved < 0.00008:
+            stalls += 1
+            if detour_strafe and stalls <= max_stalls:
+                # One bounded local strafe around a tree/fence corner, alternating sides.
+                strafe_key = VK_A if (strafe_side % 2 == 0) else VK_D
+                strafe_side += 1
+                with lease_type(lambda down: send(strafe_key, down), 0.45) as lease:
+                    while not lease.expired.wait(0.04):
+                        cur = read()
+                        result.steps.append(cur)
+                        if not allowed(cur) or (stop_if is not None and stop_if(cur)):
+                            break
+                sleep(0.08)
+                state = read()
+                result.steps.append(state)
+                result.state = state
+                continue
+            result.reason = 'no_progress'
+            return result
+        stalls = 0
+
+    result.state = state
+    return result
+
+
+def follow_waypoints(waypoints, state, *, read, send, allowed,
+                     stop_if=None, arrival_radius=0.00050,
+                     detour_strafe=True, ghost=False,
+                     total_timeout=120.0, per_leg_timeout=35.0,
+                     clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
+    """Sequentially follow ordered `waypoints`, returning `(ok, reason, last_state, leg_records)`."""
+    deadline = clock() + total_timeout
+    records = []
+    for goal in waypoints:
+        if stop_if is not None and stop_if(state):
+            return True, 'stop_condition', state, records
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return False, 'total_timeout', state, records
+        leg = walk_to_waypoint(
+            goal,
+            state,
+            read=read,
+            send=send,
+            allowed=allowed,
+            arrival_radius=arrival_radius,
+            stop_if=stop_if,
+            detour_strafe=detour_strafe,
+            timeout=min(per_leg_timeout, remaining),
+            ghost=ghost,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+        records.append(dict(
+            goal=list(goal),
+            reached=leg.reached,
+            reason=leg.reason,
+            steps_count=len(leg.steps),
+            first_displacement_mono=leg.first_displacement_mono,
+            after=leg.state,
+        ))
+        state = leg.state
+        if leg.reason == 'stop_condition':
+            return True, 'stop_condition', state, records
+        if not leg.reached:
+            return False, leg.reason, state, records
+    return True, 'completed', state, records
+
+
+def boundary_retrace(escape_record, samples, state, in_bounds):
+    """Join recorded boundary/coast frames back to the last in-bounds track (11-28 verified)."""
+    elapsed = lambda ms: (ms - escape_record['before']['game_ms']) % (1 << 32)
+    boundary = escape_record['boundary_stop']
+    stopped = elapsed(boundary['game_ms'])
+    identity = lambda s: tuple(s[k] for k in ('player_guid', 'map_id', 'zone_hash', 'subzone_hash'))
+    if state['dead'] or identity(state) != identity(boundary):
+        return []
+    track = {}
+    for t in [escape_record['before'], *escape_record.get('motion', ()), boundary, escape_record.get('after')]:
+        if t is not None:
+            track[elapsed(t['game_ms'])] = t
+    for sample in samples:
+        t = sample['state'] if 'state' in sample else sample
+        time_key = elapsed(t['game_ms'])
+        if time_key <= stopped + 650:
+            track[time_key] = t
+
+    points = []
+    newest = min(stopped + 650, elapsed(state['game_ms']))
+    for tick, t in sorted(track.items(), reverse=True):
+        if tick > newest:
+            continue
+        if t['dead'] or identity(t) != identity(boundary):
+            break
+        if not in_bounds(t) and (tick < stopped or math.dist(xy(t), xy(boundary)) > 0.00085):
+            break
+        if points and (points[-1][0] - tick > 550 or math.dist(xy(t), xy(points[-1][1])) > 0.0011):
+            break
+        points.append((tick, t))
+    if not points or math.dist(xy(points[0][1]), xy(state)) > 0.00042:
+        return []
+    path = [points[0][1]]
+    for _, t in points[1:]:
+        delta = math.dist(xy(t), xy(path[-1]))
+        if delta > 0.0011:
+            break
+        if delta >= 0.00050 or t['game_ms'] == boundary['game_ms'] or (in_bounds(t) and not in_bounds(path[-1])):
+            path.append(t)
+        if len(path) == 14:
+            break
+    return path if len(path) >= 3 and in_bounds(path[-1]) else []
+
+
+def north_east_dry_lane(state):
+    """Eastvale dry-land east escape lane verified during 11-28 live recovery."""
+    x, y = state['pos_x'], state['pos_y']
+    return (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_ELWYNN_FOREST
+        and state.get('subzone_hash') == HASH_EMPTY
+        and 0.7265 <= x <= 0.7541
+        and abs(y - (0.67860 - 0.082 * (x - 0.72677))) <= 0.00095
+    )
+
+
+def north_east_exit_heading(state):
+    """Heading east along the verified dry lane when within its western entry."""
+    if not north_east_dry_lane(state) or state['pos_x'] > 0.732:
+        return None
+    return heading_to(xy(state), (0.75375, 0.67639))
+
+
+def eastvale_safe_escape_bounds(state):
+    """Verified Eastvale dry-land envelope for Frost Nova + forward escape.
+
+    Covers the east dry lane (x<=0.7545), Eastvale square (0.718..0.728), and
+    the west dry grass corridor (0.670..0.718, y<=0.722). Allows the eastern
+    edge of Tower of Azora's subzone label (18920) where it overlaps open dry
+    meadow at x~0.688..0.692 while keeping clear of water hazards and far west.
+    """
+    x, y = state['pos_x'], state['pos_y']
+    return (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_ELWYNN_FOREST
+        and state.get('subzone_hash') in (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
+        and 0.6650 <= x <= 0.7545
+        and 0.6700 <= y <= 0.7220
+    )
+
+
+def eastvale_safe_escape_heading(state):
+    """Choose a verified open dry-ground escape heading across Eastvale."""
+    if north_east_dry_lane(state) and state['pos_x'] <= 0.732:
+        return heading_to(xy(state), (0.75375, 0.67639))
+    if state['pos_x'] >= 0.700:
+        return heading_to(xy(state), (0.670, 0.716))
+    return heading_to(xy(state), (0.722, 0.690))
+
+
+# Verified Eastvale ghost-to-grass bypass route (12-01, avoids tower/tree/fence at .651,.709).
+EASTVALE_GY_TO_GRASS_WAYPOINTS = (
+    (0.635, 0.705),
+    (0.645, 0.716),
+    (0.670, 0.716),
+    (0.690, 0.704),
+    (0.710, 0.698),
+    (0.722, 0.690),
+)
+
+# Verified reverse live exit from Eastvale grass back toward the graveyard road.
+EASTVALE_GRASS_TO_WEST_EXIT = (
+    (0.710, 0.698),
+    (0.690, 0.704),
+    (0.670, 0.716),
+    (0.645, 0.716),
+    (0.635, 0.705),
+    (0.617, 0.702),
+)
+
+# Eastvale meadow -> Goldshire main road return route assembled from verified Elwynn
+# road segments (`client_road_routes_v1.json` + 11-18/11-20 fence bypass + 11-20 Goldshire SE road).
+# Stays south of Tower of Azora (.684,.713 -> .660,.727) to bypass the steep tower hill at .658,.717.
+EASTVALE_TO_GOLDSHIRE_WAYPOINTS = (
+    (0.710, 0.698),
+    (0.690, 0.704),
+    (0.684, 0.713),
+    (0.660, 0.727),
+    (0.650, 0.730),
+    (0.640, 0.732),
+    (0.634, 0.728),
+    (0.628, 0.729),
+    (0.615, 0.729),
+    (0.590, 0.722),
+    (0.566, 0.714),
+    (0.540, 0.730),
+    (0.520, 0.733),
+    (0.503, 0.728),
+    (0.4989, 0.7199),
+    (0.491, 0.704),
+    (0.483, 0.687),
+    (0.480, 0.670),
+    (0.465, 0.660),
+    (0.450, 0.650),
+    (0.448, 0.635),
+)
+
+
+def elwynn_open_road_bounds(state):
+    """Broad Elwynn Forest zone guard for road transit escape (allows any Elwynn road subzone)."""
+    return (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_ELWYNN_FOREST
+    )
+
+
+def elwynn_or_westfall_bounds(state):
+    """Cross-zone Elwynn <-> Westfall road transit guard."""
+    return (
+        state.get('map_id') == 0
+        and state.get('zone_hash') in (HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_WESTFALL)
+    )
+
+
+def westfall_open_bounds(state):
+    """Broad Westfall zone guard."""
+    return (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_WESTFALL
+    )
+
+
+def westfall_plains_escape_bounds(state):
+    """Verified open golden plains south of Saldean's Farm & north of Sentinel Hill."""
+    x, y = state['pos_x'], state['pos_y']
+    return (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_WESTFALL
+        and 0.4950 <= x <= 0.6000
+        and 0.3350 <= y <= 0.4750
+    )
+
+
+def westfall_plains_escape_heading(state):
+    """Choose an open dry-ground escape heading across the Westfall central plains."""
+    if state['pos_y'] <= 0.415:
+        return heading_to(xy(state), (0.548, 0.458))
+    return heading_to(xy(state), (0.542, 0.365))
+
+
+# Verified Goldshire town service routes (from 11-17/11-18/11-19 live trajectories in Elwynn Forest).
+# Split outdoor approach from strict indoor doorway/staircase segments so 2D trimming never cuts walls/floors.
+# Blacksmith doorway is on the southwest face (route_0.41_0.657 + route_door3: .4101,.6571 -> .4122,.6596 -> .4128,.6584 -> .4140,.6572).
+GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH = (
+    (0.448, 0.635),
+    (0.447, 0.641),
+    (0.430, 0.650),
+    (0.425, 0.650),
+    (0.425, 0.665),
+    (0.4165, 0.6635),
+    (0.4126, 0.6617),
+    (0.4116, 0.6603),
+    (0.4108, 0.6578),
+    (0.4101, 0.6571),
+)
+
+GOLDSHIRE_BLACKSMITH_DOOR_IN = (
+    (0.4109, 0.6581),
+    (0.4117, 0.6591),
+    (0.4122, 0.6596),
+    (0.4128, 0.6584),
+    (0.4140, 0.6572),
+)
+
+GOLDSHIRE_ROAD_TO_BLACKSMITH = GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH + GOLDSHIRE_BLACKSMITH_DOOR_IN
+
+GOLDSHIRE_BLACKSMITH_TO_ROAD = (
+    (0.4128, 0.6584),
+    (0.4122, 0.6596),
+    (0.4114, 0.6588),
+    (0.4101, 0.6571),
+    (0.4116, 0.6603),
+    (0.4126, 0.6617),
+    (0.4165, 0.6635),
+    (0.425, 0.665),
+    (0.425, 0.650),
+    (0.430, 0.650),
+)
+
+# Verified Lion's Pride Inn outdoor approach + strict indoor staircase to Mage Trainer Zaldimar Wefhellt.
+GOLDSHIRE_ROAD_TO_INN_DOOR = (
+    (0.448, 0.635),
+    (0.447, 0.641),
+    (0.430, 0.650),
+    (0.428, 0.657),
+    (0.4320, 0.6570),
+    (0.4320, 0.6592),
+    (0.4320, 0.6606),
+)
+
+GOLDSHIRE_INN_STAIRS_UP = (
+    (0.4334, 0.66088),
+    (0.43346, 0.65968),
+    (0.4348, 0.6598),
+    (0.4348, 0.6635),
+    (0.4389, 0.66394),
+    (0.43896, 0.66165),
+    (0.43479, 0.66123),
+    (0.43471, 0.66259),
+    (0.43267, 0.66236),
+)
+
+GOLDSHIRE_ROAD_TO_INN_TRAINER = GOLDSHIRE_ROAD_TO_INN_DOOR + GOLDSHIRE_INN_STAIRS_UP
+
+# Resume path from the mid-staircase landing up to Mage Trainer Zaldimar Wefhellt.
+GOLDSHIRE_INN_LANDING_TO_TRAINER = (
+    (0.43895, 0.66415),
+    (0.43896, 0.66165),
+    (0.43479, 0.66123),
+    (0.43471, 0.66259),
+    (0.43267, 0.66236),
+)
+
+# Verified exit from upstairs bedroom back down the staircase to Goldshire main road.
+# Keeps south-center on the landing (.43895,.66425) and mid-stair (.4368,.6640) to clear the north rail post.
+GOLDSHIRE_INN_TRAINER_TO_ROAD = (
+    (0.43471, 0.66259),
+    (0.43479, 0.66123),
+    (0.4355, 0.6616),
+    (0.43896, 0.66165),
+    (0.43895, 0.66425),
+    (0.4368, 0.6640),
+    (0.4342, 0.6635),
+    (0.43421, 0.65953),
+    (0.43346, 0.65968),
+    (0.4334, 0.66088),
+    (0.4320, 0.6606),
+    (0.4320, 0.6570),
+    (0.428, 0.657),
+    (0.430, 0.650),
+)
+
+# Verified outdoor vendor route (Tharynn Bouden at .4191, .6710).
+GOLDSHIRE_ROAD_TO_THARYNN = (
+    (0.448, 0.635),
+    (0.447, 0.641),
+    (0.430, 0.650),
+    (0.428, 0.661),
+    (0.428, 0.669),
+    (0.421, 0.670),
+    (0.4191, 0.6710),
+)
+
+GOLDSHIRE_THARYNN_TO_ROAD = (
+    (0.421, 0.670),
+    (0.428, 0.669),
+    (0.428, 0.661),
+    (0.430, 0.650),
+)

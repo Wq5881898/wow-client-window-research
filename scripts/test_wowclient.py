@@ -1,0 +1,2408 @@
+"""Comprehensive offline unit & regression tests for the `wowclient` API package.
+
+Includes deterministic replays of real live incidents:
+  - 2026-12-01: Out-of-bounds internal cursor `(8192, -5596)` during `Resurrect now?` accept.
+  - 2026-11-27 / 11-28: `UNIT_SPELLCAST_FAILED` arriving before `UI_ERROR_MESSAGE` (`error_5`).
+  - 2026-11-29: Half-HP post-resurrection ambush defense using hotkey Frost Nova (`4`).
+  - 2026-11-28: Non-Esc UI menu logout (`MainMenuMicroButton` -> `GameMenuButtonLogout`).
+"""
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from PIL import Image
+
+from client_ambush_response import AmbushResponse
+from client_frame_guard import FrameGuard
+from client_live_state import name_hash
+
+import wowclient
+from wowclient import (
+    ActionBarConfig,
+    ClientRuntime,
+    EASTVALE_GRASS_TO_WEST_EXIT,
+    EASTVALE_GY_TO_GRASS_WAYPOINTS,
+    NovaTracker,
+    OPPOSITE_THEN_SIDES,
+    OwnerIO,
+    PatrolConfig,
+    TargetPolicy,
+    TelemetryReader,
+    accept_corpse_popup_servo,
+    aim_and_click,
+    aim_ui_point,
+    cast_instant_hotkey,
+    cast_spell_guarded,
+    classify_world_state,
+    engage_single_target,
+    heading_to,
+    is_cursor_in_bounds,
+    is_eligible_target,
+    logout_via_menu,
+    loot_corpse_by_guid,
+    recover_corpse_and_revive,
+    reset_cursor_to_viewport,
+    retreat_with_nova,
+    run_patrol,
+    screen_to_raw_ui,
+    trim_waypoints_from_position,
+    walk_to_waypoint,
+)
+from wowclient.constants import (
+    EVENT_CAST_FAILED,
+    EVENT_CAST_START,
+    EVENT_CAST_SUCCEEDED,
+    EVENT_UI_ERROR,
+    HASH_EMPTY,
+    HASH_GRAY_FOREST_WOLF,
+    HASH_STATIC_POPUP_BUTTON1,
+    HASH_WILD_TURKEY,
+    HASH_ZONE_ELWYNN_FOREST,
+    PLAYER_GUID_PROBEHUMAN,
+    REASON_FACING,
+    SPELL_FIREBALL,
+    SPELL_FROST_NOVA,
+    VK_1,
+    VK_4,
+    VK_7,
+    VK_ESCAPE,
+    VK_TAB,
+    VK_W,
+    ZERO_GUID,
+)
+from wowclient.targeting import tab_or_macro_select
+
+
+class InstantLease:
+    """Deterministic TimedKey drop-in for fast, zero-wall-sleep offline tests."""
+
+    def __init__(self, send, seconds, press=True):
+        self.send = send
+        self.seconds = seconds
+        self.press = press
+        self._polls = 0
+        self.expired = self
+
+    def is_set(self):
+        return self._polls >= 2
+
+    def wait(self, _timeout=0.0):
+        self._polls += 1
+        return self._polls >= 2
+
+    def __enter__(self):
+        if self.press:
+            self.send(True)
+        return self
+
+    def __exit__(self, *_exc):
+        self.send(False)
+
+
+def make_state(seq=1, **overrides):
+    base = dict(
+        protocol=19,
+        sequence=seq,
+        game_ms=seq * 100,
+        player_guid=PLAYER_GUID_PROBEHUMAN,
+        health=217,
+        max_health=217,
+        power=495,
+        combat=False,
+        dead=False,
+        speed=0.0,
+        casting=False,
+        chat_open=False,
+        game_menu=False,
+        loot_shown=False,
+        pos_x=0.723,
+        pos_y=0.684,
+        facing=1.0,
+        corpse_x=0.0,
+        corpse_y=0.0,
+        corpse_exists=False,
+        zone_hash=HASH_ZONE_ELWYNN_FOREST,
+        subzone_hash=HASH_EMPTY,
+        map_id=0,
+        level=12,
+        xp=6569,
+        xp_max=9800,
+        money=98319,
+        bag_items=29,
+        spell_learned=True,
+        known_spells=[116, 120, 122, 133, 168],
+        target_guid=ZERO_GUID,
+        target_exists=False,
+        target_attackable=False,
+        target_dead=False,
+        target_class=0,
+        target_level=0,
+        target_health=0,
+        target_max_health=0,
+        target_name_hash=HASH_EMPTY,
+        spell_range=2,
+        event_serial=0,
+        cast_started=0,
+        cast_succeeded=0,
+        cast_failed=0,
+        ui_errors=0,
+        last_error_reason=0,
+        events=[],
+        ui_cursor_x=680,
+        ui_cursor_y=400,
+        ui_width=1500,
+        ui_height=843,
+        mouse_focus_hash=HASH_EMPTY,
+        mouseover_guid=ZERO_GUID,
+        mouseover_exists=False,
+        mouseover_dead=False,
+        cursor_name_hash=HASH_EMPTY,
+        attacker_guid=ZERO_GUID,
+        attacker_at=0,
+        attacker_serial=0,
+        target_attacking_player=False,
+        corpse_popup_state=0,
+        corpse_popup_x=0,
+        corpse_popup_y=0,
+        corpse_popup_focused=False,
+    )
+    base.update(overrides)
+    return base
+
+
+class FakeCursorWorld:
+    """Simulates WoW 3.3.5a internal cursor physics including out-of-bounds recovery & non-unit gain."""
+
+    def __init__(self, *, start_xy=(8192, -5596), target_xy=(683, 603),
+                 gain=(2.5, -4.0), hit_radius=12.0, focus_field='corpse_popup_focused',
+                 focus_hash=None):
+        self.x, self.y = float(start_xy[0]), float(start_xy[1])
+        self.tx, self.ty = float(target_xy[0]), float(target_xy[1])
+        self.gx, self.gy = gain
+        self.hit_radius = hit_radius
+        self.focus_field = focus_field
+        self.focus_hash = focus_hash
+        self.seq = 100
+        self.now = 0.0
+        self.moves = []
+        self.clicks = 0
+
+    def move_rel(self, dx, dy):
+        self.moves.append((dx, dy))
+        if abs(dx) >= 1000 or abs(dy) >= 1000:
+            # Simulates verified 11-07 corner reset to (0, 768).
+            self.x = max(0.0, min(1365.0, self.x + dx * 6.0))
+            self.y = max(0.0, min(768.0, self.y - dy * 6.0))
+        else:
+            self.x = max(0.0, min(1365.0, self.x + dx * self.gx))
+            self.y = max(0.0, min(768.0, self.y + dy * self.gy))
+
+    def read(self, extra=None):
+        self.seq += 1
+        self.now += 0.1
+        hit = abs(self.x - self.tx) <= self.hit_radius and abs(self.y - self.ty) <= self.hit_radius
+        st = make_state(
+            seq=self.seq,
+            ui_cursor_x=int(round(self.x)),
+            ui_cursor_y=int(round(self.y)),
+            corpse_popup_state=2,
+            corpse_popup_x=int(round(self.tx)),
+            corpse_popup_y=int(round(self.ty)),
+            corpse_popup_focused=bool(hit) if self.focus_field == 'corpse_popup_focused' else False,
+            mouse_focus_hash=(self.focus_hash if (hit and self.focus_hash) else HASH_EMPTY),
+        )
+        if extra:
+            st.update(extra)
+        return st
+
+    def click(self):
+        self.clicks += 1
+
+
+class TelemetryAndOwnerTests(unittest.TestCase):
+    def test_classify_world_state_separates_ghost_from_unreleased_body(self):
+        self.assertEqual(classify_world_state(None), 'no_telemetry')
+        self.assertEqual(
+            classify_world_state(make_state(dead=True, health=1, corpse_exists=True)),
+            'ghost_with_corpse',
+        )
+        self.assertEqual(
+            classify_world_state(make_state(dead=True, health=0, corpse_exists=False)),
+            'dead_unreleased',
+        )
+        self.assertEqual(classify_world_state(make_state(combat=True)), 'alive_in_combat')
+        self.assertEqual(classify_world_state(make_state(speed=7.0)), 'alive_moving')
+        self.assertEqual(classify_world_state(make_state()), 'alive_idle')
+
+    def test_owner_io_isolates_permission_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def failing_replace(_src, _dst):
+                raise PermissionError('file locked by watcher')
+
+            io = OwnerIO(tmp, replace=failing_replace)
+            self.assertFalse(io.write('report.json', {'ok': True}))
+            self.assertEqual(len(io.errors), 1)
+            self.assertIn('PermissionError', io.errors[0]['error'])
+
+    def test_telemetry_reader_gates_display_identity_and_advancing_frames(self):
+        now = [0.0]
+        seq = [10]
+        ready = [True]
+        guid = [PLAYER_GUID_PROBEHUMAN]
+        failures = []
+        img = Image.new('RGB', (16, 16), (20, 30, 40))
+
+        def decode_fake(_im):
+            return make_state(seq=seq[0], player_guid=guid[0])
+
+        reader = TelemetryReader(
+            capture=lambda: img,
+            display_check=lambda: dict(ready=ready[0]),
+            decode_fn=decode_fake,
+            frame_guard=FrameGuard(),
+            clock=lambda: now[0],
+            on_failure=lambda n, meta, *_a: failures.append((n, meta['error'])),
+        )
+        # First frame seeds FrameGuard recovery -> raises waiting until second advancing frame.
+        with self.assertRaisesRegex(RuntimeError, 'waiting for advancing game frames'):
+            reader.read()
+        seq[0] += 1
+        now[0] += 0.1
+        st = reader.read()
+        self.assertEqual(st['sequence'], 11)
+        self.assertTrue(reader.is_fresh())
+
+        # Occluded display interrupts freshness and triggers failure callback.
+        ready[0] = False
+        with self.assertRaisesRegex(RuntimeError, 'capture interrupted'):
+            reader.read()
+        self.assertFalse(reader.is_fresh())
+        self.assertEqual(len(failures), 1)
+
+        # Wrong character identity is rejected.
+        ready[0] = True
+        guid[0] = '0x0000000000000099'
+        with self.assertRaisesRegex(RuntimeError, 'capture interrupted'):
+            reader.read()
+
+    def test_runtime_releases_keys_and_tracks_attackers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [10.0]
+            seq = [1]
+            keys = []
+            img = Image.new('RGB', (16, 16), (10, 20, 30))
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    keys.append((vk, down))
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.1
+                return make_state(
+                    seq=seq[0],
+                    combat=True,
+                    attacker_guid='0xWOLF_A',
+                    attacker_serial=1,
+                    attacker_at=seq[0] * 100,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='test_run',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda s: None,
+            ) as rt:
+                # Prime 2 frames for FrameGuard
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                st = rt.read()
+                self.assertEqual(st['attacker_guid'], '0xWOLF_A')
+                self.assertFalse(rt.multiple_attackers(st, '0xWOLF_A'))
+                self.assertTrue(rt.multiple_attackers(st, '0xWOLF_B'))
+                rt.send_key(VK_W, True)
+            # Closing runtime must release all movement keys.
+            self.assertIn((VK_W, False), keys)
+
+
+class CursorServoTests(unittest.TestCase):
+    def test_screen_to_raw_ui_matches_v19_corpse_popup_probe(self):
+        rx, ry = screen_to_raw_ui(960, 232, 1920, 1080)
+        self.assertAlmostEqual(rx, 682.67, places=1)
+        self.assertAlmostEqual(ry, 603.02, places=1)
+
+    def test_replay_1201_oob_cursor_8192_minus5596_recovers_and_clicks_once(self):
+        world = FakeCursorWorld(
+            start_xy=(8192, -5596),
+            target_xy=(683, 603),
+            gain=(2.4, -3.8),
+            hit_radius=12.0,
+        )
+        self.assertFalse(is_cursor_in_bounds(make_state(ui_cursor_x=8192, ui_cursor_y=-5596)))
+        res = aim_and_click(
+            (683, 603),
+            read=world.read,
+            move_rel=world.move_rel,
+            click=world.click,
+            active=lambda: True,
+            focus_check=lambda s: bool(s['corpse_popup_focused']),
+            clock=lambda: world.now,
+            sleep=lambda s: None,
+        )
+        self.assertTrue(res.ok, res.reason)
+        self.assertTrue(res.clicked)
+        self.assertEqual(world.clicks, 1)
+        self.assertTrue(is_cursor_in_bounds(res.state))
+        self.assertTrue(res.state['corpse_popup_focused'])
+
+    def test_replay_1118_high_gain_accelerated_virtual_display(self):
+        """Replay 11-18 live virtual-display gain (x~11.7, y~-53.1) from (8192, -17060) without bottom clamp."""
+        pos = [8192.0, -17060.0]
+        tx, ty = 683.0, 603.0
+        seq = [200]
+        now = [0.0]
+        overshoots = []
+
+        def move_rel(dx, dy):
+            # Realistic 11-07/11-18 behavior: negative clamps cleanly at (0, 768);
+            # positive relative moves scale strongly (Windows acceleration) and can fly OOB.
+            if dx <= -1000:
+                pos[0] = 0.0
+            else:
+                gx = 11.69 if abs(dx) >= 4 else 5.0
+                pos[0] = max(0.0, pos[0] + dx * gx)
+            if dy <= -1000:
+                pos[1] = 768.0
+            else:
+                gy = -53.13 if abs(dy) >= 4 else -14.0
+                pos[1] = min(768.0, pos[1] + dy * gy)
+            if pos[0] > 1369 or pos[1] < -2:
+                overshoots.append(tuple(pos))
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.1
+            hit = abs(pos[0] - tx) <= 50.0 and abs(pos[1] - ty) <= 16.0
+            return make_state(
+                seq=seq[0],
+                ui_cursor_x=int(round(pos[0])),
+                ui_cursor_y=int(round(pos[1])),
+                corpse_popup_state=2,
+                corpse_popup_x=683,
+                corpse_popup_y=603,
+                corpse_popup_focused=hit,
+                mouse_focus_hash=HASH_STATIC_POPUP_BUTTON1 if hit else HASH_EMPTY,
+            )
+
+        clicked = [0]
+        res = aim_and_click(
+            (683, 603),
+            read=read,
+            move_rel=move_rel,
+            click=lambda: clicked.__setitem__(0, clicked[0] + 1),
+            active=lambda: True,
+            focus_check=lambda s: bool(s['corpse_popup_focused']),
+            clock=lambda: now[0],
+            sleep=lambda s: None,
+        )
+        self.assertTrue(res.ok, f'failed: {res.reason}, trace={res.trace}')
+        self.assertTrue(res.clicked)
+        self.assertEqual(clicked[0], 1)
+        self.assertEqual(overshoots, [], f'probe should stay inside viewport, got {overshoots}')
+
+    def test_cursor_occluding_telemetry_strip_nudges_off_and_recovers(self):
+        """Replay 12-01 logout gauntlet covering 7px telemetry strip at y~265."""
+        world = FakeCursorWorld(start_xy=(700, 200), target_xy=(683, 360), gain=(1.5, -1.5), hit_radius=12.0)
+        nudges = []
+        strip_hit = [False]
+
+        def read_with_strip():
+            # Simulate gauntlet covering the 7px telemetry strip around y=260..275 once.
+            if not strip_hit[0] and 250 <= world.y <= 285:
+                strip_hit[0] = True
+                raise RuntimeError('capture interrupted')
+            return world.read()
+
+        def strip_nudge(dx, dy):
+            nudges.append((dx, dy))
+            world.move_rel(dx, dy)
+
+        res = aim_and_click(
+            (683, 360),
+            read=read_with_strip,
+            move_rel=world.move_rel,
+            click=world.click,
+            active=lambda: True,
+            focus_check=lambda s: bool(s['corpse_popup_focused']),
+            strip_nudge=strip_nudge,
+            clock=lambda: world.now,
+            sleep=lambda s: None,
+        )
+        self.assertTrue(res.ok, res.reason)
+        self.assertTrue(res.clicked)
+        self.assertEqual(world.clicks, 1)
+
+    def test_drag_ui_to_ui_hops_over_telemetry_strip_without_landing_on_it(self):
+        from wowclient.cursor import drag_ui_to_ui
+
+        world = FakeCursorWorld(start_xy=(47, 485), target_xy=(470, 26), gain=(2.0, -2.0), hit_radius=14.0)
+        strip_landings = []
+        buttons = []
+
+        def move_rel(dx, dy):
+            world.move_rel(dx, dy)
+            if 240 <= world.y <= 315:
+                strip_landings.append(world.y)
+
+        def mouse_btn(btn, down):
+            buttons.append((btn, down, round(world.x), round(world.y)))
+
+        def read_drag():
+            st = world.read()
+            at_start = abs(world.x - 47) <= 14 and abs(world.y - 485) <= 14
+            at_end = abs(world.x - 470) <= 14 and abs(world.y - 26) <= 14
+            st['mouse_focus_hash'] = 60692 if at_start else (54230 if at_end else HASH_EMPTY)
+            return st
+
+        res = drag_ui_to_ui(
+            (47, 485),
+            (470, 26),
+            read=read_drag,
+            move_rel=move_rel,
+            mouse_button=mouse_btn,
+            active=lambda: True,
+            start_focus_check=lambda s: s['mouse_focus_hash'] == 60692,
+            end_focus_check=lambda s: s['mouse_focus_hash'] == 54230,
+            clock=lambda: world.now,
+            sleep=lambda s: None,
+        )
+        self.assertTrue(res.ok, res.reason)
+        self.assertEqual(strip_landings, [], f'cursor should hop over strip band, landed at {strip_landings}')
+        self.assertEqual(buttons[0][0:2], ('left', True))
+        self.assertEqual(buttons[-1][0:2], ('left', False))
+
+    def test_inspect_only_never_clicks(self):
+        world = FakeCursorWorld(start_xy=(100, 100), target_xy=(683, 603), gain=(1.5, -1.5))
+        res = aim_and_click(
+            (683, 603),
+            read=world.read,
+            move_rel=world.move_rel,
+            click=world.click,
+            active=lambda: True,
+            focus_check=lambda s: bool(s['corpse_popup_focused']),
+            inspect=True,
+            clock=lambda: world.now,
+            sleep=lambda s: None,
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.reason, 'ready_inspect_only')
+        self.assertFalse(res.clicked)
+        self.assertEqual(world.clicks, 0)
+
+    def test_unresponsive_cursor_fails_safely_without_clicking(self):
+        seq = [1]
+        now = [0.0]
+        clicks = []
+
+        def read_stuck():
+            seq[0] += 1
+            now[0] += 0.1
+            return make_state(seq=seq[0], ui_cursor_x=100, ui_cursor_y=100, corpse_popup_focused=False)
+
+        res = aim_and_click(
+            (683, 603),
+            read=read_stuck,
+            move_rel=lambda _dx, _dy: None,
+            click=lambda: clicks.append(1),
+            active=lambda: True,
+            focus_check=lambda s: bool(s['corpse_popup_focused']),
+            clock=lambda: now[0],
+            sleep=lambda s: None,
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.reason, 'cursor_unresponsive')
+        self.assertEqual(clicks, [])
+
+
+class NavigationTests(unittest.TestCase):
+    def test_heading_and_trim_waypoints(self):
+        # Walking directly East (+x) has WoW facing ~3*pi/2 (4.712 rad).
+        self.assertAlmostEqual(heading_to((0.5, 0.5), (0.6, 0.5)), 1.5 * math.pi, places=4)
+        # Walking directly North (-y) has WoW facing 0.
+        self.assertAlmostEqual(heading_to((0.5, 0.5), (0.5, 0.4)), 0.0, places=4)
+        # Resuming past waypoint 2 trims prefix cleanly.
+        trimmed = trim_waypoints_from_position(EASTVALE_GY_TO_GRASS_WAYPOINTS, (0.695, 0.702))
+        self.assertEqual(trimmed[0], (0.710, 0.698))
+
+    def test_walk_stops_immediately_when_corpse_popup_appears(self):
+        seq = [1]
+        now = [0.0]
+        keys = []
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.1
+            return make_state(
+                seq=seq[0],
+                dead=True,
+                health=1,
+                corpse_exists=True,
+                corpse_popup_state=2 if seq[0] >= 3 else 0,
+                pos_x=0.7234,
+                pos_y=0.6897,
+                facing=heading_to((0.7234, 0.6897), (0.7239, 0.6886)),
+            )
+
+        res = walk_to_waypoint(
+            (0.7239, 0.6886),
+            read(),
+            read=read,
+            send=lambda vk, down: keys.append((vk, down)),
+            allowed=lambda s: s['dead'],
+            stop_if=lambda s: s['corpse_popup_state'] in (1, 2),
+            ghost=True,
+            clock=lambda: now[0],
+            sleep=lambda s: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res.reached)
+        self.assertEqual(res.reason, 'stop_condition')
+
+
+class CombatTests(unittest.TestCase):
+    def test_replay_1127_1128_spell_failed_waits_for_trailing_error_5(self):
+        """Regression test: UNIT_SPELLCAST_FAILED arriving 1 tick before UI_ERROR_MESSAGE."""
+        now = [0.0]
+        before = make_state(
+            seq=10,
+            target_guid='0xWOLF1',
+            target_exists=True,
+            target_attackable=True,
+            target_level=7,
+            target_class=1,
+            target_health=137,
+            target_max_health=137,
+            spell_range=1,
+            event_serial=10,
+            ui_errors=4,
+            last_error_reason=0,
+        )
+        # Frame 1 after keypress: only UNIT_SPELLCAST_FAILED arrived (reason=0)
+        f_failed = dict(
+            before,
+            sequence=11,
+            game_ms=1100,
+            event_serial=11,
+            cast_failed=1,
+            events=[dict(serial=11, kind=EVENT_CAST_FAILED, spell=SPELL_FIREBALL, at=1100, reason=0)],
+        )
+        # Frame 2 (100ms later): UI_ERROR_MESSAGE arrives with reason=5 (facing!)
+        f_error5 = dict(
+            f_failed,
+            sequence=12,
+            game_ms=1200,
+            event_serial=12,
+            ui_errors=5,
+            last_error_reason=REASON_FACING,
+            events=[
+                dict(serial=11, kind=EVENT_CAST_FAILED, spell=SPELL_FIREBALL, at=1100, reason=0),
+                dict(serial=12, kind=EVENT_UI_ERROR, spell=0, at=1200, reason=REASON_FACING),
+            ],
+        )
+        frames = iter([before, f_failed, f_error5])
+        last = [before]
+
+        def read():
+            last[0] = next(frames, last[0])
+            return last[0]
+
+        def sleep(dt):
+            now[0] += dt
+
+        keys = []
+        result, _ = cast_spell_guarded(
+            VK_1,
+            SPELL_FIREBALL,
+            '0xWOLF1',
+            read=read,
+            send=lambda vk, down: keys.append((vk, down)),
+            can_cast=lambda _s: True,
+            error_grace_s=0.22,
+            clock=lambda: now[0],
+            sleep=sleep,
+            lease_type=InstantLease,
+        )
+        self.assertEqual(result, 'error_5')
+        self.assertEqual(keys, [(VK_1, True), (VK_1, False)])
+
+    def test_genuine_spell_failed_without_ui_error_still_returns_after_grace(self):
+        now = [0.0]
+        before = make_state(
+            seq=10,
+            target_guid='0xWOLF1',
+            target_exists=True,
+            target_attackable=True,
+            spell_range=1,
+            event_serial=10,
+        )
+        f_failed = dict(
+            before,
+            sequence=11,
+            game_ms=1100,
+            event_serial=11,
+            cast_failed=1,
+            events=[dict(serial=11, kind=EVENT_CAST_FAILED, spell=SPELL_FIREBALL, at=1100, reason=0)],
+        )
+        frames = iter([before, f_failed])
+        last = [before]
+
+        def read():
+            last[0] = next(frames, last[0])
+            return last[0]
+
+        def sleep(dt):
+            now[0] += dt
+
+        result, _ = cast_spell_guarded(
+            VK_1,
+            SPELL_FIREBALL,
+            '0xWOLF1',
+            read=read,
+            send=lambda _vk, _down: None,
+            can_cast=lambda _s: True,
+            error_grace_s=0.15,
+            clock=lambda: now[0],
+            sleep=sleep,
+            lease_type=InstantLease,
+        )
+        self.assertEqual(result, 'spell_failed')
+
+    def test_hotkey_frost_nova_never_uses_chat_and_respects_cooldown(self):
+        now = [100.0]
+        keys = []
+        before = make_state(seq=1, combat=True, power=200, event_serial=5)
+        after = make_state(
+            seq=2,
+            combat=True,
+            power=145,
+            event_serial=6,
+            events=[dict(serial=6, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=200, reason=0)],
+        )
+        seq_iter = iter([before, after])
+        tracker = NovaTracker(cooldown_s=25.0)
+        # Explicit unbound ActionBarConfig(frost_nova_key=None) must NOT press any key.
+        unbound = wowclient.try_hotkey_nova(
+            before,
+            read=lambda: before,
+            send=lambda vk, down: keys.append((vk, down)),
+            allowed=lambda _s: True,
+            tracker=tracker,
+            action_bar=ActionBarConfig(frost_nova_key=None),
+            clock=lambda: now[0],
+            sleep=lambda _s: None,
+            lease_type=InstantLease,
+        )
+        self.assertFalse(unbound['submitted'])
+        self.assertEqual(unbound['reason'], 'hotkey_unbound')
+        self.assertEqual(keys, [])
+
+        bound_bar = ActionBarConfig(frost_nova_key=VK_7)
+        res = wowclient.try_hotkey_nova(
+            before,
+            read=lambda: next(seq_iter, after),
+            send=lambda vk, down: keys.append((vk, down)),
+            allowed=lambda _s: True,
+            tracker=tracker,
+            action_bar=bound_bar,
+            clock=lambda: now[0],
+            sleep=lambda _s: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res['succeeded'])
+        self.assertEqual(keys, [(VK_7, True), (VK_7, False)])
+        # Second call inside 25s cooldown must not press any key.
+        now[0] += 5.0
+        res2 = wowclient.try_hotkey_nova(
+            after,
+            read=lambda: after,
+            send=lambda vk, down: keys.append((vk, down)),
+            allowed=lambda _s: True,
+            tracker=tracker,
+            action_bar=bound_bar,
+            clock=lambda: now[0],
+            sleep=lambda _s: None,
+            lease_type=InstantLease,
+        )
+        self.assertFalse(res2['submitted'])
+        self.assertEqual(res2['reason'], 'not_ready')
+
+    def test_retreat_with_nova_fires_hotkey_4_then_turns_and_certifies_disengage(self):
+        now = [0.0]
+        seq = [10]
+        keys = []
+        facing = [0.0]
+        combat = [True]
+        nova_cast = [False]
+        ev_serial = [10]
+
+        def send(vk, down):
+            keys.append((vk, down))
+            if vk == VK_7 and down:
+                nova_cast[0] = True
+                ev_serial[0] += 1
+            if vk in (0x25, 0x27) and not down:
+                facing[0] = math.pi
+            if vk == VK_W and down:
+                combat[0] = False
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.8
+            evs = [dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=seq[0] * 100, reason=0)] if nova_cast[0] else []
+            return make_state(
+                seq=seq[0],
+                combat=combat[0],
+                facing=facing[0],
+                speed=0.0,
+                event_serial=ev_serial[0],
+                events=evs,
+            )
+
+        rec = retreat_with_nova(
+            read(),
+            read=read,
+            send=send,
+            running=lambda: True,
+            allow_nova=True,
+            action_bar=ActionBarConfig(frost_nova_key=VK_7),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertTrue(rec['nova']['succeeded'])
+        self.assertTrue(rec['combat_exit_passed'])
+        # Frost Nova (VK_7) fired before W escape!
+        vk_order = [vk for vk, down in keys if down]
+        self.assertEqual(vk_order[0], VK_7)
+        self.assertIn(VK_W, vk_order)
+
+    def test_mixed_fireball_and_fire_blast_handles_20yd_range_and_finishes(self):
+        from wowclient.constants import REASON_RANGE, VK_8
+
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        cast_succ = [0]
+        target_hp = [137]
+        xp = [6751]
+        combat = [True]
+        events = []
+        keys = []
+        fireballs_cast = [0]
+
+        def send(vk, down):
+            if not down:
+                return
+            keys.append(vk)
+            ev_serial[0] += 1
+            if vk == VK_1:
+                fireballs_cast[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
+                target_hp[0] = max(0, target_hp[0] - 55)
+            elif vk == VK_8:
+                if fireballs_cast[0] < 2:
+                    # Still >20 yards away after first Fireball -> out of range, do NOT burn 8.5s CD
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_UI_ERROR, spell=0, at=seq[0] * 100, reason=REASON_RANGE))
+                else:
+                    # Closed to <=20 yards after second Fireball -> instant Fire Blast kills mob!
+                    cast_succ[0] += 1
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=0, at=seq[0] * 100, reason=0))
+                    target_hp[0] = 0
+                    combat[0] = False
+                    xp[0] += 60
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.35
+            dead_t = target_hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                combat=combat[0],
+                target_guid='0xWOLF_MIX',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_health=target_hp[0],
+                target_max_health=137,
+                target_attacking_player=combat[0],
+                spell_range=1,
+                power=400,
+                xp=xp[0],
+                cast_succeeded=cast_succ[0],
+                event_serial=ev_serial[0],
+                events=events[-4:],
+            )
+
+        res = engage_single_target(
+            read(),
+            '0xWOLF_MIX',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=ActionBarConfig(fire_blast_key=VK_8),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.xp_gain, 60)
+        self.assertIn(VK_1, keys)
+        self.assertIn(VK_8, keys)
+        fb_records = [c for c in res.casts if c.get('spell') == 'fire_blast']
+        self.assertTrue(any(c['result'] == 'out_of_range' for c in fb_records))
+        self.assertTrue(any(c['result'] == 'succeeded' for c in fb_records))
+
+    def test_engage_single_target_turns_180_first_and_earns_xp(self):
+        now = [0.0]
+        seq = [1]
+        facing = [0.0]
+        ev_serial = [10]
+        ui_errors = [0]
+        target_hp = [137]
+        xp = [6569]
+        combat = [True]
+        events = []
+
+        def send(vk, down):
+            if vk == VK_1 and down:
+                ev_serial[0] += 1
+                if abs(facing[0] - math.pi) > 0.3:
+                    # Target is behind the player -> emit error_5
+                    ui_errors[0] += 1
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_UI_ERROR, spell=0, at=seq[0] * 100, reason=REASON_FACING))
+                else:
+                    # After 180 deg turn, Fireball starts and kills wolf!
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
+                    target_hp[0] = 0
+                    combat[0] = False
+                    xp[0] += 52
+            elif vk in (0x25, 0x27) and not down:
+                facing[0] = math.pi
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.1
+            dead_t = target_hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                facing=facing[0],
+                combat=combat[0],
+                xp=xp[0],
+                target_guid='0xWOLF_BACK',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_class=1,
+                target_level=8,
+                target_health=target_hp[0],
+                target_max_health=137,
+                target_attacking_player=combat[0],
+                spell_range=1,
+                attacker_guid='0xWOLF_BACK',
+                attacker_serial=1,
+                attacker_at=seq[0] * 100,
+                event_serial=ev_serial[0],
+                ui_errors=ui_errors[0],
+                last_error_reason=REASON_FACING if ui_errors[0] else 0,
+                events=list(events[-4:]),
+            )
+
+        res = engage_single_target(
+            read(),
+            '0xWOLF_BACK',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            facing_offsets=OPPOSITE_THEN_SIDES,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.xp_gain, 52)
+        self.assertEqual([t['degrees'] for t in res.facing_turns], [180])
+
+    def test_engage_retreats_strictly_below_30_percent_unless_execute_finish(self):
+        # 64 / 217 = 29.49% < 30% -> must refuse cast and report low_health_or_budget.
+        low = make_state(
+            seq=1,
+            health=64,
+            max_health=217,
+            combat=True,
+            target_guid='0xWOLF2',
+            target_exists=True,
+            target_attackable=True,
+            target_class=1,
+            target_level=8,
+            target_health=120,
+            target_max_health=137,
+            spell_range=1,
+            attacker_guid='0xWOLF2',
+            attacker_serial=1,
+            attacker_at=100,
+        )
+        res = engage_single_target(
+            low,
+            '0xWOLF2',
+            read=lambda: low,
+            send=lambda _vk, _d: self.fail('must not cast at <30% HP without execute finish'),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.outcome, 'low_health_or_budget')
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_replay_1201_current_stuck_ghost_revives_without_walking(self):
+        """Replays exact 12-01 state: Ghost at (.72346,.68966), popup already open, cursor at (8192,-5596)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            world = FakeCursorWorld(start_xy=(8192, -5596), target_xy=(683, 603), gain=(2.0, -3.5))
+            alive = [False]
+            alive_first_seq = [None]
+            img = Image.new('RGB', (16, 16), (30, 30, 30))
+            keys = []
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    keys.append((vk, down))
+
+                def move_mouse_rel(self, dx, dy):
+                    world.move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        world.click()
+                        alive[0] = True
+                        alive_first_seq[0] = world.seq + 1
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                if not alive[0]:
+                    return world.read(dict(
+                        dead=True,
+                        health=1,
+                        corpse_exists=True,
+                        corpse_x=0.7238727397573815,
+                        corpse_y=0.6886243991760128,
+                        pos_x=0.7234607461661707,
+                        pos_y=0.6896620126649882,
+                        facing=1.057,
+                    ))
+                world.seq += 1
+                # First live frame simulates a 1.0s WoW ghost->alive render hitch
+                # (tripping FrameGuard temporarily), then smooth 0.5s ticks.
+                if world.seq == alive_first_seq[0]:
+                    world.now += 1.0
+                else:
+                    world.now += 0.5
+                return make_state(
+                    seq=world.seq,
+                    dead=False,
+                    health=217,
+                    max_health=217,
+                    corpse_exists=False,
+                    combat=False,
+                    speed=0.0,
+                    pos_x=0.7234,
+                    pos_y=0.6897,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: world.now,
+            )
+            with ClientRuntime(
+                run_name='recover_1201',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: world.now,
+                sleep=lambda s: None,
+            ) as rt:
+                rec = recover_corpse_and_revive(
+                    rt,
+                    waypoints=EASTVALE_GY_TO_GRASS_WAYPOINTS,
+                    exit_waypoints=(),  # Test popup shortcut + servo accept + certification directly
+                    certify_seconds=8.0,
+                )
+            self.assertEqual(rec['result'], 'revived_safe', rec)
+            self.assertEqual(rec['legs'], [])  # Popup already open -> zero wasted walking into tree!
+            self.assertEqual(world.clicks, 1)
+            self.assertTrue(rec['certification']['passed'])
+
+    def test_logout_via_menu_never_presses_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            keys = []
+            menu_open = [False]
+            logged_out = [False]
+            menu_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(1285, 1055),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+            logout_btn_screen = (960, 574)
+            logout_world = FakeCursorWorld(
+                start_xy=screen_to_raw_ui(1285, 1055),
+                target_xy=screen_to_raw_ui(*logout_btn_screen),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonLogout'),
+            )
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+            # Build a fake menu image with 6 red button rows so game_menu_open/find_logout_button detect it.
+            menu_img = Image.new('RGB', (1920, 1080), (10, 10, 10))
+            px = menu_img.load()
+            for row_y in (360, 410, 460, 510, 574, 624, 674):
+                for x in range(880, 1040):
+                    for dy in range(-5, 6):
+                        px[x, row_y + dy] = (180, 20, 20)
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    keys.append((vk, down))
+
+                def move_mouse_rel(self, dx, dy):
+                    (logout_world if menu_open[0] else menu_world).move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if not menu_open[0]:
+                            menu_open[0] = True
+                        else:
+                            logged_out[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def capture():
+                if logged_out[0]:
+                    return ref_img
+                return menu_img if menu_open[0] else Image.new('RGB', (1920, 1080), (20, 20, 20))
+
+            def decode_fake(_im):
+                if logged_out[0]:
+                    raise ValueError('telemetry absent on character selection')
+                w = logout_world if menu_open[0] else menu_world
+                st = w.read(dict(game_menu=menu_open[0]))
+                now[0] = w.now
+                return st
+
+            tel = TelemetryReader(
+                capture=capture,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='logout_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda s: None,
+            ) as rt:
+                rec = logout_via_menu(rt, selection_reference=ref_img)
+            self.assertEqual(rec['result'], 'character_selection_confirmed', rec)
+            self.assertNotIn(VK_ESCAPE, [vk for vk, _ in keys])
+
+    def test_accept_corpse_popup_waits_out_countdown_state_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            world = FakeCursorWorld(start_xy=(683, 603), target_xy=(683, 603), gain=(1.0, -1.0))
+            countdown_reads = [0]
+            alive = [False]
+            img = Image.new('RGB', (16, 16), (20, 20, 20))
+
+            class FakeBackend:
+                def send_key(self, _vk, _down):
+                    pass
+
+                def move_mouse_rel(self, dx, dy):
+                    world.move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        world.click()
+                        alive[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                if alive[0]:
+                    world.seq += 1
+                    world.now += 0.1
+                    return make_state(seq=world.seq, dead=False, health=108, corpse_exists=False)
+                countdown_reads[0] += 1
+                popup_state = 1 if countdown_reads[0] <= 4 else 2
+                return world.read(dict(
+                    dead=True,
+                    health=1,
+                    corpse_exists=True,
+                    corpse_x=0.72,
+                    corpse_y=0.69,
+                    corpse_popup_state=popup_state,
+                    corpse_popup_focused=(popup_state == 2),
+                ))
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: world.now,
+            )
+            with ClientRuntime(
+                run_name='countdown_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: world.now,
+                sleep=lambda _s: None,
+            ) as rt:
+                # Prime FrameGuard with 2 advancing frames.
+                with self.assertRaises(RuntimeError):
+                    rt.read(allow_ui_open=True)
+                rt.read(allow_ui_open=True)
+                rec = accept_corpse_popup_servo(rt, countdown_timeout=10.0)
+            self.assertEqual(rec['result'], 'resurrected', rec)
+            self.assertEqual(world.clicks, 1)
+
+    def test_control_server_status_and_commands(self):
+        import json
+        import urllib.request
+        from wowclient.owner import ControlServer
+
+        state = {'cmd': 'run'}
+
+        def set_cmd(c):
+            state['cmd'] = c
+            return c
+
+        srv = ControlServer(lambda: {'phase': 'ok', 'command': state['cmd']}, set_cmd, port=0)
+        try:
+            port = srv.server.server_address[1]
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}/status', timeout=2) as r:
+                body = json.load(r)
+            self.assertEqual(body['command'], 'run')
+            req = urllib.request.Request(f'http://127.0.0.1:{port}/pause', method='POST')
+            with urllib.request.urlopen(req, timeout=2) as r:
+                self.assertEqual(r.status, 202)
+            self.assertEqual(state['cmd'], 'pause')
+        finally:
+            srv.close()
+
+
+class TargetingAndLootTests(unittest.TestCase):
+    def test_target_policy_rejects_wild_turkey_and_accepts_wolf(self):
+        policy = TargetPolicy()
+        turkey = make_state(
+            target_guid='0xF130008034001234',
+            target_exists=True,
+            target_attackable=True,
+            target_class=1,
+            target_level=1,
+            target_health=15,
+            target_max_health=15,
+            target_name_hash=HASH_WILD_TURKEY,
+            spell_range=1,
+        )
+        wolf = make_state(
+            target_guid='0xF13000020D004411',
+            target_exists=True,
+            target_attackable=True,
+            target_class=1,
+            target_level=8,
+            target_health=156,
+            target_max_health=156,
+            target_name_hash=HASH_GRAY_FOREST_WOLF,
+            spell_range=1,
+        )
+        self.assertFalse(is_eligible_target(turkey, policy))
+        self.assertTrue(is_eligible_target(wolf, policy))
+        self.assertFalse(is_eligible_target(wolf, policy, blacklist={'0xF13000020D004411': 999.0}, now=10.0))
+
+    def test_tab_or_macro_select_switches_cleanly(self):
+        sent = []
+        bar = ActionBarConfig(target_macro_key=VK_7)
+        mode1 = tab_or_macro_select(
+            lambda vk, d: sent.append((vk, d)), make_state(),
+            action_bar=bar, prefer_macro=True, sleep=lambda _s: None, lease_type=InstantLease,
+        )
+        mode2 = tab_or_macro_select(
+            lambda vk, d: sent.append((vk, d)), make_state(),
+            action_bar=bar, prefer_macro=False, sleep=lambda _s: None, lease_type=InstantLease,
+        )
+        self.assertEqual(mode1, 'macro')
+        self.assertEqual(mode2, 'tab')
+        self.assertEqual([vk for vk, d in sent if d], [VK_7, VK_TAB])
+
+    def test_loot_corpse_by_guid_uses_servo_and_verifies_dead_guid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target_pt = (960, 665)
+            corpse_guid = '0xF13000020D0B3394'
+            world = FakeCursorWorld(start_xy=(200, 200), target_xy=screen_to_raw_ui(*target_pt), gain=(1.5, -1.5))
+            bag_items = [29]
+            clicks = []
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    clicks.append(('key', vk, down))
+
+                def move_mouse_rel(self, dx, dy):
+                    world.move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    clicks.append(('mouse', btn, down))
+                    if btn == 'right' and not down:
+                        bag_items[0] += 1
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                st = world.read()
+                tx, ty = screen_to_raw_ui(*target_pt)
+                hovered = abs(world.x - tx) <= 18 and abs(world.y - ty) <= 18
+                st.update(
+                    bag_items=bag_items[0],
+                    mouseover_guid=corpse_guid if hovered else ZERO_GUID,
+                    mouseover_exists=hovered,
+                    mouseover_dead=hovered,
+                )
+                return st
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: world.now,
+            )
+            with ClientRuntime(
+                run_name='loot_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: world.now,
+                sleep=lambda s: None,
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                rec = loot_corpse_by_guid(rt, corpse_guid, candidate_points=(target_pt,), auto_loot=False)
+            self.assertEqual(rec['result'], 'success_receipt')
+            self.assertEqual(rec['bag_delta'], 1)
+            self.assertIn(('key', 0x10, True), clicks)
+            self.assertIn(('mouse', 'right', True), clicks)
+
+    def test_patrol_respects_bounds_and_time_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class FakeBackend:
+                def send_key(self, _vk, _down):
+                    pass
+
+                def move_mouse_rel(self, _dx, _dy):
+                    pass
+
+                def mouse_button(self, _btn, _down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.5
+                return make_state(seq=seq[0], pos_x=0.722, pos_y=0.684, facing=0.0)
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='patrol_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(time_budget_s=1.0)
+                res = run_patrol(rt, cfg, lease_type=InstantLease)
+            self.assertIn(res['result'], ('time_budget_complete', 'turn_unconfirmed', 'patrol_no_progress'))
+
+    def test_initial_ghost_frame_does_not_count_as_new_death(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+            dead_flags = [True, True, True, False, True]
+
+            class NoopBackend:
+                def send_key(self, *_a): pass
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            def decode_fake(_im):
+                idx = min(seq[0] - 10, len(dead_flags) - 1)
+                seq[0] += 1
+                now[0] += 0.1
+                return make_state(seq=seq[0], dead=dead_flags[idx], health=1 if dead_flags[idx] else 200)
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='death_count_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=NoopBackend(),
+                clock=lambda: now[0],
+                sleep=lambda s: None,
+            ) as rt:
+                # Starting already dead must NOT increment deaths
+                st = rt.wait_ready(allow_ui_open=True)
+                self.assertTrue(st['dead'])
+                self.assertEqual(rt.deaths, 0)
+                # Revive -> alive
+                st = rt.read(allow_ui_open=True)
+                self.assertFalse(st['dead'])
+                self.assertEqual(rt.deaths, 0)
+                # Genuine new death -> increments to 1
+                st = rt.read(allow_ui_open=True)
+                self.assertTrue(st['dead'])
+                self.assertEqual(rt.deaths, 1)
+
+    def test_ensure_frost_armor_casts_hotkey_3_when_missing(self):
+        keys = []
+        seq = [1]
+        now = [0.0]
+        cast_done = [False]
+
+        def send(vk, down):
+            keys.append((vk, down))
+            if vk == 0x32 and not down:
+                cast_done[0] = True
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.05
+            if cast_done[0]:
+                return make_state(
+                    seq=seq[0],
+                    frost_armor=True,
+                    event_serial=5,
+                    events=[dict(serial=5, kind=EVENT_CAST_SUCCEEDED, spell=168, at=seq[0] * 100, reason=0)],
+                )
+            return make_state(seq=seq[0], frost_armor=False, event_serial=4)
+
+        rec = wowclient.ensure_frost_armor(
+            make_state(seq=1, frost_armor=False, event_serial=4),
+            read=read,
+            send=send,
+            allowed=lambda _s: True,
+            clock=lambda: now[0],
+            sleep=lambda s: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(rec['submitted'])
+        self.assertTrue(rec['succeeded'])
+        self.assertIn((0x32, True), keys)
+
+    def test_eastvale_safe_escape_covers_wide_patrol_without_premature_boundary_stop(self):
+        from wowclient.navigation import eastvale_safe_escape_bounds, eastvale_safe_escape_heading
+
+        # West wing, Eastvale square, post-escape dry grass, and east dry lane are all inside bounds.
+        for x, y in ((0.6885, 0.7155), (0.690, 0.704), (0.722, 0.684), (0.740, 0.6775)):
+            st = make_state(pos_x=x, pos_y=y)
+            self.assertTrue(eastvale_safe_escape_bounds(st), (x, y))
+            self.assertIsNotNone(eastvale_safe_escape_heading(st), (x, y))
+        # Eastern edge of Tower of Azora subzone label (18920) on open dry meadow is allowed;
+        # unrelated subzones (e.g. Logging Camp interior 20706) or far west are still rejected.
+        self.assertTrue(eastvale_safe_escape_bounds(make_state(pos_x=0.6914, pos_y=0.7028, subzone_hash=18920)))
+        self.assertFalse(eastvale_safe_escape_bounds(make_state(pos_x=0.690, pos_y=0.704, subzone_hash=20706)))
+        self.assertFalse(eastvale_safe_escape_bounds(make_state(pos_x=0.640, pos_y=0.716)))
+
+    def test_patrol_returns_to_field_when_slightly_outside_and_rejects_far_outside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            pos = [0.6885, 0.7155]
+            facing = [0.0]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class MovingBackend:
+                def send_key(self, vk, down):
+                    if vk == VK_W and not down:
+                        # Step northeast back into EASTVALE_WIDE_BOX.
+                        pos[0] = 0.691
+                        pos[1] = 0.705
+                    elif vk in (0x25, 0x27) and not down:
+                        facing[0] = wowclient.heading_to((pos[0], pos[1]), (0.690, 0.704))
+
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.25
+                return make_state(seq=seq[0], pos_x=pos[0], pos_y=pos[1], facing=facing[0])
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='patrol_return_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=MovingBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                cfg = PatrolConfig(
+                    waypoints=wowclient.EASTVALE_WIDE_LOOP,
+                    bounds_box=(0.6840, 0.7310, 0.6750, 0.7090),
+                    time_budget_s=2.0,
+                )
+                res = run_patrol(rt, cfg, lease_type=InstantLease)
+            self.assertNotEqual(res['result'], 'outside_patrol_bounds')
+            self.assertTrue(any(lg.get('kind') == 'return_to_field' for lg in res['legs']))
+
+            # Far outside (> return_to_field_radius) still aborts cleanly.
+            pos[:] = [0.55, 0.75]
+            with ClientRuntime(
+                run_name='patrol_far_test',
+                run_dir=Path(tmp) / 'run2',
+                telemetry=tel,
+                input_backend=MovingBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                res_far = run_patrol(rt, cfg, lease_type=InstantLease)
+            self.assertEqual(res_far['result'], 'outside_patrol_bounds')
+
+    def test_engage_retries_trailing_gcd_error_3_instead_of_aborting(self):
+        from wowclient.constants import REASON_NOT_READY
+
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        ui_errors = [0]
+        target_hp = [137]
+        xp = [6751]
+        combat = [True]
+        events = []
+        fireball_presses = [0]
+
+        def send(vk, down):
+            if vk == VK_1 and down:
+                fireball_presses[0] += 1
+                ev_serial[0] += 1
+                if fireball_presses[0] == 1:
+                    ui_errors[0] += 1
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_UI_ERROR, spell=0, at=seq[0] * 100, reason=REASON_NOT_READY))
+                else:
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
+                    target_hp[0] = 0
+                    combat[0] = False
+                    xp[0] += 78
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.1
+            dead_t = target_hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                combat=combat[0],
+                target_guid='0xWOLF_GCD',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_health=target_hp[0],
+                target_max_health=137,
+                target_attacking_player=combat[0],
+                spell_range=1,
+                power=400,
+                xp=xp[0],
+                event_serial=ev_serial[0],
+                ui_errors=ui_errors[0],
+                last_error_reason=REASON_NOT_READY if ui_errors[0] else 0,
+                events=events[-4:],
+            )
+
+        res = engage_single_target(
+            read(),
+            '0xWOLF_GCD',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=ActionBarConfig(fire_blast_key=None),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.xp_gain, 78)
+        self.assertEqual(fireball_presses[0], 2)
+
+
+class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
+    def test_wilderness_ambush_counterattacks_low_level_and_195hp_bear_before_retreat(self):
+        from wowclient.combat import wilderness_counterattack_target
+
+        # L6 wolf (105 HP) and L9 Young Forest Bear (195 HP) MUST be counterattacked first!
+        wolf6 = make_state(level=12, combat=True, target_exists=True, target_attackable=True,
+                           target_class=1, target_level=6, target_health=105, target_max_health=105, spell_range=1)
+        bear9 = make_state(level=12, combat=True, target_exists=True, target_attackable=True,
+                           target_class=1, target_level=9, target_health=195, target_max_health=195, spell_range=1)
+        elite = make_state(level=12, combat=True, target_exists=True, target_attackable=True,
+                           target_class=2, target_level=9, target_health=180, target_max_health=180, spell_range=1)
+        high_lvl = make_state(level=12, combat=True, target_exists=True, target_attackable=True,
+                              target_class=1, target_level=13, target_health=200, target_max_health=200, spell_range=1)
+        self.assertTrue(wilderness_counterattack_target(wolf6))
+        self.assertTrue(wilderness_counterattack_target(bear9))
+        self.assertFalse(wilderness_counterattack_target(elite))
+        self.assertFalse(wilderness_counterattack_target(high_lvl))
+
+    def test_wilderness_ambush_from_behind_turns_180_to_acquire_and_counterattack(self):
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        facing = [0.0]
+        combat = [True]
+        target_guid = [ZERO_GUID]
+        target_hp = [156]
+        xp = [7479]
+        events = []
+        keys = []
+
+        def send(vk, down):
+            keys.append((vk, down))
+            if vk in (0x25, 0x27) and not down:
+                facing[0] = math.pi  # Turned 180 deg to face rear ambusher
+            elif vk == VK_TAB and down:
+                # Front cone has nothing; only after turning 180 deg does Tab select the rear ambusher.
+                if abs(facing[0] - math.pi) < 0.4:
+                    target_guid[0] = '0xREAR_WOLF'
+            elif vk == VK_1 and down and target_guid[0] == '0xREAR_WOLF':
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
+                target_hp[0] = 0
+                combat[0] = False
+                xp[0] += 104
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.12
+            has_t = target_guid[0] != ZERO_GUID and target_hp[0] > 0
+            return make_state(
+                seq=seq[0],
+                facing=facing[0],
+                combat=combat[0],
+                xp=xp[0],
+                target_guid=target_guid[0] if has_t else ZERO_GUID,
+                target_exists=has_t,
+                target_attackable=has_t,
+                target_dead=target_hp[0] <= 0 and target_guid[0] != ZERO_GUID,
+                target_class=1 if has_t else 0,
+                target_level=8 if has_t else 0,
+                target_health=target_hp[0] if has_t else 0,
+                target_max_health=156 if has_t else 0,
+                target_attacking_player=has_t and combat[0],
+                spell_range=1 if has_t else 2,
+                attacker_guid='0xREAR_WOLF',
+                attacker_serial=1,
+                attacker_at=seq[0] * 100,
+                event_serial=ev_serial[0],
+                events=events[-4:],
+            )
+
+        ambush = AmbushResponse(clock=lambda: now[0])
+        out = wowclient.handle_ambush(
+            read(),
+            'test_rear_ambush',
+            ambush_state=ambush,
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=ActionBarConfig(fire_blast_key=None),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(out['actions'], ['fight'])
+        self.assertEqual(out['decision'], 'attacker_bound_after_180')
+        self.assertFalse(out['state']['combat'])
+        self.assertEqual(out['state']['xp'], 7583)
+
+    def test_logout_via_menu_ambushed_during_countdown_counterattacks_and_retries_logout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            keys = []
+            menu_open = [False]
+            logged_out = [False]
+            countdown_reads = [0]
+            ambush_triggered = [False]
+            combat = [False]
+            target_hp = [137]
+            xp = [7479]
+            ev_serial = [10]
+            events = []
+
+            menu_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(1285, 1055),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+            logout_btn_screen = (960, 574)
+            logout_world = FakeCursorWorld(
+                start_xy=screen_to_raw_ui(1285, 1055),
+                target_xy=screen_to_raw_ui(*logout_btn_screen),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonLogout'),
+            )
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+            menu_img = Image.new('RGB', (1920, 1080), (10, 10, 10))
+            px = menu_img.load()
+            for row_y in (360, 410, 460, 510, 574, 624, 674):
+                for x in range(880, 1040):
+                    for dy in range(-5, 6):
+                        px[x, row_y + dy] = (180, 20, 20)
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    keys.append((vk, down))
+                    if vk == VK_1 and down and combat[0]:
+                        ev_serial[0] += 1
+                        events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=logout_world.seq * 100, reason=0))
+                        target_hp[0] = 0
+                        combat[0] = False
+                        xp[0] += 78
+
+                def move_mouse_rel(self, dx, dy):
+                    (logout_world if menu_open[0] else menu_world).move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if not menu_open[0]:
+                            menu_open[0] = True
+                        else:
+                            menu_open[0] = False
+                            if not ambush_triggered[0]:
+                                # First logout click triggers wilderness ambush during countdown!
+                                ambush_triggered[0] = True
+                                combat[0] = True
+                                countdown_reads[0] = 1
+                            else:
+                                # Second logout click after killing ambusher succeeds!
+                                logged_out[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def capture():
+                if logged_out[0]:
+                    return ref_img
+                return menu_img if menu_open[0] else Image.new('RGB', (1920, 1080), (20, 20, 20))
+
+            def decode_fake(_im):
+                if logged_out[0]:
+                    raise ValueError('telemetry absent on character selection')
+                w = logout_world if menu_open[0] else menu_world
+                extra = dict(
+                    game_menu=menu_open[0],
+                    combat=combat[0],
+                    xp=xp[0],
+                    event_serial=ev_serial[0],
+                    events=events[-4:],
+                )
+                if combat[0]:
+                    extra.update(
+                        target_guid='0xCOUNTDOWN_WOLF',
+                        target_exists=True,
+                        target_attackable=True,
+                        target_dead=False,
+                        target_class=1,
+                        target_level=7,
+                        target_health=target_hp[0],
+                        target_max_health=137,
+                        target_attacking_player=True,
+                        spell_range=1,
+                        attacker_guid='0xCOUNTDOWN_WOLF',
+                        attacker_serial=1,
+                        attacker_at=(w.seq + 1) * 100,
+                    )
+                st = w.read(extra)
+                now[0] = w.now
+                return st
+
+            tel = TelemetryReader(
+                capture=capture,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='logout_ambush_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rec = logout_via_menu(
+                    rt,
+                    selection_reference=ref_img,
+                    defend_on_combat=True,
+                    action_bar=ActionBarConfig(fire_blast_key=None),
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(rec['result'], 'character_selection_confirmed', rec)
+            self.assertEqual(len(rec['ambushes']), 1)
+            self.assertEqual(rec['ambushes'][0]['actions'], ['fight'])
+            self.assertEqual(rec['ambushes'][0]['xp_gain'], 78)
+            self.assertNotIn(VK_ESCAPE, [vk for vk, _ in keys])
+
+    def test_ensure_safe_finish_drains_combat_and_logs_out_even_after_early_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            combat = [True]
+            menu_open = [False]
+            logged_out = [False]
+            xp = [7479]
+            ev_serial = [5]
+            events = []
+            menu_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(1285, 1055),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+            logout_world = FakeCursorWorld(
+                start_xy=screen_to_raw_ui(1285, 1055),
+                target_xy=screen_to_raw_ui(960, 574),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonLogout'),
+            )
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+            menu_img = Image.new('RGB', (1920, 1080), (10, 10, 10))
+            px = menu_img.load()
+            for row_y in (360, 410, 460, 510, 574, 624, 674):
+                for x in range(880, 1040):
+                    for dy in range(-5, 6):
+                        px[x, row_y + dy] = (180, 20, 20)
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    if vk == VK_1 and down and combat[0]:
+                        ev_serial[0] += 1
+                        events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=menu_world.seq * 100, reason=0))
+                        combat[0] = False
+                        xp[0] += 90
+
+                def move_mouse_rel(self, dx, dy):
+                    (logout_world if menu_open[0] else menu_world).move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if not menu_open[0]:
+                            menu_open[0] = True
+                        else:
+                            logged_out[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def capture():
+                if logged_out[0]:
+                    return ref_img
+                return menu_img if menu_open[0] else Image.new('RGB', (1920, 1080), (20, 20, 20))
+
+            def decode_fake(_im):
+                if logged_out[0]:
+                    raise ValueError('telemetry absent')
+                w = logout_world if menu_open[0] else menu_world
+                extra = dict(game_menu=menu_open[0], combat=combat[0], xp=xp[0], event_serial=ev_serial[0], events=events[-4:])
+                if combat[0]:
+                    extra.update(
+                        target_guid='0xABORT_ADD',
+                        target_exists=True,
+                        target_attackable=True,
+                        target_dead=False,
+                        target_class=1,
+                        target_level=8,
+                        target_health=150,
+                        target_max_health=150,
+                        target_attacking_player=True,
+                        spell_range=1,
+                        attacker_guid='0xABORT_ADD',
+                        attacker_serial=1,
+                        attacker_at=(w.seq + 1) * 100,
+                    )
+                st = w.read(extra)
+                now[0] = w.now
+                return st
+
+            tel = TelemetryReader(
+                capture=capture,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='safe_finish_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                fin = wowclient.ensure_safe_finish(
+                    rt,
+                    after='logout',
+                    selection_reference=ref_img,
+                    action_bar=ActionBarConfig(fire_blast_key=None),
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(fin['result'], 'character_selection_confirmed', fin)
+            self.assertEqual(len(fin['ambushes']), 1)
+            self.assertEqual(fin['ambushes'][0]['actions'], ['fight'])
+            self.assertEqual(fin['ambushes'][0]['xp_gain'], 90)
+
+    def test_guard_standby_counterattacks_wilderness_ambush_and_logs_out_on_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            reads = [0]
+            combat = [False]
+            ambushed_once = [False]
+            menu_open = [False]
+            logged_out = [False]
+            xp = [7479]
+            ev_serial = [5]
+            events = []
+            menu_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(1285, 1055),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+            logout_world = FakeCursorWorld(
+                start_xy=screen_to_raw_ui(1285, 1055),
+                target_xy=screen_to_raw_ui(960, 574),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonLogout'),
+            )
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+            menu_img = Image.new('RGB', (1920, 1080), (10, 10, 10))
+            px = menu_img.load()
+            for row_y in (360, 410, 460, 510, 574, 624, 674):
+                for x in range(880, 1040):
+                    for dy in range(-5, 6):
+                        px[x, row_y + dy] = (180, 20, 20)
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    if vk == VK_1 and down and combat[0]:
+                        ev_serial[0] += 1
+                        events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=menu_world.seq * 100, reason=0))
+                        combat[0] = False
+                        xp[0] += 104
+
+                def move_mouse_rel(self, dx, dy):
+                    (logout_world if menu_open[0] else menu_world).move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if not menu_open[0]:
+                            menu_open[0] = True
+                        else:
+                            logged_out[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def capture():
+                if logged_out[0]:
+                    return ref_img
+                return menu_img if menu_open[0] else Image.new('RGB', (1920, 1080), (20, 20, 20))
+
+            def decode_fake(_im):
+                if logged_out[0]:
+                    raise ValueError('telemetry absent')
+                reads[0] += 1
+                if reads[0] == 5 and not ambushed_once[0]:
+                    ambushed_once[0] = True
+                    combat[0] = True
+                w = logout_world if menu_open[0] else menu_world
+                extra = dict(
+                    frost_armor=True,
+                    game_menu=menu_open[0],
+                    combat=combat[0],
+                    xp=xp[0],
+                    event_serial=ev_serial[0],
+                    events=events[-4:],
+                )
+                if combat[0]:
+                    extra.update(
+                        target_guid='0xGUARD_WOLF',
+                        target_exists=True,
+                        target_attackable=True,
+                        target_dead=False,
+                        target_class=1,
+                        target_level=8,
+                        target_health=156,
+                        target_max_health=156,
+                        target_attacking_player=True,
+                        spell_range=1,
+                        attacker_guid='0xGUARD_WOLF',
+                        attacker_serial=1,
+                        attacker_at=(w.seq + 1) * 100,
+                    )
+                st = w.read(extra)
+                now[0] = w.now
+                return st
+
+            tel = TelemetryReader(
+                capture=capture,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='guard_standby_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rec = wowclient.guard_standby(
+                    rt,
+                    duration_s=1.2,
+                    action_bar=ActionBarConfig(fire_blast_key=None),
+                    logout_on_exit=True,
+                    selection_reference=ref_img,
+                    enable_loot=False,
+                    poll_s=0.05,
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(rec['result'], 'character_selection_confirmed', rec)
+            self.assertEqual(len(rec['ambushes']), 1)
+            self.assertEqual(rec['ambushes'][0]['actions'], ['fight'])
+            self.assertEqual(rec['gains'][0]['xp'], 104)
+
+    def test_cli_default_after_is_logout_and_guard_subcommand_parses(self):
+        from wowclient.cli import build_parser
+
+        parser = build_parser()
+        args_patrol = parser.parse_args(['patrol', '--enter-first', '--budget', '90'])
+        self.assertEqual(args_patrol.after, 'logout')
+        self.assertTrue(args_patrol.enter_first)
+        args_guard = parser.parse_args(['guard', '--enter-first', '--seconds', '30'])
+        self.assertEqual(args_guard.command, 'guard')
+        self.assertEqual(args_guard.after, 'logout')
+        self.assertTrue(args_guard.enter_first)
+
+    def test_eastvale_grind_loop_inside_bounds_and_stop_at_level_records_milestone(self):
+        from wowclient.navigation import eastvale_safe_escape_bounds
+        from wowclient.patrol import EASTVALE_GRIND_BOX, EASTVALE_GRIND_LOOP, make_box_bounds
+
+        in_grind = make_box_bounds(EASTVALE_GRIND_BOX)
+        for pt in EASTVALE_GRIND_LOOP:
+            st = make_state(pos_x=pt[0], pos_y=pt[1])
+            self.assertTrue(in_grind(st), pt)
+            self.assertTrue(eastvale_safe_escape_bounds(st), pt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            reads = [0]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class NoopBackend:
+                def send_key(self, *_a): pass
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                reads[0] += 1
+                now[0] += 0.2
+                # Hit level 13 on the 4th frame!
+                lvl = 13 if reads[0] >= 4 else 12
+                return make_state(seq=seq[0], level=lvl, xp=25 if lvl == 13 else 9750,
+                                  pos_x=0.722, pos_y=0.684, frost_armor=True)
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='level13_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=NoopBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                cfg = PatrolConfig(
+                    waypoints=EASTVALE_GRIND_LOOP,
+                    bounds_box=EASTVALE_GRIND_BOX,
+                    time_budget_s=10.0,
+                    stop_at_level=13,
+                )
+                res = run_patrol(rt, cfg, lease_type=InstantLease)
+            self.assertEqual(res['result'], 'target_level_reached')
+            self.assertEqual(len(res['level_up_milestones']), 1)
+            self.assertEqual(res['level_up_milestones'][0]['level'], 13)
+
+    def test_default_loot_screen_points_never_sit_inside_telemetry_strip_band(self):
+        from wowclient.cursor import TELEMETRY_STRIP_AVOID_Y
+        from wowclient.targeting import DEFAULT_LOOT_SCREEN_POINTS
+
+        lo, hi = TELEMETRY_STRIP_AVOID_Y
+        for sx, sy in DEFAULT_LOOT_SCREEN_POINTS:
+            _, ry = screen_to_raw_ui(sx, sy)
+            self.assertFalse(lo <= ry <= hi, f'loot point {(sx, sy)} -> raw_y={ry:.1f} sits inside strip band {(lo, hi)}')
+
+    def test_eastvale_to_goldshire_route_and_cli_parsing(self):
+        from wowclient.cli import build_parser
+        from wowclient.navigation import EASTVALE_TO_GOLDSHIRE_WAYPOINTS, elwynn_open_road_bounds
+        from wowclient.patrol import EASTVALE_GRIND_LOOP
+
+        # Grind loop returns along verified dry lane (.746,.67702 -> .736,.67780 -> .72815,.69235).
+        self.assertIn((0.74600, 0.67702), EASTVALE_GRIND_LOOP)
+        self.assertIn((0.73600, 0.67780), EASTVALE_GRIND_LOOP)
+        self.assertLess(EASTVALE_GRIND_LOOP.index((0.74600, 0.67702)), EASTVALE_GRIND_LOOP.index((0.73600, 0.67780)))
+
+        # Eastvale -> Goldshire route starts in Eastvale meadow, includes 11-20 fence bypass, ends in Goldshire.
+        self.assertEqual(EASTVALE_TO_GOLDSHIRE_WAYPOINTS[0], (0.710, 0.698))
+        self.assertIn((0.634, 0.728), EASTVALE_TO_GOLDSHIRE_WAYPOINTS)
+        self.assertIn((0.628, 0.729), EASTVALE_TO_GOLDSHIRE_WAYPOINTS)
+        self.assertEqual(EASTVALE_TO_GOLDSHIRE_WAYPOINTS[-1], (0.448, 0.635))
+        # Elwynn open road bounds allows any subzone inside Elwynn Forest, rejects other zones.
+        self.assertTrue(elwynn_open_road_bounds(make_state(pos_x=0.450, pos_y=0.650, subzone_hash=12345)))
+        self.assertFalse(elwynn_open_road_bounds(make_state(pos_x=0.450, pos_y=0.650, zone_hash=99999)))
+
+        args = build_parser().parse_args(['walk', '--enter-first', '--route', 'eastvale-goldshire', '--timeout', '600'])
+        self.assertEqual(args.route, 'eastvale-goldshire')
+        self.assertEqual(args.after, 'logout')
+        self.assertTrue(args.enter_first)
+
+    def test_engage_single_target_holds_briefly_when_pulled_mob_closes_range(self):
+        guid = '0xF13000078205C8F0'
+        seq = [1]
+        now = [0.0]
+        step = [0]
+        casts_sent = []
+
+        def send(vk, down):
+            if down:
+                casts_sent.append(vk)
+
+        def read():
+            seq[0] += 1
+            step[0] += 1
+            now[0] += 0.1
+            # Step 1-2: opening Fireball in range; Step 3-5: mob briefly out of range while closing;
+            # Step 6+: mob back in range and killed.
+            if step[0] <= 2:
+                return make_state(
+                    seq=seq[0], combat=False, target_guid=guid, target_exists=True,
+                    target_attackable=True, target_health=137, target_max_health=137,
+                    spell_range=1, event_serial=1,
+                    events=[dict(serial=1, kind=1, spell=133, at=seq[0] * 100, reason=0)],
+                )
+            if step[0] <= 5:
+                return make_state(
+                    seq=seq[0], combat=True, target_guid=guid, target_exists=True,
+                    target_attackable=True, target_health=90, target_max_health=137,
+                    spell_range=0, event_serial=2,
+                    events=[dict(serial=2, kind=2, spell=133, at=seq[0] * 100, reason=0)],
+                )
+            return make_state(
+                seq=seq[0], combat=False, target_guid=ZERO_GUID, target_exists=False,
+                target_attackable=False, target_health=0, target_max_health=0,
+                spell_range=2, xp=8480, event_serial=3,
+            )
+
+        start = make_state(
+            seq=1, combat=False, target_guid=guid, target_exists=True,
+            target_attackable=True, target_health=137, target_max_health=137,
+            spell_range=1, xp=8440,
+        )
+        res = wowclient.engage_single_target(
+            start,
+            guid,
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=ActionBarConfig(fire_blast_key=None),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.outcome, 'out_of_combat', res)
+        self.assertEqual(res.xp_gain, 40)
+
+    def test_town_scan_points_avoid_telemetry_strip_and_cli_parses_town_actions(self):
+        from wowclient.cli import build_parser
+        from wowclient.cursor import TELEMETRY_STRIP_AVOID_Y, uiparent_to_raw_ui
+        from wowclient.town import (
+            KURRAN_SCAN_POINTS,
+            UIPARENT_GOSSIP_BTN_1,
+            UIPARENT_GOSSIP_BTN_2,
+            UIPARENT_GOSSIP_BTN_3,
+            UIPARENT_MERCHANT_CLOSE,
+            UIPARENT_MERCHANT_REPAIR_ALL,
+            UIPARENT_TRAINER_CLOSE,
+            UIPARENT_TRAINER_SKILL_1,
+            UIPARENT_TRAINER_SKILL_2,
+            UIPARENT_TRAINER_SKILL_3,
+            UIPARENT_TRAINER_TRAIN_BTN,
+            ZALDIMAR_SCAN_POINTS,
+        )
+
+        lo, hi = TELEMETRY_STRIP_AVOID_Y
+        for pt in (*KURRAN_SCAN_POINTS, *ZALDIMAR_SCAN_POINTS):
+            _, ry = screen_to_raw_ui(*pt)
+            self.assertFalse(lo <= ry <= hi, f'world scan point {pt} -> raw_y={ry:.1f} inside strip {(lo, hi)}')
+
+        # Verify dynamic uiScale scaling keeps Gossip/Trainer/Merchant targets outside the physical strip band (282..318)
+        # except RepairAll (whose top-half 496 sits at raw_y=316.1 / screen y=635, above strip y=664..672).
+        state_091 = {'ui_height': 843}
+        for pt in (
+            UIPARENT_MERCHANT_CLOSE,
+            UIPARENT_GOSSIP_BTN_1,
+            UIPARENT_GOSSIP_BTN_2,
+            UIPARENT_GOSSIP_BTN_3,
+            UIPARENT_TRAINER_SKILL_1,
+            UIPARENT_TRAINER_SKILL_2,
+            UIPARENT_TRAINER_SKILL_3,
+            UIPARENT_TRAINER_TRAIN_BTN,
+            UIPARENT_TRAINER_CLOSE,
+        ):
+            _, ry = uiparent_to_raw_ui(*pt, state_091)
+            self.assertFalse(lo <= ry <= hi, f'uiScale=0.91 point {pt} -> raw_y={ry:.1f} inside strip {(lo, hi)}')
+
+        # Verify uiScale invariance: UIPARENT_GOSSIP_BTN_2 (101, 301) maps to live screen (130, 385) at ui_height=843.
+        rx, ry = uiparent_to_raw_ui(*UIPARENT_GOSSIP_BTN_2, state_091)
+        sx, sy = rx * 1080.0 / 768.0, 1080.0 - ry * 1080.0 / 768.0
+        self.assertAlmostEqual(sx, 129.4, delta=1.5)
+        self.assertAlmostEqual(sy, 385.6, delta=1.5)
+        self.assertGreater(uiparent_to_raw_ui(*UIPARENT_MERCHANT_REPAIR_ALL, state_091)[1], 314.0)
+
+        p = build_parser()
+        a1 = p.parse_args(['town', '--enter-first', '--action', 'repair-audit'])
+        self.assertEqual(a1.action, 'repair-audit')
+        self.assertEqual(a1.after, 'logout')
+        a2 = p.parse_args(['town', '--enter-first', '--action', 'train-mage', '--max-trains', '4'])
+        self.assertEqual(a2.action, 'train-mage')
+        self.assertEqual(a2.max_trains, 4)
+
+    def test_town_send_chat_command_and_click_named_button_offline(self):
+        from client_live_state import name_hash
+        from wowclient.cursor import uiparent_to_raw_ui
+        from wowclient.town import UIPARENT_MERCHANT_REPAIR_ALL, click_named_button, send_chat_command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            btn_raw = uiparent_to_raw_ui(*UIPARENT_MERCHANT_REPAIR_ALL, {'ui_height': 843})
+            world = FakeCursorWorld(start_xy=(200, 500), target_xy=btn_raw, gain=(1.5, -1.5))
+            chat_open = [False]
+            typed = []
+            clicked = [0]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class TownBackend:
+                def send_key(self, vk, down):
+                    if vk == 0x0D and not down:
+                        chat_open[0] = not chat_open[0]
+
+                def type_text(self, text, **_kw):
+                    typed.append(text)
+
+                def move_mouse_rel(self, dx, dy):
+                    world.move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        clicked[0] += 1
+
+                def modifier_held(self):
+                    return False
+
+            rep_hash = name_hash('MerchantRepairAllButton')
+
+            def decode_fake(_im):
+                st = world.read()
+                focused = abs(world.x - btn_raw[0]) <= 10 and abs(world.y - btn_raw[1]) <= 10
+                st.update(
+                    ui_height=843,
+                    chat_open=chat_open[0],
+                    mouse_focus_hash=rep_hash if focused else 24312,
+                )
+                return st
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: world.now,
+            )
+            with ClientRuntime(
+                run_name='town_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=TownBackend(),
+                clock=lambda: world.now,
+                sleep=lambda dt: setattr(world, 'now', world.now + dt),
+            ) as rt:
+                rt.wait_ready(allow_ui_open=True)
+                chat_res = send_chat_command(rt, '/targetexact Kurran Steele', wait_after_s=0.05)
+                self.assertTrue(chat_res['ok'], chat_res)
+                self.assertEqual(''.join(typed), '/targetexact Kurran Steele')
+
+                btn_res = click_named_button(rt, UIPARENT_MERCHANT_REPAIR_ALL, 'MerchantRepairAllButton')
+                self.assertTrue(btn_res['ok'], btn_res)
+                self.assertEqual(clicked[0], 1)
+
+    def test_cursor_servo_escalates_past_subpixel_deadzone(self):
+        """Regression test (12-02): ±1 OS mouse deltas producing 0 integer UI motion must escalate step size."""
+        pos = [98, 487]
+        target = (92.0, 494.0)
+        seq = [1]
+        now = [0.0]
+
+        def move_rel(dx, dy):
+            # Simulate Windows sub-pixel deadzone where |d| <= 1 rounds to 0 UI pixels.
+            if abs(dx) >= 2:
+                pos[0] += int(round(dx * 0.7))
+            if abs(dy) >= 2:
+                pos[1] += int(round(-dy * 0.7))
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.1
+            focused = abs(pos[0] - target[0]) <= 3.5 and abs(pos[1] - target[1]) <= 3.5
+            return make_state(
+                seq=seq[0],
+                ui_cursor_x=pos[0],
+                ui_cursor_y=pos[1],
+                mouse_focus_hash=9995 if focused else 61925,
+            )
+
+        res = aim_ui_point(
+            target,
+            read=read,
+            move_rel=move_rel,
+            active=lambda: True,
+            focus_check=lambda s: s['mouse_focus_hash'] == 9995,
+            tolerance=3.5,
+            max_steps=20,
+            budget=3.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        )
+        self.assertTrue(res.ok, res)
+        self.assertEqual(res.state['mouse_focus_hash'], 9995)
+
+    def test_westfall_plains_profile_bounds_and_cli_parsing(self):
+        from wowclient.cli import build_parser
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.navigation import westfall_plains_escape_bounds
+        from wowclient.patrol import WESTFALL_PLAINS_BOX, WESTFALL_PLAINS_LOOP, make_box_bounds
+
+        in_box = make_box_bounds(WESTFALL_PLAINS_BOX, zone_hash=HASH_ZONE_WESTFALL, allowed_subzones=None)
+        for pt in WESTFALL_PLAINS_LOOP:
+            st = make_state(pos_x=pt[0], pos_y=pt[1], zone_hash=HASH_ZONE_WESTFALL, subzone_hash=41309)
+            self.assertTrue(in_box(st), f'Westfall waypoint {pt} outside WESTFALL_PLAINS_BOX')
+            self.assertTrue(westfall_plains_escape_bounds(st), f'Westfall waypoint {pt} outside escape bounds')
+
+        p = build_parser()
+        a = p.parse_args(['patrol', '--enter-first', '--profile', 'westfall-plains', '--budget', '600'])
+        self.assertEqual(a.profile, 'westfall-plains')
+
+    def test_westfall_validated_perimeter_reuses_known_edges(self):
+        from wowclient.patrol import (
+            WESTFALL_EAST_EXTENSION,
+            WESTFALL_PLAINS_LOOP,
+            WESTFALL_VALIDATED_PERIMETER,
+        )
+        known = set()
+        for route in (WESTFALL_PLAINS_LOOP, WESTFALL_EAST_EXTENSION):
+            for a, b in zip(route, route[1:] + route[:1]):
+                known.add((a, b))
+                known.add((b, a))
+        perimeter = WESTFALL_VALIDATED_PERIMETER
+        for a, b in zip(perimeter, perimeter[1:] + perimeter[:1]):
+            self.assertIn((a, b), known)
+
+
+if __name__ == '__main__':
+    unittest.main()

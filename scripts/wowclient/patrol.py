@@ -1,0 +1,984 @@
+"""Composable open-field patrol engine built on `wowclient` primitives.
+
+Separates patrol geometry (`PatrolConfig`) from targeting (`TargetPolicy`), combat
+(`engage_single_target` / `handle_ambush`), looting (`loot_corpse_by_guid`), and
+recovery (`logout_via_menu`) — eliminating flag-soup monkey patching.
+"""
+from dataclasses import dataclass, field
+import math
+import time
+
+from client_ambush_response import AmbushResponse
+from client_forward_escape import angle_error
+from client_frame_guard import FrameGuard
+from client_timed_key import TimedKey
+
+from .combat import (
+    NovaTracker,
+    OPPOSITE_THEN_SIDES,
+    cast_spell_guarded,
+    engage_single_target,
+    ensure_frost_armor,
+    handle_ambush,
+    retreat_with_nova,
+)
+from .constants import (
+    ActionBarConfig,
+    DEFAULT_WALK_Y_RATE,
+    ELWYNN_XY_RATIO,
+    HASH_EMPTY,
+    HASH_SUBZONE_TOWER_OF_AZORA,
+    HASH_WILD_TURKEY,
+    HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_WESTFALL,
+    VK_A,
+    VK_D,
+    VK_W,
+    ZERO_GUID,
+)
+from .navigation import (
+    eastvale_safe_escape_bounds,
+    eastvale_safe_escape_heading,
+    heading_to,
+    north_east_dry_lane,
+    north_east_exit_heading,
+    project_segment,
+    turn_to,
+    walk_to_waypoint,
+    world_dist,
+    xy,
+)
+from .targeting import (
+    TargetPolicy,
+    is_eligible_target,
+    loot_corpse_by_guid,
+    player_ready_to_pull,
+    rest_until_ready,
+    tab_or_macro_select,
+)
+
+# Verified Eastvale patrol loops (Elwynn Forest normalized map coordinates).
+EASTVALE_SQUARE_30 = (
+    (0.71900, 0.67830),
+    (0.72765, 0.67830),
+    (0.72765, 0.69130),
+    (0.71900, 0.69130),
+)
+EASTVALE_SQUARE_35 = (
+    (0.71810, 0.67770),
+    (0.72815, 0.67770),
+    (0.72815, 0.69235),
+    (0.71810, 0.69235),
+)
+EASTVALE_DEFAULT_BOX = (0.7173, 0.72935, 0.6760, 0.6936)
+
+# Expanded Eastvale loop combining the verified 35x34 square with the live-verified
+# open west dry grass corridor (.710,.698 <-> .690,.704) for ~3-4x wider spawn coverage.
+EASTVALE_WIDE_LOOP = (
+    (0.71810, 0.67770),
+    (0.72815, 0.67770),
+    (0.72815, 0.69235),
+    (0.71810, 0.69235),
+    (0.71000, 0.69800),
+    (0.69000, 0.70400),
+    (0.71000, 0.69800),
+    (0.71810, 0.69235),
+)
+EASTVALE_WIDE_BOX = (0.6840, 0.7310, 0.6750, 0.7175)
+
+# Non-retracing closed Eastvale grind loop combining:
+#   - verified 35x34 square (.7181,.6777 -> .7282,.6777)
+#   - verified 11-28 northeast dry lane out & back (.7460,.67702 -> .7360,.67780)
+#     so the return to (.72815,.69235) never cuts diagonally south into untested ground
+#   - verified southwest open meadow sweep (.710,.698 -> .696,.700 -> .692,.712)
+#   - live-verified diagonal return (.704,.694 -> .7181,.6777)
+EASTVALE_GRIND_LOOP = (
+    (0.71810, 0.67770),
+    (0.72815, 0.67770),
+    (0.74600, 0.67702),
+    (0.73600, 0.67780),
+    (0.72815, 0.69235),
+    (0.71000, 0.69800),
+    (0.69600, 0.70000),
+    (0.69200, 0.71200),
+    (0.70400, 0.69400),
+)
+EASTVALE_GRIND_BOX = (0.6820, 0.7520, 0.6745, 0.7185)
+
+# Wide-open, obstacle-free Westfall golden plains south of Saldean's Farm & north of Sentinel Hill
+# (Level 10-12 Coyotes / Young Fleshrippers / Young Goretusks, zero trees/fences/water).
+WESTFALL_PLAINS_LOOP = (
+    (0.5460, 0.3780),
+    (0.5320, 0.3920),
+    (0.5320, 0.4220),
+    (0.5540, 0.4280),
+    (0.5680, 0.4050),
+    (0.5620, 0.3720),
+)
+WESTFALL_PLAINS_BOX = (0.5150, 0.5800, 0.3500, 0.4450)
+WESTFALL_EAST_EXTENSION = WESTFALL_PLAINS_LOOP[:4] + ((0.5740, 0.4050),) + WESTFALL_PLAINS_LOOP[5:]
+# Compare the southern sweep without adding an unwalked diagonal connector.
+# The reverse legs are trial segments; keep the original field/escape bounds.
+WESTFALL_SOUTH_SWEEP = (
+    WESTFALL_PLAINS_LOOP[2], WESTFALL_PLAINS_LOOP[3],
+    WESTFALL_PLAINS_LOOP[4], WESTFALL_PLAINS_LOOP[3],
+)
+# Validated-perimeter search route.  Every edge is a reverse or direct reuse of
+# an already walked edge from the original and east-extension trials; the route
+# avoids introducing a new diagonal merely to make a visually pleasing sweep.
+# It visits the southern, western, northern, and expanded eastern sides once
+# before returning to the start, reducing the original loop's short backtracks.
+WESTFALL_VALIDATED_PERIMETER = (
+    WESTFALL_PLAINS_LOOP[1],  # (.532,.392)
+    WESTFALL_PLAINS_LOOP[0],  # reverse original edge
+    WESTFALL_PLAINS_LOOP[5],  # reverse closing edge
+    (0.5740, 0.4050),         # reverse east-extension edge
+    WESTFALL_PLAINS_LOOP[3],  # reverse east-extension edge
+    WESTFALL_PLAINS_LOOP[2],  # reverse original edge
+)
+
+
+def make_box_bounds(box, zone_hash=HASH_ZONE_ELWYNN_FOREST,
+                    allowed_subzones=(HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)):
+    xmin, xmax, ymin, ymax = box
+    subzones = None if allowed_subzones is None else (
+        (allowed_subzones,) if isinstance(allowed_subzones, int) else tuple(allowed_subzones)
+    )
+
+    def in_bounds(state):
+        return (
+            state.get('map_id') == 0
+            and state.get('zone_hash') == zone_hash
+            and (subzones is None or state.get('subzone_hash') in subzones)
+            and xmin <= state['pos_x'] <= xmax
+            and ymin <= state['pos_y'] <= ymax
+        )
+
+    return in_bounds
+
+
+@dataclass
+class PatrolConfig:
+    waypoints: tuple = EASTVALE_SQUARE_35
+    bounds_box: tuple = EASTVALE_DEFAULT_BOX
+    zone_hash: int = HASH_ZONE_ELWYNN_FOREST
+    allowed_subzones: tuple = (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
+    time_budget_s: float = 180.0
+    no_gain_limit_s: float = 480.0
+    arrival_radius: float = 0.00180
+    cruise_heading_tolerance: float = 0.22
+    max_w_lease_s: float = 8.5
+    tab_interval_s: float = 0.65
+    critter_tab_interval_s: float = 0.30
+    prefer_target_macro: bool = False
+    enable_loot: bool = True
+    loot_budget_s: float = 3.0
+    auto_loot: bool = False
+    use_consumables: bool = False
+    facing_offsets: tuple = OPPOSITE_THEN_SIDES
+    target_policy: TargetPolicy = field(default_factory=TargetPolicy)
+    action_bar: ActionBarConfig = field(default_factory=ActionBarConfig)
+    blacklist_ttl_s: float = 25.0
+    return_to_field_radius: float = 0.055
+    armor_refresh_s: float = 1440.0
+    stop_at_level: int = None
+    max_consecutive_stalls: int = 3
+
+
+def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_heading,
+               escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
+    """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
+    cfg = config or PatrolConfig()
+    in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
+    ambush = AmbushResponse(clock=runtime.clock)
+    nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
+    blacklist = {}
+
+    started = runtime.clock()
+    total_deadline = started + cfg.time_budget_s
+    quiet_since = started
+    no_gain_deadline = started + cfg.no_gain_limit_s
+
+    summary = dict(
+        result='running',
+        gains=[],
+        fight_log=[],
+        incidents=[],
+        fights=0,
+        ambush_fights=0,
+        laps=0,
+        tabs=0,
+        tab_stats=dict(
+            total=0,
+            wild_turkey=0,
+            other_critter=0,
+            eligible=0,
+            other_hostile=0,
+            no_target=0,
+            eligible_guids=[],
+            other_hostile_samples=[],
+        ),
+        armor=None,
+        armor_refreshes=0,
+        level_up_milestones=[],
+        legs=[],
+        started_mono=started,
+    )
+
+    corners = tuple(cfg.waypoints)
+    last_armor_mono = -1e9
+    start_level = None
+    start_xp = None
+    start_xp_max = None
+    consecutive_stalls = 0
+    turn_retries = 0
+    out_of_combat_since = started
+
+    def reset_ambush_if_peaceful(cur_state, *, force=False):
+        nonlocal out_of_combat_since
+        if cur_state['combat'] or cur_state['dead']:
+            out_of_combat_since = None
+            return
+        ambush.observe_clear(cur_state)
+        now = runtime.clock()
+        if out_of_combat_since is None:
+            out_of_combat_since = now
+        if force or ((ambush.fight_used or ambush.retreat_used) and (now - out_of_combat_since) >= 1.5):
+            ambush.fight_used = False
+            ambush.retreat_used = False
+            ambush.recheck_until = None
+            ambush.recheck_token = None
+            ambush.recheck_player = None
+
+    def deadline():
+        return min(total_deadline, no_gain_deadline)
+
+    def finalize_metrics(end_state):
+        elapsed = max(0.001, runtime.clock() - started)
+        total_xp = sum(g.get('xp', 0) for g in summary['gains'])
+        gain_times = [g['at_mono'] for g in summary['gains'] if 'at_mono' in g]
+        gaps = [gain_times[i] - gain_times[i - 1] for i in range(1, len(gain_times))]
+        summary['elapsed_s'] = round(elapsed, 2)
+        summary['xp_total_gain'] = total_xp
+        summary['xp_per_hour'] = round(total_xp * 3600.0 / elapsed, 1)
+        summary['kills_with_xp'] = len(summary['gains'])
+        summary['max_gap_between_kills_s'] = round(max(gaps), 2) if gaps else None
+        if end_state is not None:
+            summary['final'] = end_state
+        return summary
+
+    def check_level_milestone(cur_state):
+        nonlocal start_level
+        if start_level is None:
+            start_level = cur_state.get('level', 0)
+            return False
+        cur_lvl = cur_state.get('level', 0)
+        if cur_lvl > start_level and not any(m['level'] == cur_lvl for m in summary['level_up_milestones']):
+            milestone = dict(
+                level=cur_lvl,
+                xp=cur_state.get('xp'),
+                xp_max=cur_state.get('xp_max'),
+                sequence=cur_state.get('sequence'),
+                game_ms=cur_state.get('game_ms'),
+                elapsed_s=round(runtime.clock() - started, 2),
+                pos=list(xy(cur_state)),
+            )
+            summary['level_up_milestones'].append(milestone)
+            runtime.io.capture(runtime.telemetry.capture, f'level_{cur_lvl}_milestone.png')
+            runtime.persist(force=True)
+        return bool(cfg.stop_at_level is not None and cur_lvl >= cfg.stop_at_level)
+
+    def ensure_in_field(cur_state):
+        """Walk back into the patrol box if slightly outside (e.g. after Nova escape)."""
+        if in_field(cur_state):
+            return True, cur_state
+        if (cfg.return_to_field_radius <= 0
+                or cur_state.get('map_id') != 0
+                or cur_state.get('zone_hash') != cfg.zone_hash
+                or (cfg.allowed_subzones is not None and cur_state.get('subzone_hash') not in cfg.allowed_subzones)):
+            return False, cur_state
+        nearest = min(corners, key=lambda pt: world_dist(xy(cur_state), pt, ELWYNN_XY_RATIO))
+        dist = world_dist(xy(cur_state), nearest, ELWYNN_XY_RATIO)
+        if dist > cfg.return_to_field_radius:
+            return False, cur_state
+        runtime.phase('patrol_return_to_field')
+        walk = walk_to_waypoint(
+            nearest,
+            cur_state,
+            read=runtime.read,
+            send=runtime.send_key,
+            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+            arrival_radius=cfg.arrival_radius,
+            stop_if=lambda s: s['dead'] or s['combat'] or in_field(s),
+            timeout=min(25.0, max(1.0, deadline() - runtime.clock())),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+            lease_type=lease_type,
+        )
+        summary['legs'].append(dict(
+            kind='return_to_field',
+            goal=list(nearest),
+            reason=walk.reason,
+            reached=walk.reached,
+            moved=world_dist(xy(cur_state), xy(walk.state), ELWYNN_XY_RATIO),
+        ))
+        return (in_field(walk.state) or walk.state['combat']), walk.state
+
+    state = runtime.wait_ready()
+    start_level = state.get('level', 0)
+    start_xp = state.get('xp', 0)
+    start_xp_max = state.get('xp_max', 0)
+    summary['start_level'] = start_level
+    summary['start_xp'] = start_xp
+    summary['start_xp_max'] = start_xp_max
+
+    if state['dead']:
+        summary['result'] = 'player_dead'
+        return finalize_metrics(state)
+    if check_level_milestone(state):
+        summary['result'] = 'target_level_reached'
+        return finalize_metrics(state)
+    if not in_field(state):
+        ok_in, state = ensure_in_field(state)
+        if state['dead']:
+            summary['result'] = 'player_dead'
+            return finalize_metrics(state)
+        if not ok_in:
+            summary['result'] = 'outside_patrol_bounds'
+            return finalize_metrics(state)
+
+    if not state['combat']:
+        summary['armor'] = ensure_frost_armor(
+            state,
+            read=runtime.read,
+            send=runtime.send_key,
+            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+            action_bar=cfg.action_bar,
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+            lease_type=lease_type,
+        )
+        if summary['armor'].get('succeeded'):
+            last_armor_mono = runtime.clock()
+        state = summary['armor']['after']
+
+    def edge_distance(i):
+        along, cross, length = project_segment(xy(state), corners[i - 1], corners[i])
+        return math.hypot(cross, max(0.0, -along, along - length))
+
+    corner_idx = min(range(len(corners)), key=edge_distance)
+    advances = 0
+    last_scan_mono = -1e9
+    last_scan_token = None
+
+    def safe_loot_after_kill(guid, cur_after):
+        """Loot corpse while isolating transient cursor strip-occlusion errors from patrol crash."""
+        try:
+            loot_rec = loot_corpse_by_guid(runtime, guid, auto_loot=cfg.auto_loot, budget=cfg.loot_budget_s)
+            return loot_rec.get('result'), runtime.read()
+        except RuntimeError as exc:
+            summary['incidents'].append(dict(
+                kind='loot_capture_recovered',
+                guid=guid,
+                error=str(exc),
+                at_elapsed_s=round(runtime.clock() - started, 2),
+            ))
+            if runtime.telemetry.display_check()['ready']:
+                runtime.move_mouse_rel(0, -35, require_fresh=False)
+                runtime.sleep(0.08)
+            return 'loot_error_recovered', runtime.wait_ready()
+
+    def handle_combat(cur_state, source):
+        nonlocal quiet_since, no_gain_deadline
+        began = runtime.clock()
+        before_xp = cur_state.get('xp', 0)
+        before_lvl = cur_state.get('level', 0)
+        before_max = cur_state.get('xp_max', 0)
+        out = handle_ambush(
+            cur_state,
+            source,
+            ambush_state=ambush,
+            read=runtime.read,
+            send=runtime.send_key,
+            running=lambda: runtime.running,
+            multiple=runtime.multiple_attackers,
+            nova_tracker=nova,
+            heading_fn=escape_heading_fn,
+            in_bounds=escape_bounds_fn,
+            action_bar=cfg.action_bar,
+            facing_offsets=cfg.facing_offsets,
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+            lease_type=lease_type,
+        )
+        after = out['state']
+        summary['ambush_fights'] += 1
+        if after.get('level', 0) == before_lvl:
+            xp_gain = max(0, after.get('xp', 0) - before_xp)
+        else:
+            xp_gain = max(0, before_max - before_xp + after.get('xp', 0))
+        summary['incidents'].append(dict(
+            kind='ambush',
+            source=source,
+            actions=out.get('actions', []),
+            decision=out.get('decision'),
+            xp=xp_gain,
+            hp_after=after.get('health'),
+            start_pos=list(xy(cur_state)),
+            end_pos=list(xy(after)),
+            duration_s=round(runtime.clock() - began, 2),
+            at_elapsed_s=round(runtime.clock() - started, 2),
+        ))
+        if xp_gain > 0:
+            now = runtime.clock()
+            quiet_since = now
+            no_gain_deadline = now + cfg.no_gain_limit_s
+            guid = after.get('attacker_guid') or cur_state.get('attacker_guid') or ZERO_GUID
+            entry = dict(guid=guid, xp=xp_gain, outcome='ambush_' + str(out.get('decision')), at_mono=now)
+            summary['gains'].append(entry)
+            runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=guid)
+            if cfg.enable_loot and guid != ZERO_GUID and not after['combat'] and not after['dead'] and runtime.running:
+                entry['loot'], after = safe_loot_after_kill(guid, after)
+        if not after['combat'] and not after['dead']:
+            ambush.observe_clear(after)
+        runtime.persist(force=True)
+        return after
+
+    def do_engage_and_loot(cur_state):
+        nonlocal quiet_since, no_gain_deadline
+        # A brand-new intentional out-of-combat pull must never inherit stale retreat/fight
+        # budget from an earlier unrelated ambush (e.g. a bear Nova escape 6s ago).
+        reset_ambush_if_peaceful(cur_state, force=True)
+        guid = cur_state['target_guid']
+        began = runtime.clock()
+        blacklist[guid] = runtime.clock() + cfg.blacklist_ttl_s
+        runtime.phase('patrol_fight')
+        res = engage_single_target(
+            cur_state,
+            guid,
+            read=runtime.read,
+            send=runtime.send_key,
+            running=lambda: runtime.running,
+            multiple=runtime.multiple_attackers,
+            action_bar=cfg.action_bar,
+            facing_offsets=cfg.facing_offsets,
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+            lease_type=lease_type,
+        )
+        summary['fights'] += 1
+        after = res.after
+        fb_attempts = [c['result'] for c in res.casts if c.get('spell') == 'fire_blast']
+        fireball_started = sum(1 for c in res.casts if c.get('spell') != 'fire_blast' and c.get('result') == 'started')
+        fight_rec = dict(
+            guid=guid,
+            corner=corner_idx,
+            target_level=cur_state.get('target_level'),
+            target_max_hp=cur_state.get('target_max_health'),
+            outcome=res.outcome,
+            xp=res.xp_gain,
+            fireball_started=fireball_started,
+            fire_blast=fb_attempts,
+            facing_turns=len(res.facing_turns),
+            hp_before=cur_state.get('health'),
+            hp_after=after.get('health'),
+            start_pos=list(xy(cur_state)),
+            end_pos=list(xy(after)),
+            started_elapsed_s=round(began - started, 2),
+            at_elapsed_s=round(runtime.clock() - started, 2),
+        )
+        for attempt in res.casts:
+            if attempt.get('spell') == 'fire_blast' or attempt.get('result') != 'started':
+                continue
+            frame = attempt.get('state') or {}
+            starts = [((event['at'] - cur_state['game_ms']) % (1 << 32)) / 1000
+                      for event in frame.get('events', ())
+                      if event['kind'] == 1 and event['spell'] == cfg.action_bar.fireball_spell
+                      and 0 < (event['serial'] - cur_state['event_serial']) % 65536 < 32768
+                      and 0 < (event['at'] - cur_state['game_ms']) % (1 << 32) < 60000]
+            if starts:
+                fight_rec['first_fireball_start_elapsed_est_s'] = round(began - started + min(starts), 3)
+                break
+        summary['fight_log'].append(fight_rec)
+        if res.xp_gain > 0:
+            now = runtime.clock()
+            quiet_since = now
+            no_gain_deadline = now + cfg.no_gain_limit_s
+            entry = dict(
+                guid=guid,
+                xp=res.xp_gain,
+                outcome=res.outcome,
+                fireball_started=fireball_started,
+                fire_blast_succeeded=sum(1 for r in fb_attempts if r == 'succeeded'),
+                at_mono=now,
+            )
+            summary['gains'].append(entry)
+            runtime.last_gain = dict(at=time.time(), xp=res.xp_gain, guid=guid)
+            if cfg.enable_loot and not after['combat'] and not after['dead'] and runtime.running:
+                loot_status, after = safe_loot_after_kill(guid, after)
+                entry['loot'] = loot_status
+                fight_rec['loot'] = loot_status
+        if after['combat'] and not after['dead'] and runtime.running:
+            after = handle_combat(after, 'patrol_after_fight')
+        runtime.persist(force=True)
+        return after
+
+    while runtime.running and runtime.clock() < deadline():
+        state = runtime.read()
+        if state['dead']:
+            summary['result'] = 'player_dead'
+            return finalize_metrics(state)
+        if state['combat']:
+            out_of_combat_since = None
+            state = handle_combat(state, 'patrol_between_legs')
+            if state['dead'] or state['combat'] or not runtime.running:
+                summary['result'] = 'combat_pause'
+                return finalize_metrics(state)
+            continue
+        reset_ambush_if_peaceful(state)
+
+        if check_level_milestone(state):
+            summary['result'] = 'target_level_reached'
+            return finalize_metrics(state)
+
+        # Refresh Frost Armor every ~24 minutes on long runs (buff lasts 30m).
+        if (cfg.armor_refresh_s > 0
+                and (runtime.clock() - last_armor_mono) >= cfg.armor_refresh_s
+                and state.get('power', 0) >= 150):
+            ref = ensure_frost_armor(
+                state,
+                read=runtime.read,
+                send=runtime.send_key,
+                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                action_bar=cfg.action_bar,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            state = ref['after']
+            if ref.get('succeeded'):
+                last_armor_mono = runtime.clock()
+                summary['armor_refreshes'] += 1
+            if state['dead'] or state['combat'] or not runtime.running:
+                continue
+
+        state = rest_until_ready(
+            runtime,
+            min_hp_pct=cfg.target_policy.min_player_hp_pct,
+            min_mana=cfg.target_policy.min_player_mana,
+            use_consumables=cfg.use_consumables,
+            action_bar=cfg.action_bar,
+            timeout=min(45.0, max(1.0, deadline() - runtime.clock())),
+        )
+        if state['dead'] or state['combat'] or not runtime.running:
+            continue
+        if not in_field(state):
+            ok_in, state = ensure_in_field(state)
+            if state['dead'] or state['combat'] or not runtime.running:
+                continue
+            if not ok_in:
+                summary['result'] = 'outside_patrol_bounds'
+                return finalize_metrics(state)
+
+        if player_ready_to_pull(state, cfg.target_policy) and is_eligible_target(
+            state, cfg.target_policy, blacklist=blacklist, now=runtime.clock()
+        ):
+            state = do_engage_and_loot(state)
+            if check_level_milestone(state):
+                summary['result'] = 'target_level_reached'
+                return finalize_metrics(state)
+            continue
+
+        dest = corners[corner_idx]
+        if world_dist(xy(state), dest, ELWYNN_XY_RATIO) <= cfg.arrival_radius:
+            corner_idx = (corner_idx + 1) % len(corners)
+            advances += 1
+            if advances > 1 and (advances - 1) % len(corners) == 0:
+                summary['laps'] += 1
+                runtime.persist(force=True)
+            dest = corners[corner_idx]
+
+        runtime.phase('patrol_leg')
+        goal_heading = heading_to(xy(state), dest, ELWYNN_XY_RATIO)
+        if abs(angle_error(goal_heading, state['facing'])) > cfg.cruise_heading_tolerance:
+            confirmed, _ = turn_to(
+                goal_heading,
+                state,
+                read=runtime.read,
+                send=runtime.send_key,
+                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and in_field(s),
+                tolerance=cfg.cruise_heading_tolerance,
+                timeout=2.0,
+                clock=runtime.clock,
+                lease_type=lease_type,
+            )
+            state = runtime.read()
+            if state['combat'] or state['dead'] or not runtime.running:
+                continue
+            if confirmed is None:
+                turn_retries += 1
+                summary['incidents'].append(dict(
+                    kind='turn_unconfirmed_retry',
+                    retry=turn_retries,
+                    corner=corner_idx,
+                    at_elapsed_s=round(runtime.clock() - started, 2),
+                ))
+                if turn_retries <= 2:
+                    if turn_retries == 2:
+                        corner_idx = (corner_idx + 1) % len(corners)
+                    runtime.sleep(0.15)
+                    continue
+                summary['result'] = 'turn_unconfirmed'
+                return finalize_metrics(state)
+        turn_retries = 0
+
+        origin = xy(state)
+        dist_now = world_dist(origin, dest, ELWYNN_XY_RATIO)
+        travel_s = min(
+            cfg.max_w_lease_s,
+            max(0.35, dist_now / DEFAULT_WALK_Y_RATE),
+            max(0.10, deadline() - runtime.clock()),
+        )
+        token = (state['sequence'], state['game_ms'])
+        found_candidate = None
+        progress_pos = origin
+        next_progress_check = runtime.clock() + 1.0
+        stalled = False
+        awaiting_tab_sample = False
+        leg_started = runtime.clock()
+        eligible_guids = set()
+
+        def record_tab_sample(frame):
+            ts = summary['tab_stats']
+            ts['total'] += 1
+            guid = frame.get('target_guid', ZERO_GUID)
+            if not frame.get('target_exists') or not guid or guid == ZERO_GUID:
+                ts['no_target'] += 1
+            elif frame.get('target_name_hash') == HASH_WILD_TURKEY:
+                ts['wild_turkey'] += 1
+            elif frame.get('target_level', 0) <= 1:
+                ts['other_critter'] += 1
+            elif is_eligible_target(frame, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
+                ts['eligible'] += 1
+                if guid not in ts['eligible_guids']:
+                    ts['eligible_guids'].append(guid)
+            else:
+                ts['other_hostile'] += 1
+                if len(ts['other_hostile_samples']) < 16:
+                    sample = dict(
+                        guid=guid,
+                        lvl=frame.get('target_level'),
+                        hp=frame.get('target_health'),
+                        max_hp=frame.get('target_max_health'),
+                        cls=frame.get('target_class'),
+                        rng=frame.get('spell_range'),
+                        name_hash=frame.get('target_name_hash'),
+                    )
+                    if not any(s['guid'] == guid and s['rng'] == sample['rng'] for s in ts['other_hostile_samples']):
+                        ts['other_hostile_samples'].append(sample)
+
+        with lease_type(lambda down: runtime.send_key(VK_W, down), travel_s) as lease:
+            while not lease.expired.wait(0.02):
+                t = runtime.read()
+                if not runtime.running or t['dead'] or t['combat'] or not in_field(t) or runtime.clock() >= deadline():
+                    break
+                cur_token = (t['sequence'], t['game_ms'])
+                if not FrameGuard.advances(token, cur_token):
+                    continue
+                token = cur_token
+
+                if awaiting_tab_sample:
+                    record_tab_sample(t)
+                    awaiting_tab_sample = False
+
+                if is_eligible_target(t, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
+                    eligible_guids.add(t['target_guid'])
+                    found_candidate = t
+                    break
+                if world_dist(xy(t), dest, ELWYNN_XY_RATIO) <= cfg.arrival_radius:
+                    break
+
+                now = runtime.clock()
+                if now >= next_progress_check:
+                    if world_dist(progress_pos, xy(t), ELWYNN_XY_RATIO) < 0.00008:
+                        stalled = True
+                        break
+                    progress_pos = xy(t)
+                    next_progress_check = now + 1.0
+
+                interval = cfg.critter_tab_interval_s if (t['target_exists'] and t['target_level'] <= 1) else cfg.tab_interval_s
+                if (t['speed'] > 0 and not lease.expired.is_set()
+                        and (now - last_scan_mono) >= interval
+                        and (last_scan_token is None or FrameGuard.advances(last_scan_token, cur_token))):
+                    tab_or_macro_select(
+                        runtime.send_key,
+                        t,
+                        action_bar=cfg.action_bar,
+                        prefer_macro=cfg.prefer_target_macro,
+                        sleep=runtime.sleep,
+                        lease_type=lease_type,
+                    )
+                    summary['tabs'] += 1
+                    awaiting_tab_sample = True
+                    last_scan_mono = runtime.clock()
+                    last_scan_token = cur_token
+
+        # Wait briefly to settle speed == 0 and confirm target on advancing frames.
+        settle_end = runtime.clock() + 0.60
+        state = runtime.read()
+        while runtime.running and state['speed'] > 0 and not state['combat'] and not state['dead'] and runtime.clock() < settle_end:
+            runtime.sleep(0.025)
+            state = runtime.read()
+
+        moved_dist = world_dist(origin, xy(state), ELWYNN_XY_RATIO)
+        summary['legs'].append(dict(corner=corner_idx, moved=moved_dist, stalled=stalled,
+                                    start_pos=list(origin), end_pos=list(xy(state)),
+                                    search_window_s=round(runtime.clock()-leg_started, 3),
+                                    eligible_guids=sorted(eligible_guids),
+                                    at_elapsed_s=round(runtime.clock()-started, 2)))
+        if not stalled and moved_dist >= 0.00020:
+            consecutive_stalls = 0
+        if state['combat'] or state['dead']:
+            continue
+        if found_candidate is not None and player_ready_to_pull(state, cfg.target_policy) and is_eligible_target(
+            state, cfg.target_policy, blacklist=blacklist, now=runtime.clock()
+        ):
+            state = do_engage_and_loot(state)
+            if check_level_milestone(state):
+                summary['result'] = 'target_level_reached'
+                return finalize_metrics(state)
+        elif stalled:
+            consecutive_stalls += 1
+            summary['incidents'].append(dict(
+                kind='stall_detour',
+                consecutive=consecutive_stalls,
+                corner=corner_idx,
+                pos=list(xy(state)),
+                at_elapsed_s=round(runtime.clock() - started, 2),
+            ))
+            if consecutive_stalls < cfg.max_consecutive_stalls and runtime.running and not state['combat'] and not state['dead']:
+                strafe_vk = VK_A if (consecutive_stalls % 2 == 1) else VK_D
+                strafe_s = 0.55 if consecutive_stalls == 1 else 0.70
+                with lease_type(lambda down: runtime.send_key(strafe_vk, down), strafe_s):
+                    runtime.sleep(strafe_s)
+                if consecutive_stalls >= 2:
+                    corner_idx = (corner_idx + 1) % len(corners)
+                continue
+            summary['result'] = 'patrol_no_progress'
+            return finalize_metrics(state)
+
+    if not runtime.running:
+        reason = 'stopped_by_command'
+    elif runtime.clock() >= total_deadline:
+        reason = 'time_budget_complete'
+    else:
+        reason = 'no_gain_limit_reached'
+    summary['result'] = reason
+    return finalize_metrics(runtime.latest)
+
+
+def drill_nova_escape(runtime, config=None, *, escape_goal=(0.690, 0.704),
+                      search_budget_s=75.0, lease_type=TimedKey):
+    """Controlled live verification of hotkey Frost Nova (`4`) -> single turn -> W disengage.
+
+    Requires full HP/MP inside the verified patrol box with Frost Nova learned.
+    Pulls 1 eligible ordinary mob (or reacts to natural aggro), waits briefly for
+    melee/combat engagement, executes `retreat_with_nova` toward `escape_goal`,
+    and falls back to `handle_ambush` if combat somehow remains active.
+    """
+    from client_facing_cast import cast_with_facing, turn_and_confirm
+
+    cfg = config or PatrolConfig(time_budget_s=search_budget_s)
+    in_field = make_box_bounds(cfg.bounds_box)
+    nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
+    ambush = AmbushResponse(clock=runtime.clock)
+    rec = dict(result='init', tabs=0, armor=None, pull=None, retreat=None, fallback=None)
+
+    state = runtime.wait_ready()
+    if state['dead'] or state['combat']:
+        rec.update(result='invalid_start_state', final=state)
+        return rec
+    if not in_field(state):
+        rec.update(result='outside_patrol_bounds', final=state)
+        return rec
+    if cfg.action_bar.frost_nova_spell not in state.get('known_spells', ()):
+        rec.update(result='nova_not_learned', final=state)
+        return rec
+
+    rec['armor'] = ensure_frost_armor(
+        state,
+        read=runtime.read,
+        send=runtime.send_key,
+        allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+        action_bar=cfg.action_bar,
+        clock=runtime.clock,
+        sleep=runtime.sleep,
+        lease_type=lease_type,
+    )
+    state = rec['armor']['after']
+
+    corners = tuple(cfg.waypoints)
+    corner_idx = min(range(len(corners)), key=lambda i: world_dist(xy(state), corners[i], ELWYNN_XY_RATIO))
+    deadline = runtime.clock() + search_budget_s
+    last_scan_mono = -1e9
+    last_scan_token = None
+    runtime.phase('escape_drill_search')
+
+    while runtime.running and runtime.clock() < deadline and not state['dead'] and not state['combat']:
+        if player_ready_to_pull(state, cfg.target_policy) and is_eligible_target(state, cfg.target_policy):
+            guid = state['target_guid']
+            runtime.phase('escape_drill_pull')
+            observed_holder = [state]
+
+            def can_pull(t):
+                return (
+                    runtime.running and not t['dead'] and not t['speed'] and not t['casting']
+                    and not t['chat_open'] and not t['game_menu']
+                    and t['target_guid'] == guid and not t['target_dead']
+                    and t['target_attackable'] and t['spell_range'] == 1
+                )
+
+            def do_cast(key, spell, target_guid, *, deadline=None):
+                res, st = cast_spell_guarded(
+                    key, spell, target_guid,
+                    read=runtime.read, send=runtime.send_key, can_cast=can_pull,
+                    deadline=deadline, clock=runtime.clock, sleep=runtime.sleep, lease_type=lease_type,
+                )
+                observed_holder[0] = st
+                return res
+
+            result, attempts, turns = cast_with_facing(
+                state, cfg.action_bar.fireball_key, cfg.action_bar.fireball_spell,
+                cast=do_cast, read=runtime.read, observed=lambda: observed_holder[0],
+                send=runtime.send_key, can_turn=can_pull, offsets=cfg.facing_offsets,
+                budget=3.5, clock=runtime.clock,
+                turn=lambda goal, s, **kw: turn_and_confirm(goal, s, lease_type=lease_type, **kw),
+            )
+            rec['pull'] = dict(guid=guid, result=result, attempts=len(attempts), turns=len(turns))
+            # Wait for Fireball cast + impact to initiate combat.
+            wait_end = runtime.clock() + 4.5
+            while runtime.running and runtime.clock() < wait_end:
+                state = runtime.read()
+                if state['combat'] or state['dead']:
+                    break
+                runtime.sleep(0.05)
+            if state['combat'] or state['dead']:
+                break
+            continue
+
+        dest = corners[corner_idx]
+        if world_dist(xy(state), dest, ELWYNN_XY_RATIO) <= cfg.arrival_radius:
+            corner_idx = (corner_idx + 1) % len(corners)
+            dest = corners[corner_idx]
+        confirmed, _ = turn_to(
+            heading_to(xy(state), dest, ELWYNN_XY_RATIO), state,
+            read=runtime.read, send=runtime.send_key,
+            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and in_field(s),
+            tolerance=cfg.cruise_heading_tolerance, timeout=2.0,
+            clock=runtime.clock, lease_type=lease_type,
+        )
+        state = runtime.read()
+        if state['combat'] or state['dead'] or confirmed is None:
+            continue
+
+        travel_s = min(cfg.max_w_lease_s, max(0.25, (world_dist(xy(state), dest, ELWYNN_XY_RATIO) - 0.0008) / DEFAULT_WALK_Y_RATE))
+        token = (state['sequence'], state['game_ms'])
+        with lease_type(lambda down: runtime.send_key(VK_W, down), travel_s) as lease:
+            while not lease.expired.wait(0.02):
+                t = runtime.read()
+                if not runtime.running or t['dead'] or t['combat'] or not in_field(t) or runtime.clock() >= deadline:
+                    break
+                cur_token = (t['sequence'], t['game_ms'])
+                if not FrameGuard.advances(token, cur_token):
+                    continue
+                token = cur_token
+                if is_eligible_target(t, cfg.target_policy) or world_dist(xy(t), dest, ELWYNN_XY_RATIO) <= cfg.arrival_radius:
+                    break
+                now = runtime.clock()
+                interval = cfg.critter_tab_interval_s if (t['target_exists'] and t['target_level'] <= 1) else cfg.tab_interval_s
+                if (t['speed'] > 0 and not lease.expired.is_set()
+                        and (now - last_scan_mono) >= interval
+                        and (last_scan_token is None or FrameGuard.advances(last_scan_token, cur_token))):
+                    tab_or_macro_select(
+                        runtime.send_key, t, action_bar=cfg.action_bar,
+                        prefer_macro=cfg.prefer_target_macro, sleep=runtime.sleep, lease_type=lease_type,
+                    )
+                    rec['tabs'] += 1
+                    last_scan_mono = runtime.clock()
+                    last_scan_token = cur_token
+
+        settle_end = runtime.clock() + 0.55
+        state = runtime.read()
+        while runtime.running and state['speed'] > 0 and not state['combat'] and not state['dead'] and runtime.clock() < settle_end:
+            runtime.sleep(0.025)
+            state = runtime.read()
+
+    if state['dead']:
+        rec.update(result='player_dead_before_retreat', final=state)
+        return rec
+    if not state['combat']:
+        rec.update(result='no_combat_within_budget', final=state)
+        return rec
+
+    # Let pulled mob close into melee/Nova radius (max 2.5s or first hit / <60% HP).
+    runtime.phase('escape_drill_wait_close')
+    close_end = runtime.clock() + 2.5
+    start_hp = state['health']
+    while runtime.running and runtime.clock() < close_end:
+        state = runtime.read()
+        if state['dead'] or not state['combat']:
+            break
+        if state['health'] < start_hp or state['health'] * 10 < state['max_health'] * 6:
+            break
+        runtime.sleep(0.04)
+
+    if state['dead']:
+        rec.update(result='player_dead_before_retreat', final=state)
+        return rec
+    if not state['combat']:
+        rec.update(result='combat_ended_early', final=state)
+        return rec
+
+    runtime.phase('escape_drill_retreat')
+    ret = rec['retreat'] = retreat_with_nova(
+        state,
+        read=runtime.read,
+        send=runtime.send_key,
+        running=lambda: runtime.running,
+        nova_tracker=nova,
+        heading_fn=lambda s: heading_to(xy(s), escape_goal, ELWYNN_XY_RATIO),
+        in_bounds=None,
+        allow_nova=True,
+        action_bar=cfg.action_bar,
+        max_run_s=28.0,
+        clock=runtime.clock,
+        sleep=runtime.sleep,
+        lease_type=lease_type,
+    )
+    state = ret['after']
+    if state['combat'] and not state['dead'] and runtime.running:
+        runtime.phase('escape_drill_fallback')
+        rec['fallback'] = handle_ambush(
+            state, 'escape_drill_fallback', ambush_state=ambush,
+            read=runtime.read, send=runtime.send_key, running=lambda: runtime.running,
+            multiple=runtime.multiple_attackers, nova_tracker=nova,
+            heading_fn=lambda s: heading_to(xy(s), escape_goal, ELWYNN_XY_RATIO),
+            action_bar=cfg.action_bar, facing_offsets=cfg.facing_offsets,
+            clock=runtime.clock, sleep=runtime.sleep, lease_type=lease_type,
+        )
+        state = rec['fallback']['state']
+
+    nova_ok = bool(ret.get('nova') and ret['nova'].get('succeeded'))
+    exit_ok = bool(ret.get('combat_exit_passed'))
+    rec['nova_succeeded'] = nova_ok
+    rec['combat_exit_passed'] = exit_ok
+    rec['final'] = state
+    if state['dead']:
+        rec['result'] = 'player_dead'
+    elif nova_ok and exit_ok:
+        rec['result'] = 'nova_escape_certified'
+    elif exit_ok:
+        rec['result'] = 'escape_certified_without_nova_receipt'
+    else:
+        rec['result'] = 'escape_not_certified'
+    return rec

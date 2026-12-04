@@ -1,0 +1,876 @@
+"""Combat casting, facing correction, hotkey Frost Nova, ambush response, and escape.
+
+Key fixes consolidated here (replacing `eastvale_nova_owner_1120.py` + `eastvale_forward_owner_1120.py`):
+  1. `cast_spell_guarded`: Fixes the `guarded=True` premature `spell_failed` return bug.
+     In WoW 3.3.5a, `UNIT_SPELLCAST_FAILED` (`kind=3`, `reason=0`) can arrive 1 tick
+     before `UI_ERROR_MESSAGE` (`kind=5`, `reason=5` facing). We now wait up to
+     `error_grace_s` (default 0.22s) for the matching UI error code before falling back
+     to `'spell_failed'`.
+  2. `OPPOSITE_THEN_SIDES = (180, 90, 270)`: For WoW's +-90 deg (180 deg) front cast cone,
+     an `error_5` means the target is behind the player; turning 180 deg first places the
+     entire rear hemisphere in front, with 90/270 flanks covering melee hitbox clipping.
+  3. `cast_instant_hotkey`: Triggers Frost Nova (`4`) / Frost Armor (`3`) directly via
+     verified action bar hotkeys (~50ms, works while moving with W held) instead of slow
+     character-by-character `/cast ...` chat typing.
+  4. Unified `retreat_with_nova` & `handle_ambush`: Shares `client_attacker_guard`,
+     `client_ambush_response`, and `client_forward_escape` across login, post-revive exit,
+     and patrol.
+"""
+from dataclasses import dataclass, field
+import math
+import time
+
+from client_ambush_response import AmbushResponse, acquire_attacker, actionable_attacker
+from client_attacker_guard import ZERO, attacker_binding, below_retreat_health, may_finish
+from client_facing_cast import cast_feedback, cast_with_facing, turn_and_confirm
+from client_forward_escape import ForwardEscape, angle_error
+from client_frame_guard import FrameGuard
+from client_timed_key import TimedKey
+
+from .constants import (
+    ActionBarConfig,
+    EVENT_CAST_SUCCEEDED,
+    EVENT_UI_ERROR,
+    REASON_FACING,
+    REASON_NOT_READY,
+    REASON_RANGE,
+    VK_A,
+    VK_ESCAPE,
+    VK_W,
+)
+from .navigation import xy
+
+OPPOSITE_THEN_SIDES = (180, 90, 270)
+QUARTER_THEN_OPPOSITE = (90, 180, 270)
+
+
+def cast_spell_guarded(key, spell_id, guid, *, read, send, can_cast,
+                       deadline=None, tap_s=0.065, wait_s=0.85,
+                       error_grace_s=0.22, clock=time.monotonic,
+                       sleep=time.sleep, lease_type=TimedKey):
+    """Press action-bar hotkey `key` for `spell_id` and classify new cast feedback.
+
+    Waits briefly (`error_grace_s`) after `UNIT_SPELLCAST_FAILED` so a trailing
+    `UI_ERROR_MESSAGE` (e.g. `error_5` facing) is not lost as generic `spell_failed`.
+    """
+    before = read()
+    if deadline is not None and clock() >= deadline:
+        return 'facing_budget', before
+    if not can_cast(before):
+        return 'precast_gate', before
+
+    with lease_type(lambda down: send(key, down), tap_s):
+        sleep(tap_s)
+
+    end = clock() + wait_s
+    if deadline is not None:
+        end = min(end, deadline)
+
+    failed_seen_at = None
+    last_state = before
+    while clock() < end:
+        state = read()
+        last_state = state
+        if state['target_guid'] != guid:
+            return 'identity', state
+        if state.get('dead') or below_retreat_health(state):
+            return 'cast_interrupted', state
+        feedback = cast_feedback(before, state, guid, spell_id)
+        if feedback is not None:
+            if feedback != 'spell_failed':
+                return feedback, state
+            if failed_seen_at is None:
+                failed_seen_at = clock()
+            if (clock() - failed_seen_at) >= error_grace_s:
+                return 'spell_failed', state
+        sleep(0.025)
+
+    if failed_seen_at is not None:
+        return 'spell_failed', last_state
+    return 'timeout', last_state
+
+
+class NovaTracker:
+    """Tracks Frost Nova hotkey cooldown across fights and retreats."""
+
+    def __init__(self, cooldown_s=25.0):
+        self.cooldown_s = cooldown_s
+        self.last_cast_mono = -1e9
+
+    def ready(self, state, now, *, min_mana=55, spell_id=122):
+        return (
+            (now - self.last_cast_mono) >= self.cooldown_s
+            and spell_id in state.get('known_spells', ())
+            and state.get('power', 0) >= min_mana
+            and not state.get('dead')
+            and not state.get('chat_open')
+            and not state.get('game_menu')
+        )
+
+
+def cast_instant_hotkey(key, spell_id, *, read, send, allowed,
+                        confirm_timeout=0.45, tap_s=0.065,
+                        clock=time.monotonic, sleep=time.sleep,
+                        lease_type=TimedKey):
+    """Trigger an instant hotkey spell (e.g. Frost Nova `4`, Frost Armor `3`) without chat."""
+    before = read()
+    if not allowed(before):
+        return dict(submitted=False, succeeded=False, reason='gate_closed', before=before, after=before)
+
+    with lease_type(lambda down: send(key, down), tap_s):
+        sleep(tap_s)
+
+    end = clock() + confirm_timeout
+    after = before
+    while clock() < end:
+        after = read()
+        events = [
+            e for e in after.get('events', ())
+            if 0 < (e['serial'] - before['event_serial']) % 65536 < 32768
+            and e['spell'] == spell_id
+        ]
+        if any(e['kind'] == EVENT_CAST_SUCCEEDED for e in events):
+            return dict(submitted=True, succeeded=True, reason='succeeded', before=before, after=after, events=events)
+        if events:
+            return dict(submitted=True, succeeded=False, reason='failed_event', before=before, after=after, events=events)
+        sleep(0.03)
+    return dict(submitted=True, succeeded=False, reason='unconfirmed', before=before, after=after, events=[])
+
+
+def ensure_frost_armor(state, *, read, send, allowed, action_bar=None,
+                       min_mana=60, clock=time.monotonic,
+                       sleep=time.sleep, lease_type=TimedKey):
+    """Ensure Frost Armor (`3`, spell 168) is cast when missing, learned, and out of combat."""
+    bar = action_bar or ActionBarConfig()
+    if state.get('frost_armor'):
+        return dict(submitted=False, succeeded=True, reason='already_active', before=state, after=state)
+    if (bar.frost_armor_spell not in state.get('known_spells', ())
+            or state.get('power', 0) < min_mana
+            or state.get('dead')
+            or state.get('combat')
+            or state.get('casting')
+            or state.get('chat_open')
+            or state.get('game_menu')):
+        return dict(submitted=False, succeeded=False, reason='not_ready', before=state, after=state)
+    return cast_instant_hotkey(
+        bar.frost_armor_key,
+        bar.frost_armor_spell,
+        read=read,
+        send=send,
+        allowed=allowed,
+        clock=clock,
+        sleep=sleep,
+        lease_type=lease_type,
+    )
+
+
+def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
+                          action_bar=None, tap_s=0.065, confirm_timeout=0.38,
+                          clock=time.monotonic, sleep=time.sleep,
+                          lease_type=TimedKey):
+    """Attempt instant Fire Blast hotkey weave (20 yd range, 8s CD, zero cast pushback).
+
+    Detects success via either `UNIT_SPELLCAST_SUCCEEDED` counter advance (even if the
+    probe reports spell=0 for unmapped ID 2136) or immediate target HP drop / death.
+    Explicitly distinguishes `out_of_range` (>20 yd) and `facing` from cooldown burns.
+    """
+    bar = action_bar or ActionBarConfig()
+    if bar.fire_blast_key is None:
+        return 'hotkey_unbound', state
+    if not can_cast(state) or state.get('power', 0) < bar.fire_blast_min_mana:
+        return 'not_ready', state
+
+    before = state
+    with lease_type(lambda down: send(bar.fire_blast_key, down), tap_s):
+        sleep(tap_s)
+
+    end = clock() + confirm_timeout
+    after = before
+    while clock() < end:
+        after = read()
+        if after['dead']:
+            return 'player_dead', after
+        if after['target_guid'] != guid or after['target_dead']:
+            return 'succeeded', after
+        if after.get('cast_succeeded', 0) != before.get('cast_succeeded', 0):
+            return 'succeeded', after
+        if 0 <= after.get('target_health', 0) < before.get('target_health', 0):
+            return 'succeeded', after
+
+        new_events = [
+            e for e in after.get('events', ())
+            if 0 < (e['serial'] - before['event_serial']) % 65536 < 32768
+        ]
+        if any(e['kind'] == EVENT_CAST_SUCCEEDED for e in new_events):
+            return 'succeeded', after
+        ui_errs = [e['reason'] for e in new_events if e['kind'] == EVENT_UI_ERROR]
+        if REASON_RANGE in ui_errs:
+            return 'out_of_range', after
+        if REASON_FACING in ui_errs:
+            return 'facing', after
+        if REASON_NOT_READY in ui_errs:
+            return 'cooldown', after
+        sleep(0.03)
+    return 'unconfirmed', after
+
+
+def try_hotkey_nova(state, *, read, send, allowed, tracker,
+                    action_bar=None, clock=time.monotonic,
+                    sleep=time.sleep, lease_type=TimedKey):
+    """Fire Frost Nova via configured action-bar hotkey if bound, learned, off CD, and enough mana."""
+    bar = action_bar or ActionBarConfig()
+    if bar.frost_nova_key is None:
+        return dict(submitted=False, succeeded=False, reason='hotkey_unbound', before=state, after=state)
+    now = clock()
+    if not tracker.ready(state, now, min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
+        return dict(submitted=False, succeeded=False, reason='not_ready', before=state, after=state)
+    tracker.last_cast_mono = now
+    return cast_instant_hotkey(
+        bar.frost_nova_key,
+        bar.frost_nova_spell,
+        read=read,
+        send=send,
+        allowed=allowed,
+        clock=clock,
+        sleep=sleep,
+        lease_type=lease_type,
+    )
+
+
+@dataclass
+class FightResult:
+    outcome: str
+    guid: str
+    xp_gain: int
+    before: dict
+    after: dict
+    casts: list = field(default_factory=list)
+    facing_turns: list = field(default_factory=list)
+    defense_result: str = None
+
+
+def engage_single_target(state, guid, *, read, send, running, multiple,
+                         action_bar=None, require_attacker=False,
+                         compact_defense=False,
+                         facing_offsets=OPPOSITE_THEN_SIDES,
+                         budget_s=24.0, error_grace_s=0.22,
+                         clock=time.monotonic, sleep=time.sleep,
+                         lease_type=TimedKey):
+    """Single-GUID combat loop with strict 30% retreat, bounded execute finish, and facing retry.
+
+    Does NOT invoke retreat directly when `compact_defense=True` (returns control to the
+    caller's `AmbushResponse` / `retreat_with_nova` so escape ownership stays in one place).
+    """
+    bar = action_bar or ActionBarConfig()
+    before = state
+    if (state['target_guid'] != guid or state['dead'] or state['speed']
+            or state['spell_range'] != 1 or state['target_dead']
+            or not state['target_attackable']):
+        return FightResult('precondition_rejected', guid, 0, before, state)
+    if require_attacker and (attacker_binding(state) != guid or multiple(state, guid)):
+        return FightResult('attacker_gate_rejected', guid, 0, before, state)
+
+    casts = []
+    facing_turns = []
+    deadline = clock() + budget_s
+    observed_hit = 0
+    hit_at = 0.0
+    last_target_hp = state['target_health']
+    finish_deadline = None
+    turns_used = 0
+    not_ready_retries = 0
+    fire_blast_cd_until = -1e9
+    fire_blast_range_retry_at = -1e9
+    outcome = 'completed'
+    defense_result = None
+
+    while True:
+        state = read()
+        if not running():
+            outcome = 'interrupted'
+            break
+        if state['dead']:
+            outcome = 'player_dead'
+            break
+        if not state['combat'] and (state['target_guid'] != guid or state['target_dead']):
+            outcome = 'out_of_combat'
+            break
+        if multiple(state, guid):
+            outcome = defense_result = 'multiple_attackers'
+            break
+        if require_attacker and (not state['combat'] or attacker_binding(state) != guid):
+            outcome = 'attacker_cleared_or_changed'
+            break
+        if state['spell_range'] != 1:
+            # If we already initiated combat with this target (e.g. it wandered 1yd past 35yd
+            # while our opening Fireball was in flight), hold briefly while it closes back in.
+            already_pulled = state['combat'] and any(c.get('result') == 'started' for c in casts)
+            if already_pulled and not below_retreat_health(state):
+                close_deadline = min(deadline, clock() + 2.5)
+                while running() and clock() < close_deadline:
+                    sleep(0.06)
+                    state = read()
+                    if (state['dead'] or not state['combat'] or multiple(state, guid)
+                            or state['target_guid'] != guid or state['target_dead']
+                            or below_retreat_health(state)
+                            or attacker_binding(state) not in (guid, None)
+                            or state['spell_range'] == 1):
+                        break
+                if state['spell_range'] == 1:
+                    continue
+            outcome = defense_result = 'out_of_range'
+            break
+        if state['combat'] and attacker_binding(state) not in (guid, None):
+            outcome = defense_result = 'attacker_changed'
+            break
+        if state['target_guid'] != guid or state['target_dead']:
+            if state['combat']:
+                sleep(0.20)
+                state = read()
+                if state['combat']:
+                    outcome = defense_result = 'target_lost_in_combat'
+            else:
+                outcome = 'target_dead_or_gone'
+            break
+
+        if 0 < state['target_health'] < last_target_hp:
+            observed_hit = last_target_hp - state['target_health']
+            last_target_hp = state['target_health']
+            hit_at = clock()
+
+        # Strict < 30% max_health OR normal budget triggers boundary; bounded execute finish allowed.
+        boundary = below_retreat_health(state) or clock() > deadline
+        if boundary and finish_deadline is None:
+            finish_deadline = clock() + 5.0
+        if boundary and not (
+            not multiple(state, guid)
+            and may_finish(
+                state,
+                guid,
+                observed_hit,
+                clock() < finish_deadline and (clock() - hit_at) < 6.0,
+            )
+        ):
+            outcome = defense_result = 'low_health_or_budget'
+            break
+
+        if state['power'] < 25:
+            outcome = defense_result = 'low_mana'
+            break
+        if state['casting']:
+            sleep(0.04)
+            continue
+
+        opening = not any(c['result'] == 'started' for c in casts)
+
+        def can_act(t):
+            binding = attacker_binding(t)
+            return (
+                running()
+                and not t['dead']
+                and not t['speed']
+                and not t['casting']
+                and not t['chat_open']
+                and not t['game_menu']
+                and t['target_guid'] == guid
+                and not t['target_dead']
+                and t['target_attackable']
+                and t['spell_range'] == 1
+                and t['power'] >= 25
+                and not below_retreat_health(t)
+                and not multiple(t, guid)
+                and (
+                    binding == guid
+                    if (require_attacker or (opening and t['combat']))
+                    else binding in (None, guid)
+                )
+            )
+
+        # Mixed Fireball + Fire Blast rotation:
+        # After opening Fireball (or when already in combat/execute), weave instant Fire Blast
+        # whenever off cooldown and target is within 20 yards (zero cast pushback).
+        now = clock()
+        if (bar.fire_blast_key is not None
+                and (not opening or state['combat'])
+                and now >= fire_blast_cd_until
+                and now >= fire_blast_range_retry_at
+                and state['power'] >= bar.fire_blast_min_mana
+                and can_act(state)):
+            fb_started = clock()
+            fb_res, fb_state = try_hotkey_fire_blast(
+                state,
+                guid,
+                read=read,
+                send=send,
+                can_cast=can_act,
+                action_bar=bar,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            casts.append(dict(spell='fire_blast', result=fb_res))
+            state = fb_state
+            if fb_res == 'succeeded':
+                fire_blast_cd_until = clock() + bar.fire_blast_cooldown_s
+                # Settle the 1.5s Mage GCD while staying interruptible by death/adds/low HP.
+                gcd_until = fb_started + 1.55
+                while clock() < gcd_until:
+                    t = read()
+                    state = t
+                    if (t['dead'] or not running() or multiple(t, guid)
+                            or below_retreat_health(t)
+                            or t['target_guid'] != guid or t['target_dead']
+                            or not t['combat']):
+                        break
+                    sleep(0.04)
+                continue
+            if fb_res == 'out_of_range':
+                fire_blast_range_retry_at = clock() + 1.2
+            elif fb_res == 'cooldown':
+                fire_blast_cd_until = clock() + 2.0
+            elif fb_res == 'unconfirmed':
+                fire_blast_range_retry_at = clock() + 1.0
+            elif fb_res == 'player_dead':
+                outcome = 'player_dead'
+                break
+
+        observed_holder = [state]
+
+        def do_cast(key, spell, target_guid, *, deadline=None):
+            res, st = cast_spell_guarded(
+                key,
+                spell,
+                target_guid,
+                read=read,
+                send=send,
+                can_cast=can_act,
+                deadline=deadline,
+                error_grace_s=error_grace_s,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            observed_holder[0] = st
+            return res
+
+        remaining_offsets = facing_offsets[turns_used:] if turns_used < len(facing_offsets) else ()
+        result, attempts, corrections = cast_with_facing(
+            state,
+            bar.fireball_key,
+            bar.fireball_spell,
+            cast=do_cast,
+            read=read,
+            observed=lambda: observed_holder[0],
+            send=send,
+            can_turn=can_act,
+            offsets=remaining_offsets,
+            budget=min(3.5, max(0.0, (finish_deadline or deadline) - clock())),
+            clock=clock,
+            turn=lambda goal, s, **kw: turn_and_confirm(goal, s, lease_type=lease_type, **kw),
+        )
+        casts.extend(attempts)
+        if corrections:
+            facing_turns.extend(corrections)
+            turns_used += len(corrections)
+
+        if result != 'started':
+            after = read()
+            if (result == f'error_{REASON_NOT_READY}' and not_ready_retries < 2
+                    and running() and not after['dead']
+                    and not below_retreat_health(after)
+                    and not multiple(after, guid)
+                    and after['target_guid'] == guid and not after['target_dead']
+                    and clock() < (finish_deadline or deadline)):
+                not_ready_retries += 1
+                sleep(0.25)
+                state = read()
+                continue
+            if result == 'error_4' and after['combat'] and not below_retreat_health(after) and not multiple(after, guid):
+                # Projectile in flight can kill the mob just before combat clears.
+                recheck_end = min(deadline, clock() + 0.35)
+                while after['combat'] and clock() < recheck_end:
+                    sleep(0.04)
+                    after = read()
+                    if below_retreat_health(after) or multiple(after, guid):
+                        break
+            state = after
+            outcome = defense_result = f'cast_{result}'
+            break
+
+        not_ready_retries = 0
+        # Wait for cast completion while continuously checking HP/adds/target death.
+        cast_start = clock()
+        cast_until = cast_start + 3.2
+        saw_casting = bool(observed_holder[0].get('casting'))
+        while clock() < cast_until:
+            t = read()
+            state = t
+            if t['casting']:
+                saw_casting = True
+            if (t['dead'] or multiple(t, guid) or below_retreat_health(t)
+                    or not running() or t['target_dead'] or t['target_guid'] != guid):
+                break
+            if not t['casting'] and (saw_casting or (clock() - cast_start) > 1.8):
+                sleep(0.08)
+                state = read()
+                break
+            sleep(0.04)
+
+    after = state
+    if after['level'] == before['level']:
+        xp_gain = max(0, after['xp'] - before['xp'])
+    else:
+        xp_gain = max(0, before['xp_max'] - before['xp'] + after['xp'])
+    return FightResult(
+        outcome=outcome,
+        guid=guid,
+        xp_gain=xp_gain,
+        before=before,
+        after=after,
+        casts=casts,
+        facing_turns=facing_turns,
+        defense_result=defense_result,
+    )
+
+
+def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
+                      heading_fn=None, in_bounds=None, allow_nova=True,
+                      action_bar=None, max_run_s=35.0,
+                      clock=time.monotonic, sleep=time.sleep,
+                      lease_type=TimedKey):
+    """Single-turn forward escape with optional instant hotkey Frost Nova (`4`).
+
+    Order of operations:
+      1. If casting, cancel cast once via ESC (only when `casting=True` in-world).
+      2. If `allow_nova` and Nova is ready, fire instant hotkey `4` BEFORE turning
+         so melee pursuers are frozen in place rather than chasing/clipping during turn.
+      3. Turn ONCE to `heading_fn(state)` (if provided) or opposite (`facing + pi`).
+      4. Hold `W` continuously until `ForwardEscape` confirms >= 3 advancing out-of-combat
+         frames over >= 2s, or boundary/deadline/death stops motion; local strafe on stall.
+    """
+    bar = action_bar or ActionBarConfig()
+    tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
+    rec = dict(
+        before=state,
+        nova=None,
+        turned=None,
+        motion=[],
+        combat_exit_passed=False,
+    )
+
+    if state['dead'] or not running():
+        rec['after'] = state
+        return rec
+
+    if state.get('casting'):
+        with lease_type(lambda down: send(VK_ESCAPE, down), 0.065):
+            sleep(0.065)
+        state = read()
+
+    if allow_nova and state['combat']:
+        rec['nova'] = try_hotkey_nova(
+            state,
+            read=read,
+            send=send,
+            allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+            tracker=tracker,
+            action_bar=bar,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+        state = rec['nova']['after']
+        if state['dead'] or not running():
+            rec['after'] = state
+            return rec
+
+    plan = ForwardEscape(state['facing'], clock(), budget=max_run_s)
+    directed = heading_fn(state) if heading_fn is not None else None
+    if directed is not None:
+        plan.target = directed
+    rec['target_heading'] = plan.target
+    rec['directed'] = directed is not None
+
+    confirmed, pulses = turn_and_confirm(
+        plan.target,
+        state,
+        read=read,
+        send=send,
+        allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+        deadline=clock() + 3.0,
+        clock=clock,
+        lease_type=lease_type,
+        tolerance=0.12,
+    )
+    rec['turn_pulses'] = pulses
+    if confirmed is None:
+        rec['after'] = read()
+        rec['reason'] = 'turn_unconfirmed'
+        return rec
+    plan.turned = True
+    state = confirmed
+    rec['turned'] = state
+
+    motion_anchor = state
+    motion_at = clock()
+    with lease_type(lambda down: send(VK_W, down), max_run_s) as lease:
+        while not lease.expired.wait(0.05):
+            state = read()
+            rec['motion'].append(state)
+            if state['dead'] or not running():
+                break
+            decision = plan.observe(state, clock())
+            if decision == 'complete':
+                break
+            if decision == 'budget_exhausted':
+                rec['budget_stop'] = state
+                break
+            if in_bounds is not None and not in_bounds(state):
+                rec['boundary_stop'] = state
+                break
+            if allow_nova and state['combat'] and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
+                rec['moving_nova'] = try_hotkey_nova(
+                    state,
+                    read=read,
+                    send=send,
+                    allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                    tracker=tracker,
+                    action_bar=bar,
+                    clock=clock,
+                    sleep=sleep,
+                    lease_type=lease_type,
+                )
+            if clock() - motion_at > 0.85:
+                if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
+                    rec['collision'] = state
+                    with lease_type(lambda down: send(VK_A, down), 0.35):
+                        sleep(0.35)
+                motion_anchor = state
+                motion_at = clock()
+
+    state = read()
+    rec['after'] = state
+    rec['combat_exit_passed'] = (plan.observe(state, clock()) == 'complete')
+    if not rec['combat_exit_passed'] and not state['dead'] and not state['combat']:
+        until = clock() + 3.0
+        while running() and clock() < until:
+            state = read()
+            if state['dead'] or state['combat']:
+                break
+            if state['speed'] == 0 and plan.observe(state, clock()) == 'complete':
+                rec['combat_exit_passed'] = True
+                break
+            sleep(0.10)
+        rec['after'] = state
+    return rec
+
+
+def wilderness_counterattack_target(state):
+    """Return True if the currently targeted unit is a single ordinary mob safe to counterattack.
+
+    Covers low-level wolves/kobolds (L1+), Elwynn wolves (L7-8, 137-156 HP), and
+    Young Forest Bears (L8-9, 195 HP), while refusing elites, equal/higher-level
+    mobs, and out-of-range units so those go straight to Frost Nova + retreat.
+    """
+    player_lvl = state.get('level', 12) or 12
+    max_lvl = max(10, player_lvl - 1)
+    max_hp_cap = 210 if player_lvl <= 12 else 255
+    return bool(
+        state.get('target_exists')
+        and state.get('target_attackable')
+        and not state.get('target_dead')
+        and state.get('target_class') == 1
+        and 1 <= state.get('target_level', 0) <= max_lvl
+        and 0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= max_hp_cap
+        and state.get('spell_range') == 1
+    )
+
+
+def wilderness_actionable_attacker(state, multiple):
+    """Frame-only check for counterattacking a bound single wilderness ambusher."""
+    if (state.get('speed') or state.get('casting') or state.get('chat_open')
+            or state.get('game_menu') or below_retreat_health(state)
+            or state.get('power', 0) < 35 or not state.get('spell_learned')
+            or not wilderness_counterattack_target(state)):
+        return None
+    guid = attacker_binding(state)
+    return guid if guid and not multiple(state, guid) else None
+
+
+def acquire_wilderness_attacker(state, *, read, send, running, multiple,
+                                hover_guid=None, select_hovered=None,
+                                budget=1.8, rear_turn=True,
+                                clock=time.monotonic, sleep=time.sleep,
+                                lease_type=TimedKey):
+    """Bind a wilderness ambusher for counterattack-first defense, including rear ambushers.
+
+    Tries up to 3 front-cone Tab selections; if a single healthy ambush is still
+    unbound (commonly a melee mob attacking from behind outside WoW's front Tab cone),
+    turns 180 degrees once and re-Tabs so counterattack succeeds instead of fleeing.
+    """
+    deadline = clock() + budget
+    previous = None
+    next_select = 0.0
+    tabs = 0
+    max_tabs = 3
+    turned_rear = False
+    clicked = False
+    player = state['player_guid']
+
+    while running() and clock() < deadline:
+        if state['player_guid'] != player:
+            return state, None, 'identity_changed'
+        token = state['sequence'], state['game_ms']
+        if previous is None or FrameGuard.advances(previous, token):
+            previous = token
+            if state['dead'] or not state['combat']:
+                return state, None, 'player_dead' if state['dead'] else 'out_of_combat'
+            if state['chat_open'] or state['game_menu']:
+                return state, None, 'ui_busy'
+            if not state.get('spell_learned'):
+                return state, None, 'spell_unavailable'
+            if below_retreat_health(state) or state['power'] < 35:
+                return state, None, 'health_or_mana'
+
+            bound = attacker_binding(state)
+            incoming = state.get('attacker_guid', ZERO)
+            recent = (
+                incoming != ZERO
+                and state.get('attacker_serial')
+                and (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32) <= 2500
+            )
+            known = bound or (incoming if recent else None)
+            if known and multiple(state, known):
+                return state, None, 'multiple_attackers'
+            if bound:
+                if not wilderness_counterattack_target(state):
+                    return state, None, 'attacker_not_eligible'
+                if not state['speed'] and not state['casting']:
+                    reason = 'attacker_bound_after_180' if turned_rear else 'attacker_bound'
+                    return state, bound, reason
+
+            if not state['speed'] and not state['casting'] and clock() >= next_select:
+                hover = hover_guid(state) if hover_guid and not clicked else None
+                if hover and select_hovered and select_hovered(state):
+                    clicked = True
+                    next_select = clock() + 0.20
+                elif tabs < max_tabs:
+                    _tap(send, 0x09, sleep, lease_type)
+                    tabs += 1
+                    next_select = clock() + 0.18
+                elif rear_turn and not turned_rear and clock() + 0.55 < deadline:
+                    turned_rear = True
+                    goal = (state['facing'] + math.pi) % math.tau
+                    confirmed, _ = turn_and_confirm(
+                        goal,
+                        state,
+                        read=read,
+                        send=send,
+                        allowed=lambda s: (
+                            running() and not s['dead'] and s['combat']
+                            and not s['chat_open'] and not s['game_menu']
+                            and not below_retreat_health(s)
+                        ),
+                        deadline=min(deadline, clock() + 1.15),
+                        clock=clock,
+                        lease_type=lease_type,
+                        tolerance=0.25,
+                    )
+                    if confirmed is not None:
+                        state = confirmed
+                    max_tabs = tabs + 2
+                    next_select = clock()
+                    continue
+
+        sleep(0.025)
+        if not running() or clock() >= deadline:
+            break
+        state = read()
+    return state, None, 'binding_timeout' if running() else 'owner_interrupted'
+
+
+def handle_ambush(state, origin, *, ambush_state, read, send, running,
+                  multiple, nova_tracker=None, heading_fn=None, in_bounds=None,
+                  action_bar=None, facing_offsets=OPPOSITE_THEN_SIDES,
+                  hover_guid=None, select_hovered=None,
+                  clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
+    """Unified counterattack-first wilderness ambush handler.
+
+    Order of priority:
+      1. Bind single ordinary ambusher (front Tab + 180 deg rear check) and
+         counterattack FIRST with Fireball + Fire Blast (`engage_single_target`).
+      2. Fall back to hotkey Frost Nova (`7`) + single-turn W escape (`retreat_with_nova`)
+         only on multi-add, <30% HP, high-level/elite mob, or unresolved fight.
+    """
+    bar = action_bar or ActionBarConfig()
+    if not running() or state['dead'] or not state['combat']:
+        return dict(state=state, actions=[], origin=origin)
+    if state.get('chat_open') or state.get('game_menu'):
+        return dict(state=state, actions=[], origin=origin, decision='ui_busy')
+
+    def acquire(s):
+        return acquire_wilderness_attacker(
+            s,
+            read=read,
+            send=send,
+            running=running,
+            multiple=multiple,
+            hover_guid=hover_guid,
+            select_hovered=select_hovered,
+            budget=2.2,
+            rear_turn=True,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+
+    def fight_fn(s, guid):
+        res = engage_single_target(
+            s,
+            guid,
+            read=read,
+            send=send,
+            running=running,
+            multiple=multiple,
+            action_bar=bar,
+            require_attacker=True,
+            compact_defense=True,
+            facing_offsets=facing_offsets,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+        return res.after
+
+    def retreat_fn(s):
+        res = retreat_with_nova(
+            s,
+            read=read,
+            send=send,
+            running=running,
+            nova_tracker=nova_tracker,
+            heading_fn=heading_fn,
+            in_bounds=in_bounds,
+            allow_nova=True,
+            action_bar=bar,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+        return res['after']
+
+    out = ambush_state.respond(
+        state,
+        acquire=acquire,
+        fight=fight_fn,
+        retreat=retreat_fn,
+        running=running,
+        recheck=lambda s: wilderness_actionable_attacker(s, multiple),
+    )
+    out['origin'] = origin
+    return out
+
+
+def _tap(send, vk, sleep, lease_type):
+    with lease_type(lambda down: send(vk, down), 0.065):
+        sleep(0.065)

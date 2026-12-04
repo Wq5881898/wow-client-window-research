@@ -4,7 +4,7 @@ from PIL import Image
 from client_live_layout import (V3_LAYOUT, V4_LAYOUT, V5_LAYOUT, V6_LAYOUT,
                                  V7_LAYOUT, V8_LAYOUT, V9_LAYOUT,
                                  V10_LAYOUT, V11_LAYOUT, V12_LAYOUT,
-                                 V13_LAYOUT, V14_LAYOUT, V15_LAYOUT, offsets)
+                                   V13_LAYOUT, V14_LAYOUT, V15_LAYOUT, V16_LAYOUT, V17_LAYOUT, V18_LAYOUT, V19_LAYOUT, offsets)
 
 UI_BASE_HEIGHT = 768
 LEGACY_CELL_UNITS = 12
@@ -25,6 +25,10 @@ V15_DATA_BYTES = 161
 V15_CELLS = 165
 V15_TRAILER_OFFSET = 164
 V15_OFFSETS, V15_TOTAL = offsets(V15_LAYOUT)
+V16_OFFSETS, V16_TOTAL = offsets(V16_LAYOUT)
+V17_OFFSETS, V17_TOTAL = offsets(V17_LAYOUT)
+V18_OFFSETS, V18_TOTAL = offsets(V18_LAYOUT)
+V19_OFFSETS, V19_TOTAL = offsets(V19_LAYOUT)
 V3_CELLS = 107            # 3 markers + payload + end marker
 V4_CELLS = 110
 V5_CELLS = 111
@@ -98,7 +102,7 @@ def _marker(pixel, index):
     return r > 190 and b > 190 and g < 60
 
 
-def _row_strips(pixels, image):
+def _row_strips(pixels, image, rows=None):
     """Yield (y, x, blue_x) for red/green/blue marker triples on a row.
 
     The probe panel was moved to the bottom left so that it no longer covers
@@ -106,7 +110,7 @@ def _row_strips(pixels, image):
     the whole screen height is searched.
     """
     width, height = image.width, image.height
-    for y in range(10, height - 10):
+    for y in range(10, height - 10) if rows is None else rows:
         x = 0
         while x < min(width, 700):
             if not _marker(pixels[x, y], 0):
@@ -488,6 +492,33 @@ def _attempt(pixels, image, y, x, pitch):
         if data is None or not _checksum_ok(data, V13_DATA_BYTES):
             return None
         return version, _decode_v13(data)
+    if version in (16, 17, 18, 19):
+        total = {16: V16_TOTAL, 17: V17_TOTAL, 18: V18_TOTAL, 19: V19_TOTAL}[version]
+        if header[1] != total:
+            return None
+        data = _read_cells(pixels, y, x, pitch, total, image.width)
+        if data is None or not _checksum_ok(data, total):
+            return None
+        result = _decode_v15(data)
+        result['target_level'] = data[V16_OFFSETS['target_level'][0]]
+        if version >= 17:
+            start, size = V17_OFFSETS['mouseover_guid']
+            result['mouseover_guid'] = '0x' + ''.join('%02X' % b for b in data[start:start + size])
+            for key in ('mouseover_exists', 'mouseover_dead', 'loot_shown'):
+                result[key] = bool(data[V17_OFFSETS[key][0]])
+        if version >= 18:
+            start, size = V18_OFFSETS['attacker_guid']
+            result['attacker_guid'] = '0x' + ''.join('%02X' % b for b in data[start:start + size])
+            for key in ('attacker_at', 'attacker_serial'):
+                start, size = V18_OFFSETS[key]
+                result[key] = int.from_bytes(data[start:start + size], 'little')
+            result['target_attacking_player'] = bool(data[V18_OFFSETS['target_attacking_player'][0]])
+        if version == 19:
+            for key in ('corpse_popup_state', 'corpse_popup_x', 'corpse_popup_y'):
+                start, size = V19_OFFSETS[key]
+                result[key] = int.from_bytes(data[start:start + size], 'little')
+            result['corpse_popup_focused'] = data[V19_OFFSETS['corpse_popup_focused'][0]] == 1
+        return version, result
     if version == 15:
         if header[1] != V15_DATA_BYTES:
             return None
@@ -505,14 +536,14 @@ def _attempt(pixels, image, y, x, pitch):
     return None
 
 
-def decode(image):
+def decode(image, rows=None):
     image = image.convert('RGB')
     pixels = image.load()
-    for y, x, blue in _row_strips(pixels, image):
+    for y, x, blue in _row_strips(pixels, image, rows):
         trio_pitch = (blue - x) / 2
         # The trailing marker fixes the exact cell pitch for the whole strip.
         for trailer_left in _yellow_runs(pixels, y, blue, image.width):
-            for offset in (V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
+            for offset in (V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
                            V12_TRAILER_OFFSET,
                            V11_TRAILER_OFFSET,
                            V10_TRAILER_OFFSET,
