@@ -84,6 +84,7 @@ from .town import (
     KURRAN_SCAN_POINTS,
     QUARTERMASTER_LEWIS_SCAN_POINTS,
     THARYNN_SCAN_POINTS,
+    WILLIAM_MACGREGOR_SCAN_POINTS,
     repair_and_audit_at_merchant,
     train_at_mage_trainer,
     vendor_sell_junk,
@@ -520,8 +521,9 @@ def cmd_sell_junk(args):
     presets = {
         'kurran': ('Kurran Steele', 1.10, KURRAN_SCAN_POINTS, 'elwynn'),
         'lewis': ('Quartermaster Lewis', None, QUARTERMASTER_LEWIS_SCAN_POINTS, 'westfall'),
+        'macgregor': ('William MacGregor', None, WILLIAM_MACGREGOR_SCAN_POINTS, 'westfall'),
         'tharynn': ('Tharynn Bouden', None, THARYNN_SCAN_POINTS, 'elwynn'),
-        'custom': (args.npc or 'Kurran Steele', None, QUARTERMASTER_LEWIS_SCAN_POINTS, 'westfall'),
+        'custom': (args.npc or 'Kurran Steele', None, WILLIAM_MACGREGOR_SCAN_POINTS, 'westfall'),
     }
     npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
     if args.npc:
@@ -905,7 +907,7 @@ def build_parser():
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'tharynn', 'custom'), default='kurran')
+    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom'), default='kurran')
     p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
     p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
     p_sell.add_argument('--zone', choices=('elwynn', 'westfall'), default='', help='Zone context for safe finish')
@@ -913,7 +915,7 @@ def build_parser():
     p_sell.add_argument('--no-repair', action='store_true', help='Skip MerchantRepairAllButton click after selling')
     p_sell.add_argument('--keep-open', action='store_true', help='Do not close MerchantFrame after selling')
     p_sell.add_argument('--max-sales', type=int, default=64, help='Upper bound on sold junk slots per run')
-    p_sell.add_argument('--budget', type=float, default=120.0, help='Total time budget in seconds')
+    p_sell.add_argument('--budget', type=float, default=300.0, help='Total time budget in seconds')
     p_sell.set_defaults(func=cmd_sell_junk)
 
     p_esc = sub.add_parser('escape-drill', help='Controlled live verification of hotkey Frost Nova + W disengage')

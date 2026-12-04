@@ -60,6 +60,14 @@ THARYNN_SCAN_POINTS = (
     (1080, 540), (840, 540), (960, 580), (1140, 520),
 )
 
+# Sentinel Hill outdoor repair vendor William MacGregor at (0.5770, 0.5365) facing ~3.05 (S).
+# Covers mid-upper torso band (y=290..460) and center fallback, all strictly above telemetry strip.
+WILLIAM_MACGREGOR_SCAN_POINTS = (
+    (890, 340), (860, 340), (920, 340), (890, 380),
+    (850, 380), (930, 380), (890, 300), (960, 340),
+    (960, 400), (860, 420), (960, 480), (960, 520),
+)
+
 # Standard 3.3.5a bag bar button names for bags 0..4 (Backpack + 4 equipped bags).
 BAG_BAR_BUTTON_NAMES = (
     'MainMenuBarBackpackButton',
@@ -105,7 +113,7 @@ def _active_ui(runtime):
     return lambda: runtime.running and runtime.can_send_input()
 
 
-def _read_advancing(runtime, timeout=1.5):
+def _read_advancing(runtime, timeout=2.5):
     """Read a fresh advancing frame while allowing transient FrameGuard recovery after typing."""
     deadline = runtime.clock() + timeout
     while runtime.running and runtime.clock() < deadline:
@@ -751,19 +759,16 @@ class ReadOnlyLuaMerchantScanner:
     """
 
     SETUP_COMMANDS = (
-        '/run if not _WF then _WF=CreateFrame("Frame",nil,UIParent)_WF:SetFrameStrata("TOOLTIP")_WF:EnableMouse(false)_WF:SetPoint("TOP",0,-8)_WF:SetWidth(760)_WF:SetHeight(8)_WT={}end _WF:Show()',
+        '/run if not _WF then _WF=CreateFrame("Frame",nil,UIParent)_WF:SetFrameStrata("TOOLTIP")_WF:EnableMouse(false)_WF:SetPoint("TOP",0,-8)_WF:SetWidth(760)_WF:SetHeight(8)_WT={}end _WF:Show()function _WH() for i=1,#_WT do _WT[i]:Hide()end end',
         '/run function _WS(i,r,g,b) local t=_WT[i]if not t then t=_WF:CreateTexture(nil,"OVERLAY")t:SetWidth(8)t:SetHeight(8)t:SetPoint("TOPLEFT",(i-1)*8,0)_WT[i]=t end t:SetTexture(r,g,b,1)t:Show()end',
-        '/run function _WP(t,v,n) v=math.floor(tonumber(v)or 0)for _=1,n do t[#t+1]=v%256 v=math.floor(v/256)end end function _WH() for i=1,#_WT do _WT[i]:Hide()end end',
-        '/run function _WCK(b) local c,w=0,0 for i=1,#b do c=(c+b[i])%256 w=(w+i*b[i])%65521 end b[#b+1]=c b[#b+1]=w%256 end',
+        '/run function _WP(t,v,n) v=math.floor(tonumber(v)or 0)for _=1,n do t[#t+1]=v%256 v=math.floor(v/256)end end function _WCK(b) local c,w=0,0 for i=1,#b do c=(c+b[i])%256 w=(w+i*b[i])%65521 end b[#b+1]=c b[#b+1]=w%256 end',
         '/run function _WD(k,q,p) _WH()local b={90,k,q,#p}for i=1,#p do b[#b+1]=p[i]end _WCK(b)_WS(1,0,1,1)_WS(2,1,1,0)_WS(3,1,0,0)for i=1,#b do local v=b[i]/255 _WS(i+3,v,v,v)end _WS(#b+4,0,1,1)end',
         '/run if not _WG then _WG=CreateFrame("GameTooltip","_WG",nil,"GameTooltipTemplate")end function _WTX(t) return t==ITEM_SOULBOUND or t==ITEM_BIND_QUEST or t==ITEM_CONJURED end',
         '/run function _WB(b,s) _WG:SetOwner(WorldFrame,"ANCHOR_NONE")_WG:SetBagItem(b,s)for i=1,_WG:NumLines()do local l=_G["_WGTextLeft"..i]if l and _WTX(l:GetText()or"")then return 1 end end return 0 end',
         '/run function _WC(f) if not f or not f:IsVisible()then return 0,0 end local x,y=f:GetCenter()local s=f:GetEffectiveScale()if not x or not y or not s then return 0,0 end return math.floor(x*s+.5),math.floor(y*s+.5)end',
-        '/run function _WBF(b) for i=1,5 do local f=_G["ContainerFrame"..i]if f and f:IsShown()and f:GetID()==b then return i end end return 0 end',
-        '/run function _WBM() local m=0 for b=0,4 do if _WBF(b)>0 then m=m+2^b end end return m end',
+        '/run function _WBF(b) for i=1,5 do local f=_G["ContainerFrame"..i]if f and f:IsShown()and f:GetID()==b then return i end end return 0 end function _WBM() local m=0 for b=0,4 do if _WBF(b)>0 then m=m+2^b end end return m end',
         '/run function _WFL(b,s,it,lk,rd) local iq=GetContainerItemQuestInfo and GetContainerItemQuestInfo(b,s)return ((iq or it=="Quest")and 1 or 0)+(_WB(b,s)==1 and 2 or 0)+(it=="Consumable"and 4 or 0)+(lk and 8 or 0)+(rd and 16 or 0)end',
-        '/run function _WXY(f,i) if f>0 then return _WC(_G["ContainerFrame"..f.."Item"..i])end return 0,0 end',
-        '/run function _WPA(p,f,s,i,id,c,v,fl) local x,y=_WXY(f,i)_WP(p,s,1)_WP(p,i,1)_WP(p,x,2)_WP(p,y,2)_WP(p,id,4)_WP(p,c or 1,1)_WP(p,v or 0,4)_WP(p,0,1)_WP(p,fl,1)end',
+        '/run function _WPA(p,f,s,i,id,c,v,fl) local x,y=0,0 if f>0 then x,y=_WC(_G["ContainerFrame"..f.."Item"..i])end _WP(p,s,1)_WP(p,i,1)_WP(p,x,2)_WP(p,y,2)_WP(p,id,4)_WP(p,c or 1,1)_WP(p,v or 0,4)_WP(p,0,1)_WP(p,fl,1)end',
         '/run function _WPI(p,b,s,n,f,l) local _,c,k,_,d=GetContainerItemInfo(b,s)local _,_,q,_,_,t,_,_,_,_,v=GetItemInfo(l)if q~=0 then return 0 end _WPA(p,f,s,n+1-s,l:match("item:(%d+)"),c,v,_WFL(b,s,t,k,d))return 1 end',
         '/run function _WSH(b) local f=_WBF(b)local x,y=0,0 if f>0 then x,y=_WC(_G["ContainerFrame"..f.."CloseButton"])end local p={b,f,0,0,0,0}_WP(p,x,2)_WP(p,y,2)return p,GetContainerNumSlots(b)or 0,f end',
         '/run function _WSM(p,x,k,g,q) p[3]=x p[4]=k p[5]=k+g p[6]=g _WD(2,q,p)end',
@@ -772,9 +777,10 @@ class ReadOnlyLuaMerchantScanner:
 
     TEARDOWN_COMMAND = '/run if _WF then _WH()_WF:Hide()end'
 
-    def __init__(self, runtime, *, decode_strip=decode_town_strip_image):
+    def __init__(self, runtime, *, decode_strip=decode_town_strip_image, chunk_size=14):
         self.runtime = runtime
         self.decode_strip = decode_strip
+        self.chunk_size = chunk_size
         self._seq = 0
         self._installed = False
 
@@ -812,7 +818,7 @@ class ReadOnlyLuaMerchantScanner:
         if self._installed:
             return dict(ok=True, commands=0)
         for idx, cmd in enumerate(self.SETUP_COMMANDS):
-            res = send_chat_command(self.runtime, cmd, wait_after_s=0.12)
+            res = send_chat_command(self.runtime, cmd, wait_after_s=0.08, chunk_size=self.chunk_size)
             if not res['ok']:
                 return dict(ok=False, reason=f'setup_cmd_{idx}_' + res['reason'], state=res.get('state'))
         self._installed = True
@@ -824,12 +830,12 @@ class ReadOnlyLuaMerchantScanner:
         try:
             st = self.runtime.latest
             if st and not st.get('dead') and not st.get('combat') and not st.get('game_menu'):
-                send_chat_command(self.runtime, self.TEARDOWN_COMMAND, wait_after_s=0.10)
+                send_chat_command(self.runtime, self.TEARDOWN_COMMAND, wait_after_s=0.08, chunk_size=self.chunk_size)
         except Exception:
             pass
 
     def _query_strip(self, cmd, expected_kind, expected_seq, timeout=1.5):
-        res = send_chat_command(self.runtime, cmd, wait_after_s=0.15)
+        res = send_chat_command(self.runtime, cmd, wait_after_s=0.10, chunk_size=self.chunk_size)
         if not res['ok']:
             raise RuntimeError('chat_query_' + res['reason'])
         deadline = self.runtime.clock() + timeout
@@ -958,13 +964,18 @@ class ReadOnlyLuaMerchantScanner:
         )
 
 
-def _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, *, budget=4.5):
+def _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, *, budget=4.5, max_attempts=2):
     xy_pt = bag_bar_coords.get(bag_idx)
     if not xy_pt or (xy_pt[0] == 0 and xy_pt[1] == 0):
         return dict(ok=False, reason='bag_bar_coord_unavailable', bag=bag_idx)
     btn_name = BAG_BAR_BUTTON_NAMES[bag_idx]
-    res = click_named_button(runtime, xy_pt, btn_name, button='left', coord_space='raw', budget=budget)
-    runtime.sleep(0.28)
+    res = None
+    for _ in range(max_attempts):
+        res = click_named_button(runtime, xy_pt, btn_name, button='left', coord_space='raw', budget=budget)
+        if res['ok']:
+            runtime.sleep(0.28)
+            return res
+        runtime.sleep(0.10)
     return res
 
 
@@ -1352,7 +1363,7 @@ def vendor_sell_junk(
                         rep_xy,
                         'MerchantRepairAllButton',
                         button='left',
-                        budget=min(5.0, max(1.0, deadline - runtime.clock())),
+                        budget=5.0,
                     )
                     if rep['ok']:
                         break

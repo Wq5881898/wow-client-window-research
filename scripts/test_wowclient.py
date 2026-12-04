@@ -3348,6 +3348,7 @@ class VendorSellJunkTests(unittest.TestCase):
         from wowclient.town import (
             QUARTERMASTER_LEWIS_SCAN_POINTS,
             THARYNN_SCAN_POINTS,
+            WILLIAM_MACGREGOR_SCAN_POINTS,
             ReadOnlyLuaMerchantScanner,
         )
 
@@ -3364,7 +3365,7 @@ class VendorSellJunkTests(unittest.TestCase):
                 self.assertIsNone(re.search(pat, cmd), f'forbidden API {pat} in {cmd}')
 
         lo, hi = TELEMETRY_STRIP_AVOID_Y
-        for pt in (*QUARTERMASTER_LEWIS_SCAN_POINTS, *THARYNN_SCAN_POINTS):
+        for pt in (*QUARTERMASTER_LEWIS_SCAN_POINTS, *THARYNN_SCAN_POINTS, *WILLIAM_MACGREGOR_SCAN_POINTS):
             _, ry = screen_to_raw_ui(*pt)
             self.assertFalse(lo <= ry <= hi, f'scan point {pt} -> raw_y={ry:.1f} inside strip {(lo, hi)}')
 
