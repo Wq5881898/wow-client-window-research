@@ -2410,6 +2410,10 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
             westfall_plains_escape_bounds,
             westfall_plains_escape_heading,
         )
+        from wowclient.patrol import WESTFALL_PLAINS_BOX
+
+        # Patrol north bound must align with escape north bound (0.3600).
+        self.assertEqual(WESTFALL_PLAINS_BOX[2], 0.3600)
 
         # Northern high-risk zone (y < 0.36) is excluded from safe escape bounds.
         self.assertFalse(westfall_plains_escape_bounds(
@@ -2422,33 +2426,36 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
             make_state(pos_x=0.5453, pos_y=0.4183, zone_hash=HASH_ZONE_WESTFALL, subzone_hash=41309)
         ))
 
-        # Check dense grid including the 12-03 incident start (0.5453, 0.4183) and north edge.
-        xs = (0.505, 0.525, 0.5411, 0.5453, 0.560, 0.585)
-        ys = (0.3352, 0.362, 0.390, 0.4183, 0.435, 0.450, 0.472)
+        # Check dense grid inside & outside [0.495, 0.600] x [0.360, 0.480], including
+        # the 12-03 incident start (0.5453, 0.4183) and former north-singularity anchors
+        # (x=0.506 / 0.586, y in (0.466, 0.480] on odd attempts).
+        xs = (0.480, 0.495, 0.505, 0.506, 0.525, 0.5411, 0.5453, 0.560, 0.585, 0.586, 0.600, 0.615)
+        ys = (0.3352, 0.360, 0.362, 0.390, 0.4183, 0.435, 0.436, 0.450, 0.466, 0.467, 0.475, 0.480, 0.492)
         for x in xs:
             for y in ys:
                 st = make_state(pos_x=x, pos_y=y, zone_hash=HASH_ZONE_WESTFALL, subzone_hash=41309)
-                for attempt in range(4):
+                for attempt in range(8):
                     heading = westfall_plains_escape_heading(st, attempt=attempt)
                     dx, dy = forward_vector(heading)
+                    self.assertGreaterEqual(
+                        dy, -0.05,
+                        f'Escape from ({x},{y}) attempt={attempt} headed north (dy={dy:.4f}, h={heading:.4f})',
+                    )
                     if y <= 0.435:
                         self.assertGreater(
                             dy, 0.0,
                             f'Escape from ({x},{y}) attempt={attempt} must head south (dy>0), got dy={dy:.4f}',
                         )
-                    # Simulate forward escape motion and verify it never enters y < 0.36.
+                    # Long-distance forward escape ray must never cross north of y=0.360.
                     px, py = x, y
-                    for _ in range(40):
+                    for _ in range(120):
                         px += dx * 0.0025
                         py += dy * 0.0025
                         if y >= 0.360:
                             self.assertGreaterEqual(
                                 py, 0.360,
-                                f'Escape ray from ({x},{y}) attempt={attempt} crossed into north danger y={py:.4f}',
+                                f'Long escape ray from ({x},{y}) attempt={attempt} crossed into north danger y={py:.4f}',
                             )
-                        if not (0.4950 <= px <= 0.6000 and 0.3600 <= py <= 0.4800):
-                            if y >= 0.360:
-                                break
 
     def test_ensure_safe_finish_persists_past_initial_combat_unresolved_and_switches_escape_heading(self):
         from wowclient.constants import HASH_ZONE_WESTFALL, VK_7
@@ -2779,6 +2786,449 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
                 )
                 # Inspect-only after transient capture failure should NOT fail with world_frame_unavailable.
                 self.assertNotIn('world_frame_unavailable', rec['result'], rec)
+
+    def test_try_hotkey_nova_failed_event_uses_short_backoff_not_25s_lockout(self):
+        from wowclient.constants import EVENT_CAST_FAILED, EVENT_CAST_SUCCEEDED, REASON_NOT_READY, SPELL_FROST_NOVA, VK_7
+
+        now = [100.0]
+        keys = []
+        bound_bar = ActionBarConfig(frost_nova_key=VK_7)
+        tracker = NovaTracker(cooldown_s=25.0)
+
+        # First attempt hits residual server CD (failed_event with error_3): must NOT lock out 25s.
+        before1 = make_state(seq=1, combat=True, power=200, event_serial=10)
+        failed_after = make_state(
+            seq=2,
+            combat=True,
+            power=200,
+            event_serial=11,
+            events=[dict(serial=11, kind=EVENT_CAST_FAILED, spell=SPELL_FROST_NOVA, at=200, reason=REASON_NOT_READY)],
+        )
+        it1 = iter([before1, failed_after])
+        res1 = wowclient.try_hotkey_nova(
+            before1,
+            read=lambda: next(it1, failed_after),
+            send=lambda vk, down: keys.append((vk, down)),
+            allowed=lambda _s: True,
+            tracker=tracker,
+            action_bar=bound_bar,
+            failed_backoff_s=2.5,
+            clock=lambda: now[0],
+            sleep=lambda _s: None,
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res1['reason'], 'failed_event')
+        self.assertFalse(res1['succeeded'])
+        # Inside 2.5s backoff -> not ready yet.
+        now[0] += 1.0
+        self.assertFalse(tracker.ready(failed_after, now[0], min_mana=55, spell_id=SPELL_FROST_NOVA))
+        # After 2.6s (well below 25s CD) -> ready again and succeeds!
+        now[0] += 2.0
+        self.assertTrue(tracker.ready(failed_after, now[0], min_mana=55, spell_id=SPELL_FROST_NOVA))
+
+        before2 = make_state(seq=3, combat=True, power=200, event_serial=11)
+        ok_after = make_state(
+            seq=4,
+            combat=True,
+            power=145,
+            event_serial=12,
+            events=[dict(serial=12, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=300, reason=0)],
+        )
+        it2 = iter([before2, ok_after])
+        res2 = wowclient.try_hotkey_nova(
+            before2,
+            read=lambda: next(it2, ok_after),
+            send=lambda vk, down: keys.append((vk, down)),
+            allowed=lambda _s: True,
+            tracker=tracker,
+            action_bar=bound_bar,
+            failed_backoff_s=2.5,
+            clock=lambda: now[0],
+            sleep=lambda _s: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res2['succeeded'])
+        # After confirmed success, full 25s cooldown applies.
+        now[0] += 10.0
+        self.assertFalse(tracker.ready(ok_after, now[0], min_mana=55, spell_id=SPELL_FROST_NOVA))
+        now[0] += 16.0
+        self.assertTrue(tracker.ready(ok_after, now[0], min_mana=55, spell_id=SPELL_FROST_NOVA))
+
+    def test_retreat_with_nova_stops_early_when_diverging_outside_bounds(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.navigation import forward_vector, westfall_plains_escape_bounds
+
+        class MultiPollLease:
+            def __init__(self, send, seconds, press=True):
+                self.send = send
+                self.seconds = seconds
+                self.press = press
+                self._polls = 0
+                self.expired = self
+
+            def wait(self, _timeout=0.0):
+                self._polls += 1
+                return self._polls > 60
+
+            def __enter__(self):
+                if self.press:
+                    self.send(True)
+                return self
+
+            def __exit__(self, *_exc):
+                self.send(False)
+
+        now = [0.0]
+        seq = [1]
+        # Start just north of safe box (y=0.350 < 0.360) and force a bad heading due north (0.0).
+        pos = [0.545, 0.350]
+        facing = [0.0]
+        w_held = [False]
+
+        def send(vk, down):
+            if vk == VK_W:
+                w_held[0] = down
+            elif vk in (0x25, 0x27) and not down:
+                facing[0] = 0.0
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.10
+            if w_held[0]:
+                dx, dy = forward_vector(facing[0])
+                pos[0] += dx * 0.0025
+                pos[1] += dy * 0.0025
+            return make_state(
+                seq=seq[0],
+                game_ms=seq[0] * 100,
+                combat=True,
+                dead=False,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=facing[0],
+                speed=7.0 if w_held[0] else 0.0,
+                zone_hash=HASH_ZONE_WESTFALL,
+                subzone_hash=41309,
+            )
+
+        started_at = now[0]
+        rec = retreat_with_nova(
+            read(),
+            read=read,
+            send=send,
+            running=lambda: True,
+            heading_fn=lambda _s: 0.0,  # Pure north: diverges away from safe box!
+            in_bounds=westfall_plains_escape_bounds,
+            allow_nova=False,
+            max_run_s=15.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=MultiPollLease,
+        )
+        self.assertIn('boundary_stop', rec, rec)
+        self.assertEqual(rec.get('boundary_stop_reason'), 'oob_diverging', rec)
+        # Must stop rapidly (2 diverging ticks) instead of running 4-8s deeper into danger.
+        self.assertLess(now[0] - started_at, 1.5)
+        self.assertGreater(pos[1], 0.340)
+
+    def test_ensure_safe_finish_drains_live_combat_regardless_of_logout_error_code_and_retries_final_logout(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            game_ms = [1000]
+            combat = [False]
+            logout_calls = [0]
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    if vk == VK_W and down:
+                        combat[0] = False
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                game_ms[0] += 100
+                now[0] += 0.1
+                return make_state(
+                    sequence=seq[0],
+                    game_ms=game_ms[0],
+                    combat=combat[0],
+                    dead=False,
+                    health=180,
+                    max_health=232,
+                    power=400,
+                    facing=math.pi,
+                )
+
+            def fake_logout(rt, **kwargs):
+                logout_calls[0] += 1
+                if logout_calls[0] <= 3:
+                    # Simulate non-whitelist error code while player is alive and in combat!
+                    combat[0] = True
+                    frame = decode_fake(None)
+                    rt.telemetry.latest = frame
+                    code = 'menu_button_focus_lost_before_click' if logout_calls[0] == 1 else 'logout_interrupted_by_combat_or_death'
+                    return dict(result=code, last_world_frame=frame, ambushes=[])
+                # 4th call (final logout after 3rd drain clears combat) must execute and succeed!
+                return dict(result='character_selection_confirmed', last_world_frame=rt.latest, ambushes=[])
+
+            def fake_drain(rt, **kwargs):
+                combat[0] = False
+                st = decode_fake(None)
+                return st, [dict(origin='safe_finish_round_1', actions=['retreat'], xp_gain=0, state=st)]
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='safe_finish_non_whitelist_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with mock.patch('wowclient.recovery.logout_via_menu', side_effect=fake_logout), \
+                        mock.patch('wowclient.recovery._drain_combat_first', side_effect=fake_drain):
+                    fin = wowclient.ensure_safe_finish(
+                        rt,
+                        after='logout',
+                        selection_reference=ref_img,
+                        lease_type=InstantLease,
+                    )
+
+            self.assertEqual(fin['result'], 'character_selection_confirmed', fin)
+            self.assertEqual(logout_calls[0], 4)
+            self.assertEqual(len(fin['ambushes']), 3)
+
+    def test_logout_via_menu_and_safe_finish_tolerate_transient_capture_errors(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            game_ms = [1000]
+            menu_open = [False]
+            logged_out = [False]
+            menu_wait_glitches = [2]
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+            menu_img = Image.new('RGB', (1920, 1080), (10, 10, 10))
+            px = menu_img.load()
+            for row_y in (360, 410, 460, 510, 574, 624, 674):
+                for rx in range(880, 1040):
+                    for rdy in range(-5, 6):
+                        px[rx, row_y + rdy] = (180, 20, 20)
+
+            menu_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(1285, 1055),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+            logout_world = FakeCursorWorld(
+                start_xy=screen_to_raw_ui(1285, 1055),
+                target_xy=screen_to_raw_ui(960, 574),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonLogout'),
+            )
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    pass
+
+                def move_mouse_rel(self, dx, dy):
+                    (logout_world if menu_open[0] else menu_world).move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if not menu_open[0]:
+                            menu_open[0] = True
+                        else:
+                            logged_out[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def capture():
+                if logged_out[0]:
+                    return ref_img
+                return menu_img if menu_open[0] else Image.new('RGB', (1920, 1080), (20, 20, 20))
+
+            def decode_fake(_im):
+                if logged_out[0]:
+                    raise ValueError('telemetry absent')
+                # Inject 2 transient capture errors right while waiting for GameMenu to open!
+                if menu_open[0] and menu_wait_glitches[0] > 0:
+                    menu_wait_glitches[0] -= 1
+                    raise ValueError('live telemetry absent or invalid')
+                seq[0] += 1
+                game_ms[0] += 100
+                now[0] += 0.1
+                w = logout_world if menu_open[0] else menu_world
+                st = w.read(dict(
+                    sequence=seq[0],
+                    game_ms=game_ms[0],
+                    game_menu=menu_open[0],
+                    combat=False,
+                    dead=False,
+                ))
+                now[0] = max(now[0], w.now)
+                return st
+
+            tel = TelemetryReader(
+                capture=capture,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='logout_transient_menu_wait_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                # Also verify ensure_safe_finish catches a transient RuntimeError from logout_via_menu once.
+                real_logout = wowclient.recovery.logout_via_menu
+                raised_once = [False]
+
+                def flaky_logout(*args, **kwargs):
+                    if not raised_once[0]:
+                        raised_once[0] = True
+                        raise RuntimeError('capture interrupted')
+                    return real_logout(*args, **kwargs)
+
+                with mock.patch('wowclient.recovery.logout_via_menu', side_effect=flaky_logout):
+                    fin = wowclient.ensure_safe_finish(
+                        rt,
+                        after='logout',
+                        selection_reference=ref_img,
+                        lease_type=InstantLease,
+                    )
+
+            self.assertEqual(fin['result'], 'character_selection_confirmed', fin)
+            self.assertEqual(menu_wait_glitches[0], 0)
+            self.assertTrue(raised_once[0])
+
+    def test_release_and_accept_corpse_popup_servo_transient_and_unavailable_handling(self):
+        from wowclient.recovery import accept_corpse_popup_servo, release_spirit_servo
+
+        # Part 1: release_spirit_servo returns structured release_telemetry_unavailable when frames stay absent.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+
+            class DummyBackend:
+                def send_key(self, vk, down):
+                    pass
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            tel_bad = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=lambda _im: (_ for _ in ()).throw(ValueError('live telemetry absent or invalid')),
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='release_unavail_test',
+                run_dir=Path(tmp) / 'run1',
+                telemetry=tel_bad,
+                input_backend=DummyBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rel = release_spirit_servo(rt, read_timeout=0.5, max_transient_capture_failures=2)
+                self.assertEqual(rel['result'], 'release_telemetry_unavailable', rel)
+                acc = accept_corpse_popup_servo(rt, max_transient_capture_failures=2)
+                self.assertEqual(acc['result'], 'accept_telemetry_unavailable', acc)
+
+        # Part 2: accept_corpse_popup_servo tolerates transient capture failures right at entry and mid-aim.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            entry_bad = [2]
+            accepted = [False]
+            nudges = [0]
+            world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=(700, 560),
+                gain=(1.5, -1.5),
+                focus_field='corpse_popup_focused',
+                focus_hash=True,
+            )
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    pass
+
+                def move_mouse_rel(self, dx, dy):
+                    if dx == 0 and dy == -60:
+                        nudges[0] += 1
+                    world.move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        accepted[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                if entry_bad[0] > 0:
+                    entry_bad[0] -= 1
+                    raise ValueError('live telemetry absent or invalid')
+                st = world.read(dict(
+                    dead=not accepted[0],
+                    health=116 if accepted[0] else 1,
+                    corpse_exists=not accepted[0],
+                    corpse_popup_state=0 if accepted[0] else 2,
+                    corpse_popup_x=0 if accepted[0] else 700,
+                    corpse_popup_y=0 if accepted[0] else 560,
+                ))
+                now[0] = max(now[0], world.now)
+                return st
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='accept_transient_test',
+                run_dir=Path(tmp) / 'run2',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rec = accept_corpse_popup_servo(rt)
+                self.assertEqual(rec['result'], 'resurrected', rec)
+                self.assertTrue(rec['submitted'])
+                self.assertGreaterEqual(nudges[0], 1)
 
 
 if __name__ == '__main__':

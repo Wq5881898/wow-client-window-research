@@ -29,6 +29,7 @@ from client_timed_key import TimedKey
 
 from .constants import (
     ActionBarConfig,
+    ELWYNN_XY_RATIO,
     EVENT_CAST_SUCCEEDED,
     EVENT_UI_ERROR,
     REASON_FACING,
@@ -96,10 +97,12 @@ class NovaTracker:
     def __init__(self, cooldown_s=25.0):
         self.cooldown_s = cooldown_s
         self.last_cast_mono = -1e9
+        self.retry_after_mono = -1e9
 
     def ready(self, state, now, *, min_mana=55, spell_id=122):
         return (
             (now - self.last_cast_mono) >= self.cooldown_s
+            and now >= self.retry_after_mono
             and spell_id in state.get('known_spells', ())
             and state.get('power', 0) >= min_mana
             and not state.get('dead')
@@ -215,17 +218,23 @@ def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
 
 
 def try_hotkey_nova(state, *, read, send, allowed, tracker,
-                    action_bar=None, clock=time.monotonic,
-                    sleep=time.sleep, lease_type=TimedKey):
-    """Fire Frost Nova via configured action-bar hotkey if bound, learned, off CD, and enough mana."""
+                    action_bar=None, failed_backoff_s=2.5,
+                    clock=time.monotonic, sleep=time.sleep,
+                    lease_type=TimedKey):
+    """Fire Frost Nova via configured action-bar hotkey if bound, learned, off CD, and enough mana.
+
+    Only records full `cooldown_s` (25s) when `cast_instant_hotkey` confirms
+    `succeeded=True`; on `failed_event` (e.g. residual server CD `error_3`) or
+    `unconfirmed`, applies a short retry backoff (`failed_backoff_s`) instead
+    of locking out Nova for 25 seconds.
+    """
     bar = action_bar or ActionBarConfig()
     if bar.frost_nova_key is None:
         return dict(submitted=False, succeeded=False, reason='hotkey_unbound', before=state, after=state)
     now = clock()
     if not tracker.ready(state, now, min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
         return dict(submitted=False, succeeded=False, reason='not_ready', before=state, after=state)
-    tracker.last_cast_mono = now
-    return cast_instant_hotkey(
+    res = cast_instant_hotkey(
         bar.frost_nova_key,
         bar.frost_nova_spell,
         read=read,
@@ -235,6 +244,12 @@ def try_hotkey_nova(state, *, read, send, allowed, tracker,
         sleep=sleep,
         lease_type=lease_type,
     )
+    if res.get('succeeded'):
+        tracker.last_cast_mono = clock()
+        tracker.retry_after_mono = -1e9
+    elif res.get('submitted'):
+        tracker.retry_after_mono = clock() + failed_backoff_s
+    return res
 
 
 @dataclass
@@ -533,9 +548,58 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     )
 
 
+def _distance_to_bounds(state, in_bounds):
+    """Estimate aspect-corrected distance from `state` to the safe box `in_bounds`.
+
+    Uses exact rectangle distance when `in_bounds` exposes `.bounds_box`
+    `(xmin, xmax, ymin, ymax)`; otherwise probes 8 cardinal/diagonal rays with
+    binary refinement so arbitrary custom `in_bounds` lambdas are also supported.
+    Returns `0.0` if already inside bounds, or `None` if no in-bounds region is nearby.
+    """
+    if in_bounds is None or in_bounds(state):
+        return 0.0
+    x, y = state['pos_x'], state['pos_y']
+    box = getattr(in_bounds, 'bounds_box', None)
+    if box is not None and len(box) == 4:
+        x0, x1, y0, y1 = box
+        dx = max(x0 - x, 0.0, x - x1)
+        dy = max(y0 - y, 0.0, y - y1)
+        return math.hypot(dx / ELWYNN_XY_RATIO, dy)
+
+    dirs = (
+        (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+        (0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, 0.7071), (-0.7071, -0.7071),
+    )
+    radii = (0.002, 0.005, 0.010, 0.020, 0.040, 0.080, 0.150)
+    best = None
+    for ux, uy in dirs:
+        hit_r = None
+        prev_r = 0.0
+        for r in radii:
+            if best is not None and prev_r >= best:
+                break
+            probe = dict(state, pos_x=x + ux * r * ELWYNN_XY_RATIO, pos_y=y + uy * r)
+            if in_bounds(probe):
+                hit_r = r
+                break
+            prev_r = r
+        if hit_r is not None:
+            lo, hi = prev_r, hit_r
+            for _ in range(8):
+                mid = 0.5 * (lo + hi)
+                probe = dict(state, pos_x=x + ux * mid * ELWYNN_XY_RATIO, pos_y=y + uy * mid)
+                if in_bounds(probe):
+                    hi = mid
+                else:
+                    lo = mid
+            if best is None or hi < best:
+                best = hi
+    return best
+
+
 def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       heading_fn=None, in_bounds=None, allow_nova=True,
-                      action_bar=None, max_run_s=35.0,
+                      action_bar=None, max_run_s=35.0, reentry_grace_s=4.0,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
     """Single-turn forward escape with optional instant hotkey Frost Nova (`4`).
@@ -615,7 +679,10 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     motion_at = clock()
     run_started = motion_at
     entered_bounds = (in_bounds is None) or bool(in_bounds(state))
-    reentry_grace_s = min(8.0, max_run_s)
+    grace_s = min(reentry_grace_s, max_run_s)
+    oob_best_dist = None if entered_bounds else _distance_to_bounds(state, in_bounds)
+    oob_prev_dist = oob_best_dist
+    oob_diverge_steps = 0
     with lease_type(lambda down: send(VK_W, down), max_run_s) as lease:
         while not lease.expired.wait(0.05):
             state = read()
@@ -631,9 +698,22 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             if in_bounds is not None:
                 if in_bounds(state):
                     entered_bounds = True
-                elif entered_bounds or (clock() - run_started) >= reentry_grace_s:
+                elif entered_bounds or (clock() - run_started) >= grace_s:
                     rec['boundary_stop'] = state
                     break
+                else:
+                    cur_dist = _distance_to_bounds(state, in_bounds)
+                    if cur_dist is not None and oob_prev_dist is not None:
+                        if cur_dist > oob_prev_dist + 1e-5:
+                            oob_diverge_steps += 1
+                        elif cur_dist < oob_prev_dist - 1e-5:
+                            oob_diverge_steps = 0
+                            oob_best_dist = min(oob_best_dist, cur_dist)
+                        oob_prev_dist = cur_dist
+                        if oob_diverge_steps >= 2 and (cur_dist - oob_best_dist) >= 0.0004:
+                            rec['boundary_stop'] = state
+                            rec['boundary_stop_reason'] = 'oob_diverging'
+                            break
             if allow_nova and state['combat'] and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
                 rec['moving_nova'] = try_hotkey_nova(
                     state,
@@ -798,7 +878,7 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
 def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   multiple, nova_tracker=None, heading_fn=None, in_bounds=None,
                   action_bar=None, facing_offsets=OPPOSITE_THEN_SIDES,
-                  hover_guid=None, select_hovered=None,
+                  hover_guid=None, select_hovered=None, max_run_s=35.0,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
 
@@ -859,6 +939,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             in_bounds=in_bounds,
             allow_nova=True,
             action_bar=bar,
+            max_run_s=max_run_s,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,

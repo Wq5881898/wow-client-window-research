@@ -115,7 +115,7 @@ WESTFALL_PLAINS_LOOP = (
     (0.5680, 0.4050),
     (0.5620, 0.3720),
 )
-WESTFALL_PLAINS_BOX = (0.5150, 0.5800, 0.3500, 0.4450)
+WESTFALL_PLAINS_BOX = (0.5150, 0.5800, 0.3600, 0.4450)
 WESTFALL_EAST_EXTENSION = WESTFALL_PLAINS_LOOP[:4] + ((0.5740, 0.4050),) + WESTFALL_PLAINS_LOOP[5:]
 # Compare the southern sweep without adding an unwalked diagonal connector.
 # The reverse legs are trial segments; keep the original field/escape bounds.
@@ -154,6 +154,7 @@ def make_box_bounds(box, zone_hash=HASH_ZONE_ELWYNN_FOREST,
             and ymin <= state['pos_y'] <= ymax
         )
 
+    in_bounds.bounds_box = (xmin, xmax, ymin, ymax)
     return in_bounds
 
 

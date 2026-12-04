@@ -364,6 +364,9 @@ def eastvale_safe_escape_bounds(state):
     )
 
 
+eastvale_safe_escape_bounds.bounds_box = (0.6650, 0.7545, 0.6700, 0.7220)
+
+
 def eastvale_safe_escape_heading(state):
     """Choose a verified open dry-ground escape heading across Eastvale."""
     if north_east_dry_lane(state) and state['pos_x'] <= 0.732:
@@ -460,14 +463,19 @@ def westfall_plains_escape_bounds(state):
     )
 
 
+westfall_plains_escape_bounds.bounds_box = (0.4950, 0.6000, 0.3600, 0.4800)
+
+
 def westfall_plains_escape_heading(state, *, attempt=0):
     """Choose a verified safe escape heading across Westfall plains (never north into y < 0.36).
 
     - From north/central plains (`y <= 0.435`): flee strictly southward toward the
       verified open southern plains (`y >= 0.460`), cycling south / SW / SE across
       retry attempts so boundary or terrain blocks never trap the character.
-    - From southern plains (`y > 0.435`): glide laterally west or east along the
-      verified safe southern band (`y in [0.454, 0.466]`), never reversing north.
+    - From southern plains (`y > 0.435`): glide laterally west or east using
+      relative horizontal offsets (`+-0.060`) with `dy_step >= 0.0`, eliminating
+      the fixed-anchor pure-north singularity at `x ~= 0.506 / 0.586` and
+      `y > 0.466`. Every `(x, y, attempt)` guarantees `dy >= 0.0` (never north).
     """
     x, y = xy(state)
     if y <= 0.435:
@@ -477,13 +485,15 @@ def westfall_plains_escape_heading(state, *, attempt=0):
             (0.580, 0.460),
         )
         return heading_to((x, y), south_targets[attempt % len(south_targets)])
-    target_y = min(max(y, 0.454), 0.466)
-    west_goal = (0.506, target_y)
-    east_goal = (0.586, target_y)
-    if attempt % 2 == 0:
-        goal = west_goal if x >= 0.545 else east_goal
+
+    primary_dir = -1.0 if x >= 0.545 else 1.0
+    phase = attempt % 4
+    lateral_dir = primary_dir if (phase % 2 == 0) else -primary_dir
+    if phase < 2:
+        dy_step = max(0.0, 0.464 - y)
     else:
-        goal = east_goal if x >= 0.545 else west_goal
+        dy_step = max(0.008, 0.468 - y) if y < 0.472 else 0.004
+    goal = (x + lateral_dir * 0.060, y + dy_step)
     return heading_to((x, y), goal)
 
 
