@@ -237,7 +237,7 @@ def cmd_recover(args):
     bounds_fn = westfall_open_bounds if args.zone == 36615 else eastvale_safe_escape_bounds
     heading_fn = (
         (lambda s: heading_to(xy(s), exit_waypoints[-1])) if exit_waypoints
-        else (eastvale_safe_escape_heading if args.zone != 36615 else (lambda s: 1.57))
+        else (eastvale_safe_escape_heading if args.zone != 36615 else westfall_plains_escape_heading)
     )
     with ClientRuntime.live(
         run_prefix='recover',

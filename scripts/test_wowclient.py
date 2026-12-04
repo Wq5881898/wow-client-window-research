@@ -2403,6 +2403,383 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
         for a, b in zip(perimeter, perimeter[1:] + perimeter[:1]):
             self.assertIn((a, b), known)
 
+    def test_westfall_plains_escape_heading_never_leads_north_into_danger_zone(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.navigation import (
+            forward_vector,
+            westfall_plains_escape_bounds,
+            westfall_plains_escape_heading,
+        )
+
+        # Northern high-risk zone (y < 0.36) is excluded from safe escape bounds.
+        self.assertFalse(westfall_plains_escape_bounds(
+            make_state(pos_x=0.5411, pos_y=0.3352, zone_hash=HASH_ZONE_WESTFALL, subzone_hash=41309)
+        ))
+        self.assertFalse(westfall_plains_escape_bounds(
+            make_state(pos_x=0.5450, pos_y=0.3590, zone_hash=HASH_ZONE_WESTFALL, subzone_hash=41309)
+        ))
+        self.assertTrue(westfall_plains_escape_bounds(
+            make_state(pos_x=0.5453, pos_y=0.4183, zone_hash=HASH_ZONE_WESTFALL, subzone_hash=41309)
+        ))
+
+        # Check dense grid including the 12-03 incident start (0.5453, 0.4183) and north edge.
+        xs = (0.505, 0.525, 0.5411, 0.5453, 0.560, 0.585)
+        ys = (0.3352, 0.362, 0.390, 0.4183, 0.435, 0.450, 0.472)
+        for x in xs:
+            for y in ys:
+                st = make_state(pos_x=x, pos_y=y, zone_hash=HASH_ZONE_WESTFALL, subzone_hash=41309)
+                for attempt in range(4):
+                    heading = westfall_plains_escape_heading(st, attempt=attempt)
+                    dx, dy = forward_vector(heading)
+                    if y <= 0.435:
+                        self.assertGreater(
+                            dy, 0.0,
+                            f'Escape from ({x},{y}) attempt={attempt} must head south (dy>0), got dy={dy:.4f}',
+                        )
+                    # Simulate forward escape motion and verify it never enters y < 0.36.
+                    px, py = x, y
+                    for _ in range(40):
+                        px += dx * 0.0025
+                        py += dy * 0.0025
+                        if y >= 0.360:
+                            self.assertGreaterEqual(
+                                py, 0.360,
+                                f'Escape ray from ({x},{y}) attempt={attempt} crossed into north danger y={py:.4f}',
+                            )
+                        if not (0.4950 <= px <= 0.6000 and 0.3600 <= py <= 0.4800):
+                            if y >= 0.360:
+                                break
+
+    def test_ensure_safe_finish_persists_past_initial_combat_unresolved_and_switches_escape_heading(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL, VK_7
+        from wowclient.navigation import (
+            forward_vector,
+            westfall_plains_escape_bounds,
+            westfall_plains_escape_heading,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            pos = [0.5411, 0.3352]  # Started just outside north bound (replays 12-03 incident!)
+            facing = [0.0]
+            combat = [True]
+            menu_open = [False]
+            logged_out = [False]
+            w_held = [False]
+            turn_key = [None]
+            nova_casts = [0]
+            injected_glitch = [False]
+            seq = [10]
+            game_ms = [1000]
+            escape_headings_seen = []
+
+            menu_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(1285, 1055),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+            logout_world = FakeCursorWorld(
+                start_xy=screen_to_raw_ui(1285, 1055),
+                target_xy=screen_to_raw_ui(960, 574),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonLogout'),
+            )
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+            menu_img = Image.new('RGB', (1920, 1080), (10, 10, 10))
+            px = menu_img.load()
+            for row_y in (360, 410, 460, 510, 574, 624, 674):
+                for rx in range(880, 1040):
+                    for rdy in range(-5, 6):
+                        px[rx, row_y + rdy] = (180, 20, 20)
+
+            last_heading = [math.pi]
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    if vk == VK_7 and down and combat[0]:
+                        nova_casts[0] += 1
+                    elif vk == VK_W:
+                        w_held[0] = down
+                    elif vk in (0x25, 0x27) and not down:
+                        facing[0] = last_heading[0]
+
+                def move_mouse_rel(self, dx, dy):
+                    (logout_world if menu_open[0] else menu_world).move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if not menu_open[0]:
+                            menu_open[0] = True
+                        else:
+                            logged_out[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def advance(dt):
+                now[0] += dt
+
+            def capture():
+                if logged_out[0]:
+                    return ref_img
+                return menu_img if menu_open[0] else Image.new('RGB', (1920, 1080), (20, 20, 20))
+
+            def decode_fake(_im):
+                if logged_out[0]:
+                    raise ValueError('telemetry absent')
+                # Inject a transient single-frame decode glitch once mid-drain.
+                if combat[0] and seq[0] == 35 and not injected_glitch[0]:
+                    injected_glitch[0] = True
+                    raise ValueError('live telemetry absent or invalid')
+                seq[0] += 1
+                game_ms[0] += 120
+                now[0] += 0.12
+                if w_held[0]:
+                    dx, dy = forward_vector(facing[0])
+                    pos[0] += dx * 0.015
+                    pos[1] += dy * 0.015
+                    # Require sustained southward escape across multiple rounds (y >= 0.445) to break combat.
+                    if combat[0] and pos[1] >= 0.445 and len(escape_headings_seen) >= 4:
+                        combat[0] = False
+                if combat[0]:
+                    return make_state(
+                        sequence=seq[0],
+                        game_ms=game_ms[0],
+                        health=137,
+                        max_health=232,
+                        power=520,
+                        combat=True,
+                        dead=False,
+                        speed=7.0 if w_held[0] else 0.0,
+                        pos_x=pos[0],
+                        pos_y=pos[1],
+                        facing=facing[0],
+                        zone_hash=HASH_ZONE_WESTFALL,
+                        subzone_hash=41309,
+                        level=13,
+                        target_guid='0xLV14_MOB',
+                        target_exists=True,
+                        target_attackable=True,
+                        target_dead=False,
+                        target_class=1,
+                        target_level=14,
+                        target_health=282,
+                        target_max_health=300,
+                        target_attacking_player=True,
+                        attacker_guid='0xLV14_MOB',
+                        attacker_serial=11,
+                        attacker_at=game_ms[0],
+                    )
+                w = logout_world if menu_open[0] else menu_world
+                st = w.read(dict(
+                    sequence=seq[0],
+                    game_ms=game_ms[0],
+                    game_menu=menu_open[0],
+                    combat=False,
+                    dead=False,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    subzone_hash=41309,
+                ))
+                now[0] = max(now[0], w.now)
+                return st
+
+            def tracked_heading(s, *, attempt=0):
+                h = westfall_plains_escape_heading(s, attempt=attempt)
+                last_heading[0] = h
+                escape_headings_seen.append((attempt, round(h, 3), round(s['pos_y'], 4)))
+                return h
+
+            tel = TelemetryReader(
+                capture=capture,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='safe_finish_persist_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=advance,
+            ) as rt:
+                fin = wowclient.ensure_safe_finish(
+                    rt,
+                    after='logout',
+                    selection_reference=ref_img,
+                    action_bar=ActionBarConfig(frost_nova_key=VK_7, fire_blast_key=None),
+                    escape_heading_fn=tracked_heading,
+                    escape_bounds_fn=westfall_plains_escape_bounds,
+                    combat_drain_budget_s=90.0,
+                    lease_type=InstantLease,
+                )
+
+            self.assertEqual(fin['result'], 'character_selection_confirmed', fin)
+            self.assertGreaterEqual(len(escape_headings_seen), 4)
+            # Attempts must advance across rounds (rotating safe directions, never abandoning at 3).
+            attempts_used = {a for a, _, _ in escape_headings_seen}
+            self.assertGreaterEqual(len(attempts_used), 4)
+            self.assertGreaterEqual(nova_casts[0], 1)
+            self.assertGreaterEqual(pos[1], 0.445)
+
+    def test_ensure_safe_finish_records_player_dead_cleanly_without_logout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            game_ms = [100]
+            reads = [0]
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    pass
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                reads[0] += 1
+                seq[0] += 1
+                game_ms[0] += 60
+                dead = reads[0] >= 5
+                return make_state(
+                    sequence=seq[0],
+                    game_ms=game_ms[0],
+                    health=0 if dead else 20,
+                    max_health=232,
+                    combat=not dead,
+                    dead=dead,
+                    target_guid='0xELITE',
+                    target_exists=not dead,
+                    target_attackable=not dead,
+                    target_level=18,
+                    target_health=400,
+                    target_max_health=400,
+                    attacker_guid='0xELITE',
+                    attacker_serial=1,
+                    attacker_at=game_ms[0],
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='safe_finish_dead_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                fin = wowclient.ensure_safe_finish(
+                    rt,
+                    after='logout',
+                    selection_reference=Image.new('RGB', (1920, 1080), (40, 50, 60)),
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(fin['result'], 'player_dead', fin)
+            self.assertIsNone(fin['logout'])
+            self.assertTrue(fin['final']['dead'])
+
+    def test_release_spirit_servo_and_recover_tolerate_transient_capture_failure(self):
+        from wowclient.constants import HASH_STATIC_POPUP_BUTTON1, HASH_ZONE_WESTFALL
+        from wowclient.recovery import recover_corpse_and_revive, release_spirit_servo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            bad_frames_left = [2]
+            released = [False]
+            nudges = [0]
+            world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(960, 232),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=HASH_STATIC_POPUP_BUTTON1,
+            )
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    pass
+
+                def move_mouse_rel(self, dx, dy):
+                    if dx == 0 and dy == -60:
+                        nudges[0] += 1
+                    world.move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        released[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                if bad_frames_left[0] > 0:
+                    bad_frames_left[0] -= 1
+                    raise ValueError('live telemetry absent or invalid')
+                extra = dict(
+                    dead=True,
+                    health=1 if released[0] else 0,
+                    corpse_exists=released[0],
+                    corpse_x=0.5411 if released[0] else 0.0,
+                    corpse_y=0.3352 if released[0] else 0.0,
+                    pos_x=0.5620 if released[0] else 0.5411,
+                    pos_y=0.5150 if released[0] else 0.3352,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    subzone_hash=41309,
+                    corpse_popup_state=2 if released[0] else 0,
+                    corpse_popup_x=750 if released[0] else 0,
+                    corpse_popup_y=700 if released[0] else 0,
+                )
+                st = world.read(extra)
+                now[0] = max(now[0], world.now)
+                return st
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='release_transient_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rel = release_spirit_servo(rt)
+                self.assertEqual(rel['result'], 'released_to_graveyard', rel)
+                self.assertGreaterEqual(nudges[0], 1)
+
+                # Now inject another transient capture failure right at recover_corpse_and_revive entry.
+                bad_frames_left[0] = 1
+                rec = recover_corpse_and_revive(
+                    rt,
+                    waypoints=(),
+                    exit_waypoints=(),
+                    expected_zone_hash=HASH_ZONE_WESTFALL,
+                    inspect_only=True,
+                )
+                # Inspect-only after transient capture failure should NOT fail with world_frame_unavailable.
+                self.assertNotIn('world_frame_unavailable', rec['result'], rec)
+
 
 if __name__ == '__main__':
     unittest.main()

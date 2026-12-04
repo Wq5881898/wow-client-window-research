@@ -12,6 +12,8 @@ stack with composable functions that:
   5. Log out safely via UI menu buttons (`MainMenuMicroButton` -> `GameMenuButtonLogout`),
      never pressing Esc on fullscreen or login screens.
 """
+import inspect
+import math
 import time
 
 from client_ambush_response import AmbushResponse
@@ -46,7 +48,7 @@ from .navigation import (
     xy,
 )
 from .targeting import loot_corpse_by_guid, rest_until_ready
-from .telemetry import wait_advancing_frames
+from .telemetry import frames_advance, wait_advancing_frames
 
 
 def selection_screen_matches(image, reference, max_channel_diff=3.0):
@@ -133,27 +135,51 @@ def enter_world_from_selection(runtime, *, reference_image, expect_ghost=False,
     return rec
 
 
-def release_spirit_servo(runtime, *, screen_xy=(960, 232), aim_budget=6.0, wait_ghost_s=18.0):
+def release_spirit_servo(runtime, *, screen_xy=(960, 232), aim_budget=6.0, wait_ghost_s=18.0,
+                         read_timeout=5.0, max_transient_capture_failures=3):
     """Click `Release Spirit` (`StaticPopup1Button1`) via closed-loop servo when dead & unreleased.
 
     Refuses to click if already a ghost (`corpse_exists == True`) or alive (`not dead`).
     Waits through the graveyard teleport loading transition until `dead and health == 1 and corpse_exists`.
+    Tolerates bounded transient `capture interrupted` / advancing-frame hiccups (e.g. a 1-frame
+    strip occlusion or brief render stall) instead of aborting corpse recovery immediately.
     """
     runtime.phase('release_spirit_servo')
 
     def read_adv():
-        end = runtime.clock() + 1.5
+        end = runtime.clock() + read_timeout
+        capture_failures = 0
+        nudged = False
+        last_exc = None
         while runtime.running and runtime.clock() < end:
             try:
                 return runtime.read(allow_ui_open=True)
             except RuntimeError as exc:
-                if str(exc) in ('waiting for advancing game frames', 'capture interrupted'):
+                last_exc = exc
+                msg = str(exc)
+                if msg == 'waiting for advancing game frames':
                     runtime.sleep(0.05)
                     continue
+                if msg == 'capture interrupted':
+                    capture_failures += 1
+                    if capture_failures > max_transient_capture_failures:
+                        raise
+                    if not nudged and runtime.telemetry.display_check()['ready']:
+                        nudged = True
+                        runtime.input_backend.move_mouse_rel(0, -60)
+                        runtime.sleep(0.08)
+                        continue
+                    runtime.sleep(0.10)
+                    continue
                 raise
+        if last_exc is not None:
+            raise last_exc
         return runtime.read(allow_ui_open=True)
 
-    state = read_adv()
+    try:
+        state = read_adv()
+    except (RuntimeError, ValueError) as exc:
+        return dict(result='release_telemetry_unavailable', error=str(exc), state=runtime.latest)
     if not state['dead']:
         return dict(result='player_alive', state=state)
     if state.get('corpse_exists') and state.get('health') == 1:
@@ -183,7 +209,7 @@ def release_spirit_servo(runtime, *, screen_xy=(960, 232), aim_budget=6.0, wait_
         runtime.sleep(0.15)
         try:
             st = runtime.read(allow_ui_open=True)
-        except RuntimeError:
+        except (RuntimeError, ValueError):
             continue
         last_st = st
         if st['dead'] and st.get('health') == 1 and st.get('corpse_exists'):
@@ -200,22 +226,56 @@ def release_spirit_servo(runtime, *, screen_xy=(960, 232), aim_budget=6.0, wait_
 
 
 def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=65.0,
-                              aim_budget=5.0, max_steps=32):
+                              aim_budget=5.0, max_steps=32,
+                              max_transient_capture_failures=3):
     """Accept a v19-verified `Resurrect now?` popup using closed-loop relative cursor servo.
 
     Fixes the 12-01 `SetCursorPos` -> `(8192, -5596)` cursor desync bug by servoing
     directly in WoW's native raw UI space (`corpse_popup_x/y` vs `ui_cursor_x/y`).
     """
-    state = runtime.wait_ready(allow_ui_open=True)
+    state = runtime.wait_ready(allow_ui_open=True, timeout=5.0)
     if 'corpse_popup_state' not in state:
         return dict(result='corpse_popup_telemetry_unavailable', submitted=False, state=state)
+
+    def read_accept():
+        # Clicking Accept or exiting ghost shader can cause a brief client render hitch
+        # or single-frame strip decode hiccup; tolerate bounded transient retries so
+        # post-click live confirmation never drops control of a newly resurrected character.
+        wait_end = runtime.clock() + 3.0
+        capture_failures = 0
+        nudged = False
+        last_exc = None
+        while runtime.running and runtime.clock() < wait_end:
+            try:
+                return runtime.read(allow_ui_open=True)
+            except RuntimeError as exc:
+                last_exc = exc
+                msg = str(exc)
+                if msg == 'waiting for advancing game frames':
+                    runtime.sleep(0.04)
+                    continue
+                if msg == 'capture interrupted':
+                    capture_failures += 1
+                    if capture_failures > max_transient_capture_failures:
+                        raise
+                    if not nudged and runtime.telemetry.display_check()['ready']:
+                        nudged = True
+                        runtime.input_backend.move_mouse_rel(0, -60)
+                        runtime.sleep(0.08)
+                        continue
+                    runtime.sleep(0.08)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return runtime.read(allow_ui_open=True)
 
     # Wait out server resurrection countdown (`corpse_popup_state == 1`) if active.
     if state['corpse_popup_state'] == 1:
         runtime.phase('corpse_popup_countdown')
         end = runtime.clock() + countdown_timeout
         while runtime.running and runtime.clock() < end:
-            state = runtime.read(allow_ui_open=True)
+            state = read_accept()
             if not state['dead'] or not state['corpse_exists']:
                 return dict(result='ghost_state_changed', submitted=False, state=state)
             if state['corpse_popup_state'] == 2:
@@ -223,21 +283,6 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=65.0,
             if state['corpse_popup_state'] == 0:
                 return dict(result='popup_disappeared_during_countdown', submitted=False, state=state)
             runtime.sleep(0.25)
-
-    def read_accept():
-        # Clicking Accept can cause a brief client render hitch (>0.7s) while
-        # exiting the ghost shader, tripping FrameGuard into 2-frame recovery.
-        # Retry only that transient advancing-frame wait so post-click live
-        # confirmation never drops control of a newly resurrected character.
-        wait_end = runtime.clock() + 1.0
-        while runtime.running and runtime.clock() < wait_end:
-            try:
-                return runtime.read(allow_ui_open=True)
-            except RuntimeError as exc:
-                if str(exc) != 'waiting for advancing game frames':
-                    raise
-                runtime.sleep(0.04)
-        return runtime.read(allow_ui_open=True)
 
     def active():
         if not runtime.running or runtime.handed_off or runtime.command == 'stop':
@@ -353,13 +398,27 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
     front of the corpse with `Resurrect now?` already visible!
     """
     rec = dict(legs=[], result='init')
+    init_nudged = [False]
+
+    def read_initial():
+        try:
+            return runtime.read(allow_ui_open=True)
+        except RuntimeError as exc:
+            if str(exc) == 'capture interrupted' and not init_nudged[0] and runtime.telemetry.display_check()['ready']:
+                init_nudged[0] = True
+                runtime.input_backend.move_mouse_rel(0, -60)
+                runtime.sleep(0.08)
+                return runtime.read(allow_ui_open=True)
+            raise
+
     frames, err = wait_advancing_frames(
-        lambda: runtime.read(allow_ui_open=True),
+        read_initial,
         count=3,
-        timeout=4.0,
+        timeout=6.0,
         running=lambda: runtime.running,
         clock=runtime.clock,
         sleep=runtime.sleep,
+        retry_transient=True,
     )
     if err is not None:
         rec['result'] = 'world_frame_unavailable_' + err
@@ -711,11 +770,13 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
     return rec
 
 
-def _read_fresh_for_safety(runtime, *, allow_ui_open=True, timeout=2.0, active_fn=None):
+def _read_fresh_for_safety(runtime, *, allow_ui_open=True, timeout=2.0, active_fn=None,
+                           max_capture_retries=3):
     """Read a fresh world frame, retrying transient advancing-frame or strip-occlusion hiccups."""
     is_active = active_fn or (lambda: not runtime.handed_off and runtime.command != 'stop')
     deadline = runtime.clock() + timeout
     nudged = False
+    capture_failures = 0
     last_exc = None
     while is_active() and runtime.clock() < deadline:
         try:
@@ -726,15 +787,67 @@ def _read_fresh_for_safety(runtime, *, allow_ui_open=True, timeout=2.0, active_f
             if msg == 'waiting for advancing game frames':
                 runtime.sleep(0.04)
                 continue
-            if msg == 'capture interrupted' and not nudged and runtime.telemetry.display_check()['ready']:
-                nudged = True
-                runtime.input_backend.move_mouse_rel(0, -60)
+            if msg == 'capture interrupted':
+                capture_failures += 1
+                if capture_failures > max_capture_retries:
+                    raise
+                if not nudged and runtime.telemetry.display_check()['ready']:
+                    nudged = True
+                    runtime.input_backend.move_mouse_rel(0, -60)
+                    runtime.sleep(0.08)
+                    continue
                 runtime.sleep(0.08)
                 continue
             raise
     if last_exc is not None:
         raise last_exc
     return runtime.read(allow_ui_open=allow_ui_open)
+
+
+def _heading_fn_for_attempt(escape_heading_fn, attempt):
+    """Bind retry `attempt` to attempt-aware escape heading functions, or deflect safely."""
+    if escape_heading_fn is None:
+        return None
+    try:
+        sig = inspect.signature(escape_heading_fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None and 'attempt' in sig.parameters:
+        return lambda s: escape_heading_fn(s, attempt=attempt)
+    if attempt <= 0:
+        return escape_heading_fn
+    offsets = (0.0, 0.55, -0.55, 1.05, -1.05)
+    delta = offsets[attempt % len(offsets)]
+
+    def shifted(s):
+        base = escape_heading_fn(s)
+        return None if base is None else (base + delta) % math.tau
+
+    return shifted
+
+
+def _confirm_out_of_combat(runtime, state, *, required_frames=3, timeout=1.5, active_fn=None):
+    """Require consecutive advancing fresh frames with `combat=False` and `dead=False`."""
+    is_active = active_fn or (lambda: not runtime.handed_off and runtime.command != 'stop')
+    if state['dead'] or state['combat']:
+        return False, state
+    confirmed = [state]
+    if required_frames <= 1:
+        return True, state
+    deadline = runtime.clock() + timeout
+    while is_active() and len(confirmed) < required_frames and runtime.clock() < deadline:
+        try:
+            nxt = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=0.6, active_fn=is_active)
+        except (RuntimeError, ValueError):
+            runtime.sleep(0.04)
+            continue
+        state = nxt
+        if state['dead'] or state['combat']:
+            return False, state
+        if frames_advance(confirmed[-1], state):
+            confirmed.append(state)
+        runtime.sleep(0.04)
+    return (len(confirmed) >= required_frames and not state['dead'] and not state['combat']), state
 
 
 def _close_game_menu(runtime, *, active, strip_nudge, can_act=None):
@@ -783,12 +896,16 @@ def _close_game_menu(runtime, *, active, strip_nudge, can_act=None):
 
 def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                         escape_heading_fn, escape_bounds_fn, origin,
-                        max_rounds=3, active_fn=None, lease_type=TimedKey):
+                        max_rounds=3, budget_s=None, confirm_clear_frames=2,
+                        attempt_offset=0, max_read_failures=3,
+                        active_fn=None, lease_type=TimedKey):
     """Counterattack-first combat drain: never abandon an active wilderness fight."""
     is_active = active_fn or (lambda: not runtime.handed_off and runtime.command != 'stop')
     bar = action_bar or ActionBarConfig()
     ambushes = []
     state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=is_active)
+    deadline = (runtime.clock() + budget_s) if budget_s is not None else None
+    consecutive_read_errors = 0
 
     def active_input():
         return is_active() and runtime.can_send_input()
@@ -797,34 +914,74 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
         runtime.move_mouse_rel(dx, dy, require_fresh=False)
 
     for round_idx in range(max_rounds):
-        if not is_active() or state['dead'] or not state['combat']:
+        if not is_active() or state['dead']:
             break
+        if deadline is not None and runtime.clock() >= deadline:
+            break
+        if not state['combat']:
+            cleared, state = _confirm_out_of_combat(
+                runtime,
+                state,
+                required_frames=confirm_clear_frames,
+                active_fn=is_active,
+            )
+            if cleared or state['dead']:
+                break
         if state.get('game_menu'):
             _close_game_menu(runtime, active=active_input, strip_nudge=strip_nudge)
             state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active)
             if state['dead'] or not state['combat']:
-                break
+                cleared, state = _confirm_out_of_combat(
+                    runtime,
+                    state,
+                    required_frames=confirm_clear_frames,
+                    active_fn=is_active,
+                )
+                if cleared or state['dead']:
+                    break
 
         before_xp = state.get('xp', 0)
         before_lvl = state.get('level', 0)
         before_max = state.get('xp_max', 0)
+        round_attempt = attempt_offset + round_idx
+        round_heading_fn = _heading_fn_for_attempt(escape_heading_fn, round_attempt)
         runtime.phase(f'{origin}_ambush_defense')
-        out = handle_ambush(
-            state,
-            f'{origin}_round_{round_idx + 1}',
-            ambush_state=ambush_state,
-            read=lambda: _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active),
-            send=runtime.send_key,
-            running=is_active,
-            multiple=runtime.multiple_attackers,
-            nova_tracker=nova_tracker,
-            heading_fn=escape_heading_fn,
-            in_bounds=escape_bounds_fn,
-            action_bar=bar,
-            clock=runtime.clock,
-            sleep=runtime.sleep,
-            lease_type=lease_type,
-        )
+        try:
+            out = handle_ambush(
+                state,
+                f'{origin}_round_{round_attempt + 1}',
+                ambush_state=ambush_state,
+                read=lambda: _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active),
+                send=runtime.send_key,
+                running=is_active,
+                multiple=runtime.multiple_attackers,
+                nova_tracker=nova_tracker,
+                heading_fn=round_heading_fn,
+                in_bounds=escape_bounds_fn,
+                action_bar=bar,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            consecutive_read_errors = 0
+        except (RuntimeError, ValueError) as exc:
+            consecutive_read_errors += 1
+            ambushes.append(dict(
+                origin=f'{origin}_round_{round_attempt + 1}',
+                actions=[],
+                decision='transient_read_error',
+                error=str(exc),
+                xp_gain=0,
+                state=runtime.latest or state,
+            ))
+            if consecutive_read_errors > max_read_failures:
+                raise
+            runtime.sleep(0.15)
+            state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.5, active_fn=is_active)
+            ambush_state.fight_used = False
+            ambush_state.retreat_used = False
+            continue
+
         state = out['state']
         if state.get('level', 0) == before_lvl:
             xp_gain = max(0, state.get('xp', 0) - before_xp)
@@ -837,15 +994,39 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
         if state['dead']:
             break
         if not state['combat']:
-            ambush_state.observe_clear(state)
-            break
+            cleared, state = _confirm_out_of_combat(
+                runtime,
+                state,
+                required_frames=confirm_clear_frames,
+                active_fn=is_active,
+            )
+            if cleared:
+                ambush_state.observe_clear(state)
+                break
+            if state['dead']:
+                break
         # If combat continues after one AmbushResponse cycle, re-read fresh frame before next round.
         runtime.sleep(0.15)
-        state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active)
+        try:
+            state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active)
+        except (RuntimeError, ValueError):
+            consecutive_read_errors += 1
+            if consecutive_read_errors > max_read_failures:
+                raise
+            continue
         if not state['combat']:
-            ambush_state.observe_clear(state)
-            break
-        # Allow a fresh defense cycle if a brand-new add engaged after clearing/retreating.
+            cleared, state = _confirm_out_of_combat(
+                runtime,
+                state,
+                required_frames=confirm_clear_frames,
+                active_fn=is_active,
+            )
+            if cleared:
+                ambush_state.observe_clear(state)
+                break
+            if state['dead']:
+                break
+        # Allow a fresh defense cycle if combat persists or a new add engaged.
         ambush_state.fight_used = False
         ambush_state.retreat_used = False
 
@@ -1303,16 +1484,26 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                        action_bar=None, guard_duration_s=None,
                        escape_heading_fn=eastvale_safe_escape_heading,
                        escape_bounds_fn=eastvale_safe_escape_bounds,
+                       combat_drain_budget_s=90.0,
+                       max_drain_cycles=6,
+                       confirm_clear_frames=3,
                        lease_type=TimedKey):
     """Mandatory post-task safety net: drain active combat FIRST, then logout or guard.
 
     Ensures no open-world CLI command can ever exit (on success, early boundary stop,
     or exception) leaving the character in combat or standing undefended in the field.
+    If combat persists past an initial defense cycle while the player is still alive,
+    keeps actively switching safe escape headings, firing Frost Nova as cooldown opens,
+    or finishing killable single targets until consecutive fresh out-of-combat frames
+    or confirmed death are observed (bounded by `combat_drain_budget_s`).
     """
     bar = action_bar or ActionBarConfig()
-    rec = dict(after=after, result='init', ambushes=[], logout=None, guard=None)
+    rec = dict(after=after, result='init', ambushes=[], escape_cycles=[], logout=None, guard=None)
 
-    if runtime.handed_off or runtime.command == 'stop':
+    def is_active():
+        return not runtime.handed_off and runtime.command != 'stop'
+
+    if not is_active():
         rec['result'] = 'skipped_stopped_or_handed_off'
         return rec
 
@@ -1320,8 +1511,8 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         state = _read_fresh_for_safety(
             runtime,
             allow_ui_open=True,
-            timeout=2.0,
-            active_fn=lambda: not runtime.handed_off and runtime.command != 'stop',
+            timeout=3.0,
+            active_fn=is_active,
         )
     except (RuntimeError, ValueError) as exc:
         rec['read_error'] = str(exc)
@@ -1337,27 +1528,144 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         rec.update(result='player_dead', final=state)
         return rec
 
-    # Step 1 (ALWAYS): never exit while in combat — counterattack first!
+    ambush = AmbushResponse(clock=runtime.clock)
+    nova = NovaTracker(bar.nova_cooldown_s)
+    drain_deadline = runtime.clock() + combat_drain_budget_s
+    attempt_cursor = 0
+
+    def drain_until_safe(cur_state):
+        nonlocal attempt_cursor
+        cycle = 0
+        while is_active() and not cur_state['dead'] and cur_state['combat'] and runtime.clock() < drain_deadline:
+            if cycle >= max_drain_cycles:
+                break
+            remaining = max(1.0, drain_deadline - runtime.clock())
+            try:
+                cur_state, fought = _drain_combat_first(
+                    runtime,
+                    ambush_state=ambush,
+                    nova_tracker=nova,
+                    action_bar=bar,
+                    escape_heading_fn=escape_heading_fn,
+                    escape_bounds_fn=escape_bounds_fn,
+                    origin='safe_finish',
+                    max_rounds=3,
+                    budget_s=remaining,
+                    confirm_clear_frames=confirm_clear_frames,
+                    attempt_offset=attempt_cursor,
+                    active_fn=is_active,
+                    lease_type=lease_type,
+                )
+            except (RuntimeError, ValueError) as exc:
+                rec['read_error'] = str(exc)
+                latest = runtime.latest or cur_state
+                if latest and latest.get('dead'):
+                    return latest, 'player_dead'
+                return latest, 'telemetry_unavailable'
+
+            rec['ambushes'].extend(fought)
+            attempt_cursor += max(1, len(fought))
+            cycle += 1
+
+            if cur_state['dead']:
+                return cur_state, 'player_dead'
+            if not cur_state['combat']:
+                cleared, cur_state = _confirm_out_of_combat(
+                    runtime,
+                    cur_state,
+                    required_frames=confirm_clear_frames,
+                    active_fn=is_active,
+                )
+                if cur_state['dead']:
+                    return cur_state, 'player_dead'
+                if cleared:
+                    return cur_state, 'cleared'
+
+            # Still alive and in combat: NEVER abandon control! Actively switch escape
+            # heading, trigger Frost Nova if CD opened, and keep pulling disengage distance.
+            if not is_active() or runtime.clock() >= drain_deadline:
+                break
+            ambush.fight_used = False
+            ambush.retreat_used = False
+            alt_heading = _heading_fn_for_attempt(escape_heading_fn, attempt_cursor)
+            attempt_cursor += 1
+            run_s = min(18.0, max(1.5, drain_deadline - runtime.clock()))
+            runtime.phase('safe_finish_persistent_escape')
+            try:
+                esc = retreat_with_nova(
+                    cur_state,
+                    read=lambda: _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=is_active),
+                    send=runtime.send_key,
+                    running=is_active,
+                    nova_tracker=nova,
+                    heading_fn=alt_heading,
+                    in_bounds=escape_bounds_fn,
+                    allow_nova=True,
+                    action_bar=bar,
+                    max_run_s=run_s,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+            except (RuntimeError, ValueError) as exc:
+                rec['read_error'] = str(exc)
+                runtime.sleep(0.15)
+                try:
+                    cur_state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.5, active_fn=is_active)
+                except (RuntimeError, ValueError):
+                    return runtime.latest or cur_state, 'telemetry_unavailable'
+                continue
+
+            cur_state = esc['after']
+            rec['escape_cycles'].append(dict(
+                cycle=cycle,
+                attempt=attempt_cursor,
+                target_heading=esc.get('target_heading'),
+                combat_exit_passed=esc.get('combat_exit_passed', False),
+                boundary_stop=bool(esc.get('boundary_stop')),
+                nova_succeeded=bool((esc.get('nova') or {}).get('succeeded') or (esc.get('moving_nova') or {}).get('succeeded')),
+                hp_after=cur_state.get('health'),
+                combat_after=cur_state.get('combat'),
+                dead_after=cur_state.get('dead'),
+                pos=list(xy(cur_state)),
+            ))
+            if cur_state['dead']:
+                return cur_state, 'player_dead'
+            if not cur_state['combat']:
+                cleared, cur_state = _confirm_out_of_combat(
+                    runtime,
+                    cur_state,
+                    required_frames=confirm_clear_frames,
+                    active_fn=is_active,
+                )
+                if cur_state['dead']:
+                    return cur_state, 'player_dead'
+                if cleared:
+                    return cur_state, 'cleared'
+            runtime.sleep(0.15)
+
+        if cur_state['dead']:
+            return cur_state, 'player_dead'
+        if not cur_state['combat']:
+            cleared, cur_state = _confirm_out_of_combat(
+                runtime,
+                cur_state,
+                required_frames=confirm_clear_frames,
+                active_fn=is_active,
+            )
+            if cur_state['dead']:
+                return cur_state, 'player_dead'
+            if cleared:
+                return cur_state, 'cleared'
+        if not is_active():
+            return cur_state, 'stopped_during_combat_drain'
+        return cur_state, 'combat_unresolved_timeout'
+
+    # Step 1 (ALWAYS): never exit while alive in combat — actively drain until out of combat or dead!
     if state['combat']:
-        ambush = AmbushResponse(clock=runtime.clock)
-        nova = NovaTracker(bar.nova_cooldown_s)
-        state, fought = _drain_combat_first(
-            runtime,
-            ambush_state=ambush,
-            nova_tracker=nova,
-            action_bar=bar,
-            escape_heading_fn=escape_heading_fn,
-            escape_bounds_fn=escape_bounds_fn,
-            origin='safe_finish',
-            active_fn=lambda: not runtime.handed_off and runtime.command != 'stop',
-            lease_type=lease_type,
-        )
-        rec['ambushes'].extend(fought)
-        if state['dead']:
-            rec.update(result='player_dead', final=state)
-            return rec
-        if state['combat']:
-            rec.update(result='combat_unresolved', final=state)
+        state, status = drain_until_safe(state)
+        if status != 'cleared':
+            rec.update(result=status, final=state)
             return rec
 
     # Step 2: transition cleanly to logout or active guard_standby.
@@ -1365,18 +1673,33 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         if selection_reference is None:
             rec.update(result='missing_selection_reference', final=state)
             return rec
-        rec['logout'] = logout_via_menu(
-            runtime,
-            selection_reference=selection_reference,
-            allow_open_menu=True,
-            defend_on_combat=True,
-            action_bar=bar,
-            escape_heading_fn=escape_heading_fn,
-            escape_bounds_fn=escape_bounds_fn,
-            lease_type=lease_type,
-        )
-        rec['result'] = rec['logout']['result']
-        rec['final'] = rec['logout'].get('last_world_frame', runtime.latest)
+        for _ in range(3):
+            rec['logout'] = logout_via_menu(
+                runtime,
+                selection_reference=selection_reference,
+                allow_open_menu=True,
+                defend_on_combat=True,
+                action_bar=bar,
+                escape_heading_fn=escape_heading_fn,
+                escape_bounds_fn=escape_bounds_fn,
+                lease_type=lease_type,
+            )
+            rec['result'] = rec['logout']['result']
+            last_frame = rec['logout'].get('last_world_frame', runtime.latest) or state
+            rec['final'] = last_frame
+            if rec['result'] == 'character_selection_confirmed':
+                return rec
+            if (rec['result'] == 'logout_interrupted_by_combat_or_death'
+                    and is_active()
+                    and not last_frame.get('dead')
+                    and last_frame.get('combat')
+                    and runtime.clock() < drain_deadline):
+                state, status = drain_until_safe(last_frame)
+                if status != 'cleared':
+                    rec.update(result=status, final=state)
+                    return rec
+                continue
+            return rec
         return rec
 
     if after == 'guard':

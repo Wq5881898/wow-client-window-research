@@ -613,6 +613,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
 
     motion_anchor = state
     motion_at = clock()
+    run_started = motion_at
+    entered_bounds = (in_bounds is None) or bool(in_bounds(state))
+    reentry_grace_s = min(8.0, max_run_s)
     with lease_type(lambda down: send(VK_W, down), max_run_s) as lease:
         while not lease.expired.wait(0.05):
             state = read()
@@ -625,9 +628,12 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             if decision == 'budget_exhausted':
                 rec['budget_stop'] = state
                 break
-            if in_bounds is not None and not in_bounds(state):
-                rec['boundary_stop'] = state
-                break
+            if in_bounds is not None:
+                if in_bounds(state):
+                    entered_bounds = True
+                elif entered_bounds or (clock() - run_started) >= reentry_grace_s:
+                    rec['boundary_stop'] = state
+                    break
             if allow_nova and state['combat'] and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
                 rec['moving_nova'] = try_hotkey_nova(
                     state,

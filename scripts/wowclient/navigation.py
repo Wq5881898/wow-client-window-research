@@ -446,21 +446,45 @@ def westfall_open_bounds(state):
 
 
 def westfall_plains_escape_bounds(state):
-    """Verified open golden plains south of Saldean's Farm & north of Sentinel Hill."""
+    """Verified open golden plains south of Saldean's Farm & north of Sentinel Hill.
+
+    Strictly excludes the northern high-risk zone (`y < 0.36`, Lv18 Dust Devils /
+    Lv14 Harvest Watchers near Saldean's Farm).
+    """
     x, y = state['pos_x'], state['pos_y']
     return (
         state.get('map_id') == 0
         and state.get('zone_hash') == HASH_ZONE_WESTFALL
         and 0.4950 <= x <= 0.6000
-        and 0.3350 <= y <= 0.4750
+        and 0.3600 <= y <= 0.4800
     )
 
 
-def westfall_plains_escape_heading(state):
-    """Choose an open dry-ground escape heading across the Westfall central plains."""
-    if state['pos_y'] <= 0.415:
-        return heading_to(xy(state), (0.548, 0.458))
-    return heading_to(xy(state), (0.542, 0.365))
+def westfall_plains_escape_heading(state, *, attempt=0):
+    """Choose a verified safe escape heading across Westfall plains (never north into y < 0.36).
+
+    - From north/central plains (`y <= 0.435`): flee strictly southward toward the
+      verified open southern plains (`y >= 0.460`), cycling south / SW / SE across
+      retry attempts so boundary or terrain blocks never trap the character.
+    - From southern plains (`y > 0.435`): glide laterally west or east along the
+      verified safe southern band (`y in [0.454, 0.466]`), never reversing north.
+    """
+    x, y = xy(state)
+    if y <= 0.435:
+        south_targets = (
+            (min(max(x, 0.528), 0.562), 0.464),
+            (0.512, 0.460),
+            (0.580, 0.460),
+        )
+        return heading_to((x, y), south_targets[attempt % len(south_targets)])
+    target_y = min(max(y, 0.454), 0.466)
+    west_goal = (0.506, target_y)
+    east_goal = (0.586, target_y)
+    if attempt % 2 == 0:
+        goal = west_goal if x >= 0.545 else east_goal
+    else:
+        goal = east_goal if x >= 0.545 else west_goal
+    return heading_to((x, y), goal)
 
 
 # Verified Goldshire town service routes (from 11-17/11-18/11-19 live trajectories in Elwynn Forest).
