@@ -1,4 +1,5 @@
 <Ui xmlns="http://www.blizzard.com/wow/ui/">
   <Script file="WowProbeWotLK.lua"/>
   <Script file="WowProbeLive.lua"/>
+  <Script file="WowProbeTown.lua"/>
 </Ui>

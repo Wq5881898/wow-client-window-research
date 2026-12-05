@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROBE = ROOT / "probes" / "WowProbeWotLK" / "WowProbeWotLK.lua"
 LIVE_PROBE = ROOT / "probes" / "WowProbeWotLK" / "WowProbeLive.lua"
+TOWN_PROBE = ROOT / "probes" / "WowProbeWotLK" / "WowProbeTown.lua"
 
 FORBIDDEN = [
     r"\bTargetNearestEnemy\b",
@@ -133,11 +134,15 @@ def check_live_source(live_text: str) -> list[str]:
 def main() -> int:
     text = PROBE.read_text(encoding="utf-8")
     live_text = LIVE_PROBE.read_text(encoding="utf-8")
-    hits = [pat for pat in FORBIDDEN if re.search(pat, text + "\n" + live_text)]
+    town_text = TOWN_PROBE.read_text(encoding="utf-8") if TOWN_PROBE.is_file() else ""
+    hits = [pat for pat in FORBIDDEN if re.search(pat, text + "\n" + live_text + "\n" + town_text)]
     missing = [name for name in REQUIRED if name not in text]
     live_issues = check_live_source(live_text)
+    if not town_text:
+        live_issues.append("MISSING_TOWN_PROBE")
     print(f"probe: {PROBE}")
     print(f"live_probe: {LIVE_PROBE}")
+    print(f"town_probe: {TOWN_PROBE}")
     print(f"forbidden_hits: {len(hits)}")
     for h in hits:
         print(f"  FORBIDDEN {h}")

@@ -4533,6 +4533,78 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
             run_session1.subprocess.run = orig
         self.assertEqual(captured['kwargs'].get('creationflags'), run_session1.CREATE_NO_WINDOW)
 
+    def test_builtin_town_scanner_zero_chat_multipage_scan(self):
+        from wowclient.town import (
+            RO_STRIP_KIND_BAG_BAR,
+            RO_STRIP_KIND_BAG_PAGE,
+            RO_STRIP_KIND_MERCHANT_STATUS,
+            ReadOnlyLuaMerchantScanner,
+        )
+
+        # Build a realistic cycling stream emitted by WowProbeTown.lua:
+        #   STATUS -> BAG_BAR -> BAG_PAGE(bag=2, page 1 next_slot=10) -> BAG_PAGE(bag=2, page 2 next_slot=0) -> repeat
+        status_p = bytes([1, 1]) + (245).to_bytes(4, 'little') + bytes([4, 16, 16, 16, 16, 16])
+        bar_p = b''.join(
+            x.to_bytes(2, 'little') + y.to_bytes(2, 'little')
+            for x, y in ((1320, 40), (1285, 40), (1250, 40), (1215, 40), (1180, 40))
+        )
+        item1 = bytes([3, 14]) + (1200).to_bytes(2, 'little') + (350).to_bytes(2, 'little') + (3299).to_bytes(4, 'little') + bytes([2]) + (48).to_bytes(4, 'little') + bytes([0, 0])
+        item2 = bytes([10, 7]) + (1240).to_bytes(2, 'little') + (390).to_bytes(2, 'little') + (4757).to_bytes(4, 'little') + bytes([3]) + (4).to_bytes(4, 'little') + bytes([0, 0])
+        page1 = bytes([2, 1, 10, 1, 2, 1]) + (1340).to_bytes(2, 'little') + (255).to_bytes(2, 'little') + item1
+        page2 = bytes([2, 1, 0, 1, 1, 0]) + (1340).to_bytes(2, 'little') + (255).to_bytes(2, 'little') + item2
+        cycle = [
+            (RO_STRIP_KIND_MERCHANT_STATUS, status_p),
+            (RO_STRIP_KIND_BAG_BAR, bar_p),
+            (RO_STRIP_KIND_BAG_PAGE, page1),
+            (RO_STRIP_KIND_BAG_PAGE, page2),
+        ]
+
+        now = [0.0]
+        seq = [0]
+        chat_typed = []
+
+        class _FakeRT:
+            running = True
+            last_image = object()
+            latest = make_state()
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.05
+                return make_state(sequence=seq[0], game_ms=seq[0] * 100)
+            def tap_key(self, vk):
+                chat_typed.append(('tap', vk))
+            def type_text(self, text):
+                chat_typed.append(('type', text))
+
+        def fake_decode(_im):
+            idx = (seq[0] - 1) % len(cycle)
+            kind, payload = cycle[idx]
+            return kind, seq[0], payload
+
+        sc = ReadOnlyLuaMerchantScanner(_FakeRT(), decode_strip=fake_decode)
+        setup_res = sc.setup()
+        self.assertTrue(setup_res['ok'])
+        self.assertEqual(setup_res['mode'], 'builtin_addon')
+        self.assertEqual(setup_res['commands'], 0)
+
+        st = sc.read_merchant_status()
+        self.assertTrue(st['merchant_shown'])
+        self.assertEqual(st['repair_cost'], 245)
+
+        bar = sc.read_bag_bar_coords()
+        self.assertEqual(bar[0], (1320, 40))
+
+        bag = sc.scan_bag(2)
+        self.assertEqual(len(bag['items']), 2)
+        self.assertEqual([it['item_id'] for it in bag['items']], [3299, 4757])
+        sc.teardown()
+        # ZERO chat commands typed across setup, status, bag bar, multi-page scan, and teardown!
+        self.assertEqual(chat_typed, [])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -777,12 +777,17 @@ class ReadOnlyLuaMerchantScanner:
 
     TEARDOWN_COMMAND = '/run if _WF then _WH()_WF:Hide()end'
 
-    def __init__(self, runtime, *, decode_strip=decode_town_strip_image, chunk_size=14):
+    def __init__(self, runtime, *, decode_strip=decode_town_strip_image, chunk_size=14,
+                 prefer_builtin=True, builtin_detect_timeout=0.75):
         self.runtime = runtime
         self.decode_strip = decode_strip
         self.chunk_size = chunk_size
+        self.prefer_builtin = prefer_builtin
+        self.builtin_detect_timeout = builtin_detect_timeout
         self._seq = 0
         self._installed = False
+        self._builtin = False
+        self._last_builtin_seq = None
 
     def _next_seq(self):
         self._seq = (self._seq % 250) + 1
@@ -814,18 +819,39 @@ class ReadOnlyLuaMerchantScanner:
     def scan_bag_command(bag_idx, start_slot, seq):
         return f'/run _WSB({int(bag_idx)},{int(start_slot)},{int(seq)})'
 
+    def _detect_builtin_strip(self):
+        """Passively detect if built-in `WowProbeTown.lua` is already emitting top micro-strip."""
+        deadline = self.runtime.clock() + self.builtin_detect_timeout
+        while self.runtime.running and self.runtime.clock() < deadline:
+            _read_advancing(self.runtime)
+            img = self.runtime.last_image
+            if img is not None:
+                try:
+                    kind, seq, _payload = self.decode_strip(img)
+                    if kind in (RO_STRIP_KIND_MERCHANT_STATUS, RO_STRIP_KIND_BAG_BAR, RO_STRIP_KIND_BAG_PAGE):
+                        self._last_builtin_seq = seq
+                        return True
+                except ValueError:
+                    pass
+            self.runtime.sleep(0.05)
+        return False
+
     def setup(self):
         if self._installed:
-            return dict(ok=True, commands=0)
+            return dict(ok=True, commands=0, mode='builtin_addon' if self._builtin else 'chat_run')
+        if self.prefer_builtin and self._detect_builtin_strip():
+            self._builtin = True
+            self._installed = True
+            return dict(ok=True, commands=0, mode='builtin_addon')
         for idx, cmd in enumerate(self.SETUP_COMMANDS):
             res = send_chat_command(self.runtime, cmd, wait_after_s=0.08, chunk_size=self.chunk_size)
             if not res['ok']:
                 return dict(ok=False, reason=f'setup_cmd_{idx}_' + res['reason'], state=res.get('state'))
         self._installed = True
-        return dict(ok=True, commands=len(self.SETUP_COMMANDS))
+        return dict(ok=True, commands=len(self.SETUP_COMMANDS), mode='chat_run')
 
     def teardown(self):
-        if not self._installed:
+        if not self._installed or self._builtin:
             return
         try:
             st = self.runtime.latest
@@ -834,7 +860,36 @@ class ReadOnlyLuaMerchantScanner:
         except Exception:
             pass
 
+    def _poll_builtin_strip(self, predicate, timeout=2.5, require_new_seq=True):
+        """Passively wait for a cycling `WowProbeTown.lua` frame matching `predicate(kind, payload)`."""
+        deadline = self.runtime.clock() + timeout
+        last_err = None
+        baseline_seq = self._last_builtin_seq if require_new_seq else None
+        while self.runtime.running and self.runtime.clock() < deadline:
+            _read_advancing(self.runtime)
+            img = self.runtime.last_image
+            if img is not None:
+                try:
+                    kind, seq, payload = self.decode_strip(img)
+                    if baseline_seq is not None and seq == baseline_seq:
+                        self.runtime.sleep(0.04)
+                        continue
+                    self._last_builtin_seq = seq
+                    baseline_seq = seq
+                    if predicate(kind, payload):
+                        return kind, seq, payload
+                except ValueError as exc:
+                    last_err = exc
+            self.runtime.sleep(0.04)
+        raise RuntimeError(f'builtin_town_strip_timeout(err={last_err})')
+
     def _query_strip(self, cmd, expected_kind, expected_seq, timeout=1.5):
+        if self._builtin:
+            _kind, _seq, payload = self._poll_builtin_strip(
+                lambda k, _p: k == expected_kind,
+                timeout=max(timeout, 2.5),
+            )
+            return payload
         res = send_chat_command(self.runtime, cmd, wait_after_s=0.10, chunk_size=self.chunk_size)
         if not res['ok']:
             raise RuntimeError('chat_query_' + res['reason'])
@@ -892,7 +947,84 @@ class ReadOnlyLuaMerchantScanner:
             coords[bag_idx] = (rx, ry)
         return coords
 
+    def _scan_bag_builtin(self, bag_idx, timeout=4.0):
+        """Passively collect a complete page chain for `bag_idx` from `WowProbeTown.lua`."""
+        # Wait for a non-BAG_PAGE boundary frame (MERCHANT_STATUS or BAG_BAR) so we always
+        # capture page 1 first and never join mid-bag on a trailing page.
+        self._poll_builtin_strip(
+            lambda k, _p: k in (RO_STRIP_KIND_MERCHANT_STATUS, RO_STRIP_KIND_BAG_BAR),
+            timeout=timeout,
+            require_new_seq=True,
+        )
+        items = []
+        frame_idx = 0
+        close_xy = (0, 0)
+        total_non_empty = 0
+        non_grey_count = 0
+        expected_start = 1
+        deadline = self.runtime.clock() + timeout
+        while self.runtime.running and self.runtime.clock() < deadline:
+            rem = max(0.2, deadline - self.runtime.clock())
+            _k, _s, payload = self._poll_builtin_strip(
+                lambda k, p: k == RO_STRIP_KIND_BAG_PAGE and len(p) >= 10 and p[0] == bag_idx,
+                timeout=rem,
+                require_new_seq=True,
+            )
+            frame_idx = payload[1]
+            next_slot = payload[2]
+            item_count = payload[3]
+            total_non_empty += payload[4]
+            non_grey_count += payload[5]
+            cx, off = _parse_u16(payload, 6)
+            cy, off = _parse_u16(payload, off)
+            close_xy = (cx, cy)
+            for _ in range(item_count):
+                if off + 17 > len(payload):
+                    raise RuntimeError('truncated_bag_item_entry')
+                slot = payload[off]
+                item_idx = payload[off + 1]
+                rx, off = _parse_u16(payload, off + 2)
+                ry, off = _parse_u16(payload, off)
+                item_id, off = _parse_u32(payload, off)
+                cnt = payload[off]
+                val, off = _parse_u32(payload, off + 1)
+                qual = payload[off]
+                flags = payload[off + 1]
+                off += 2
+                items.append(dict(
+                    bag=bag_idx,
+                    slot=slot,
+                    frame_idx=frame_idx,
+                    item_idx=item_idx,
+                    raw_x=rx,
+                    raw_y=ry,
+                    item_id=item_id,
+                    count=cnt,
+                    unit_sell_price=val,
+                    quality=qual,
+                    flags=flags,
+                    is_quest=bool(flags & ITEM_FLAG_QUEST),
+                    is_bound=bool(flags & ITEM_FLAG_BOUND),
+                    is_consumable=bool(flags & ITEM_FLAG_CONSUMABLE),
+                    locked=bool(flags & ITEM_FLAG_LOCKED),
+                    readable=bool(flags & ITEM_FLAG_READABLE),
+                    is_equipped=bool(flags & ITEM_FLAG_EQUIPPED),
+                ))
+            if next_slot == 0 or next_slot <= expected_start:
+                break
+            expected_start = next_slot
+        return dict(
+            bag=bag_idx,
+            frame_idx=frame_idx,
+            close_xy=close_xy,
+            total_non_empty=total_non_empty,
+            non_grey_count=non_grey_count,
+            items=items,
+        )
+
     def scan_bag(self, bag_idx):
+        if self._builtin:
+            return self._scan_bag_builtin(bag_idx)
         items = []
         frame_idx = 0
         close_xy = (0, 0)
