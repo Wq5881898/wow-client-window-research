@@ -267,10 +267,30 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
 
 def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
                      use_consumables=False, action_bar=None,
-                     timeout=45.0):
-    """Recover HP/MP while staying immediately interruptible by combat or death."""
+                     timeout=45.0, max_transient_recoveries=3):
+    """Recover HP/MP while staying immediately interruptible by combat or death.
+
+    Tolerates bounded transient capture/frame-stall glitches via `runtime.wait_ready`
+    (matching `safe_loot_after_kill` and `safe_menu_logout`) instead of aborting an
+    otherwise healthy long patrol window on a single stale tick.
+    """
     bar = action_bar or ActionBarConfig()
-    state = runtime.read()
+    recoveries = 0
+
+    def _read_resilient():
+        nonlocal recoveries
+        while True:
+            try:
+                return runtime.read()
+            except RuntimeError as exc:
+                msg = str(exc)
+                transient = ('waiting for advancing game frames' in msg or 'capture interrupted' in msg)
+                if not transient or recoveries >= max_transient_recoveries or not hasattr(runtime, 'wait_ready'):
+                    raise
+                recoveries += 1
+                return runtime.wait_ready(timeout=5.0)
+
+    state = _read_resilient()
     if state['dead'] or state['combat']:
         return state
     if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= min_mana:
@@ -282,7 +302,7 @@ def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
     drank = False
 
     while runtime.running and runtime.clock() < deadline:
-        state = runtime.read()
+        state = _read_resilient()
         if state['dead'] or state['combat']:
             return state
         need_hp = state['health'] * 100 < min_hp_pct * state['max_health']
@@ -297,4 +317,4 @@ def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
                 runtime.tap_key(bar.water_key)
                 drank = True
         runtime.sleep(0.15)
-    return runtime.read()
+    return _read_resilient()

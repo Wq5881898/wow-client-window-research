@@ -2766,6 +2766,53 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
                 )
             self.assertEqual(res_north['result'], 'outside_patrol_bounds')
 
+    def test_rest_until_ready_recovers_from_transient_stale_frame(self):
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        reads = [0]
+        waits = [0]
+
+        class _FakeRestRT:
+            running = True
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+
+            def phase(self, _name):
+                pass
+
+            def read(self):
+                reads[0] += 1
+                if reads[0] == 1:
+                    return make_state(seq=1, health=180, max_health=232, power=150)
+                if reads[0] == 2:
+                    raise RuntimeError('waiting for advancing game frames')
+                return make_state(seq=4, health=232, max_health=232, power=320)
+
+            def wait_ready(self, timeout=5.0):
+                waits[0] += 1
+                return make_state(seq=3, health=210, max_health=232, power=240)
+
+        st = rest_until_ready(_FakeRestRT(), min_hp_pct=90, min_mana=260, timeout=10.0)
+        self.assertEqual(waits[0], 1)
+        self.assertEqual(st['power'], 320)
+
+        # Persistent transient errors exceeding max_transient_recoveries still propagate.
+        class _AlwaysStaleRT(_FakeRestRT):
+            def read(self):
+                raise RuntimeError('waiting for advancing game frames')
+
+            def wait_ready(self, timeout=5.0):
+                waits[0] += 1
+                return make_state(seq=3, health=150, max_health=232, power=100)
+
+        with self.assertRaises(RuntimeError):
+            rest_until_ready(_AlwaysStaleRT(), min_hp_pct=90, min_mana=260, timeout=10.0, max_transient_recoveries=2)
+
     def test_westfall_validated_perimeter_reuses_known_edges(self):
         from wowclient.patrol import (
             WESTFALL_EAST_EXTENSION,

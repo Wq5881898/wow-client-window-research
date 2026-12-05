@@ -548,9 +548,9 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             summary['result'] = 'target_level_reached'
             return finalize_metrics(state)
 
-        # Refresh Frost Armor every ~24 minutes on long runs (buff lasts 30m).
+        # Refresh Frost Armor if buff expired or after ~24 minutes on long runs (buff lasts 30m).
         if (cfg.armor_refresh_s > 0
-                and (runtime.clock() - last_armor_mono) >= cfg.armor_refresh_s
+                and (not state.get('frost_armor') or (runtime.clock() - last_armor_mono) >= cfg.armor_refresh_s)
                 and state.get('power', 0) >= 150):
             ref = ensure_frost_armor(
                 state,
