@@ -776,8 +776,8 @@ def cmd_patrol(args):
         fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
     )
     min_lvl = args.min_level if args.min_level is not None else (9 if is_westfall else 7)
-    max_lvl = args.max_level if args.max_level is not None else (12 if is_westfall else 10)
-    max_hp = args.max_target_hp if args.max_target_hp is not None else (255 if is_westfall else 180)
+    max_lvl = args.max_level if args.max_level is not None else (13 if is_westfall else 10)
+    max_hp = args.max_target_hp if args.max_target_hp is not None else (290 if is_westfall else 180)
     policy = TargetPolicy(
         min_level=min_lvl,
         max_level=max_lvl,
@@ -963,8 +963,8 @@ def build_parser():
     p_pat.add_argument('--no-gain-limit', type=float, default=480.0)
     p_pat.add_argument('--stop-at-level', type=int, default=None, help='Explicitly stop & safe-finish upon reaching this level')
     p_pat.add_argument('--min-level', type=int, default=None, help='Minimum ordinary target level (profile default: 7 Eastvale / 9 Westfall)')
-    p_pat.add_argument('--max-level', type=int, default=None, help='Maximum ordinary target level (profile default: 10 Eastvale / 12 Westfall)')
-    p_pat.add_argument('--max-target-hp', type=int, default=None, help='Maximum ordinary target max_health (profile default: 180 Eastvale / 255 Westfall)')
+    p_pat.add_argument('--max-level', type=int, default=None, help='Maximum ordinary target level (profile default: 10 Eastvale / 13 Westfall)')
+    p_pat.add_argument('--max-target-hp', type=int, default=None, help='Maximum ordinary target max_health (profile default: 180 Eastvale / 290 Westfall)')
     p_pat.add_argument('--min-hp-pct', type=int, default=90)
     p_pat.add_argument('--min-mana', type=int, default=260)
     p_pat.add_argument('--no-loot', action='store_true')

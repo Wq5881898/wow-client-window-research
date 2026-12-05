@@ -2612,6 +2612,64 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
         p = build_parser()
         a = p.parse_args(['patrol', '--enter-first', '--profile', 'westfall-plains', '--budget', '600'])
         self.assertEqual(a.profile, 'westfall-plains')
+        self.assertIsNone(a.max_level)
+        self.assertIsNone(a.max_target_hp)
+
+        # Verify updated Westfall Level-13 default policy (max_level=13, max_health=290)
+        # allows ordinary Level-13 273 HP mobs while strictly excluding Level 14+ and Dust Devil.
+        from wowclient.constants import HASH_DUST_DEVIL
+        from wowclient.targeting import TargetPolicy, is_eligible_target
+
+        wf_policy = TargetPolicy(min_level=9, max_level=13, max_health=290)
+        lvl13_mob = make_state(
+            target_guid='0xF1300001C6004731',
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_class=1,
+            target_level=13,
+            target_health=273,
+            target_max_health=273,
+            spell_range=1,
+            target_name_hash=63211,
+        )
+        self.assertTrue(is_eligible_target(lvl13_mob, wf_policy))
+        lvl14_mob = dict(lvl13_mob, target_level=14, target_health=285, target_max_health=285)
+        self.assertFalse(is_eligible_target(lvl14_mob, wf_policy))
+        over_hp_mob = dict(lvl13_mob, target_health=291, target_max_health=291)
+        self.assertFalse(is_eligible_target(over_hp_mob, wf_policy))
+        dust_devil = dict(lvl13_mob, target_name_hash=HASH_DUST_DEVIL)
+        self.assertFalse(is_eligible_target(dust_devil, wf_policy))
+
+        # Verify cmd_patrol wires max_level=13 and max_health=290 into PatrolConfig for westfall-plains.
+        from unittest import mock
+        captured_cfg = {}
+        from wowclient import cli as cli_mod
+
+        class _FakeRT:
+            def __init__(self):
+                self.report = {}
+                self.io = type('IO', (), {'capture': lambda *_a, **_kw: None})()
+                self.telemetry = type('Tel', (), {'capture': lambda *_a, **_kw: None})()
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_run_patrol(_rt, cfg, **_kw):
+            captured_cfg['cfg'] = cfg
+            return dict(result='time_budget_complete')
+
+        with mock.patch.object(cli_mod.ClientRuntime, 'live', return_value=_FakeRT()), \
+             mock.patch.object(cli_mod, '_maybe_enter_first', return_value=None), \
+             mock.patch.object(cli_mod, 'run_patrol', side_effect=_fake_run_patrol), \
+             mock.patch.object(cli_mod, '_run_safe_finish', return_value=dict(result='character_selection_confirmed')), \
+             mock.patch.object(cli_mod, '_emit'):
+            rc = cli_mod.cmd_patrol(p.parse_args(['patrol', '--profile', 'westfall-plains', '--budget', '60']))
+        self.assertEqual(rc, 0)
+        tp = captured_cfg['cfg'].target_policy
+        self.assertEqual((tp.min_level, tp.max_level, tp.max_health), (9, 13, 290))
+        self.assertIn(HASH_DUST_DEVIL, tp.excluded_name_hashes)
 
     def test_westfall_validated_perimeter_reuses_known_edges(self):
         from wowclient.patrol import (
