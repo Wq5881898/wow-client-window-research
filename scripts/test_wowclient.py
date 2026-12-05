@@ -2670,6 +2670,101 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
         tp = captured_cfg['cfg'].target_policy
         self.assertEqual((tp.min_level, tp.max_level, tp.max_health), (9, 13, 290))
         self.assertIn(HASH_DUST_DEVIL, tp.excluded_name_hashes)
+        self.assertEqual(captured_cfg['cfg'].return_to_field_radius, 0.075)
+
+        # Post-Nova south escape inside westfall_plains_escape_bounds (y=0.4792) returns
+        # smoothly into WESTFALL_PLAINS_BOX, while forbidden north danger zone (y=0.3450)
+        # is still strictly rejected even within return_to_field_radius.
+        import tempfile
+        from pathlib import Path
+        from wowclient.navigation import westfall_plains_escape_heading
+        from wowclient.patrol import PatrolConfig, run_patrol
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            pos = [0.5387, 0.4792]
+            facing = [0.0]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class _WalkNorthBackend:
+                def send_key(self, vk, down):
+                    if vk == VK_W and not down:
+                        pos[1] = max(0.4350, pos[1] - 0.025)
+                    elif vk in (0x25, 0x27, 0x41, 0x44) and not down:
+                        facing[0] = wowclient.heading_to((pos[0], pos[1]), WESTFALL_PLAINS_LOOP[3])
+
+                def move_mouse_rel(self, *_a):
+                    pass
+
+                def mouse_button(self, *_a):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def _decode_wf(_img):
+                seq[0] += 1
+                now[0] += 0.25
+                return make_state(
+                    seq=seq[0],
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    subzone_hash=41309,
+                    frost_armor=True,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=_decode_wf,
+                clock=lambda: now[0],
+            )
+            wf_cfg = PatrolConfig(
+                waypoints=WESTFALL_PLAINS_LOOP,
+                bounds_box=WESTFALL_PLAINS_BOX,
+                zone_hash=HASH_ZONE_WESTFALL,
+                allowed_subzones=None,
+                time_budget_s=5.0,
+                return_to_field_radius=0.075,
+            )
+            with ClientRuntime(
+                run_name='wf_return_south_ok',
+                run_dir=Path(tmp) / 'ok',
+                telemetry=tel,
+                input_backend=_WalkNorthBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                res_ok = run_patrol(
+                    rt,
+                    wf_cfg,
+                    escape_heading_fn=westfall_plains_escape_heading,
+                    escape_bounds_fn=westfall_plains_escape_bounds,
+                    lease_type=InstantLease,
+                )
+            self.assertNotEqual(res_ok['result'], 'outside_patrol_bounds')
+            self.assertTrue(any(lg.get('kind') == 'return_to_field' for lg in res_ok['legs']))
+
+            pos[:] = [0.5400, 0.3450]
+            with ClientRuntime(
+                run_name='wf_return_north_reject',
+                run_dir=Path(tmp) / 'north',
+                telemetry=tel,
+                input_backend=_WalkNorthBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                res_north = run_patrol(
+                    rt,
+                    wf_cfg,
+                    escape_heading_fn=westfall_plains_escape_heading,
+                    escape_bounds_fn=westfall_plains_escape_bounds,
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(res_north['result'], 'outside_patrol_bounds')
 
     def test_westfall_validated_perimeter_reuses_known_edges(self):
         from wowclient.patrol import (

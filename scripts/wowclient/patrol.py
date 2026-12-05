@@ -296,7 +296,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         if (cfg.return_to_field_radius <= 0
                 or cur_state.get('map_id') != 0
                 or cur_state.get('zone_hash') != cfg.zone_hash
-                or (cfg.allowed_subzones is not None and cur_state.get('subzone_hash') not in cfg.allowed_subzones)):
+                or (cfg.allowed_subzones is not None and cur_state.get('subzone_hash') not in cfg.allowed_subzones)
+                or (escape_bounds_fn is not None and not escape_bounds_fn(cur_state))):
             return False, cur_state
         nearest = min(corners, key=lambda pt: world_dist(xy(cur_state), pt, ELWYNN_XY_RATIO))
         dist = world_dist(xy(cur_state), nearest, ELWYNN_XY_RATIO)

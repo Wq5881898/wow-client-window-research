@@ -798,6 +798,7 @@ def cmd_patrol(args):
         target_policy=policy,
         action_bar=bar,
         stop_at_level=args.stop_at_level,
+        return_to_field_radius=0.075 if is_westfall else PatrolConfig.return_to_field_radius,
     )
     with ClientRuntime.live(
         run_prefix='patrol_' + args.profile.replace('-', '_'),
