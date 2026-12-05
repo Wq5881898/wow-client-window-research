@@ -459,11 +459,11 @@ def westfall_plains_escape_bounds(state):
         state.get('map_id') == 0
         and state.get('zone_hash') == HASH_ZONE_WESTFALL
         and 0.4950 <= x <= 0.6000
-        and 0.3600 <= y <= 0.4800
+        and 0.3600 <= y <= 0.4860
     )
 
 
-westfall_plains_escape_bounds.bounds_box = (0.4950, 0.6000, 0.3600, 0.4800)
+westfall_plains_escape_bounds.bounds_box = (0.4950, 0.6000, 0.3600, 0.4860)
 
 
 def westfall_plains_escape_heading(state, *, attempt=0):

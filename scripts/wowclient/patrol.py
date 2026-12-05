@@ -157,10 +157,11 @@ WESTFALL_HOTSPOT_POLYGON = (
 WESTFALL_FIGURE8_LOOP = (
     (0.5540, 0.4280),  # P0: South-center golden belt (safe start/end)
     (0.5700, 0.4340),  # P1: South-East plains (live-verified 0-obstacle)
-    (0.5740, 0.4050),  # P2: East-SE outer plains (live-verified 0-obstacle)
+    (0.5740, 0.4050),  # P2: East-SE outer plains (live-verified 0-obstacle, S-grade)
     (0.5620, 0.3760),  # P3: Northeast hotspot (y=0.376 safety margin)
-    (0.5490, 0.3980),  # P4: Central diagonal cut (live-verified 0-obstacle, replaces 0-kill c0)
-    (0.5360, 0.4220),  # P5: Southwest hotspot east edge (live-verified 0-obstacle)
+    (0.5610, 0.4060),  # P4: East-central inner sweep (east of Dust Devil 0.544-0.553 band)
+    (0.5540, 0.4280),  # P5: South-center junction (S-grade golden belt)
+    (0.5360, 0.4220),  # P6: Southwest hotspot east edge (approached from South, avoids Dust Devil)
 )
 
 
@@ -643,6 +644,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 entry['loot'], after = safe_loot_after_kill(guid, after)
         if not after['combat'] and not after['dead']:
             ambush.observe_clear(after)
+            if hasattr(runtime, 'clear_attackers'):
+                runtime.clear_attackers()
             # Record high-threat hazard escape (e.g. roaming Lv19 Dust Devil or skull mob)
             # so `ensure_in_field` cools down and re-enters via an opposite-side corner.
             is_high_threat = (
@@ -660,8 +663,10 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
     def do_engage_and_loot(cur_state):
         nonlocal quiet_since, no_gain_deadline
         # A brand-new intentional out-of-combat pull must never inherit stale retreat/fight
-        # budget from an earlier unrelated ambush (e.g. a bear Nova escape 6s ago).
+        # budget or prior dead-mob attacker GUIDs from an earlier unrelated fight.
         reset_ambush_if_peaceful(cur_state, force=True)
+        if not cur_state.get('combat') and hasattr(runtime, 'clear_attackers'):
+            runtime.clear_attackers()
         guid = cur_state['target_guid']
         began = runtime.clock()
         blacklist[guid] = runtime.clock() + cfg.blacklist_ttl_s
@@ -738,6 +743,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 fight_rec['loot'] = loot_status
         if after['combat'] and not after['dead'] and runtime.running:
             after = handle_combat(after, 'patrol_after_fight')
+        elif not after['combat'] and not after['dead'] and hasattr(runtime, 'clear_attackers'):
+            runtime.clear_attackers()
         runtime.persist(force=True)
         return after
 

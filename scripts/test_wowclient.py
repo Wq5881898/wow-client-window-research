@@ -4841,6 +4841,70 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertEqual(args.profile, 'westfall-figure8')
         self.assertEqual(args.budget, 300.0)
 
+    def test_clear_attackers_prevents_false_multiple_attackers_on_fast_chain_pull(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [10.0]
+            seq = [10]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+            frames = iter([
+                # Prime FrameGuard (2 frames)
+                make_state(seq=11, game_ms=10000, combat=False),
+                make_state(seq=12, game_ms=10200, combat=False),
+                # Fight 1: Mob A hits player in combat (attacker_serial=1)
+                make_state(seq=13, game_ms=11000, combat=True, attacker_serial=1, attacker_at=10900, attacker_guid='0xF13000010000000A'),
+                # Fight 1 ends: out of combat, stale attacker_serial=1 still < 2200ms old
+                make_state(seq=14, game_ms=11500, combat=False, attacker_serial=1, attacker_at=10900, attacker_guid='0xF13000010000000A'),
+                # Fast chain pull 1.5s later: combat starts on Mob B, probe still holds stale attacker_serial=1 (<2200ms)
+                make_state(seq=15, game_ms=12200, combat=True, attacker_serial=1, attacker_at=10900, attacker_guid='0xF13000010000000A'),
+                # Genuine add Mob C hits player with NEW attacker_serial=2 in combat
+                make_state(seq=16, game_ms=12600, combat=True, attacker_serial=2, attacker_at=12500, attacker_guid='0xF13000010000000C'),
+            ])
+
+            class _FakeBackend:
+                def send_key(self, _vk, _down):
+                    pass
+                def move_mouse_rel(self, _dx, _dy):
+                    pass
+                def mouse_button(self, _btn, _down):
+                    pass
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                now[0] += 0.5
+                return next(frames)
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='clear_attackers_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                # Fight 1 in combat -> Mob A recorded
+                st1 = rt.read()
+                self.assertIn('0xF13000010000000A', rt.attackers)
+                # Fight 1 ends -> clear_attackers() called; out-of-combat frame must NOT re-insert Mob A
+                st2 = rt.read()
+                rt.clear_attackers()
+                self.assertEqual(rt.attackers, {})
+                # Fast pull of Mob B -> stale serial=1 must NOT re-insert Mob A or trigger multiple_attackers
+                st3 = rt.read()
+                self.assertFalse(rt.multiple_attackers(st3, '0xF13000010000000B'))
+                # Real second attacker Mob C (serial=2) MUST trigger multiple_attackers for Mob B
+                st4 = rt.read()
+                self.assertTrue(rt.multiple_attackers(st4, '0xF13000010000000B'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -215,6 +215,7 @@ class ClientRuntime:
         self.last_persist = 0.0
 
         self.attackers = {}
+        self._ignored_attacker_serial = None
         self.deaths = 0
         self.was_dead = None
         self.last_gain = None
@@ -344,7 +345,8 @@ class ClientRuntime:
                     raise
                 self.sleep(0.04)
 
-        if state.get('attacker_serial'):
+        att_serial = state.get('attacker_serial')
+        if att_serial and state.get('combat') and att_serial != self._ignored_attacker_serial:
             age_ms = (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32)
             if age_ms < 2200 and state.get('attacker_guid', ZERO_GUID) != ZERO_GUID:
                 self.attackers[state['attacker_guid']] = self.clock()
@@ -396,6 +398,9 @@ class ClientRuntime:
 
     def clear_attackers(self):
         self.attackers.clear()
+        latest = self.latest
+        if latest and latest.get('attacker_serial'):
+            self._ignored_attacker_serial = latest.get('attacker_serial')
 
     def send_key(self, vk, down, *, require_fresh=True):
         if down and not self.can_send_input(require_fresh=require_fresh):
