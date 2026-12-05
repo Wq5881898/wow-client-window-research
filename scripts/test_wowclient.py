@@ -4515,6 +4515,24 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
         self.assertTrue(after['combat'])
         self.assertEqual(tapped, [VK_9, VK_0])
 
+    def test_run_session1_uses_create_no_window_flag(self):
+        import run_session1
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured['cmd'] = cmd
+            captured['kwargs'] = kwargs
+            return type('R', (), {'stdout': 'Ready', 'stderr': '', 'returncode': 0})()
+
+        orig = run_session1.subprocess.run
+        run_session1.subprocess.run = fake_run
+        try:
+            self.assertEqual(run_session1._task_state('WoWLabTest'), 'Ready')
+        finally:
+            run_session1.subprocess.run = orig
+        self.assertEqual(captured['kwargs'].get('creationflags'), run_session1.CREATE_NO_WINDOW)
+
 
 if __name__ == '__main__':
     unittest.main()

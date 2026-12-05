@@ -40,8 +40,18 @@ def build_task_xml(target_script, script_args, *, seconds, user=DEFAULT_USER):
 </Task>'''
 
 
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+
 def _run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=20)
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        errors='replace',
+        timeout=20,
+        creationflags=CREATE_NO_WINDOW,
+    )
 
 
 def _task_state(name):

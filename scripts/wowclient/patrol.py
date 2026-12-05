@@ -305,7 +305,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         waits out `cfg.hazard_avoid_s` safely outside and chooses an opposite-side corner
         far from `hazard_pos` so we never walk straight back into the same elite/skull mob.
         """
-        nonlocal corner_idx
+        nonlocal corner_idx, no_gain_deadline
         if in_field(cur_state):
             return True, cur_state
         if (cfg.return_to_field_radius <= 0
@@ -314,12 +314,14 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 or (cfg.allowed_subzones is not None and cur_state.get('subzone_hash') not in cfg.allowed_subzones)
                 or (escape_bounds_fn is not None and not escape_bounds_fn(cur_state))):
             return False, cur_state
+        safety_started = runtime.clock()
         if hazard_pos is not None and runtime.clock() < hazard_avoid_until:
-            wait_until = min(hazard_avoid_until, deadline())
+            wait_until = min(hazard_avoid_until, total_deadline)
             runtime.phase('patrol_hazard_cooldown')
             while runtime.running and runtime.clock() < wait_until:
                 cur_state = runtime.read()
                 if cur_state['dead'] or cur_state['combat'] or in_field(cur_state):
+                    no_gain_deadline += max(0.0, runtime.clock() - safety_started)
                     return (in_field(cur_state) or cur_state['combat']), cur_state
                 runtime.sleep(0.25)
         reachable = [
@@ -327,6 +329,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             if world_dist(xy(cur_state), pt, ELWYNN_XY_RATIO) <= cfg.return_to_field_radius
         ]
         if not reachable:
+            no_gain_deadline += max(0.0, runtime.clock() - safety_started)
             return False, cur_state
         if hazard_pos is not None:
             chosen_idx, target_corner = max(
@@ -348,11 +351,12 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
             arrival_radius=cfg.arrival_radius,
             stop_if=lambda s: s['dead'] or s['combat'] or in_field(s),
-            timeout=min(25.0, max(1.0, deadline() - runtime.clock())),
+            timeout=min(25.0, max(1.0, total_deadline - runtime.clock())),
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
         )
+        no_gain_deadline += max(0.0, runtime.clock() - safety_started)
         summary['legs'].append(dict(
             kind='return_to_field',
             goal=list(target_corner),
