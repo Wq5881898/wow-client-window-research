@@ -881,6 +881,231 @@ class CombatTests(unittest.TestCase):
         self.assertTrue(any(c['result'] == 'out_of_range' for c in fb_records))
         self.assertTrue(any(c['result'] == 'succeeded' for c in fb_records))
 
+    def test_fire_blast_ignores_inflight_fireball_133_hit_and_out_of_range(self):
+        from wowclient.combat import try_hotkey_fire_blast
+        from wowclient.constants import REASON_RANGE, SPELL_FIRE_BLAST, VK_8
+
+        now = [0.0]
+        before = make_state(
+            seq=10,
+            combat=True,
+            target_guid='0xMOB_13',
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_health=273,
+            target_max_health=273,
+            spell_range=1,
+            power=400,
+            cast_succeeded=1,
+            event_serial=10,
+            event_kind=EVENT_CAST_START,
+            event_spell=SPELL_FIREBALL,
+            events=[dict(serial=10, kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=100, reason=0)],
+        )
+        # Poll 1: in-flight Fireball (133) lands and emits trailing 133 cast_succeeded + HP drop.
+        # Poll 2: Fire Blast (8) actually returns REASON_RANGE (>20yd).
+        frames = [
+            make_state(
+                seq=11,
+                combat=True,
+                target_guid='0xMOB_13',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_health=205,
+                target_max_health=273,
+                spell_range=1,
+                power=400,
+                cast_succeeded=2,
+                event_serial=11,
+                event_kind=EVENT_CAST_SUCCEEDED,
+                event_spell=SPELL_FIREBALL,
+                events=[
+                    dict(serial=10, kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=100, reason=0),
+                    dict(serial=11, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIREBALL, at=110, reason=0),
+                ],
+            ),
+            make_state(
+                seq=12,
+                combat=True,
+                target_guid='0xMOB_13',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_health=205,
+                target_max_health=273,
+                spell_range=1,
+                power=400,
+                cast_succeeded=2,
+                event_serial=12,
+                event_kind=EVENT_UI_ERROR,
+                event_spell=0,
+                events=[
+                    dict(serial=11, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIREBALL, at=110, reason=0),
+                    dict(serial=12, kind=EVENT_UI_ERROR, spell=0, at=120, reason=REASON_RANGE),
+                ],
+            ),
+        ]
+        idx = [0]
+
+        def read():
+            st = frames[min(idx[0], len(frames) - 1)]
+            idx[0] += 1
+            return st
+
+        res, after = try_hotkey_fire_blast(
+            before,
+            '0xMOB_13',
+            read=read,
+            send=lambda _vk, _down: None,
+            can_cast=lambda _s: True,
+            action_bar=ActionBarConfig(fire_blast_key=VK_8, fire_blast_spell=SPELL_FIRE_BLAST),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res, 'out_of_range')
+        self.assertEqual(after['event_serial'], 12)
+
+    def test_fire_blast_ignores_inflight_fireball_133_drop_and_confirms_2136(self):
+        from wowclient.combat import try_hotkey_fire_blast
+        from wowclient.constants import SPELL_FIRE_BLAST, VK_8
+
+        now = [0.0]
+        before = make_state(
+            seq=20,
+            combat=True,
+            target_guid='0xMOB_13',
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_health=273,
+            target_max_health=273,
+            spell_range=1,
+            power=400,
+            cast_succeeded=1,
+            event_serial=20,
+            event_kind=EVENT_CAST_SUCCEEDED,
+            event_spell=SPELL_FIREBALL,
+            events=[dict(serial=20, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIREBALL, at=200, reason=0)],
+        )
+        # Poll 1: in-flight Fireball (133) drops target HP while Fire Blast (2136) has not arrived yet.
+        # Poll 2: real Fire Blast event (spell=2136) arrives and confirms success.
+        frames = [
+            make_state(
+                seq=21,
+                combat=True,
+                target_guid='0xMOB_13',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_health=201,
+                target_max_health=273,
+                spell_range=1,
+                power=400,
+                cast_succeeded=1,
+                event_serial=20,
+                event_kind=EVENT_CAST_SUCCEEDED,
+                event_spell=SPELL_FIREBALL,
+                events=[dict(serial=20, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIREBALL, at=200, reason=0)],
+            ),
+            make_state(
+                seq=22,
+                combat=True,
+                target_guid='0xMOB_13',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_health=135,
+                target_max_health=273,
+                spell_range=1,
+                power=354,
+                cast_succeeded=2,
+                event_serial=21,
+                event_kind=EVENT_CAST_SUCCEEDED,
+                event_spell=SPELL_FIRE_BLAST,
+                events=[
+                    dict(serial=20, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIREBALL, at=200, reason=0),
+                    dict(serial=21, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=220, reason=0),
+                ],
+            ),
+        ]
+        idx = [0]
+
+        def read():
+            st = frames[min(idx[0], len(frames) - 1)]
+            idx[0] += 1
+            return st
+
+        res, after = try_hotkey_fire_blast(
+            before,
+            '0xMOB_13',
+            read=read,
+            send=lambda _vk, _down: None,
+            can_cast=lambda _s: True,
+            action_bar=ActionBarConfig(fire_blast_key=VK_8, fire_blast_spell=SPELL_FIRE_BLAST),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res, 'succeeded')
+        self.assertEqual(after['event_spell'], SPELL_FIRE_BLAST)
+        self.assertEqual(idx[0], 2)
+
+    def test_fire_blast_inflight_fireball_kill_returns_target_gone(self):
+        from wowclient.combat import try_hotkey_fire_blast
+        from wowclient.constants import SPELL_FIRE_BLAST, VK_8
+
+        now = [0.0]
+        before = make_state(
+            seq=30,
+            combat=True,
+            target_guid='0xMOB_LOW',
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_health=45,
+            target_max_health=273,
+            spell_range=1,
+            power=400,
+            cast_succeeded=2,
+            event_serial=30,
+            event_kind=EVENT_CAST_SUCCEEDED,
+            event_spell=SPELL_FIREBALL,
+            events=[dict(serial=30, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIREBALL, at=300, reason=0)],
+        )
+        dead_frame = make_state(
+            seq=31,
+            combat=False,
+            target_guid='0xMOB_LOW',
+            target_exists=True,
+            target_attackable=False,
+            target_dead=True,
+            target_health=0,
+            target_max_health=273,
+            spell_range=1,
+            power=400,
+            cast_succeeded=2,
+            event_serial=30,
+            event_kind=EVENT_CAST_SUCCEEDED,
+            event_spell=SPELL_FIREBALL,
+            events=[dict(serial=30, kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIREBALL, at=300, reason=0)],
+        )
+        res, after = try_hotkey_fire_blast(
+            before,
+            '0xMOB_LOW',
+            read=lambda: dead_frame,
+            send=lambda _vk, _down: None,
+            can_cast=lambda _s: True,
+            action_bar=ActionBarConfig(fire_blast_key=VK_8, fire_blast_spell=SPELL_FIRE_BLAST),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res, 'target_gone')
+        self.assertTrue(after['target_dead'])
+
     def test_engage_single_target_turns_180_first_and_earns_xp(self):
         now = [0.0]
         seq = [1]

@@ -173,9 +173,13 @@ def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
                           lease_type=TimedKey):
     """Attempt instant Fire Blast hotkey weave (20 yd range, 8s CD, zero cast pushback).
 
-    Detects success via either `UNIT_SPELLCAST_SUCCEEDED` counter advance (even if the
-    probe reports spell=0 for unmapped ID 2136) or immediate target HP drop / death.
-    Explicitly distinguishes `out_of_range` (>20 yd) and `facing` from cooldown burns.
+    Prioritizes explicit `UNIT_SPELLCAST_SUCCEEDED` for `bar.fire_blast_spell` (2136)
+    so an in-flight Fireball (`133`) landing and dropping target HP or emitting a
+    trailing `133` completion event is never misclassified as Fire Blast success (which
+    would lock out Fire Blast for 8.5s and stall 1.55s GCD). Retains a safe legacy
+    fallback (`spell == 0` cast-succeeded or eventless counter advance when
+    `event_spell` is not another known spell) and exits promptly with `'target_gone'`
+    if the target dies or disappears without a Fire Blast cast event.
     """
     bar = action_bar or ActionBarConfig()
     if bar.fire_blast_key is None:
@@ -184,6 +188,7 @@ def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
         return 'not_ready', state
 
     before = state
+    before_serial = before.get('event_serial', 0)
     with lease_type(lambda down: send(bar.fire_blast_key, down), tap_s):
         sleep(tap_s)
 
@@ -193,19 +198,25 @@ def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
         after = read()
         if after['dead']:
             return 'player_dead', after
-        if after['target_guid'] != guid or after['target_dead']:
+
+        events = after.get('events', ())
+        new_events = [
+            e for e in events
+            if 0 < (e['serial'] - before_serial) % 65536 < 32768
+        ]
+        # 1) Primary v19+ confirmation: explicit Fire Blast (2136) cast-succeeded event.
+        if any(
+            e['kind'] == EVENT_CAST_SUCCEEDED and e.get('spell') == bar.fire_blast_spell
+            for e in new_events
+        ):
             return 'succeeded', after
-        if after.get('cast_succeeded', 0) != before.get('cast_succeeded', 0):
-            return 'succeeded', after
-        if 0 <= after.get('target_health', 0) < before.get('target_health', 0):
+        serial_advanced = 0 < (after.get('event_serial', 0) - before_serial) % 65536 < 32768
+        if (serial_advanced
+                and after.get('event_kind') == EVENT_CAST_SUCCEEDED
+                and after.get('event_spell') == bar.fire_blast_spell):
             return 'succeeded', after
 
-        new_events = [
-            e for e in after.get('events', ())
-            if 0 < (e['serial'] - before['event_serial']) % 65536 < 32768
-        ]
-        if any(e['kind'] == EVENT_CAST_SUCCEEDED for e in new_events):
-            return 'succeeded', after
+        # 2) Explicit UI error rejection (>20yd range, facing, still on CD).
         ui_errs = [e['reason'] for e in new_events if e['kind'] == EVENT_UI_ERROR]
         if REASON_RANGE in ui_errs:
             return 'out_of_range', after
@@ -213,6 +224,24 @@ def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
             return 'facing', after
         if REASON_NOT_READY in ui_errs:
             return 'cooldown', after
+
+        # 3) Safe legacy fallback for unmapped pre-v19 probes (`spell == 0` only;
+        #    never accept another mapped spell such as Fireball 133).
+        if any(
+            e['kind'] == EVENT_CAST_SUCCEEDED and e.get('spell', 0) == 0
+            for e in new_events
+        ):
+            return 'succeeded', after
+        if (not events
+                and after.get('cast_succeeded', 0) != before.get('cast_succeeded', 0)
+                and after.get('event_spell', 0) in (0, bar.fire_blast_spell)):
+            return 'succeeded', after
+
+        # 4) Target died or vanished (e.g. finished by an in-flight Fireball) without
+        #    a Fire Blast cast event: exit immediately without locking 8.5s Fire Blast CD.
+        if after['target_guid'] != guid or after['target_dead']:
+            return 'target_gone', after
+
         sleep(0.03)
     return 'unconfirmed', after
 
@@ -450,6 +479,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 fire_blast_cd_until = clock() + 2.0
             elif fb_res == 'unconfirmed':
                 fire_blast_range_retry_at = clock() + 1.0
+            elif fb_res == 'target_gone':
+                continue
             elif fb_res == 'player_dead':
                 outcome = 'player_dead'
                 break
