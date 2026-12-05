@@ -794,7 +794,7 @@ def cmd_patrol(args):
         no_gain_limit_s=args.no_gain_limit,
         enable_loot=not args.no_loot,
         auto_loot=args.auto_loot,
-        use_consumables=args.consumables,
+        use_consumables=(not args.no_consumables),
         target_policy=policy,
         action_bar=bar,
         stop_at_level=args.stop_at_level,
@@ -970,7 +970,8 @@ def build_parser():
     p_pat.add_argument('--min-mana', type=int, default=260)
     p_pat.add_argument('--no-loot', action='store_true')
     p_pat.add_argument('--auto-loot', action='store_true')
-    p_pat.add_argument('--consumables', action='store_true')
+    p_pat.add_argument('--consumables', action='store_true', default=True, help='Use conjured water/food (default: enabled)')
+    p_pat.add_argument('--no-consumables', action='store_true', help='Disable drinking/eating during rest')
     p_pat.add_argument('--nova-key', type=int, default=None, help='Action bar digit (e.g. 7) bound to Frost Nova')
     p_pat.add_argument('--fire-blast-key', type=int, default=None, help='Action bar digit (e.g. 8) bound to Fire Blast')
     p_pat.set_defaults(func=cmd_patrol)

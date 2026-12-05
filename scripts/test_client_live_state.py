@@ -197,7 +197,7 @@ class LiveStateTests(unittest.TestCase):
 
         # Regression 1: passing GetSpellInfo(168) directly into UnitBuff().
         bad_buff = src.replace(
-            'number(has_frost_armor(), 1)',
+            'number(buff_bits(), 1)',
             'number(UnitBuff("player", GetSpellInfo(168)) and 1 or 0, 1)',
         )
         self.assertTrue(any('frost_armor_multi_return_bug' in e for e in check_live_source(bad_buff)))

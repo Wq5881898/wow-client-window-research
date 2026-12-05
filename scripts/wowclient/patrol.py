@@ -18,6 +18,7 @@ from .combat import (
     OPPOSITE_THEN_SIDES,
     cast_spell_guarded,
     engage_single_target,
+    ensure_arcane_intellect,
     ensure_frost_armor,
     handle_ambush,
     retreat_with_nova,
@@ -26,6 +27,7 @@ from .constants import (
     ActionBarConfig,
     DEFAULT_WALK_Y_RATE,
     ELWYNN_XY_RATIO,
+    HASH_DUST_DEVIL,
     HASH_EMPTY,
     HASH_SUBZONE_TOWER_OF_AZORA,
     HASH_WILD_TURKEY,
@@ -175,13 +177,15 @@ class PatrolConfig:
     enable_loot: bool = True
     loot_budget_s: float = 3.0
     auto_loot: bool = False
-    use_consumables: bool = False
+    use_consumables: bool = True
     facing_offsets: tuple = OPPOSITE_THEN_SIDES
     target_policy: TargetPolicy = field(default_factory=TargetPolicy)
     action_bar: ActionBarConfig = field(default_factory=ActionBarConfig)
     blacklist_ttl_s: float = 25.0
     return_to_field_radius: float = 0.055
     armor_refresh_s: float = 1440.0
+    ai_refresh_s: float = 1440.0
+    hazard_avoid_s: float = 45.0
     stop_at_level: int = None
     max_consecutive_stalls: int = 3
 
@@ -221,6 +225,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         ),
         armor=None,
         armor_refreshes=0,
+        arcane_intellect=None,
+        ai_refreshes=0,
         level_up_milestones=[],
         legs=[],
         started_mono=started,
@@ -228,6 +234,9 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
 
     corners = tuple(cfg.waypoints)
     last_armor_mono = -1e9
+    last_ai_mono = -1e9
+    hazard_pos = None
+    hazard_avoid_until = -1e9
     start_level = None
     start_xp = None
     start_xp_max = None
@@ -290,7 +299,13 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         return bool(cfg.stop_at_level is not None and cur_lvl >= cfg.stop_at_level)
 
     def ensure_in_field(cur_state):
-        """Walk back into the patrol box if slightly outside (e.g. after Nova escape)."""
+        """Walk back into the patrol box if slightly outside (e.g. after Nova escape).
+
+        When returning after a high-threat hazard escape (e.g. roaming Lv19 Dust Devil),
+        waits out `cfg.hazard_avoid_s` safely outside and chooses an opposite-side corner
+        far from `hazard_pos` so we never walk straight back into the same elite/skull mob.
+        """
+        nonlocal corner_idx
         if in_field(cur_state):
             return True, cur_state
         if (cfg.return_to_field_radius <= 0
@@ -299,13 +314,34 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 or (cfg.allowed_subzones is not None and cur_state.get('subzone_hash') not in cfg.allowed_subzones)
                 or (escape_bounds_fn is not None and not escape_bounds_fn(cur_state))):
             return False, cur_state
-        nearest = min(corners, key=lambda pt: world_dist(xy(cur_state), pt, ELWYNN_XY_RATIO))
-        dist = world_dist(xy(cur_state), nearest, ELWYNN_XY_RATIO)
-        if dist > cfg.return_to_field_radius:
+        if hazard_pos is not None and runtime.clock() < hazard_avoid_until:
+            wait_until = min(hazard_avoid_until, deadline())
+            runtime.phase('patrol_hazard_cooldown')
+            while runtime.running and runtime.clock() < wait_until:
+                cur_state = runtime.read()
+                if cur_state['dead'] or cur_state['combat'] or in_field(cur_state):
+                    return (in_field(cur_state) or cur_state['combat']), cur_state
+                runtime.sleep(0.25)
+        reachable = [
+            (i, pt) for i, pt in enumerate(corners)
+            if world_dist(xy(cur_state), pt, ELWYNN_XY_RATIO) <= cfg.return_to_field_radius
+        ]
+        if not reachable:
             return False, cur_state
+        if hazard_pos is not None:
+            chosen_idx, target_corner = max(
+                reachable,
+                key=lambda item: world_dist(hazard_pos, item[1], ELWYNN_XY_RATIO),
+            )
+            corner_idx = chosen_idx
+        else:
+            chosen_idx, target_corner = min(
+                reachable,
+                key=lambda item: world_dist(xy(cur_state), item[1], ELWYNN_XY_RATIO),
+            )
         runtime.phase('patrol_return_to_field')
         walk = walk_to_waypoint(
-            nearest,
+            target_corner,
             cur_state,
             read=runtime.read,
             send=runtime.send_key,
@@ -319,7 +355,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         )
         summary['legs'].append(dict(
             kind='return_to_field',
-            goal=list(nearest),
+            goal=list(target_corner),
+            hazard_avoided=hazard_pos is not None,
             reason=walk.reason,
             reached=walk.reached,
             moved=world_dist(xy(cur_state), xy(walk.state), ELWYNN_XY_RATIO),
@@ -363,6 +400,20 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         if summary['armor'].get('succeeded'):
             last_armor_mono = runtime.clock()
         state = summary['armor']['after']
+    if not state['combat'] and not state['dead']:
+        summary['arcane_intellect'] = ensure_arcane_intellect(
+            state,
+            read=runtime.read,
+            send=runtime.send_key,
+            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+            action_bar=cfg.action_bar,
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+            lease_type=lease_type,
+        )
+        if summary['arcane_intellect'].get('succeeded'):
+            last_ai_mono = runtime.clock()
+        state = summary['arcane_intellect']['after']
 
     def edge_distance(i):
         along, cross, length = project_segment(xy(state), corners[i - 1], corners[i])
@@ -391,7 +442,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             return 'loot_error_recovered', runtime.wait_ready()
 
     def handle_combat(cur_state, source):
-        nonlocal quiet_since, no_gain_deadline
+        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until
         began = runtime.clock()
         before_xp = cur_state.get('xp', 0)
         before_lvl = cur_state.get('level', 0)
@@ -443,6 +494,17 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 entry['loot'], after = safe_loot_after_kill(guid, after)
         if not after['combat'] and not after['dead']:
             ambush.observe_clear(after)
+            # Record high-threat hazard escape (e.g. roaming Lv19 Dust Devil or skull mob)
+            # so `ensure_in_field` cools down and re-enters via an opposite-side corner.
+            is_high_threat = (
+                cur_state.get('target_name_hash') == HASH_DUST_DEVIL
+                or after.get('target_name_hash') == HASH_DUST_DEVIL
+                or (cur_state.get('target_level', 0) >= cur_state.get('level', 0) + 4)
+                or (xp_gain == 0 and any('retreat' in str(a) for a in out.get('actions', [])))
+            )
+            if is_high_threat and cfg.hazard_avoid_s > 0:
+                hazard_pos = xy(cur_state)
+                hazard_avoid_until = runtime.clock() + cfg.hazard_avoid_s
         runtime.persist(force=True)
         return after
 
@@ -569,6 +631,28 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             if state['dead'] or state['combat'] or not runtime.running:
                 continue
 
+        # Refresh Arcane Intellect when missing (or every ~24 minutes on long runs).
+        ai_missing = not state.get('arcane_intellect', False)
+        ai_due = cfg.ai_refresh_s > 0 and (runtime.clock() - last_ai_mono) >= cfg.ai_refresh_s
+        if (ai_missing or ai_due) and state.get('power', 0) >= 150:
+            ai_ref = ensure_arcane_intellect(
+                state,
+                read=runtime.read,
+                send=runtime.send_key,
+                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                action_bar=cfg.action_bar,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            state = ai_ref['after']
+            if ai_ref.get('succeeded'):
+                last_ai_mono = runtime.clock()
+                if ai_ref.get('submitted'):
+                    summary['ai_refreshes'] += 1
+            if state['dead'] or state['combat'] or not runtime.running:
+                continue
+
         state = rest_until_ready(
             runtime,
             min_hp_pct=cfg.target_policy.min_player_hp_pct,
@@ -581,6 +665,28 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             continue
         if not in_field(state):
             ok_in, state = ensure_in_field(state)
+            if state['dead'] or state['combat'] or not runtime.running:
+                continue
+
+        # Refresh Arcane Intellect when missing (or every ~24 minutes on long runs).
+        ai_missing = not state.get('arcane_intellect', False)
+        ai_due = cfg.ai_refresh_s > 0 and (runtime.clock() - last_ai_mono) >= cfg.ai_refresh_s
+        if (ai_missing or ai_due) and state.get('power', 0) >= 150:
+            ai_ref = ensure_arcane_intellect(
+                state,
+                read=runtime.read,
+                send=runtime.send_key,
+                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                action_bar=cfg.action_bar,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            state = ai_ref['after']
+            if ai_ref.get('succeeded'):
+                last_ai_mono = runtime.clock()
+                if ai_ref.get('submitted'):
+                    summary['ai_refreshes'] += 1
             if state['dead'] or state['combat'] or not runtime.running:
                 continue
             if not ok_in:

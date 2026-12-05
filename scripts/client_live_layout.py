@@ -323,6 +323,7 @@ EXPRESSION_NAMES = {
     'bag_count': 'bag_items',
     'name_hash(UnitName("mouseover") or "")': 'cursor_name_hash',
     'zone_hash()': 'zone_hash',
+    'buff_bits()': 'frost_armor',
     'subzone_hash()': 'subzone_hash',
     'map_id()': 'map_id',
     'math.floor(cursor_x) % 4294967296': 'ui_cursor_x',

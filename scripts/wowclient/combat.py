@@ -167,6 +167,34 @@ def ensure_frost_armor(state, *, read, send, allowed, action_bar=None,
     )
 
 
+def ensure_arcane_intellect(state, *, read, send, allowed, action_bar=None,
+                            min_mana=60, clock=time.monotonic,
+                            sleep=time.sleep, lease_type=TimedKey):
+    """Ensure Arcane Intellect (`4`, spell 1459) is cast when missing, learned, and out of combat."""
+    bar = action_bar or ActionBarConfig()
+    if state.get('arcane_intellect'):
+        return dict(submitted=False, succeeded=True, reason='already_active', before=state, after=state)
+    if (bar.arcane_intellect_key is None
+            or bar.arcane_intellect_spell not in state.get('known_spells', ())
+            or state.get('power', 0) < min_mana
+            or state.get('dead')
+            or state.get('combat')
+            or state.get('casting')
+            or state.get('chat_open')
+            or state.get('game_menu')):
+        return dict(submitted=False, succeeded=False, reason='not_ready', before=state, after=state)
+    return cast_instant_hotkey(
+        bar.arcane_intellect_key,
+        bar.arcane_intellect_spell,
+        read=read,
+        send=send,
+        allowed=allowed,
+        clock=clock,
+        sleep=sleep,
+        lease_type=lease_type,
+    )
+
+
 def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
                           action_bar=None, tap_s=0.065, confirm_timeout=0.38,
                           clock=time.monotonic, sleep=time.sleep,
@@ -431,11 +459,15 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             )
 
         # Mixed Fireball + Fire Blast rotation:
-        # After opening Fireball (or when already in combat/execute), weave instant Fire Blast
-        # whenever off cooldown and target is within 20 yards (zero cast pushback).
+        # Fire `fire_blast_after_fireballs` (default 3) Fireballs first while the mob closes
+        # from 35 yards; if the target is still alive, weave instant Fire Blast at close range
+        # so we never waste taps out of 20-yard range and finish with zero cast pushback.
+        fireballs_started = sum(
+            1 for c in casts if c.get('spell') != 'fire_blast' and c.get('result') == 'started'
+        )
         now = clock()
         if (bar.fire_blast_key is not None
-                and (not opening or state['combat'])
+                and fireballs_started >= max(0, bar.fire_blast_after_fireballs)
                 and now >= fire_blast_cd_until
                 and now >= fire_blast_range_retry_at
                 and state['power'] >= bar.fire_blast_min_mana
@@ -633,23 +665,35 @@ def _distance_to_bounds(state, in_bounds):
     return best
 
 
+def _melee_threat_for_nova(cur_state, start_hp, *, melee_dist=10.0):
+    """True when the player has taken a hit during retreat or a target is within 10yd Nova radius."""
+    if cur_state.get('health', 0) < start_hp:
+        return True
+    dist = cur_state.get('target_distance', 0) or 0
+    return 0 < dist <= melee_dist
+
+
 def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       heading_fn=None, in_bounds=None, allow_nova=True,
+                      nova_require_close=True,
                       action_bar=None, max_run_s=35.0, reentry_grace_s=4.0,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
-    """Single-turn forward escape with optional instant hotkey Frost Nova (`4`).
+    """Single-turn forward escape with reactive instant hotkey Frost Nova (`7`).
 
     Order of operations:
       1. If casting, cancel cast once via ESC (only when `casting=True` in-world).
-      2. If `allow_nova` and Nova is ready, fire instant hotkey `4` BEFORE turning
-         so melee pursuers are frozen in place rather than chasing/clipping during turn.
+      2. If `allow_nova` and Nova is ready AND (already in melee range <= 10yd or
+         `not nova_require_close`), fire instant hotkey `7` before turning; otherwise
+         turn and run immediately without whiffing Nova at long range, and fire Nova
+         reactively while running the moment the player takes melee damage (`health < start_hp`).
       3. Turn ONCE to `heading_fn(state)` (if provided) or opposite (`facing + pi`).
       4. Hold `W` continuously until `ForwardEscape` confirms >= 3 advancing out-of-combat
          frames over >= 2s, or boundary/deadline/death stops motion; local strafe on stall.
     """
     bar = action_bar or ActionBarConfig()
     tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
+    retreat_start_hp = state.get('health', 0)
     rec = dict(
         before=state,
         nova=None,
@@ -667,7 +711,8 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             sleep(0.065)
         state = read()
 
-    if allow_nova and state['combat']:
+    if (allow_nova and state['combat']
+            and (not nova_require_close or _melee_threat_for_nova(state, retreat_start_hp))):
         rec['nova'] = try_hotkey_nova(
             state,
             read=read,
@@ -750,7 +795,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                             rec['boundary_stop'] = state
                             rec['boundary_stop_reason'] = 'oob_diverging'
                             break
-            if allow_nova and state['combat'] and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
+            if (allow_nova and state['combat']
+                    and (not nova_require_close or _melee_threat_for_nova(state, retreat_start_hp))
+                    and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell)):
                 rec['moving_nova'] = try_hotkey_nova(
                     state,
                     read=read,
@@ -762,6 +809,8 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                     sleep=sleep,
                     lease_type=lease_type,
                 )
+                if rec['moving_nova'].get('succeeded'):
+                    retreat_start_hp = rec['moving_nova']['after'].get('health', retreat_start_hp)
             if clock() - motion_at > 0.85:
                 if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
                     rec['collision'] = state

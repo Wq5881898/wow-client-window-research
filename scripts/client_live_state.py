@@ -183,7 +183,8 @@ def _decode_v2(data):
                   cast_succeeded=n(40, 2), cast_failed=n(42, 2),
                   ui_errors=n(44, 2), event_spell=n(46, 2),
                   event_kind=data[48], event_ms=n(49, 4),
-                  frost_armor=bool(data[53]))
+                  frost_armor=bool(data[53] & 1),
+                  arcane_intellect=bool(data[53] & 2))
     return result
 
 
@@ -214,7 +215,8 @@ def _base_state(data, table):
                   event_kind=data[table['last_kind'][0]],
                   event_spell=n('last_spell'), event_ms=n('last_at'),
                   last_reason=data[table['last_reason'][0]],
-                  frost_armor=flag('frost_armor'))
+                  frost_armor=bool(data[table['frost_armor'][0]] & 1),
+                  arcane_intellect=bool(data[table['frost_armor'][0]] & 2))
     queue_base, queue_size = table['event_queue']
     events = []
     for index in range(queue_size // 10):

@@ -793,6 +793,7 @@ class CombatTests(unittest.TestCase):
             send=send,
             running=lambda: True,
             allow_nova=True,
+            nova_require_close=False,
             action_bar=ActionBarConfig(frost_nova_key=VK_7),
             clock=lambda: now[0],
             sleep=lambda dt: now.__setitem__(0, now[0] + dt),
@@ -869,7 +870,7 @@ class CombatTests(unittest.TestCase):
             send=send,
             running=lambda: True,
             multiple=lambda _s, _g: False,
-            action_bar=ActionBarConfig(fire_blast_key=VK_8),
+            action_bar=ActionBarConfig(fire_blast_key=VK_8, fire_blast_after_fireballs=1),
             clock=lambda: now[0],
             sleep=lambda dt: now.__setitem__(0, now[0] + dt),
             lease_type=InstantLease,
@@ -3001,6 +3002,7 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
                         target_health=282,
                         target_max_health=300,
                         target_attacking_player=True,
+                        target_distance=5.0,
                         attacker_guid='0xLV14_MOB',
                         attacker_serial=11,
                         attacker_at=game_ms[0],
@@ -4253,6 +4255,265 @@ class VendorSellJunkTests(unittest.TestCase):
                 self.assertFalse(bag_res['items'][0]['is_bound'])
                 self.assertEqual(bag_res['items'][1]['item_id'], 4112)
                 self.assertTrue(bag_res['items'][1]['is_bound'])
+
+
+class CombatRotationBuffsAndConjureTests(unittest.TestCase):
+    def test_fire_blast_waits_for_three_fireballs_before_casting(self):
+        from wowclient.constants import SPELL_FIRE_BLAST, VK_8
+
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        target_hp = [273]
+        combat = [True]
+        events = []
+        keys = []
+        fireballs = [0]
+
+        def send(vk, down):
+            if not down:
+                return
+            keys.append(vk)
+            ev_serial[0] += 1
+            if vk == VK_1:
+                fireballs[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
+                target_hp[0] = max(1, target_hp[0] - 80)
+            elif vk == VK_8:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=seq[0] * 100, reason=0))
+                target_hp[0] = 0
+                combat[0] = False
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.35
+            dead_t = target_hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                combat=combat[0],
+                target_guid='0xMOB_L13',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_health=target_hp[0],
+                target_max_health=273,
+                target_attacking_player=combat[0],
+                spell_range=1,
+                power=450,
+                event_serial=ev_serial[0],
+                events=events[-4:],
+            )
+
+        res = engage_single_target(
+            read(),
+            '0xMOB_L13',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=ActionBarConfig(),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        # Default ActionBarConfig requires 3 Fireballs before weaving Fire Blast.
+        self.assertEqual(keys[:4], [VK_1, VK_1, VK_1, VK_8])
+        fb_records = [c for c in res.casts if c.get('spell') == 'fire_blast']
+        self.assertEqual(len(fb_records), 1)
+        self.assertEqual(fb_records[0]['result'], 'succeeded')
+
+    def test_retreat_with_nova_waits_for_melee_hit_before_casting_nova(self):
+        now = [0.0]
+        seq = [10]
+        keys = []
+        facing = [0.0]
+        combat = [True]
+        hp = [232]
+        nova_cast = [False]
+        ev_serial = [10]
+        ticks = [0]
+
+        def send(vk, down):
+            keys.append((vk, down))
+            if vk == VK_7 and down:
+                nova_cast[0] = True
+                ev_serial[0] += 1
+                combat[0] = False
+            if vk in (0x25, 0x27) and not down:
+                facing[0] = math.pi
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.35
+            ticks[0] += 1
+            # Mob catches up and deals melee damage only AFTER we start running (W).
+            if any(vk == VK_W and down for vk, down in keys) and hp[0] == 232:
+                hp[0] = 200
+            evs = [dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=seq[0] * 100, reason=0)] if nova_cast[0] else []
+            return make_state(
+                seq=seq[0],
+                health=hp[0],
+                max_health=232,
+                combat=combat[0],
+                facing=facing[0],
+                speed=0.0,
+                target_distance=25.0,
+                event_serial=ev_serial[0],
+                events=evs,
+            )
+
+        rec = retreat_with_nova(
+            read(),
+            read=read,
+            send=send,
+            running=lambda: True,
+            allow_nova=True,
+            action_bar=ActionBarConfig(frost_nova_key=VK_7),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        # No pre-turn whiff when target is 25yd away and no damage taken yet.
+        self.assertIsNone(rec['nova'])
+        # Reactive moving_nova fired immediately once melee hit dropped HP (232 -> 200).
+        self.assertIsNotNone(rec.get('moving_nova'))
+        self.assertTrue(rec['moving_nova']['succeeded'])
+        vk_order = [vk for vk, down in keys if down]
+        self.assertLess(vk_order.index(VK_W), vk_order.index(VK_7))
+
+    def test_ensure_arcane_intellect_casts_hotkey_4_and_bitmask_decodes(self):
+        from client_live_state import V19_OFFSETS, _base_state
+        from wowclient.combat import ensure_arcane_intellect
+        from wowclient.constants import SPELL_ARCANE_INTELLECT, VK_4
+
+        # Verify v19 1-byte buff bitmask decoding: bit0=frost_armor, bit1=arcane_intellect.
+        buf = bytearray(194)
+        off = V19_OFFSETS['frost_armor'][0]
+        for byte_val, exp_fa, exp_ai in ((0, False, False), (1, True, False), (2, False, True), (3, True, True)):
+            buf[off] = byte_val
+            st = _base_state(bytes(buf), V19_OFFSETS)
+            self.assertEqual(st['frost_armor'], exp_fa)
+            self.assertEqual(st['arcane_intellect'], exp_ai)
+
+        # Already active -> no key sent.
+        already = make_state(known_spells=(168, SPELL_ARCANE_INTELLECT), arcane_intellect=True, power=400)
+        keys = []
+        res_skip = ensure_arcane_intellect(
+            already,
+            read=lambda: already,
+            send=lambda vk, d: keys.append((vk, d)),
+            allowed=lambda _s: True,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res_skip['succeeded'])
+        self.assertFalse(res_skip['submitted'])
+        self.assertEqual(keys, [])
+
+        # Missing -> taps VK_4 and confirms spell 1459.
+        now = [0.0]
+        ev_serial = [5]
+        cast_done = [False]
+
+        def send(vk, down):
+            keys.append((vk, down))
+            if vk == VK_4 and down:
+                cast_done[0] = True
+                ev_serial[0] += 1
+
+        def read():
+            now[0] += 0.05
+            evs = [dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_ARCANE_INTELLECT, at=100, reason=0)] if cast_done[0] else []
+            return make_state(
+                known_spells=(168, SPELL_ARCANE_INTELLECT),
+                arcane_intellect=cast_done[0],
+                power=400,
+                event_serial=ev_serial[0],
+                events=evs,
+            )
+
+        res_cast = ensure_arcane_intellect(
+            read(),
+            read=read,
+            send=send,
+            allowed=lambda _s: True,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res_cast['submitted'])
+        self.assertTrue(res_cast['succeeded'])
+        self.assertIn((VK_4, True), keys)
+
+    def test_rest_until_ready_drinks_eats_and_auto_conjures_when_depleted(self):
+        from wowclient.constants import VK_0, VK_5, VK_9
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        mp = [150]
+        hp = [232]
+        has_water = [False]
+        drinking = [False]
+        tapped = []
+
+        class _FakeRT:
+            running = True
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+                if drinking[0]:
+                    mp[0] = min(531, mp[0] + 60)
+            def phase(self, _name):
+                pass
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_5:
+                    has_water[0] = True
+                elif vk == VK_9 and has_water[0]:
+                    drinking[0] = True
+            def read(self):
+                return make_state(health=hp[0], max_health=232, power=mp[0], combat=False, dead=False)
+
+        rt = _FakeRT()
+        after = rest_until_ready(
+            rt,
+            min_hp_pct=90,
+            min_mana=320,
+            use_consumables=True,
+            auto_conjure=True,
+            conjure_verify_s=1.0,
+            timeout=20.0,
+        )
+        self.assertGreaterEqual(after['power'], 320)
+        # First tapped VK_9 (empty) -> auto-conjured VK_5 -> re-tapped VK_9 to drink!
+        self.assertEqual(tapped, [VK_9, VK_5, VK_9])
+        self.assertNotIn(VK_0, tapped)
+
+    def test_rest_until_ready_aborts_immediately_on_combat(self):
+        from wowclient.constants import VK_0, VK_9
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        reads = [0]
+        tapped = []
+
+        class _FakeRT:
+            running = True
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def phase(self, _name):
+                pass
+            def tap_key(self, vk):
+                tapped.append(vk)
+            def read(self):
+                reads[0] += 1
+                return make_state(health=200, max_health=232, power=150, combat=(reads[0] >= 3), dead=False)
+
+        after = rest_until_ready(_FakeRT(), min_hp_pct=95, min_mana=320, use_consumables=True, timeout=20.0)
+        self.assertTrue(after['combat'])
+        self.assertEqual(tapped, [VK_9, VK_0])
 
 
 if __name__ == '__main__':

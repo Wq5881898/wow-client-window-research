@@ -20,6 +20,7 @@ from .combat import (
     cast_instant_hotkey,
     cast_spell_guarded,
     engage_single_target,
+    ensure_arcane_intellect,
     ensure_frost_armor,
     handle_ambush,
     retreat_with_nova,

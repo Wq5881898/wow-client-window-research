@@ -59,7 +59,10 @@ SPELL_CONE_OF_COLD = 120
 SPELL_FROST_NOVA = 122
 SPELL_FIREBALL = 133      # Family ID reported by probe for Fireball casts.
 SPELL_FROST_ARMOR = 168
+SPELL_ARCANE_INTELLECT = 1459
 SPELL_FIRE_BLAST = 2136   # Instant 20-yard nuke (8s cooldown).
+SPELL_CONJURE_WATER = 5504
+SPELL_CONJURE_FOOD = 587
 
 # Probe event kinds.
 EVENT_CAST_START = 1
@@ -110,10 +113,11 @@ SCREEN_MENU_RETURN_BUTTON = (960, 650)     # GameMenuButtonContinue
 class ActionBarConfig:
     """Mapping of logical abilities to normal external action bar hotkeys.
 
-    Defaults match Probehuman's 2026-12-01 live-verified action bar layout:
+    Defaults match Probehuman's live-verified action bar layout:
       1 = Fireball (133), 2 = Frost Armor (168), 3 = Frostbolt (116),
-      4 = Arcane Intellect (1459), 5 = Food, 6 = Water,
-      7 = Frost Nova (122, 15 mana, 25s CD), 8 = Fire Blast (2136, 46 mana, 8s CD).
+      4 = Arcane Intellect (1459), 5 = Conjure Water (5504), 6 = Conjure Food (587),
+      7 = Frost Nova (122, 20 mana, 25s CD), 8 = Fire Blast (2136, 46 mana, 8s CD),
+      9 = Conjured Water item (drink), 0 = Conjured Food item (eat).
     """
     fireball_key: int = VK_1
     fireball_spell: int = SPELL_FIREBALL
@@ -122,14 +126,20 @@ class ActionBarConfig:
     frostbolt_key: int = VK_3
     frostbolt_spell: int = SPELL_FROSTBOLT
     arcane_intellect_key: int = VK_4
+    arcane_intellect_spell: int = SPELL_ARCANE_INTELLECT
+    conjure_water_key: int = VK_5
+    conjure_water_spell: int = SPELL_CONJURE_WATER
+    conjure_food_key: int = VK_6
+    conjure_food_spell: int = SPELL_CONJURE_FOOD
     frost_nova_key: int = VK_7
     frost_nova_spell: int = SPELL_FROST_NOVA
     fire_blast_key: int = VK_8
     fire_blast_spell: int = SPELL_FIRE_BLAST
     fire_blast_cooldown_s: float = 8.5
     fire_blast_min_mana: int = 46
-    food_key: int = VK_5
-    water_key: int = VK_6
+    fire_blast_after_fireballs: int = 3
+    water_key: int = VK_9
+    food_key: int = VK_0
     target_macro_key: int = None
     nova_cooldown_s: float = 25.0
     nova_min_mana: int = 20

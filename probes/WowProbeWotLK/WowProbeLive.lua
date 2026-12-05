@@ -54,6 +54,8 @@ local function spell_id(name)
   s = GetSpellInfo(1459); if s and name == s then return 1459 end  -- Arcane Intellect
   s = GetSpellInfo(120);  if s and name == s then return 120 end   -- Cone of Cold
   s = GetSpellInfo(6143); if s and name == s then return 6143 end  -- Frost Ward
+  s = GetSpellInfo(5504); if s and name == s then return 5504 end  -- Conjure Water
+  s = GetSpellInfo(587);  if s and name == s then return 587 end   -- Conjure Food
   return 0
 end
 
@@ -66,6 +68,22 @@ local function has_frost_armor()
   local ia = GetSpellInfo(7302)
   if ia and UnitBuff("player", ia) then return 1 end
   return 0
+end
+
+-- Check Arcane Intellect (any rank, e.g. 1459) or Arcane Brilliance (23028).
+local function has_arcane_intellect()
+  local ai = GetSpellInfo(1459)
+  if ai and UnitBuff("player", ai) then return 1 end
+  local ab = GetSpellInfo(23028)
+  if ab and UnitBuff("player", ab) then return 1 end
+  return 0
+end
+
+-- Bitmask packed into the existing 1-byte buff slot (protocol v19 compatible):
+--   bit 0 (1): Frost Armor / Ice Armor
+--   bit 1 (2): Arcane Intellect / Arcane Brilliance
+local function buff_bits()
+  return has_frost_armor() + has_arcane_intellect() * 2
 end
 
 -- Map localized UI error text to a stable code; unknown text keeps 0.
@@ -409,7 +427,7 @@ local function update()
   number(last.error_reason, 1)
   number(math.floor(spell_bits), 2)
   number(classification, 1)
-  number(has_frost_armor(), 1)
+  number(buff_bits(), 1)
   number(chat_open(), 1)
   number(math.floor(target_distance() * 10), 2)
   for index = 1, QUEUE do
