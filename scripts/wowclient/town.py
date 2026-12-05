@@ -973,11 +973,15 @@ class ReadOnlyLuaMerchantScanner:
             frame_idx = payload[1]
             next_slot = payload[2]
             item_count = payload[3]
+            if next_slot != 0 and next_slot <= expected_start:
+                # Wrapped back to an earlier page after a skipped frame; wait for expected_start page.
+                continue
             total_non_empty += payload[4]
             non_grey_count += payload[5]
             cx, off = _parse_u16(payload, 6)
             cy, off = _parse_u16(payload, off)
             close_xy = (cx, cy)
+            seen_slots = {it['slot'] for it in items}
             for _ in range(item_count):
                 if off + 17 > len(payload):
                     raise RuntimeError('truncated_bag_item_entry')
@@ -991,6 +995,9 @@ class ReadOnlyLuaMerchantScanner:
                 qual = payload[off]
                 flags = payload[off + 1]
                 off += 2
+                if slot in seen_slots:
+                    continue
+                seen_slots.add(slot)
                 items.append(dict(
                     bag=bag_idx,
                     slot=slot,
@@ -1051,6 +1058,7 @@ class ReadOnlyLuaMerchantScanner:
             cx, off = _parse_u16(payload, 6)
             cy, off = _parse_u16(payload, off)
             close_xy = (cx, cy)
+            seen_slots = {it['slot'] for it in items}
             for _ in range(item_count):
                 if off + 17 > len(payload):
                     raise RuntimeError('truncated_bag_item_entry')
@@ -1064,6 +1072,9 @@ class ReadOnlyLuaMerchantScanner:
                 qual = payload[off]
                 flags = payload[off + 1]
                 off += 2
+                if slot in seen_slots:
+                    continue
+                seen_slots.add(slot)
                 items.append(dict(
                     bag=bag_idx,
                     slot=slot,
@@ -1241,6 +1252,7 @@ def vendor_sell_junk(
     try:
         runtime.phase('town_sell_scan')
         setup_res = sc.setup()
+        rec['scanner_mode'] = setup_res.get('mode', 'unknown')
         if not setup_res.get('ok'):
             rec['result'] = 'scanner_' + setup_res.get('reason', 'setup_failed')
             rec['final'] = _read_advancing(runtime)
@@ -1318,6 +1330,7 @@ def vendor_sell_junk(
 
             cur_open = int(cur_status.get('open_bags_mask', 0))
             # Close other open bags before opening `bag_idx` so it anchors in ContainerFrame1 (below telemetry strip).
+            closed_any = False
             for other_b in range(5):
                 if other_b != bag_idx and (cur_open & (1 << other_b)):
                     _toggle_bag_via_bar(
@@ -1326,6 +1339,11 @@ def vendor_sell_junk(
                         bag_bar_coords,
                         budget=min(4.0, max(0.5, deadline - runtime.clock())),
                     )
+                    closed_any = True
+            if closed_any:
+                # Re-read mask because toggling Bag 0 (MainMenuBarBackpackButton) can close all bags in WotLK 3.3.5a.
+                cur_status = sc.read_merchant_status()
+                cur_open = int(cur_status.get('open_bags_mask', 0))
 
             opened_here = False
             if not (cur_open & (1 << bag_idx)):

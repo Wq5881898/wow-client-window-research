@@ -139,6 +139,89 @@ WESTFALL_VALIDATED_PERIMETER = (
     WESTFALL_PLAINS_LOOP[2],  # reverse original edge
 )
 
+# Non-rectangular Westfall hotspot polygon & diagonal figure-8 loop (live-scouted 2026-12-06):
+# Excludes the F-grade 0-kill North strip (c0) and the 68.8%-ambush NW corner
+# (0.533-0.537, 0.388-0.391) while covering the live-verified 0-obstacle NE,
+# East-SE outer plains, South-East plains, Central diagonal, South golden belt,
+# and SW hotspot clusters.
+WESTFALL_HOTSPOT_POLYGON = (
+    (0.5520, 0.3680),  # V0: NE-northwest (east of dead c0 strip, y>=0.368 margin)
+    (0.5760, 0.3680),  # V1: NE-northeast
+    (0.5780, 0.4280),  # V2: East-SE outer plains (encloses verified 0.575,0.426)
+    (0.5720, 0.4420),  # V3: South-East corner (encloses verified 0.570,0.438)
+    (0.5540, 0.4420),  # V4: South-center plains (encloses verified 0.554,0.436)
+    (0.5280, 0.4380),  # V5: SW-southwest
+    (0.5280, 0.4100),  # V6: SW-west (strictly south of NW ambush corner)
+    (0.5420, 0.3940),  # V7: Central-west notch (cuts out 68.8% NW ambush cluster)
+)
+WESTFALL_FIGURE8_LOOP = (
+    (0.5540, 0.4280),  # P0: South-center golden belt (safe start/end)
+    (0.5700, 0.4340),  # P1: South-East plains (live-verified 0-obstacle)
+    (0.5740, 0.4050),  # P2: East-SE outer plains (live-verified 0-obstacle)
+    (0.5620, 0.3760),  # P3: Northeast hotspot (y=0.376 safety margin)
+    (0.5490, 0.3980),  # P4: Central diagonal cut (live-verified 0-obstacle, replaces 0-kill c0)
+    (0.5360, 0.4220),  # P5: Southwest hotspot east edge (live-verified 0-obstacle)
+)
+
+
+def _point_on_segment(px, py, x1, y1, x2, y2, eps=1e-9):
+    cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1)
+    if abs(cross) > eps * max(1.0, math.hypot(x2 - x1, y2 - y1)):
+        return False
+    return (
+        min(x1, x2) - eps <= px <= max(x1, x2) + eps
+        and min(y1, y2) - eps <= py <= max(y1, y2) + eps
+    )
+
+
+def point_in_polygon(pt, polygon, eps=1e-9):
+    """Return True if 2D point `pt=(x, y)` lies inside or on the boundary of `polygon`."""
+    n = len(polygon)
+    if n < 3:
+        return False
+    px, py = pt
+    inside = False
+    x1, y1 = polygon[-1]
+    for x2, y2 in polygon:
+        if _point_on_segment(px, py, x1, y1, x2, y2, eps=eps):
+            return True
+        if (y1 > py) != (y2 > py):
+            x_intersect = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px <= x_intersect + eps:
+                inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+
+def make_polygon_bounds(polygon, zone_hash=HASH_ZONE_ELWYNN_FOREST,
+                        allowed_subzones=(HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)):
+    """Build a non-rectangular simple-polygon field containment predicate."""
+    poly = tuple((float(x), float(y)) for x, y in polygon)
+    if len(poly) < 3:
+        raise ValueError('polygon requires at least 3 vertices')
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+    subzones = None if allowed_subzones is None else (
+        (allowed_subzones,) if isinstance(allowed_subzones, int) else tuple(allowed_subzones)
+    )
+
+    def in_bounds(state):
+        px = state['pos_x']
+        py = state['pos_y']
+        return (
+            state.get('map_id') == 0
+            and state.get('zone_hash') == zone_hash
+            and (subzones is None or state.get('subzone_hash') in subzones)
+            and xmin <= px <= xmax
+            and ymin <= py <= ymax
+            and point_in_polygon((px, py), poly)
+        )
+
+    in_bounds.bounds_box = (xmin, xmax, ymin, ymax)
+    in_bounds.bounds_polygon = poly
+    return in_bounds
+
 
 def make_box_bounds(box, zone_hash=HASH_ZONE_ELWYNN_FOREST,
                     allowed_subzones=(HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)):
@@ -164,6 +247,7 @@ def make_box_bounds(box, zone_hash=HASH_ZONE_ELWYNN_FOREST,
 class PatrolConfig:
     waypoints: tuple = EASTVALE_SQUARE_35
     bounds_box: tuple = EASTVALE_DEFAULT_BOX
+    bounds_polygon: tuple = None
     zone_hash: int = HASH_ZONE_ELWYNN_FOREST
     allowed_subzones: tuple = (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     time_budget_s: float = 180.0
@@ -188,13 +272,21 @@ class PatrolConfig:
     hazard_avoid_s: float = 45.0
     stop_at_level: int = None
     max_consecutive_stalls: int = 3
+    max_transient_recoveries: int = 3
 
 
 def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_heading,
                escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
     """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
     cfg = config or PatrolConfig()
-    in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
+    if cfg.bounds_polygon:
+        in_field = make_polygon_bounds(
+            cfg.bounds_polygon,
+            zone_hash=cfg.zone_hash,
+            allowed_subzones=cfg.allowed_subzones,
+        )
+    else:
+        in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
     blacklist = {}
@@ -243,6 +335,59 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
     consecutive_stalls = 0
     turn_retries = 0
     out_of_combat_since = started
+    consecutive_capture_recoveries = 0
+
+    def _is_transient_telemetry_error(exc):
+        if isinstance(exc, ValueError):
+            return True
+        if isinstance(exc, RuntimeError):
+            msg = str(exc)
+            return ('waiting for advancing game frames' in msg or 'capture interrupted' in msg)
+        return False
+
+    def _display_ready():
+        tel = getattr(runtime, 'telemetry', None)
+        chk = getattr(tel, 'display_check', None)
+        if chk is None:
+            return True
+        try:
+            return bool(chk().get('ready', False))
+        except Exception:
+            return False
+
+    def _recover_transient_telemetry(exc, source):
+        nonlocal consecutive_capture_recoveries
+        cur_exc = exc
+        while True:
+            if (not _is_transient_telemetry_error(cur_exc)
+                    or cfg.max_transient_recoveries <= 0
+                    or consecutive_capture_recoveries >= cfg.max_transient_recoveries
+                    or not hasattr(runtime, 'wait_ready')
+                    or not _display_ready()):
+                raise cur_exc
+            consecutive_capture_recoveries += 1
+            summary['incidents'].append(dict(
+                kind='patrol_capture_recovered',
+                source=source,
+                attempt=consecutive_capture_recoveries,
+                error=str(cur_exc),
+                at_elapsed_s=round(runtime.clock() - started, 2),
+            ))
+            try:
+                frame = runtime.wait_ready(timeout=2.5)
+                consecutive_capture_recoveries = 0
+                return frame
+            except (ValueError, RuntimeError) as wait_exc:
+                cur_exc = wait_exc
+
+    def read_patrol_resilient(source='patrol_loop'):
+        nonlocal consecutive_capture_recoveries
+        try:
+            frame = runtime.read()
+            consecutive_capture_recoveries = 0
+            return frame
+        except (ValueError, RuntimeError) as exc:
+            return _recover_transient_telemetry(exc, source)
 
     def reset_ambush_if_peaceful(cur_state, *, force=False):
         nonlocal out_of_combat_since
@@ -319,7 +464,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             wait_until = min(hazard_avoid_until, total_deadline)
             runtime.phase('patrol_hazard_cooldown')
             while runtime.running and runtime.clock() < wait_until:
-                cur_state = runtime.read()
+                cur_state = read_patrol_resilient('patrol_hazard_cooldown')
                 if cur_state['dead'] or cur_state['combat'] or in_field(cur_state):
                     no_gain_deadline += max(0.0, runtime.clock() - safety_started)
                     return (in_field(cur_state) or cur_state['combat']), cur_state
@@ -597,7 +742,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         return after
 
     while runtime.running and runtime.clock() < deadline():
-        state = runtime.read()
+        state = read_patrol_resilient('patrol_loop')
         if state['dead']:
             summary['result'] = 'player_dead'
             return finalize_metrics(state)
@@ -671,28 +816,6 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             ok_in, state = ensure_in_field(state)
             if state['dead'] or state['combat'] or not runtime.running:
                 continue
-
-        # Refresh Arcane Intellect when missing (or every ~24 minutes on long runs).
-        ai_missing = not state.get('arcane_intellect', False)
-        ai_due = cfg.ai_refresh_s > 0 and (runtime.clock() - last_ai_mono) >= cfg.ai_refresh_s
-        if (ai_missing or ai_due) and state.get('power', 0) >= 150:
-            ai_ref = ensure_arcane_intellect(
-                state,
-                read=runtime.read,
-                send=runtime.send_key,
-                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
-                action_bar=cfg.action_bar,
-                clock=runtime.clock,
-                sleep=runtime.sleep,
-                lease_type=lease_type,
-            )
-            state = ai_ref['after']
-            if ai_ref.get('succeeded'):
-                last_ai_mono = runtime.clock()
-                if ai_ref.get('submitted'):
-                    summary['ai_refreshes'] += 1
-            if state['dead'] or state['combat'] or not runtime.running:
-                continue
             if not ok_in:
                 summary['result'] = 'outside_patrol_bounds'
                 return finalize_metrics(state)
@@ -718,18 +841,22 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         runtime.phase('patrol_leg')
         goal_heading = heading_to(xy(state), dest, ELWYNN_XY_RATIO)
         if abs(angle_error(goal_heading, state['facing'])) > cfg.cruise_heading_tolerance:
-            confirmed, _ = turn_to(
-                goal_heading,
-                state,
-                read=runtime.read,
-                send=runtime.send_key,
-                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and in_field(s),
-                tolerance=cfg.cruise_heading_tolerance,
-                timeout=2.0,
-                clock=runtime.clock,
-                lease_type=lease_type,
-            )
-            state = runtime.read()
+            try:
+                confirmed, _ = turn_to(
+                    goal_heading,
+                    state,
+                    read=runtime.read,
+                    send=runtime.send_key,
+                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and in_field(s),
+                    tolerance=cfg.cruise_heading_tolerance,
+                    timeout=2.0,
+                    clock=runtime.clock,
+                    lease_type=lease_type,
+                )
+            except (ValueError, RuntimeError) as exc:
+                state = _recover_transient_telemetry(exc, 'patrol_turn')
+                continue
+            state = read_patrol_resilient('patrol_post_turn')
             if state['combat'] or state['dead'] or not runtime.running:
                 continue
             if confirmed is None:
@@ -794,9 +921,17 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                     if not any(s['guid'] == guid and s['rng'] == sample['rng'] for s in ts['other_hostile_samples']):
                         ts['other_hostile_samples'].append(sample)
 
+        leg_capture_err = None
         with lease_type(lambda down: runtime.send_key(VK_W, down), travel_s) as lease:
             while not lease.expired.wait(0.02):
-                t = runtime.read()
+                try:
+                    t = runtime.read()
+                    consecutive_capture_recoveries = 0
+                except (ValueError, RuntimeError) as exc:
+                    if _is_transient_telemetry_error(exc) and cfg.max_transient_recoveries > 0:
+                        leg_capture_err = exc
+                        break
+                    raise
                 if not runtime.running or t['dead'] or t['combat'] or not in_field(t) or runtime.clock() >= deadline():
                     break
                 cur_token = (t['sequence'], t['game_ms'])
@@ -840,12 +975,15 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                     last_scan_mono = runtime.clock()
                     last_scan_token = cur_token
 
-        # Wait briefly to settle speed == 0 and confirm target on advancing frames.
-        settle_end = runtime.clock() + 0.60
-        state = runtime.read()
-        while runtime.running and state['speed'] > 0 and not state['combat'] and not state['dead'] and runtime.clock() < settle_end:
-            runtime.sleep(0.025)
-            state = runtime.read()
+        if leg_capture_err is not None:
+            state = _recover_transient_telemetry(leg_capture_err, 'patrol_leg_move')
+        else:
+            # Wait briefly to settle speed == 0 and confirm target on advancing frames.
+            settle_end = runtime.clock() + 0.60
+            state = read_patrol_resilient('patrol_settle')
+            while runtime.running and state['speed'] > 0 and not state['combat'] and not state['dead'] and runtime.clock() < settle_end:
+                runtime.sleep(0.025)
+                state = read_patrol_resilient('patrol_settle')
 
         moved_dist = world_dist(origin, xy(state), ELWYNN_XY_RATIO)
         summary['legs'].append(dict(corner=corner_idx, moved=moved_dist, stalled=stalled,

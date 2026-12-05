@@ -9,7 +9,7 @@ local KIND_MERCHANT_STATUS = 1
 local KIND_BAG_PAGE = 2
 local KIND_BAG_BAR = 3
 local CELL = 8
-local TICK_S = 0.10
+local TICK_S = 0.25
 
 local frame = CreateFrame("Frame", "WowProbeTownFrame", UIParent)
 frame:SetFrameStrata("TOOLTIP")
@@ -233,7 +233,7 @@ local function rebuild_cycle()
     {kind = KIND_BAG_BAR, payload = build_bag_bar_payload()},
   }
   for b = 0, 4 do
-    if open_bag_frame_index(b) > 0 then
+    if (GetContainerNumSlots(b) or 0) > 0 then
       local pages = build_bag_pages(b)
       for _, p in ipairs(pages) do
         items[#items + 1] = {kind = KIND_BAG_PAGE, payload = p}

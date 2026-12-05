@@ -280,15 +280,30 @@ def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
     bar = action_bar or ActionBarConfig()
     recoveries = 0
 
+    def _display_ready():
+        tel = getattr(runtime, 'telemetry', None)
+        chk = getattr(tel, 'display_check', None)
+        if chk is None:
+            return True
+        try:
+            return bool(chk().get('ready', False))
+        except Exception:
+            return False
+
     def _read_resilient():
         nonlocal recoveries
         while True:
             try:
                 return runtime.read()
-            except RuntimeError as exc:
+            except (ValueError, RuntimeError) as exc:
                 msg = str(exc)
-                transient = ('waiting for advancing game frames' in msg or 'capture interrupted' in msg)
-                if not transient or recoveries >= max_transient_recoveries or not hasattr(runtime, 'wait_ready'):
+                transient = isinstance(exc, ValueError) or (
+                    'waiting for advancing game frames' in msg or 'capture interrupted' in msg
+                )
+                if (not transient
+                        or recoveries >= max_transient_recoveries
+                        or not hasattr(runtime, 'wait_ready')
+                        or not _display_ready()):
                     raise
                 recoveries += 1
                 return runtime.wait_ready(timeout=5.0)

@@ -64,6 +64,8 @@ from .patrol import (
     WESTFALL_SOUTH_SWEEP,
     WESTFALL_EAST_EXTENSION,
     WESTFALL_VALIDATED_PERIMETER,
+    WESTFALL_HOTSPOT_POLYGON,
+    WESTFALL_FIGURE8_LOOP,
     PatrolConfig,
     drill_nova_escape,
     run_patrol,
@@ -756,17 +758,18 @@ def cmd_patrol(args):
     from .targeting import TargetPolicy
 
     profiles = {
-        'eastvale30': (EASTVALE_SQUARE_30, EASTVALE_DEFAULT_BOX),
-        'eastvale35': (EASTVALE_SQUARE_35, EASTVALE_DEFAULT_BOX),
-        'eastvale-wide': (EASTVALE_WIDE_LOOP, EASTVALE_WIDE_BOX),
-        'eastvale-grind': (EASTVALE_GRIND_LOOP, EASTVALE_GRIND_BOX),
-        'westfall-plains': (WESTFALL_PLAINS_LOOP, WESTFALL_PLAINS_BOX),
-        'westfall-south': (WESTFALL_SOUTH_SWEEP, WESTFALL_PLAINS_BOX),
-        'westfall-east': (WESTFALL_EAST_EXTENSION, WESTFALL_PLAINS_BOX),
-        'westfall-perimeter': (WESTFALL_VALIDATED_PERIMETER, WESTFALL_PLAINS_BOX),
+        'eastvale30': (EASTVALE_SQUARE_30, EASTVALE_DEFAULT_BOX, None),
+        'eastvale35': (EASTVALE_SQUARE_35, EASTVALE_DEFAULT_BOX, None),
+        'eastvale-wide': (EASTVALE_WIDE_LOOP, EASTVALE_WIDE_BOX, None),
+        'eastvale-grind': (EASTVALE_GRIND_LOOP, EASTVALE_GRIND_BOX, None),
+        'westfall-plains': (WESTFALL_PLAINS_LOOP, WESTFALL_PLAINS_BOX, None),
+        'westfall-south': (WESTFALL_SOUTH_SWEEP, WESTFALL_PLAINS_BOX, None),
+        'westfall-east': (WESTFALL_EAST_EXTENSION, WESTFALL_PLAINS_BOX, None),
+        'westfall-perimeter': (WESTFALL_VALIDATED_PERIMETER, WESTFALL_PLAINS_BOX, None),
+        'westfall-figure8': (WESTFALL_FIGURE8_LOOP, WESTFALL_PLAINS_BOX, WESTFALL_HOTSPOT_POLYGON),
     }
-    wps, box = profiles[args.profile]
-    is_westfall = args.profile in ('westfall-plains', 'westfall-south', 'westfall-east', 'westfall-perimeter')
+    wps, box, poly = profiles[args.profile]
+    is_westfall = args.profile.startswith('westfall-')
     zone_hash = HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST
     allowed_subzones = None if is_westfall else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     esc_bounds = westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds
@@ -788,6 +791,7 @@ def cmd_patrol(args):
     cfg = PatrolConfig(
         waypoints=wps,
         bounds_box=box,
+        bounds_polygon=poly,
         zone_hash=zone_hash,
         allowed_subzones=allowed_subzones,
         time_budget_s=args.budget,
@@ -959,7 +963,21 @@ def build_parser():
 
     p_pat = sub.add_parser('patrol', help='Run bounded open-field patrol')
     p_pat.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_pat.add_argument('--profile', choices=('eastvale30', 'eastvale35', 'eastvale-wide', 'eastvale-grind', 'westfall-plains', 'westfall-south', 'westfall-east', 'westfall-perimeter'), default='eastvale-grind')
+    p_pat.add_argument(
+        '--profile',
+        choices=(
+            'eastvale30',
+            'eastvale35',
+            'eastvale-wide',
+            'eastvale-grind',
+            'westfall-plains',
+            'westfall-south',
+            'westfall-east',
+            'westfall-perimeter',
+            'westfall-figure8',
+        ),
+        default='eastvale-grind',
+    )
     p_pat.add_argument('--budget', type=float, default=90.0)
     p_pat.add_argument('--no-gain-limit', type=float, default=480.0)
     p_pat.add_argument('--stop-at-level', type=int, default=None, help='Explicitly stop & safe-finish upon reaching this level')

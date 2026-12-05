@@ -4606,5 +4606,241 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
         self.assertEqual(chat_typed, [])
 
 
+class PatrolPolygonAndResilienceTests(unittest.TestCase):
+    def test_polygon_bounds_accepts_westfall_figure8_and_rejects_c0_and_nw_ambush(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.patrol import (
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            make_polygon_bounds,
+            point_in_polygon,
+        )
+
+        # Concave L-shape check
+        l_poly = ((0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0))
+        self.assertTrue(point_in_polygon((0.5, 0.5), l_poly))
+        self.assertTrue(point_in_polygon((0.5, 1.5), l_poly))
+        self.assertTrue(point_in_polygon((1.5, 0.5), l_poly))
+        self.assertFalse(point_in_polygon((1.5, 1.5), l_poly))  # concave cutout
+
+        in_poly = make_polygon_bounds(
+            WESTFALL_HOTSPOT_POLYGON,
+            zone_hash=HASH_ZONE_WESTFALL,
+            allowed_subzones=None,
+        )
+        # Every figure-8 waypoint must be strictly inside the hotspot polygon.
+        for wx, wy in WESTFALL_FIGURE8_LOOP:
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=wx, pos_y=wy)
+            self.assertTrue(in_poly(st), f'waypoint {(wx, wy)} should be inside WESTFALL_HOTSPOT_POLYGON')
+
+        # 0-kill North strip c0 and 68.8%-ambush NW corner must be excluded.
+        for bad_x, bad_y, label in (
+            (0.5460, 0.3750, 'dead_c0_north_strip'),
+            (0.5348, 0.3890, 'nw_ambush_cluster'),
+            (0.5620, 0.3600, 'north_of_y_0365_margin'),
+        ):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=bad_x, pos_y=bad_y)
+            self.assertFalse(in_poly(st), f'{label} {(bad_x, bad_y)} should be outside WESTFALL_HOTSPOT_POLYGON')
+
+    def _make_resilience_runtime(self, tmp, *, read_side_effects=None, fail_from_call=None,
+                                 chat_open_on_call=None, drop_display_on_call=None):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+
+        now = [0.0]
+        seq = [10]
+        pos = [0.5540, 0.4280]
+        key_events = []
+        display_ready = [True]
+        img = Image.new('RGB', (16, 16), (10, 10, 10))
+        calls = [0]
+        effects = read_side_effects or {}
+
+        class _FakeBackend:
+            def send_key(self, vk, down):
+                key_events.append((vk, down))
+
+            def move_mouse_rel(self, _dx, _dy):
+                pass
+
+            def mouse_button(self, _btn, _down):
+                pass
+
+            def modifier_held(self):
+                return False
+
+        def decode_fake(_im):
+            calls[0] += 1
+            now[0] += 0.25
+            seq[0] += 1
+            if drop_display_on_call is not None and calls[0] >= drop_display_on_call:
+                display_ready[0] = False
+            if fail_from_call is not None and calls[0] >= fail_from_call:
+                raise ValueError('live telemetry absent or invalid')
+            if calls[0] in effects:
+                raise effects[calls[0]]
+            pos[0] = min(0.5680, pos[0] + 0.0004)
+            return make_state(
+                seq=seq[0],
+                map_id=0,
+                zone_hash=HASH_ZONE_WESTFALL,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=0.0,
+                frost_armor=True,
+                arcane_intellect=True,
+                chat_open=(chat_open_on_call is not None and calls[0] == chat_open_on_call),
+                health=220,
+                max_health=220,
+                power=350,
+                max_power=350,
+            )
+
+        tel = TelemetryReader(
+            capture=lambda: img,
+            display_check=lambda: dict(ready=display_ready[0]),
+            decode_fn=decode_fake,
+            clock=lambda: now[0],
+        )
+        rt = ClientRuntime(
+            run_name='patrol_resilience_test',
+            run_dir=Path(tmp) / 'run',
+            telemetry=tel,
+            input_backend=_FakeBackend(),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        )
+        # Prime FrameGuard with 2 clean advancing frames.
+        with self.assertRaises(RuntimeError):
+            rt.read()
+        rt.read()
+        return rt, key_events, calls
+
+    def test_patrol_recovers_from_single_frame_value_error_and_releases_w(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL, VK_W
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Calls 1-2 prime FrameGuard; call 3 is wait_ready; inject transient ValueError on call 4 (main loop)
+            # and call 8 (inside W-key leg movement).
+            rt, key_events, _ = self._make_resilience_runtime(
+                tmp,
+                read_side_effects={
+                    4: ValueError('live telemetry absent or invalid'),
+                    8: ValueError('live telemetry absent or invalid'),
+                },
+            )
+            with rt:
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=2.0,
+                    max_transient_recoveries=3,
+                )
+                rec = run_patrol(rt, cfg, lease_type=InstantLease)
+            self.assertEqual(rec['result'], 'time_budget_complete', rec)
+            recovered = [inc for inc in rec['incidents'] if inc.get('kind') == 'patrol_capture_recovered']
+            self.assertGreaterEqual(len(recovered), 1, rec['incidents'])
+            # VK_W must never be left held down when exiting a leg or recovering.
+            w_events = [down for vk, down in key_events if vk == VK_W]
+            if w_events:
+                self.assertFalse(w_events[-1])
+
+    def test_patrol_does_not_retry_when_display_not_ready(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, _, calls = self._make_resilience_runtime(
+                tmp,
+                read_side_effects={4: ValueError('live telemetry absent or invalid')},
+                drop_display_on_call=4,
+            )
+            with rt:
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=2.0,
+                    max_transient_recoveries=3,
+                )
+                with self.assertRaises((ValueError, RuntimeError)):
+                    run_patrol(rt, cfg, lease_type=InstantLease)
+            # Must fail immediately on call 4 without invoking wait_ready retries.
+            self.assertEqual(calls[0], 4)
+
+    def test_patrol_raises_after_exceeding_max_transient_recoveries(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, _, _ = self._make_resilience_runtime(
+                tmp,
+                fail_from_call=4,
+            )
+            with rt:
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=2.0,
+                    max_transient_recoveries=2,
+                )
+                with self.assertRaises((ValueError, RuntimeError)):
+                    run_patrol(rt, cfg, lease_type=InstantLease)
+
+    def test_patrol_never_swallows_focus_error(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, _, calls = self._make_resilience_runtime(
+                tmp,
+                chat_open_on_call=4,
+            )
+            with rt:
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=2.0,
+                    max_transient_recoveries=3,
+                )
+                with self.assertRaisesRegex(RuntimeError, 'focus'):
+                    run_patrol(rt, cfg, lease_type=InstantLease)
+            self.assertEqual(calls[0], 4)
+
+    def test_cli_accepts_westfall_figure8_profile(self):
+        from wowclient.cli import build_parser
+
+        args = build_parser().parse_args(['patrol', '--profile', 'westfall-figure8', '--budget', '300'])
+        self.assertEqual(args.profile, 'westfall-figure8')
+        self.assertEqual(args.budget, 300.0)
+
+
 if __name__ == '__main__':
     unittest.main()
