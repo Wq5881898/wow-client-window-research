@@ -4990,6 +4990,113 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         h0 = westfall_crescent_escape_heading(st_east, attempt=0)
         self.assertNotAlmostEqual(h0, 1.57, delta=0.55)
 
+    def test_rest_drinks_to_80pct_eats_simultaneously_and_conjures_when_empty(self):
+        from wowclient.constants import VK_0, VK_5, VK_9
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        tapped = []
+        mp = [200]
+        hp = [238]  # 90.8% of 262 (< 95% eat_when_sitting threshold!)
+        has_water = [False]
+        drinking = [False]
+        eating = [False]
+
+        class _FakeRT:
+            running = True
+            observed_max_power = 600
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if drinking[0]:
+                    mp[0] = min(600, mp[0] + 80)
+                if eating[0]:
+                    hp[0] = min(262, hp[0] + 15)
+
+            def phase(self, _name):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_5:
+                    has_water[0] = True
+                elif vk == VK_9 and has_water[0]:
+                    drinking[0] = True
+                elif vk == VK_0:
+                    eating[0] = True
+
+            def read(self):
+                return make_state(
+                    health=hp[0],
+                    max_health=262,
+                    power=mp[0],
+                    max_power=600,
+                    consumables_telemetry=True,
+                    has_water=has_water[0],
+                    has_food=True,
+                    drinking=drinking[0],
+                    eating=eating[0],
+                )
+
+        final = rest_until_ready(_FakeRT(), min_hp_pct=90, min_mana=260, target_mana_pct=80)
+        # Must immediately conjure water (VK_5) because has_water=False, then drink (VK_9) AND eat (VK_0) simultaneously.
+        self.assertIn(VK_5, tapped)
+        self.assertIn(VK_9, tapped)
+        self.assertIn(VK_0, tapped)
+        self.assertLess(tapped.index(VK_5), tapped.index(VK_9))
+        # Must drink all the way to >= 80% of 600 (480), NOT stop at 260!
+        self.assertGreaterEqual(final['power'], 480)
+        self.assertGreaterEqual(final['health'] * 100, 90 * 262)
+
+    def test_rest_fallback_conjures_despite_passive_spirit_regen(self):
+        from wowclient.constants import VK_5, VK_9
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        tapped = []
+        mp = [180]
+        conjured = [False]
+
+        class _FakeRT:
+            running = True
+            observed_max_power = 600
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                # Simulate +25 mana passive spirit regen over 2.6s (which broke the old +10 check!)
+                if not conjured[0]:
+                    mp[0] = min(205, mp[0] + 2)
+                else:
+                    mp[0] = min(600, mp[0] + 90)
+
+            def phase(self, _name):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_5:
+                    conjured[0] = True
+
+            def read(self):
+                return make_state(
+                    health=262,
+                    max_health=262,
+                    power=mp[0],
+                    max_power=600,
+                    consumables_telemetry=False,
+                )
+
+        final = rest_until_ready(_FakeRT(), min_hp_pct=90, min_mana=260, target_mana_pct=80, timeout=20.0)
+        self.assertIn(VK_9, tapped)
+        self.assertIn(VK_5, tapped)
+        self.assertGreaterEqual(final['power'], 480)
+
     def test_patrol_moving_s_weave_taps_yaw_and_recenters(self):
         from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB
         from wowclient.patrol import (

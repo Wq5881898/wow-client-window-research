@@ -266,17 +266,24 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
     return rec
 
 
-def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
+def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
+                     target_mana_pct=80, eat_when_sitting_hp_pct=95,
                      use_consumables=True, auto_conjure=True,
                      conjure_min_mana=60, conjure_verify_s=2.6,
+                     buff_verify_s=1.2,
                      action_bar=None, timeout=45.0, max_transient_recoveries=3):
     """Recover HP/MP via conjured water/food while staying immediately interruptible by combat or death.
 
-    When `use_consumables=True`, taps `bar.water_key` (`9`) for mana and `bar.food_key` (`0`)
-    for health. If tapping does not start regeneration within `conjure_verify_s` (e.g. conjured
-    stack depleted) and `auto_conjure=True`, automatically casts `bar.conjure_water_key` (`5`) /
-    `bar.conjure_food_key` (`6`) once per rest cycle and immediately drinks/eats.
-    Tolerates bounded transient capture/frame-stall glitches via `runtime.wait_ready`.
+    - Triggers rest when HP < `min_hp_pct` (default 90%) OR mana < `min_mana`.
+    - Once resting, drinks all the way to `max(min_mana, target_mana_pct% of max_power)`
+      (default 80% of max mana) so the mage never interrupts drinking at low mana.
+    - Whenever sitting down to drink, also eats simultaneously if HP < `eat_when_sitting_hp_pct`
+      (default 95%) so HP stays cleanly above 90%.
+    - When `consumables_telemetry` is present (WowProbeLive bit 6), uses exact `has_water` /
+      `has_food` stock bits and `drinking` / `eating` aura bits to conjure immediately when out
+      of stock or retry when a tap fails — eliminating passive-regen false positives.
+    - Falls back to a stricter regen-rate check (`+45` mana / `+18` HP over `conjure_verify_s`)
+      when running against legacy probes without `consumables_telemetry`.
     """
     bar = action_bar or ActionBarConfig()
     recoveries = 0
@@ -325,6 +332,13 @@ def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
             runtime.sleep(0.10)
         return st
 
+    def _effective_max_power(st):
+        return max(
+            int(st.get('max_power') or 0),
+            int(getattr(runtime, 'observed_max_power', 0) or 0),
+            int(st.get('power') or 0),
+        )
+
     state = _read_resilient()
     if state['dead'] or state['combat']:
         return state
@@ -335,6 +349,8 @@ def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
     deadline = runtime.clock() + timeout
     ate = False
     drank = False
+    drink_attempts = 0
+    eat_attempts = 0
     eat_tapped_at = None
     drink_tapped_at = None
     eat_baseline_hp = None
@@ -346,50 +362,122 @@ def rest_until_ready(runtime, *, min_hp_pct=95, min_mana=300,
         state = _read_resilient()
         if state['dead'] or state['combat']:
             return state
+        max_mp = _effective_max_power(state)
+        target_mp = max(min_mana, int(target_mana_pct * max_mp / 100)) if (target_mana_pct and max_mp > 0) else min_mana
         need_hp = state['health'] * 100 < min_hp_pct * state['max_health']
-        need_mp = state['power'] < min_mana
+        need_mp = state['power'] < target_mp
         if not need_hp and not need_mp:
             return state
+
         now = runtime.clock()
+        has_tel = bool(state.get('consumables_telemetry'))
         if (use_consumables and hasattr(runtime, 'tap_key')
                 and not state['speed'] and not state['casting']
                 and not state.get('chat_open') and not state.get('game_menu')):
-            if need_mp and not drank and bar.water_key is not None:
-                runtime.tap_key(bar.water_key)
-                drank = True
-                drink_tapped_at = now
-                drink_baseline_mp = state['power']
-            elif (auto_conjure and need_mp and drank and not conjured_water
-                    and drink_tapped_at is not None
-                    and (now - drink_tapped_at) >= conjure_verify_s
-                    and state['power'] <= (drink_baseline_mp or 0) + 10
-                    and bar.conjure_water_key is not None
-                    and state['power'] >= conjure_min_mana):
-                conjured_water = True
-                state = _conjure_and_wait(bar.conjure_water_key)
-                if state['dead'] or state['combat']:
-                    return state
-                drank = False
-                drink_tapped_at = None
-                continue
+            # --- Water / Drinking ---
+            if need_mp and bar.water_key is not None:
+                if (has_tel and auto_conjure and not state.get('has_water')
+                        and not state.get('drinking') and not conjured_water
+                        and bar.conjure_water_key is not None
+                        and state['power'] >= conjure_min_mana):
+                    conjured_water = True
+                    state = _conjure_and_wait(bar.conjure_water_key)
+                    if state['dead'] or state['combat']:
+                        return state
+                    drank = False
+                    drink_tapped_at = None
+                    continue
+                if not drank:
+                    runtime.tap_key(bar.water_key)
+                    drank = True
+                    drink_attempts += 1
+                    drink_tapped_at = now
+                    drink_baseline_mp = state['power']
+                elif has_tel:
+                    if (drink_tapped_at is not None
+                            and (now - drink_tapped_at) >= buff_verify_s
+                            and not state.get('drinking')):
+                        if (auto_conjure and not state.get('has_water') and not conjured_water
+                                and bar.conjure_water_key is not None
+                                and state['power'] >= conjure_min_mana):
+                            conjured_water = True
+                            state = _conjure_and_wait(bar.conjure_water_key)
+                            if state['dead'] or state['combat']:
+                                return state
+                            drank = False
+                            drink_tapped_at = None
+                            continue
+                        if state.get('has_water') and drink_attempts < 2:
+                            drank = False
+                            drink_tapped_at = None
+                            continue
+                elif (auto_conjure and not conjured_water
+                        and drink_tapped_at is not None
+                        and (now - drink_tapped_at) >= conjure_verify_s
+                        and state['power'] <= (drink_baseline_mp or 0) + 45
+                        and bar.conjure_water_key is not None
+                        and state['power'] >= conjure_min_mana):
+                    conjured_water = True
+                    state = _conjure_and_wait(bar.conjure_water_key)
+                    if state['dead'] or state['combat']:
+                        return state
+                    drank = False
+                    drink_tapped_at = None
+                    continue
 
-            if need_hp and not ate and bar.food_key is not None:
-                runtime.tap_key(bar.food_key)
-                ate = True
-                eat_tapped_at = now
-                eat_baseline_hp = state['health']
-            elif (auto_conjure and need_hp and ate and not conjured_food
-                    and eat_tapped_at is not None
-                    and (now - eat_tapped_at) >= conjure_verify_s
-                    and state['health'] <= (eat_baseline_hp or 0) + 6
-                    and bar.conjure_food_key is not None
-                    and state['power'] >= conjure_min_mana):
-                conjured_food = True
-                state = _conjure_and_wait(bar.conjure_food_key)
-                if state['dead'] or state['combat']:
-                    return state
-                ate = False
-                eat_tapped_at = None
-                continue
+            # --- Food / Eating (also eat simultaneously when sitting to drink if HP < eat_when_sitting_hp_pct) ---
+            want_food = need_hp or (
+                (drank or state.get('drinking'))
+                and state['health'] * 100 < eat_when_sitting_hp_pct * state['max_health']
+            )
+            if want_food and bar.food_key is not None:
+                if (has_tel and auto_conjure and not state.get('has_food')
+                        and not state.get('eating') and not conjured_food
+                        and bar.conjure_food_key is not None
+                        and state['power'] >= conjure_min_mana):
+                    conjured_food = True
+                    state = _conjure_and_wait(bar.conjure_food_key)
+                    if state['dead'] or state['combat']:
+                        return state
+                    ate = False
+                    eat_tapped_at = None
+                    continue
+                if not ate:
+                    runtime.tap_key(bar.food_key)
+                    ate = True
+                    eat_attempts += 1
+                    eat_tapped_at = now
+                    eat_baseline_hp = state['health']
+                elif has_tel:
+                    if (eat_tapped_at is not None
+                            and (now - eat_tapped_at) >= buff_verify_s
+                            and not state.get('eating')):
+                        if (auto_conjure and not state.get('has_food') and not conjured_food
+                                and bar.conjure_food_key is not None
+                                and state['power'] >= conjure_min_mana):
+                            conjured_food = True
+                            state = _conjure_and_wait(bar.conjure_food_key)
+                            if state['dead'] or state['combat']:
+                                return state
+                            ate = False
+                            eat_tapped_at = None
+                            continue
+                        if state.get('has_food') and eat_attempts < 2:
+                            ate = False
+                            eat_tapped_at = None
+                            continue
+                elif (auto_conjure and not conjured_food
+                        and eat_tapped_at is not None
+                        and (now - eat_tapped_at) >= conjure_verify_s
+                        and state['health'] <= (eat_baseline_hp or 0) + 18
+                        and bar.conjure_food_key is not None
+                        and state['power'] >= conjure_min_mana):
+                    conjured_food = True
+                    state = _conjure_and_wait(bar.conjure_food_key)
+                    if state['dead'] or state['combat']:
+                        return state
+                    ate = False
+                    eat_tapped_at = None
+                    continue
         runtime.sleep(0.15)
     return _read_resilient()

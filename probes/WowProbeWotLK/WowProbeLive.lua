@@ -79,11 +79,43 @@ local function has_arcane_intellect()
   return 0
 end
 
+-- Check active Drink (430) or Food (433) aura on player.
+local function has_drink_buff()
+  local d = GetSpellInfo(430)
+  if d and UnitBuff("player", d) then return 1 end
+  return 0
+end
+
+local function has_food_buff()
+  local f = GetSpellInfo(433)
+  if f and UnitBuff("player", f) then return 1 end
+  return 0
+end
+
+-- Check whether bound water (action slot 9) / food (action slot 10) has remaining charges.
+local function has_action_stock(slot)
+  if not GetActionCount then return 0 end
+  local cnt = GetActionCount(slot) or 0
+  if cnt > 0 then return 1 end
+  return 0
+end
+
 -- Bitmask packed into the existing 1-byte buff slot (protocol v19 compatible):
---   bit 0 (1): Frost Armor / Ice Armor
---   bit 1 (2): Arcane Intellect / Arcane Brilliance
+--   bit 0 (1):  Frost Armor / Ice Armor
+--   bit 1 (2):  Arcane Intellect / Arcane Brilliance
+--   bit 2 (4):  Drinking aura active (Drink, 430)
+--   bit 3 (8):  Eating aura active (Food, 433)
+--   bit 4 (16): Water stack > 0 on action slot 9
+--   bit 5 (32): Food stack > 0 on action slot 10
+--   bit 6 (64): Consumables telemetry capability bit (1 = bits 2..5 valid)
 local function buff_bits()
-  return has_frost_armor() + has_arcane_intellect() * 2
+  return has_frost_armor()
+    + has_arcane_intellect() * 2
+    + has_drink_buff() * 4
+    + has_food_buff() * 8
+    + has_action_stock(9) * 16
+    + has_action_stock(10) * 32
+    + 64
 end
 
 -- Map localized UI error text to a stable code; unknown text keeps 0.

@@ -216,6 +216,7 @@ class ClientRuntime:
 
         self.attackers = {}
         self._ignored_attacker_serial = None
+        self.observed_max_power = 0
         self.deaths = 0
         self.was_dead = None
         self.last_gain = None
@@ -345,6 +346,8 @@ class ClientRuntime:
                     raise
                 self.sleep(0.04)
 
+        if state.get('power', 0) > self.observed_max_power:
+            self.observed_max_power = int(state['power'])
         att_serial = state.get('attacker_serial')
         if att_serial and state.get('combat') and att_serial != self._ignored_attacker_serial:
             age_ms = (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32)

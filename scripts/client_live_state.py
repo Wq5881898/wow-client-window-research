@@ -184,7 +184,12 @@ def _decode_v2(data):
                   ui_errors=n(44, 2), event_spell=n(46, 2),
                   event_kind=data[48], event_ms=n(49, 4),
                   frost_armor=bool(data[53] & 1),
-                  arcane_intellect=bool(data[53] & 2))
+                  arcane_intellect=bool(data[53] & 2),
+                  drinking=bool(data[53] & 4),
+                  eating=bool(data[53] & 8),
+                  has_water=bool(data[53] & 16),
+                  has_food=bool(data[53] & 32),
+                  consumables_telemetry=bool(data[53] & 64))
     return result
 
 
@@ -216,7 +221,12 @@ def _base_state(data, table):
                   event_spell=n('last_spell'), event_ms=n('last_at'),
                   last_reason=data[table['last_reason'][0]],
                   frost_armor=bool(data[table['frost_armor'][0]] & 1),
-                  arcane_intellect=bool(data[table['frost_armor'][0]] & 2))
+                  arcane_intellect=bool(data[table['frost_armor'][0]] & 2),
+                  drinking=bool(data[table['frost_armor'][0]] & 4),
+                  eating=bool(data[table['frost_armor'][0]] & 8),
+                  has_water=bool(data[table['frost_armor'][0]] & 16),
+                  has_food=bool(data[table['frost_armor'][0]] & 32),
+                  consumables_telemetry=bool(data[table['frost_armor'][0]] & 64))
     queue_base, queue_size = table['event_queue']
     events = []
     for index in range(queue_size // 10):
