@@ -42,6 +42,7 @@ from .navigation import (
     GOLDSHIRE_INN_LANDING_TO_TRAINER,
     GOLDSHIRE_INN_STAIRS_UP,
     GOLDSHIRE_INN_TRAINER_TO_ROAD,
+    DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK,
     GOLDSHIRE_ROAD_TO_BLACKSMITH,
     GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH,
     GOLDSHIRE_ROAD_TO_INN_DOOR,
@@ -258,12 +259,18 @@ def _parse_xy_list(text):
 def cmd_recover(args):
     if args.waypoints:
         waypoints = _parse_xy_list(args.waypoints)
+    elif args.no_walk:
+        waypoints = ()
+    elif args.zone == HASH_ZONE_DUSKWOOD:
+        waypoints = DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK
     else:
-        waypoints = () if args.no_walk else EASTVALE_GY_TO_GRASS_WAYPOINTS
+        waypoints = EASTVALE_GY_TO_GRASS_WAYPOINTS
     if args.exit_waypoints:
         exit_waypoints = _parse_xy_list(args.exit_waypoints)
+    elif args.no_exit or args.zone == HASH_ZONE_DUSKWOOD:
+        exit_waypoints = ()
     else:
-        exit_waypoints = () if args.no_exit else EASTVALE_GRASS_TO_WEST_EXIT
+        exit_waypoints = EASTVALE_GRASS_TO_WEST_EXIT
     bounds_fn = (
         elwynn_or_westfall_bounds if args.zone == HASH_ZONE_DUSKWOOD
         else (westfall_open_bounds if args.zone == 36615 else eastvale_safe_escape_bounds)
@@ -865,6 +872,7 @@ def cmd_patrol(args):
         enable_chase_rng0=args.chase_rng0,
         skip_arrival_settle=(is_crescent or is_duskwood),
         walk_y_rate=DUSKWOOD_WALK_Y_RATE if is_duskwood else DEFAULT_WALK_Y_RATE,
+        fight_budget_s=32.0 if is_duskwood else PatrolConfig.fight_budget_s,
     )
     with ClientRuntime.live(
         run_prefix='patrol_' + args.profile.replace('-', '_'),

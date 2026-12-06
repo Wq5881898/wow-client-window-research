@@ -588,7 +588,7 @@ def duskwood_nw_escape_bounds(state):
     if not (
         state.get('map_id') == 0
         and state.get('zone_hash') == HASH_ZONE_DUSKWOOD
-        and 0.0920 <= x <= 0.3020
+        and 0.0920 <= x <= 0.2680
         and 0.2420 <= y <= 0.4320
     ):
         return False
@@ -598,18 +598,32 @@ def duskwood_nw_escape_bounds(state):
     return True
 
 
-duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.3020, 0.2420, 0.4320)
+duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.2680, 0.2420, 0.4320)
+
+
+# Verified Raven Hill Cemetery ghost exit route (2026-12-07 live recovery t_4b43f1fffd):
+# Graveyard (0.1997, 0.4945) is fenced; sole iron gate is SSW at (0.1920, 0.5140).
+# Short <=0.03 legs bypass the large tree at (0.1435, 0.5202) and enter the west bank safely.
+DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK = (
+    (0.1920, 0.5140),
+    (0.1750, 0.5250),
+    (0.1550, 0.5220),
+    (0.1380, 0.5050),
+    (0.1220, 0.4850),
+    (0.1180, 0.4450),
+    (0.1180, 0.4120),
+)
 
 
 def duskwood_nw_escape_heading(state, *, attempt=0):
-    """Two-region L-shape safe escape: never flee north into river (y<0.245), east into cemetery/Lupos, or west into river."""
+    """Two-region L-shape safe escape: hug clear northern riverbank (y~0.252-0.256) instead of cutting through wolf-dense forest center."""
     x, y = xy(state)
     if x >= 0.136 and y <= 0.298:
         north_targets = (
-            (0.1180, 0.2920),  # Strictly West/WSW into Hushed Bank (NEVER north into river!)
-            (0.1140, 0.3250),  # WSW along open Hushed Bank
-            (0.1180, 0.3650),  # Southwest toward safe south-west bank
-            (0.1220, 0.2780),  # West-northwest staying strictly south of y=0.270
+            (0.1220, 0.2560),  # Hug mob-free northern riverbank west (strictly south of river y<0.245)
+            (0.1650, 0.2520) if x > 0.185 else (0.1060, 0.2780),  # Short-hop riverbank clear bench
+            (0.1180, 0.2780),  # NW Hushed Bank open edge
+            (0.1040, 0.3150),  # West bank outer lane (east of Sven's Camp)
         )
         return heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
     if y <= 0.335:

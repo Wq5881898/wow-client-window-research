@@ -5558,7 +5558,12 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
     def test_duskwood_nw_polygon_exclusions_escape_and_cli_profile(self):
         from wowclient.cli import build_parser
         from wowclient.constants import HASH_ZONE_DUSKWOOD
-        from wowclient.navigation import duskwood_nw_escape_bounds, duskwood_nw_escape_heading, forward_vector
+        from wowclient.navigation import (
+            DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK,
+            duskwood_nw_escape_bounds,
+            duskwood_nw_escape_heading,
+            forward_vector,
+        )
         from wowclient.patrol import (
             DUSKWOOD_NW_EXCLUSIONS,
             DUSKWOOD_NW_LOOP,
@@ -5573,17 +5578,26 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             exclusion_boxes=DUSKWOOD_NW_EXCLUSIONS,
         )
         for pt in DUSKWOOD_NW_LOOP:
+            self.assertLessEqual(pt[0], 0.256, pt)
             st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1])
             self.assertTrue(in_field(st), pt)
             self.assertTrue(duskwood_nw_escape_bounds(st), pt)
             h = duskwood_nw_escape_heading(st, attempt=0)
             vx, vy = forward_vector(h, 0.6667)
             nx, ny = pt[0] + vx * (20.0 / 1800.0), pt[1] + vy * (20.0 / 1800.0)
+            self.assertGreaterEqual(ny, 0.245, (pt, nx, ny))
             for ex0, ex1, ey0, ey1 in DUSKWOOD_NW_EXCLUSIONS:
                 self.assertFalse(ex0 <= nx <= ex1 and ey0 <= ny <= ey1, (pt, nx, ny))
-        # Red-line exclusion checks: Raven Hill Cemetery (Mor'Ladim), Forlorn Rowe (Morbent Fel), Sven's Camp, Lupos.
-        for bad in ((0.200, 0.420), (0.175, 0.330), (0.080, 0.340), (0.326, 0.258)):
+        # Red-line exclusion checks: Raven Hill Cemetery (Mor'Ladim), Forlorn Rowe (Morbent Fel), Sven's Camp, Lupos, dense east Corner 10.
+        for bad in ((0.200, 0.420), (0.175, 0.330), (0.080, 0.340), (0.326, 0.258), (0.2815, 0.2737)):
             self.assertFalse(in_field(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=bad[0], pos_y=bad[1])), bad)
+        self.assertEqual(DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK[0], (0.1920, 0.5140))
+        self.assertTrue(in_field(make_state(
+            map_id=0,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            pos_x=DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK[-1][0],
+            pos_y=DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK[-1][1],
+        )))
         args = build_parser().parse_args(['patrol', '--profile', 'duskwood-nw', '--weave', '--chase-rng0'])
         self.assertEqual(args.profile, 'duskwood-nw')
 

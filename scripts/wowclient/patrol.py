@@ -273,9 +273,10 @@ WESTFALL_CRESCENT_FAST_LOOP = (
 )
 
 # Duskwood NW (The Hushed Bank + The Darkened Bank west) 18-22 Wolf/Spider L-shape grind loop.
-# Calibrated from live pilot (t_f23e62ac7e): west arm stays x<=0.133 clear of Raven Hill Cemetery
-# Lv24-27 skeletons & (0.136,0.410) obstacle; north arm stays y>=0.245 clear of Nazferiti River.
-DUSKWOOD_NW_BOX = (0.0950, 0.2950, 0.2450, 0.4220)
+# Calibrated from live pilots (t_f23e62ac7e & t_4b43f1fffd): west arm stays x<=0.133 clear of Raven Hill
+# Cemetery Lv24-27 skeletons & (0.136,0.410) obstacle; north arm stays y>=0.245 clear of Nazferiti River
+# and x<=0.262 clear of the dense Corner-9/10 multi-mob & tree-stall cluster at (0.266-0.282, 0.274-0.283).
+DUSKWOOD_NW_BOX = (0.0950, 0.2620, 0.2450, 0.4220)
 DUSKWOOD_NW_EXCLUSIONS = (
     (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
     (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)
@@ -286,8 +287,8 @@ DUSKWOOD_NW_POLYGON = (
     (0.0980, 0.2520),  # V0:  NW bank corner (south of northern river y~0.22-0.23)
     (0.1600, 0.2450),  # V1:  N-west Darkened Bank ridge (strictly south of river)
     (0.2450, 0.2450),  # V2:  N-central Darkened Bank (strictly south of river)
-    (0.2950, 0.2480),  # V3:  NE limit (strictly west of Lupos 0.326,0.258 & Brightwood)
-    (0.2950, 0.2920),  # V4:  SE corner of north arm (strictly north of cemetery & main road)
+    (0.2620, 0.2480),  # V3:  NE limit (west of dense Corner 9/10 cluster & Lupos)
+    (0.2620, 0.2920),  # V4:  SE corner of north arm (strictly north of cemetery & main road)
     (0.2200, 0.2950),  # V5:  North of Raven Hill Cemetery margin
     (0.1480, 0.2980),  # V6:  Inner elbow notch (strictly west/north of Forlorn Rowe 0.17,0.33)
     (0.1330, 0.3450),  # V7:  Mid-west east margin (strictly west of Raven Hill Cemetery x>=0.134)
@@ -305,11 +306,11 @@ DUSKWOOD_NW_LOOP = (
     (0.1400, 0.2880),  # P5:  Inner elbow turning east
     (0.1720, 0.2850),  # P6:  North of Forlorn Rowe safe bench
     (0.2050, 0.2850),  # P7:  Central-south Darkened Bank
-    (0.2420, 0.2840),  # P8:  East-south Darkened Bank
-    (0.2820, 0.2820),  # P9:  East turnaround south (west of Lupos)
-    (0.2820, 0.2580),  # P10: East turnaround north (strictly south of river)
-    (0.2450, 0.2550),  # P11: North-east Darkened Bank wolf belt
-    (0.2050, 0.2550),  # P12: North-central Darkened Bank
+    (0.2380, 0.2840),  # P8:  East-south Darkened Bank
+    (0.2550, 0.2800),  # P9:  East turnaround south (west of 0.266 tree & 0.282 add cluster)
+    (0.2550, 0.2560),  # P10: East turnaround north (strictly south of river)
+    (0.2350, 0.2550),  # P11: North-east Darkened Bank wolf belt
+    (0.2000, 0.2550),  # P12: North-central Darkened Bank
     (0.1650, 0.2550),  # P13: North-west Darkened Bank ridge
     (0.1220, 0.2600),  # P14: NW corner Hushed Bank north
     (0.1060, 0.2880),  # P15: West Hushed Bank north (east of river)
@@ -445,6 +446,7 @@ class PatrolConfig:
     chase_rng0_cooldown_s: float = 12.0
     skip_arrival_settle: bool = False
     walk_y_rate: float = DEFAULT_WALK_Y_RATE
+    fight_budget_s: float = 24.0
 
 
 def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_heading,
@@ -866,6 +868,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             multiple=runtime.multiple_attackers,
             action_bar=cfg.action_bar,
             facing_offsets=cfg.facing_offsets,
+            budget_s=cfg.fight_budget_s,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
