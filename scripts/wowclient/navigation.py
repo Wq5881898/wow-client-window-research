@@ -499,6 +499,7 @@ def westfall_plains_escape_heading(state, *, attempt=0):
 
 _WESTFALL_CRESCENT_EXCLUSIONS = (
     (0.5780, 0.5860, 0.4440, 0.4560),  # East Hills farmhouse ruin & stone chimney
+    (0.5600, 0.5730, 0.4600, 0.4830),  # North-of-Sentinel-Hill ruin building
     (0.5200, 0.5820, 0.5120, 0.5460),  # Sentinel Hill Inn, tower, tent, and east fence
 )
 

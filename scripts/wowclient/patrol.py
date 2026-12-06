@@ -201,6 +201,7 @@ WESTFALL_NORTH_BIGLOOP = (
 WESTFALL_CRESCENT_BOX = (0.4950, 0.6180, 0.3650, 0.6180)
 WESTFALL_CRESCENT_EXCLUSIONS = (
     (0.5780, 0.5860, 0.4440, 0.4560),  # East Hills farmhouse ruin & stone chimney
+    (0.5600, 0.5730, 0.4600, 0.4830),  # North-of-Sentinel-Hill ruin building (live-verified 2026-12-06)
     (0.5200, 0.5820, 0.5120, 0.5460),  # Sentinel Hill Inn, tower, tent, and east fence
 )
 WESTFALL_CRESCENT_POLYGON = (
@@ -262,9 +263,12 @@ WESTFALL_CRESCENT_FAST_LOOP = (
     (0.5985, 0.4420),  # P9:  East Hills NE outer wing (clears farmhouse ruin)
     (0.5920, 0.4550),  # P10: East Hills north core (Lv15 Goretusk 328 HP)
     (0.6020, 0.4780),  # P11: East Hills central-south slope
-    (0.5860, 0.4760),  # P12: Short return bridge (south of farmhouse y<=0.456, north of Sentinel Hill)
-    (0.5680, 0.4680),  # P13: Open grass north of Sentinel Hill
-    (0.5540, 0.4520),  # P14: South-center return back to P0
+    (0.5860, 0.4760),  # P12: East Hills return entry (live-verified 0-obstacle)
+    (0.5780, 0.4850),  # P13: North-of-Sentinel-Hill road (live-verified 0-obstacle)
+    (0.5680, 0.4900),  # P14: South bypass around 0.561-0.572,0.461-0.482 building (live-verified)
+    (0.5560, 0.4920),  # P15: West end of building south bypass (live-verified)
+    (0.5550, 0.4720),  # P16: Open grass west of building (live-verified)
+    (0.5540, 0.4520),  # P17: South-center return back to P0 (live-verified)
 )
 
 
