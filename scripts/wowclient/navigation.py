@@ -497,37 +497,68 @@ def westfall_plains_escape_heading(state, *, attempt=0):
     return heading_to((x, y), goal)
 
 
+_WESTFALL_CRESCENT_EXCLUSIONS = (
+    (0.5780, 0.5860, 0.4440, 0.4560),  # East Hills farmhouse ruin & stone chimney
+    (0.5200, 0.5820, 0.5120, 0.5460),  # Sentinel Hill Inn, tower, tent, and east fence
+)
+
+
 def westfall_crescent_escape_bounds(state):
     """Expanded open-field escape bounds for the 300+ yd Westfall East-South Crescent.
 
     Covers North Plains + East Hills + South-of-Sentinel-Hill open plains while excluding
-    northern Saldean's Farm (y < 0.360), western Moonbrook (x < 0.485), and deep south.
+    northern Saldean's Farm (y < 0.360), western Moonbrook (x < 0.485), deep south,
+    and the Sentinel Hill Inn/fence & East Hills farmhouse exclusion boxes.
     """
     x, y = state['pos_x'], state['pos_y']
-    return (
+    if not (
         state.get('map_id') == 0
         and state.get('zone_hash') == HASH_ZONE_WESTFALL
         and 0.4850 <= x <= 0.6250
         and 0.3600 <= y <= 0.6350
-    )
+    ):
+        return False
+    for ex0, ex1, ey0, ey1 in _WESTFALL_CRESCENT_EXCLUSIONS:
+        if ex0 <= x <= ex1 and ey0 <= y <= ey1:
+            return False
+    return True
 
 
 westfall_crescent_escape_bounds.bounds_box = (0.4850, 0.6250, 0.3600, 0.6350)
 
 
 def westfall_crescent_escape_heading(state, *, attempt=0):
-    """Safe disengage heading for the Westfall Crescent: flee toward open central road/Sentinel Hill spine."""
+    """Safe disengage heading for the Westfall Crescent, never crossing Sentinel Hill's east fence or Inn."""
     x, y = xy(state)
     if y <= 0.460:
         return westfall_plains_escape_heading(state, attempt=attempt)
-    # In East Hills / South-of-Sentinel-Hill: flee toward open central-north Sentinel Hill road spine.
-    targets = (
-        (0.5620, 0.5100),
-        (0.5540, 0.4600),
-        (0.5780, 0.4900),
-        (0.5380, 0.5050),
+    # East Hills corridor (east of Sentinel Hill fence x>=0.582, y<=0.555):
+    # NEVER flee west into (0.562, 0.510) which dead-ends into the east wooden fence at (0.5798, 0.5175)!
+    if x >= 0.582 and y <= 0.555:
+        east_targets = (
+            (0.5920, 0.4550),  # North along open East Hills ridge
+            (0.5750, 0.5650),  # South-southwest into open south slope below Sentinel Hill
+            (0.5880, 0.4220),  # Further north-east open hills
+            (0.6050, 0.5500),  # Southeast open slope
+        )
+        return heading_to((x, y), east_targets[attempt % len(east_targets)])
+    # South of Sentinel Hill (y > 0.555): flee along open southern plains or west bypass.
+    if y > 0.555:
+        south_targets = (
+            (0.5350, 0.6000) if x >= 0.545 else (0.5650, 0.5850),
+            (0.5150, 0.5550),
+            (0.5750, 0.5600),
+            (0.5085, 0.5250),
+        )
+        return heading_to((x, y), south_targets[attempt % len(south_targets)])
+    # West bypass corridor (x < 0.525, 0.460 < y <= 0.555): flee north/northwest toward open plains.
+    west_targets = (
+        (0.5120, 0.4950) if y > 0.510 else (0.5300, 0.4720),
+        (0.5480, 0.4680),
+        (0.5085, 0.5250),
+        (0.5540, 0.4280),
     )
-    return heading_to((x, y), targets[attempt % len(targets)])
+    return heading_to((x, y), west_targets[attempt % len(west_targets)])
 
 
 # Verified Goldshire town service routes (from 11-17/11-18/11-19 live trajectories in Elwynn Forest).

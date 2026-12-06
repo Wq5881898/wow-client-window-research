@@ -4973,6 +4973,17 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=bad_x, pos_y=bad_y)
             self.assertFalse(in_crescent(st), f'{label} {(bad_x, bad_y)} must be excluded from WESTFALL_CRESCENT')
 
+        # Escape bounds must also reject the Sentinel Hill fence & Inn wall where the death occurred.
+        from wowclient.navigation import westfall_crescent_escape_heading
+        self.assertFalse(westfall_crescent_escape_bounds(
+            make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.5798, pos_y=0.5175)
+        ))
+        # Escape heading from East Hills (0.5984, 0.5208) must flee north/south along open hills,
+        # NEVER straight west (heading ~1.57) into the Sentinel Hill east wooden fence.
+        st_east = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.5984, pos_y=0.5208)
+        h0 = westfall_crescent_escape_heading(st_east, attempt=0)
+        self.assertNotAlmostEqual(h0, 1.57, delta=0.55)
+
     def test_patrol_moving_s_weave_taps_yaw_and_recenters(self):
         from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB
         from wowclient.patrol import (

@@ -227,21 +227,22 @@ WESTFALL_CRESCENT_LOOP = (
     (0.5460, 0.3800),  # P4:  N-mid safe anchor
     (0.5620, 0.3760),  # P5:  NE hotspot
     (0.5750, 0.4050),  # P6:  East golden belt
-    (0.5880, 0.4220),  # P7:  East Hills north entrance
-    (0.5960, 0.4400),  # P8:  East Hills NE outer wing (clears farmhouse ruin)
-    (0.5920, 0.4550),  # P9:  East Hills north core (Lv15 Goretusk 328 HP)
-    (0.6020, 0.4780),  # P10: East Hills central-south slope (clears Sentinel Hill east fence)
-    (0.6045, 0.5050),  # P11: East Hills east ridge (Lv16 Great Goretusk)
-    (0.5950, 0.5350),  # P12: Sentinel Hill SE slope (Lv16 Greater Fleshripper)
-    (0.5750, 0.5550),  # P13: Sentinel Hill south open slope
-    (0.5600, 0.5850),  # P14: South plains (Lv15 Goretusk 328 HP, 0 Defias)
-    (0.5350, 0.6000),  # P15: Stendel's Pond NE plains (subzone 7359)
-    (0.5150, 0.5800),  # P16: Stendel's Pond W plains (Lv13 Fleshripper 273 HP)
-    (0.5160, 0.5420),  # P17: Sentinel Hill SW clearance (west of Inn wall x>=0.521)
-    (0.5085, 0.5250),  # P18: Sentinel Hill west bypass (0-obstacle)
-    (0.5120, 0.4950),  # P19: Sentinel Hill NW open plains (0-obstacle)
-    (0.5300, 0.4720),  # P20: Central-west return bridge (0-obstacle)
-    (0.5480, 0.4680),  # P21: North-central spine connector back to P0
+    (0.5840, 0.4120),  # P7:  East Hills north approach (clears 0.5801,0.4169 tree/ledge stall)
+    (0.5900, 0.4240),  # P8:  East Hills north entrance
+    (0.5985, 0.4420),  # P9:  East Hills NE outer wing (clears 0.5942,0.4409 stall & farmhouse ruin)
+    (0.5920, 0.4550),  # P10: East Hills north core (Lv15 Goretusk 328 HP)
+    (0.6020, 0.4780),  # P11: East Hills central-south slope (clears Sentinel Hill east fence)
+    (0.6090, 0.5080),  # P12: East Hills outer ridge (east of 0.598,0.521 Lv16-17 cluster)
+    (0.6010, 0.5430),  # P13: Sentinel Hill SE outer slope (east of 0.598,0.521 Lv16-17 cluster)
+    (0.5750, 0.5550),  # P14: Sentinel Hill south open slope
+    (0.5600, 0.5850),  # P15: South plains (Lv15 Goretusk 328 HP, 0 Defias)
+    (0.5350, 0.6000),  # P16: Stendel's Pond NE plains (subzone 7359)
+    (0.5150, 0.5800),  # P17: Stendel's Pond W plains (Lv13 Fleshripper 273 HP)
+    (0.5160, 0.5420),  # P18: Sentinel Hill SW clearance (west of Inn wall x>=0.521)
+    (0.5085, 0.5250),  # P19: Sentinel Hill west bypass (0-obstacle)
+    (0.5120, 0.4950),  # P20: Sentinel Hill NW open plains (0-obstacle)
+    (0.5300, 0.4720),  # P21: Central-west return bridge (0-obstacle)
+    (0.5480, 0.4680),  # P22: North-central spine connector back to P0
 )
 
 
