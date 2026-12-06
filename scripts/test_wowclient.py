@@ -5470,6 +5470,91 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertFalse(is_sellable_junk_item(bound_white, max_quality=1)[0])
         self.assertFalse(is_sellable_junk_item(consumable_white, max_quality=1)[0])
 
+    def test_frost_rotation_three_frostbolts_then_fire_blast_and_lv18_dust_devil_and_p9_escape(self):
+        from wowclient.combat import engage_single_target, wilderness_counterattack_target
+        from wowclient.constants import ActionBarConfig, HASH_DUST_DEVIL, SPELL_FIRE_BLAST, SPELL_FROSTBOLT, VK_3, VK_8
+        from wowclient.navigation import forward_vector, westfall_crescent_escape_heading
+
+        # 1. Lv16 player counterattacks single Lv18 Dust Devil, refuses elites.
+        dd = make_state(
+            level=16, target_exists=True, target_attackable=True, target_dead=False,
+            target_class=1, target_level=18, target_health=460, target_max_health=460,
+            target_name_hash=HASH_DUST_DEVIL, spell_range=1,
+        )
+        self.assertTrue(wilderness_counterattack_target(dd))
+        elite = dict(dd, target_class=2)
+        self.assertFalse(wilderness_counterattack_target(elite))
+
+        # 2. P9 (0.596, 0.440) escape heading moves North/NE away from farmhouse ruin box (0.578..0.586, 0.444..0.456).
+        h0 = westfall_crescent_escape_heading(make_state(pos_x=0.596, pos_y=0.440), attempt=0)
+        dx, dy = forward_vector(h0)
+        self.assertLess(dy, 0.0)  # Heading North away from y=0.444..0.456 ruin
+
+        # 3. Frost rotation: 3x Frostbolt (VK_3) -> Fire Blast (VK_8) -> Frostbolt (VK_3).
+        now = [0.0]
+        seq = [1]
+        keys = []
+        hp = [500]
+        event_serial = [0]
+        events = []
+
+        def send(vk, down):
+            if down:
+                keys.append(vk)
+                event_serial[0] += 1
+                if vk == VK_3:
+                    events.append(dict(serial=event_serial[0], kind=1, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                    hp[0] = max(0, hp[0] - 110)
+                elif vk == VK_8:
+                    events.append(dict(serial=event_serial[0], kind=2, spell=SPELL_FIRE_BLAST, at=int(now[0] * 1000), reason=0))
+                    hp[0] = max(0, hp[0] - 130)
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.05
+            dead_t = hp[0] <= 0
+            return make_state(
+                sequence=seq[0],
+                game_ms=int(now[0] * 1000),
+                level=16,
+                health=697,
+                max_health=697,
+                power=800,
+                max_power=860,
+                combat=(len(keys) > 0 and not dead_t),
+                attacker_guid='0xF1300000DD000001' if (len(keys) > 0 and not dead_t) else '0x0000000000000000',
+                attacker_serial=1 if (len(keys) > 0 and not dead_t) else 0,
+                target_attacking_player=(len(keys) > 0 and not dead_t),
+                target_guid='0xF1300000DD000001',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=dead_t,
+                target_class=1,
+                target_level=18,
+                target_health=hp[0],
+                target_max_health=500,
+                spell_range=1,
+                known_spells=[116, 122, 133, 168, 1459, 2136],
+                event_serial=event_serial[0],
+                events=events[-4:],
+                xp=100 if not dead_t else 220,
+            )
+
+        res = engage_single_target(
+            read(),
+            '0xF1300000DD000001',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=ActionBarConfig(prefer_frostbolt=True),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(keys[:5], [VK_3, VK_3, VK_3, VK_8, VK_3], keys)
+        self.assertEqual(res.xp_gain, 120)
+
 
 if __name__ == '__main__':
     unittest.main()

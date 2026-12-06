@@ -359,8 +359,12 @@ end
 local function update()
   sequence = (sequence + 1) % 65536
   local guid = UnitGUID("target") or "0x0000000000000000"
+  local frost = GetSpellInfo(116)
   local spell = GetSpellInfo(133)
-  local range = spell and IsSpellInRange(spell, "target")
+  local range = frost and IsSpellInRange(frost, "target")
+  if range == nil then
+    range = spell and IsSpellInRange(spell, "target")
+  end
   local casting = UnitCastingInfo("player")
   local learned = 0
   local spell_bits = 0

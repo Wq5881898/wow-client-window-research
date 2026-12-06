@@ -138,6 +138,7 @@ class ActionBarConfig:
     fire_blast_cooldown_s: float = 8.5
     fire_blast_min_mana: int = 46
     fire_blast_after_fireballs: int = 3
+    prefer_frostbolt: bool = False
     water_key: int = VK_9
     food_key: int = VK_0
     target_macro_key: int = None

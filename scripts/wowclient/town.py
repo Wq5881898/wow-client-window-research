@@ -1539,8 +1539,8 @@ def vendor_sell_junk(
                 rec['money_after_repair'] = rec['money_after_sell']
                 rec['repair_cost_delta'] = 0
 
-            # Read-only durability audit print for screenshot evidence.
-            if not after_sell_st.get('dead') and not after_sell_st.get('combat'):
+            # Read-only durability audit print for screenshot evidence (skip in zero-chat builtin_addon mode).
+            if rec.get('scanner_mode') != 'builtin_addon' and not after_sell_st.get('dead') and not after_sell_st.get('combat'):
                 q_dur = send_chat_command(
                     runtime,
                     '/run local t={};for s=1,19 do local c,m=GetInventoryItemDurability(s);if m then t[#t+1]=s..":"..c.."/"..m end end;print("DUR",table.concat(t," "))',

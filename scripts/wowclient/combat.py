@@ -536,11 +536,18 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             observed_holder[0] = st
             return res
 
+        use_frostbolt = (
+            bar.prefer_frostbolt
+            and bar.frostbolt_key is not None
+            and (not state.get('known_spells') or bar.frostbolt_spell in state.get('known_spells', ()))
+        )
+        primary_key = bar.frostbolt_key if use_frostbolt else bar.fireball_key
+        primary_spell = bar.frostbolt_spell if use_frostbolt else bar.fireball_spell
         remaining_offsets = facing_offsets[turns_used:] if turns_used < len(facing_offsets) else ()
         result, attempts, corrections = cast_with_facing(
             state,
-            bar.fireball_key,
-            bar.fireball_spell,
+            primary_key,
+            primary_spell,
             cast=do_cast,
             read=read,
             observed=lambda: observed_holder[0],
@@ -844,8 +851,15 @@ def wilderness_counterattack_target(state):
     mobs, and out-of-range units so those go straight to Frost Nova + retreat.
     """
     player_lvl = state.get('level', 12) or 12
-    max_lvl = max(10, player_lvl - 1)
-    max_hp_cap = 210 if player_lvl <= 12 else 255
+    if player_lvl >= 16:
+        max_lvl = player_lvl + 2
+        max_hp_cap = 550
+    elif player_lvl >= 13:
+        max_lvl = max(10, player_lvl - 1)
+        max_hp_cap = 360
+    else:
+        max_lvl = max(10, player_lvl - 1)
+        max_hp_cap = 210
     return bool(
         state.get('target_exists')
         and state.get('target_attackable')

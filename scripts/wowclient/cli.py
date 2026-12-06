@@ -20,6 +20,7 @@ from .constants import (
     DEFAULT_OWNER_PORT,
     HASH_EMPTY,
     HASH_SUBZONE_TOWER_OF_AZORA,
+    HASH_WILD_TURKEY,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTFALL,
     PLAYER_GUID_PROBEHUMAN,
@@ -797,14 +798,17 @@ def cmd_patrol(args):
     bar = ActionBarConfig(
         frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
         fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
+        prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or args.frost_rotation) else False,
     )
     min_lvl = args.min_level if args.min_level is not None else (10 if is_crescent else (9 if is_westfall else 7))
-    max_lvl = args.max_level if args.max_level is not None else (15 if is_crescent else (13 if is_westfall else 10))
-    max_hp = args.max_target_hp if args.max_target_hp is not None else (360 if is_crescent else (290 if is_westfall else 180))
+    max_lvl = args.max_level if args.max_level is not None else (18 if is_crescent else (13 if is_westfall else 10))
+    max_hp = args.max_target_hp if args.max_target_hp is not None else (550 if is_crescent else (290 if is_westfall else 180))
+    excluded_hashes = frozenset({HASH_WILD_TURKEY}) if is_crescent else TargetPolicy().excluded_name_hashes
     policy = TargetPolicy(
         min_level=min_lvl,
         max_level=max_lvl,
         max_health=max_hp,
+        excluded_name_hashes=excluded_hashes,
         min_player_hp_pct=args.min_hp_pct,
         min_player_mana=args.min_mana,
     )
@@ -1023,6 +1027,8 @@ def build_parser():
     p_pat.add_argument('--fire-blast-key', type=int, default=None, help='Action bar digit (e.g. 8) bound to Fire Blast')
     p_pat.add_argument('--weave', action='store_true', help='Enable moving S-weave micro-yaw Tab scanning without releasing W')
     p_pat.add_argument('--chase-rng0', action='store_true', help='Enable bounded in-field close-in on eligible rng=0 targets')
+    p_pat.add_argument('--frost-rotation', action='store_true', help='Use Frost Mage rotation (3x Frostbolt -> Fire Blast -> Frostbolt); default on crescent profiles')
+    p_pat.add_argument('--fireball-rotation', action='store_true', help='Force Fireball primary rotation even on crescent profiles')
     p_pat.set_defaults(func=cmd_patrol)
     return parser
 

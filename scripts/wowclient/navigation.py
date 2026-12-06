@@ -531,6 +531,16 @@ westfall_crescent_escape_bounds.bounds_box = (0.4850, 0.6250, 0.3600, 0.6350)
 def westfall_crescent_escape_heading(state, *, attempt=0):
     """Safe disengage heading for the Westfall Crescent, never crossing Sentinel Hill's east fence or Inn."""
     x, y = xy(state)
+    # East Hills NE wing near P9 (0.596, 0.440) right east of the farmhouse ruin box (0.578..0.586, 0.444..0.456):
+    # NEVER flee straight west into the ruin box; flee North/Northeast or South along open hills.
+    if x >= 0.585 and 0.435 <= y <= 0.460:
+        p9_targets = (
+            (0.5880, 0.4150),
+            (0.5950, 0.4760),
+            (0.5750, 0.4050),
+            (0.6020, 0.4780),
+        )
+        return heading_to((x, y), p9_targets[attempt % len(p9_targets)])
     if y <= 0.460:
         return westfall_plains_escape_heading(state, attempt=attempt)
     # East Hills corridor (east of Sentinel Hill fence x>=0.582, y<=0.555):
