@@ -135,7 +135,7 @@ def enter_world_from_selection(runtime, *, reference_image, expect_ghost=False,
     return rec
 
 
-def release_spirit_servo(runtime, *, screen_xy=(960, 232), aim_budget=6.0, wait_ghost_s=18.0,
+def release_spirit_servo(runtime, *, screen_xy=(960, 220), aim_budget=6.0, wait_ghost_s=18.0,
                          read_timeout=5.0, max_transient_capture_failures=3):
     """Click `Release Spirit` (`StaticPopup1Button1`) via closed-loop servo when dead & unreleased.
 

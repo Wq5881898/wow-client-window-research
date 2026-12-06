@@ -577,7 +577,7 @@ def westfall_crescent_escape_heading(state, *, attempt=0):
 _DUSKWOOD_NW_EXCLUSIONS = (
     (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
     (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)
-    (0.1520, 0.2750, 0.3550, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv35 Elite)
+    (0.1340, 0.2750, 0.3450, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv35 Elite) + west slope skeletons
     (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) patrol buffer
 )
 
@@ -589,7 +589,7 @@ def duskwood_nw_escape_bounds(state):
         state.get('map_id') == 0
         and state.get('zone_hash') == HASH_ZONE_DUSKWOOD
         and 0.0920 <= x <= 0.3020
-        and 0.2150 <= y <= 0.4380
+        and 0.2420 <= y <= 0.4320
     ):
         return False
     for ex0, ex1, ey0, ey1 in _DUSKWOOD_NW_EXCLUSIONS:
@@ -598,33 +598,33 @@ def duskwood_nw_escape_bounds(state):
     return True
 
 
-duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.3020, 0.2150, 0.4380)
+duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.3020, 0.2420, 0.4320)
 
 
 def duskwood_nw_escape_heading(state, *, attempt=0):
-    """Two-region L-shape safe escape: never flee west into river, south into Mor'Ladim, or east into Lupos."""
+    """Two-region L-shape safe escape: never flee north into river (y<0.245), east into cemetery/Lupos, or west into river."""
     x, y = xy(state)
-    if x >= 0.148 and y <= 0.298:
+    if x >= 0.136 and y <= 0.298:
         north_targets = (
-            (0.1180, 0.2580),  # West into NW Hushed Bank open corner
-            (0.1320, 0.2760),  # WSW staying strictly north of Forlorn Rowe
-            (0.1650, 0.2350),  # NW open ridge
-            (0.1100, 0.3100),  # WSW toward mid Hushed Bank
+            (0.1180, 0.2920),  # Strictly West/WSW into Hushed Bank (NEVER north into river!)
+            (0.1140, 0.3250),  # WSW along open Hushed Bank
+            (0.1180, 0.3650),  # Southwest toward safe south-west bank
+            (0.1220, 0.2780),  # West-northwest staying strictly south of y=0.270
         )
         return heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
     if y <= 0.335:
         upper_west = (
-            (0.1180, 0.4150),  # South toward Westfall bridge open exit
-            (0.1120, 0.3800),  # SSW staying east of Sven's Camp
-            (0.1650, 0.2400),  # NE into Darkened Bank north corridor
-            (0.1150, 0.2550),  # North toward NW corner
+            (0.1140, 0.4050),  # South along open Hushed Bank (west of cemetery x>=0.134)
+            (0.1100, 0.3750),  # SSW staying east of Sven's Camp
+            (0.1180, 0.2920),  # Inner west corner (south of river)
+            (0.1060, 0.3500),  # South-southwest open grass
         )
         return heading_to((x, y), upper_west[attempt % len(upper_west)], xy_ratio=DUSKWOOD_XY_RATIO)
     lower_west = (
-        (0.1160, 0.2650),  # North along open Hushed Bank lane
-        (0.1120, 0.4180),  # SSW toward Westfall bridge safe exit
-        (0.1340, 0.2900),  # NNE toward inner elbow (west of Forlorn Rowe)
-        (0.1050, 0.3800),  # WSW open grass
+        (0.1140, 0.2850),  # North along open Hushed Bank lane (strictly south of river)
+        (0.1100, 0.4120),  # SSW toward open south-west bank
+        (0.1220, 0.2950),  # NNE toward inner elbow (west of Forlorn Rowe)
+        (0.1050, 0.3750),  # WSW open grass
     )
     return heading_to((x, y), lower_west[attempt % len(lower_west)], xy_ratio=DUSKWOOD_XY_RATIO)
 

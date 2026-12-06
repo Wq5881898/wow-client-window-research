@@ -264,10 +264,16 @@ def cmd_recover(args):
         exit_waypoints = _parse_xy_list(args.exit_waypoints)
     else:
         exit_waypoints = () if args.no_exit else EASTVALE_GRASS_TO_WEST_EXIT
-    bounds_fn = westfall_open_bounds if args.zone == 36615 else eastvale_safe_escape_bounds
+    bounds_fn = (
+        elwynn_or_westfall_bounds if args.zone == HASH_ZONE_DUSKWOOD
+        else (westfall_open_bounds if args.zone == 36615 else eastvale_safe_escape_bounds)
+    )
     heading_fn = (
         (lambda s: heading_to(xy(s), exit_waypoints[-1])) if exit_waypoints
-        else (eastvale_safe_escape_heading if args.zone != 36615 else westfall_plains_escape_heading)
+        else (
+            duskwood_nw_escape_heading if args.zone == HASH_ZONE_DUSKWOOD
+            else (westfall_plains_escape_heading if args.zone == 36615 else eastvale_safe_escape_heading)
+        )
     )
     with ClientRuntime.live(
         run_prefix='recover',
@@ -822,8 +828,8 @@ def cmd_patrol(args):
         prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or is_duskwood or args.frost_rotation) else False,
     )
     min_lvl = args.min_level if args.min_level is not None else (16 if is_duskwood else (10 if is_crescent else (9 if is_westfall else 7)))
-    max_lvl = args.max_level if args.max_level is not None else (20 if is_duskwood else (19 if is_crescent else (13 if is_westfall else 10)))
-    max_hp = args.max_target_hp if args.max_target_hp is not None else (520 if is_duskwood else (550 if is_crescent else (290 if is_westfall else 180)))
+    max_lvl = args.max_level if args.max_level is not None else (21 if is_duskwood else (19 if is_crescent else (13 if is_westfall else 10)))
+    max_hp = args.max_target_hp if args.max_target_hp is not None else (550 if is_duskwood else (550 if is_crescent else (290 if is_westfall else 180)))
     if is_duskwood:
         excluded_hashes = frozenset({HASH_WILD_TURKEY, HASH_STITCHES, HASH_MORLADIM, HASH_LUPOS, HASH_MORBENT_FEL})
     elif is_crescent:

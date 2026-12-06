@@ -273,45 +273,46 @@ WESTFALL_CRESCENT_FAST_LOOP = (
 )
 
 # Duskwood NW (The Hushed Bank + The Darkened Bank west) 18-22 Wolf/Spider L-shape grind loop.
-# Perimeter ~1,468 yd (~7.2 min/lap with kills, above 4-5 min respawn wall).
-DUSKWOOD_NW_BOX = (0.0950, 0.2950, 0.2200, 0.4280)
+# Calibrated from live pilot (t_f23e62ac7e): west arm stays x<=0.133 clear of Raven Hill Cemetery
+# Lv24-27 skeletons & (0.136,0.410) obstacle; north arm stays y>=0.245 clear of Nazferiti River.
+DUSKWOOD_NW_BOX = (0.0950, 0.2950, 0.2450, 0.4220)
 DUSKWOOD_NW_EXCLUSIONS = (
     (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
     (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)
-    (0.1520, 0.2750, 0.3550, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv35 Elite)
+    (0.1340, 0.2750, 0.3450, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv35 Elite) + west slope skeletons
     (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) patrol buffer
 )
 DUSKWOOD_NW_POLYGON = (
-    (0.0980, 0.2450),  # V0:  NW bank corner (south of northern river bend)
-    (0.1600, 0.2220),  # V1:  N-west Darkened Bank ridge
-    (0.2450, 0.2200),  # V2:  N-central Darkened Bank (south of Nazferiti River)
-    (0.2950, 0.2280),  # V3:  NE limit (strictly west of Lupos 0.326,0.258 & Brightwood)
-    (0.2950, 0.2880),  # V4:  SE corner of north arm (strictly north of cemetery & main road)
-    (0.2200, 0.2920),  # V5:  North of Raven Hill Cemetery margin
-    (0.1520, 0.2960),  # V6:  Inner elbow notch (strictly west/north of Forlorn Rowe 0.17,0.33)
-    (0.1480, 0.3650),  # V7:  Mid-west east margin (strictly west of Raven Hill Cemetery)
-    (0.1460, 0.4250),  # V8:  SW-east margin (north of Raven Hill road)
-    (0.1120, 0.4280),  # V9:  SW corner (just NE of Westfall bridge 0.104,0.440)
+    (0.0980, 0.2520),  # V0:  NW bank corner (south of northern river y~0.22-0.23)
+    (0.1600, 0.2450),  # V1:  N-west Darkened Bank ridge (strictly south of river)
+    (0.2450, 0.2450),  # V2:  N-central Darkened Bank (strictly south of river)
+    (0.2950, 0.2480),  # V3:  NE limit (strictly west of Lupos 0.326,0.258 & Brightwood)
+    (0.2950, 0.2920),  # V4:  SE corner of north arm (strictly north of cemetery & main road)
+    (0.2200, 0.2950),  # V5:  North of Raven Hill Cemetery margin
+    (0.1480, 0.2980),  # V6:  Inner elbow notch (strictly west/north of Forlorn Rowe 0.17,0.33)
+    (0.1330, 0.3450),  # V7:  Mid-west east margin (strictly west of Raven Hill Cemetery x>=0.134)
+    (0.1330, 0.4200),  # V8:  SW-east margin (west of (0.136,0.410) obstacle & cemetery skeletons)
+    (0.1080, 0.4220),  # V9:  SW corner
     (0.0950, 0.3850),  # V10: West Hushed Bank (strictly east of river water)
     (0.0950, 0.3150),  # V11: East clearance passing Sven's Camp (0.078,0.340)
 )
 DUSKWOOD_NW_LOOP = (
-    (0.1220, 0.4150),  # P0:  SW entry anchor (NE of Westfall bridge, safe start)
-    (0.1380, 0.4120),  # P1:  SW-east spider/wolf flat
-    (0.1400, 0.3820),  # P2:  South-mid Hushed Bank east lane
-    (0.1380, 0.3520),  # P3:  Mid-east lane (west of Forlorn Rowe hill)
-    (0.1360, 0.3200),  # P4:  North-mid Hushed Bank
-    (0.1420, 0.2880),  # P5:  Inner elbow turning east
-    (0.1720, 0.2820),  # P6:  North of Forlorn Rowe safe bench
-    (0.2050, 0.2820),  # P7:  Central-south Darkened Bank
-    (0.2420, 0.2800),  # P8:  East-south Darkened Bank
-    (0.2820, 0.2760),  # P9:  East turnaround south (west of Lupos)
-    (0.2820, 0.2420),  # P10: East turnaround north
-    (0.2450, 0.2340),  # P11: North-east Darkened Bank wolf belt
-    (0.2050, 0.2350),  # P12: North-central Darkened Bank
-    (0.1650, 0.2380),  # P13: North-west Darkened Bank ridge
-    (0.1220, 0.2520),  # P14: NW corner Hushed Bank north
-    (0.1060, 0.2850),  # P15: West Hushed Bank north (east of river)
+    (0.1180, 0.4120),  # P0:  SW entry anchor (safe start west of cemetery)
+    (0.1260, 0.4050),  # P1:  SW-east spider/wolf flat (clears 0.136,0.410 & cemetery)
+    (0.1260, 0.3750),  # P2:  South-mid Hushed Bank east lane
+    (0.1250, 0.3450),  # P3:  Mid-east lane (west of Forlorn Rowe & cemetery)
+    (0.1260, 0.3150),  # P4:  North-mid Hushed Bank
+    (0.1400, 0.2880),  # P5:  Inner elbow turning east
+    (0.1720, 0.2850),  # P6:  North of Forlorn Rowe safe bench
+    (0.2050, 0.2850),  # P7:  Central-south Darkened Bank
+    (0.2420, 0.2840),  # P8:  East-south Darkened Bank
+    (0.2820, 0.2820),  # P9:  East turnaround south (west of Lupos)
+    (0.2820, 0.2580),  # P10: East turnaround north (strictly south of river)
+    (0.2450, 0.2550),  # P11: North-east Darkened Bank wolf belt
+    (0.2050, 0.2550),  # P12: North-central Darkened Bank
+    (0.1650, 0.2550),  # P13: North-west Darkened Bank ridge
+    (0.1220, 0.2600),  # P14: NW corner Hushed Bank north
+    (0.1060, 0.2880),  # P15: West Hushed Bank north (east of river)
     (0.1040, 0.3350),  # P16: West Hushed Bank mid (east of Sven's Camp)
     (0.1060, 0.3820),  # P17: West Hushed Bank south return to P0
 )
