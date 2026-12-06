@@ -74,6 +74,7 @@ from .patrol import (
     WESTFALL_CRESCENT_EXCLUSIONS,
     WESTFALL_CRESCENT_POLYGON,
     WESTFALL_CRESCENT_LOOP,
+    WESTFALL_CRESCENT_FAST_LOOP,
     PatrolConfig,
     drill_nova_escape,
     run_patrol,
@@ -777,10 +778,11 @@ def cmd_patrol(args):
         'westfall-figure8': (WESTFALL_FIGURE8_LOOP, WESTFALL_PLAINS_BOX, WESTFALL_HOTSPOT_POLYGON, ()),
         'westfall-bigloop': (WESTFALL_NORTH_BIGLOOP, WESTFALL_PLAINS_BOX, WESTFALL_BIGLOOP_POLYGON, ()),
         'westfall-crescent': (WESTFALL_CRESCENT_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
+        'westfall-crescent-fast': (WESTFALL_CRESCENT_FAST_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
     }
     wps, box, poly, excl = profiles[args.profile]
     is_westfall = args.profile.startswith('westfall-')
-    is_crescent = args.profile == 'westfall-crescent'
+    is_crescent = args.profile in ('westfall-crescent', 'westfall-crescent-fast')
     zone_hash = HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST
     allowed_subzones = None if is_westfall else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     esc_bounds = (
@@ -999,6 +1001,7 @@ def build_parser():
             'westfall-figure8',
             'westfall-bigloop',
             'westfall-crescent',
+            'westfall-crescent-fast',
         ),
         default='eastvale-grind',
     )

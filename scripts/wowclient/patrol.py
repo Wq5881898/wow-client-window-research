@@ -227,22 +227,44 @@ WESTFALL_CRESCENT_LOOP = (
     (0.5460, 0.3800),  # P4:  N-mid safe anchor
     (0.5620, 0.3760),  # P5:  NE hotspot
     (0.5750, 0.4050),  # P6:  East golden belt
-    (0.5840, 0.4120),  # P7:  East Hills north approach (clears 0.5801,0.4169 tree/ledge stall)
+    (0.5850, 0.4100),  # P7:  East Hills north approach (clears 0.5801,0.4169 & 0.5837,0.4107)
     (0.5900, 0.4240),  # P8:  East Hills north entrance
-    (0.5985, 0.4420),  # P9:  East Hills NE outer wing (clears 0.5942,0.4409 stall & farmhouse ruin)
+    (0.5985, 0.4420),  # P9:  East Hills NE outer wing (clears 0.5942,0.4409 & farmhouse ruin)
     (0.5920, 0.4550),  # P10: East Hills north core (Lv15 Goretusk 328 HP)
     (0.6020, 0.4780),  # P11: East Hills central-south slope (clears Sentinel Hill east fence)
     (0.6090, 0.5080),  # P12: East Hills outer ridge (east of 0.598,0.521 Lv16-17 cluster)
-    (0.6010, 0.5430),  # P13: Sentinel Hill SE outer slope (east of 0.598,0.521 Lv16-17 cluster)
+    (0.6040, 0.5435),  # P13: Sentinel Hill SE outer slope (clears 0.6020,0.5400 slope ledge)
     (0.5750, 0.5550),  # P14: Sentinel Hill south open slope
     (0.5600, 0.5850),  # P15: South plains (Lv15 Goretusk 328 HP, 0 Defias)
     (0.5350, 0.6000),  # P16: Stendel's Pond NE plains (subzone 7359)
     (0.5150, 0.5800),  # P17: Stendel's Pond W plains (Lv13 Fleshripper 273 HP)
     (0.5160, 0.5420),  # P18: Sentinel Hill SW clearance (west of Inn wall x>=0.521)
     (0.5085, 0.5250),  # P19: Sentinel Hill west bypass (0-obstacle)
-    (0.5120, 0.4950),  # P20: Sentinel Hill NW open plains (0-obstacle)
+    (0.5110, 0.4900),  # P20: Sentinel Hill NW open plains (clears 0.5138,0.4930 brush point)
     (0.5300, 0.4720),  # P21: Central-west return bridge (0-obstacle)
     (0.5480, 0.4680),  # P22: North-central spine connector back to P0
+)
+
+# High-yield compact North Plains (7,842 XP/h) + East Hills (8,262 XP/h) loop:
+# Drops the 1,990 XP/h West Bypass (P18-P22) and sparse P12-P13 southern East Hills detour,
+# returning cleanly south of the farmhouse ruin (y=0.476 > 0.456) and north of Sentinel Hill
+# (y=0.468 < 0.512) while maintaining ~6-6.5 min/lap above the 4-5 min respawn wall.
+WESTFALL_CRESCENT_FAST_LOOP = (
+    (0.5540, 0.4280),  # P0:  North plains S-center start
+    (0.5460, 0.4340),  # P1:  SSW transition
+    (0.5360, 0.4220),  # P2:  SW hotspot east edge
+    (0.5410, 0.3980),  # P3:  W-mid corridor
+    (0.5460, 0.3800),  # P4:  N-mid safe anchor
+    (0.5620, 0.3760),  # P5:  NE hotspot
+    (0.5750, 0.4050),  # P6:  East golden belt
+    (0.5850, 0.4100),  # P7:  East Hills north approach
+    (0.5900, 0.4240),  # P8:  East Hills north entrance
+    (0.5985, 0.4420),  # P9:  East Hills NE outer wing (clears farmhouse ruin)
+    (0.5920, 0.4550),  # P10: East Hills north core (Lv15 Goretusk 328 HP)
+    (0.6020, 0.4780),  # P11: East Hills central-south slope
+    (0.5860, 0.4760),  # P12: Short return bridge (south of farmhouse y<=0.456, north of Sentinel Hill)
+    (0.5680, 0.4680),  # P13: Open grass north of Sentinel Hill
+    (0.5540, 0.4520),  # P14: South-center return back to P0
 )
 
 

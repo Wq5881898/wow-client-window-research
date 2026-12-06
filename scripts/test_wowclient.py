@@ -4940,6 +4940,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         from wowclient.navigation import westfall_crescent_escape_bounds
         from wowclient.patrol import (
             WESTFALL_CRESCENT_EXCLUSIONS,
+            WESTFALL_CRESCENT_FAST_LOOP,
             WESTFALL_CRESCENT_LOOP,
             WESTFALL_CRESCENT_POLYGON,
             make_polygon_bounds,
@@ -4949,6 +4950,10 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             'patrol', '--profile', 'westfall-crescent', '--weave', '--chase-rng0', '--budget', '1800',
         ])
         self.assertEqual(args.profile, 'westfall-crescent')
+        args_fast = build_parser().parse_args([
+            'patrol', '--profile', 'westfall-crescent-fast', '--weave', '--chase-rng0', '--budget', '1800',
+        ])
+        self.assertEqual(args_fast.profile, 'westfall-crescent-fast')
 
         in_crescent = make_polygon_bounds(
             WESTFALL_CRESCENT_POLYGON,
@@ -4956,11 +4961,12 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             allowed_subzones=None,
             exclusion_boxes=WESTFALL_CRESCENT_EXCLUSIONS,
         )
-        # All 22 waypoints must be strictly inside both the polygon and escape bounds.
-        for i, (wx, wy) in enumerate(WESTFALL_CRESCENT_LOOP):
-            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=wx, pos_y=wy)
-            self.assertTrue(in_crescent(st), f'crescent P{i} {(wx, wy)} must be inside polygon & outside exclusions')
-            self.assertTrue(westfall_crescent_escape_bounds(st), f'crescent P{i} {(wx, wy)} must be inside escape bounds')
+        # All waypoints of both crescent and crescent-fast must be strictly inside polygon & escape bounds.
+        for label, loop in (('crescent', WESTFALL_CRESCENT_LOOP), ('crescent_fast', WESTFALL_CRESCENT_FAST_LOOP)):
+            for i, (wx, wy) in enumerate(loop):
+                st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=wx, pos_y=wy)
+                self.assertTrue(in_crescent(st), f'{label} P{i} {(wx, wy)} must be inside polygon & outside exclusions')
+                self.assertTrue(westfall_crescent_escape_bounds(st), f'{label} P{i} {(wx, wy)} must be inside escape bounds')
 
         # Must strictly reject: NW ambush corner, Sentinel Hill Inn/fence box, East Hills farmhouse ruin, Moonbrook.
         for bad_x, bad_y, label in (
