@@ -4934,6 +4934,45 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=bad_x, pos_y=bad_y)
             self.assertFalse(in_big(st), f'NW ambush {(bad_x, bad_y)} should be outside WESTFALL_BIGLOOP_POLYGON')
 
+    def test_westfall_crescent_polygon_exclusions_and_cli_profile(self):
+        from wowclient.cli import build_parser
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.navigation import westfall_crescent_escape_bounds
+        from wowclient.patrol import (
+            WESTFALL_CRESCENT_EXCLUSIONS,
+            WESTFALL_CRESCENT_LOOP,
+            WESTFALL_CRESCENT_POLYGON,
+            make_polygon_bounds,
+        )
+
+        args = build_parser().parse_args([
+            'patrol', '--profile', 'westfall-crescent', '--weave', '--chase-rng0', '--budget', '1800',
+        ])
+        self.assertEqual(args.profile, 'westfall-crescent')
+
+        in_crescent = make_polygon_bounds(
+            WESTFALL_CRESCENT_POLYGON,
+            zone_hash=HASH_ZONE_WESTFALL,
+            allowed_subzones=None,
+            exclusion_boxes=WESTFALL_CRESCENT_EXCLUSIONS,
+        )
+        # All 22 waypoints must be strictly inside both the polygon and escape bounds.
+        for i, (wx, wy) in enumerate(WESTFALL_CRESCENT_LOOP):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=wx, pos_y=wy)
+            self.assertTrue(in_crescent(st), f'crescent P{i} {(wx, wy)} must be inside polygon & outside exclusions')
+            self.assertTrue(westfall_crescent_escape_bounds(st), f'crescent P{i} {(wx, wy)} must be inside escape bounds')
+
+        # Must strictly reject: NW ambush corner, Sentinel Hill Inn/fence box, East Hills farmhouse ruin, Moonbrook.
+        for bad_x, bad_y, label in (
+            (0.5348, 0.3890, 'nw_ambush'),
+            (0.5226, 0.5355, 'sentinel_hill_inn_wall'),
+            (0.5789, 0.5207, 'sentinel_hill_east_fence'),
+            (0.5815, 0.4500, 'east_hills_farmhouse_ruin'),
+            (0.4700, 0.6200, 'moonbrook_west'),
+        ):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=bad_x, pos_y=bad_y)
+            self.assertFalse(in_crescent(st), f'{label} {(bad_x, bad_y)} must be excluded from WESTFALL_CRESCENT')
+
     def test_patrol_moving_s_weave_taps_yaw_and_recenters(self):
         from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB
         from wowclient.patrol import (

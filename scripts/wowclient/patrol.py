@@ -195,6 +195,55 @@ WESTFALL_NORTH_BIGLOOP = (
     (0.5460, 0.4340),  # P9: SSW transition back to P0
 )
 
+# Live-verified 517-yard span / 1,434-yard perimeter Westfall Large Crescent (2026-12-06):
+# Chains North Plains core + East Hills (Lv14-16 Goretusk/Fleshripper) + South-of-Sentinel-Hill
+# & Stendel's Pond plains + verified West bypass around Sentinel Hill Inn/Tower.
+WESTFALL_CRESCENT_BOX = (0.4950, 0.6180, 0.3650, 0.6180)
+WESTFALL_CRESCENT_EXCLUSIONS = (
+    (0.5780, 0.5860, 0.4440, 0.4560),  # East Hills farmhouse ruin & stone chimney
+    (0.5200, 0.5820, 0.5120, 0.5460),  # Sentinel Hill Inn, tower, tent, and east fence
+)
+WESTFALL_CRESCENT_POLYGON = (
+    (0.5425, 0.3700),  # V0:  North plains N-mid west margin (east of NW ambush x<=0.537)
+    (0.5680, 0.3680),  # V1:  NE north margin (y>=0.368)
+    (0.5840, 0.3980),  # V2:  NE -> East Hills outer margin
+    (0.6050, 0.4360),  # V3:  East Hills north outer margin
+    (0.6140, 0.5060),  # V4:  East Hills south-east outer margin (encloses 0.605,0.505)
+    (0.6050, 0.5460),  # V5:  Sentinel Hill SE slope outer margin (encloses 0.595,0.535)
+    (0.5720, 0.5940),  # V6:  South of Sentinel Hill plains margin (encloses 0.560,0.585)
+    (0.5350, 0.6120),  # V7:  Stendel's Pond south margin (encloses 0.535,0.600)
+    (0.5030, 0.5860),  # V8:  Stendel's Pond SW margin (strictly east of Moonbrook)
+    (0.4980, 0.5250),  # V9:  Sentinel Hill west bypass outer margin (encloses 0.5085,0.525)
+    (0.5030, 0.4860),  # V10: Sentinel Hill NW open plains margin (encloses 0.512,0.495)
+    (0.5250, 0.4600),  # V11: Central-west bridge margin
+    (0.5290, 0.4100),  # V12: North plains SW west margin (south of NW ambush)
+    (0.5375, 0.3950),  # V13: W-mid notch (cuts out 68.8% NW ambush cluster)
+)
+WESTFALL_CRESCENT_LOOP = (
+    (0.5540, 0.4280),  # P0:  North plains S-center start
+    (0.5460, 0.4340),  # P1:  SSW transition
+    (0.5360, 0.4220),  # P2:  SW hotspot east edge
+    (0.5410, 0.3980),  # P3:  W-mid corridor (S++ 5.55 kills/min)
+    (0.5460, 0.3800),  # P4:  N-mid safe anchor
+    (0.5620, 0.3760),  # P5:  NE hotspot
+    (0.5750, 0.4050),  # P6:  East golden belt
+    (0.5880, 0.4220),  # P7:  East Hills north entrance
+    (0.5960, 0.4400),  # P8:  East Hills NE outer wing (clears farmhouse ruin)
+    (0.5920, 0.4550),  # P9:  East Hills north core (Lv15 Goretusk 328 HP)
+    (0.6020, 0.4780),  # P10: East Hills central-south slope (clears Sentinel Hill east fence)
+    (0.6045, 0.5050),  # P11: East Hills east ridge (Lv16 Great Goretusk)
+    (0.5950, 0.5350),  # P12: Sentinel Hill SE slope (Lv16 Greater Fleshripper)
+    (0.5750, 0.5550),  # P13: Sentinel Hill south open slope
+    (0.5600, 0.5850),  # P14: South plains (Lv15 Goretusk 328 HP, 0 Defias)
+    (0.5350, 0.6000),  # P15: Stendel's Pond NE plains (subzone 7359)
+    (0.5150, 0.5800),  # P16: Stendel's Pond W plains (Lv13 Fleshripper 273 HP)
+    (0.5160, 0.5420),  # P17: Sentinel Hill SW clearance (west of Inn wall x>=0.521)
+    (0.5085, 0.5250),  # P18: Sentinel Hill west bypass (0-obstacle)
+    (0.5120, 0.4950),  # P19: Sentinel Hill NW open plains (0-obstacle)
+    (0.5300, 0.4720),  # P20: Central-west return bridge (0-obstacle)
+    (0.5480, 0.4680),  # P21: North-central spine connector back to P0
+)
+
 
 def _point_on_segment(px, py, x1, y1, x2, y2, eps=1e-9):
     cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1)
@@ -226,8 +275,9 @@ def point_in_polygon(pt, polygon, eps=1e-9):
 
 
 def make_polygon_bounds(polygon, zone_hash=HASH_ZONE_ELWYNN_FOREST,
-                        allowed_subzones=(HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)):
-    """Build a non-rectangular simple-polygon field containment predicate."""
+                        allowed_subzones=(HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA),
+                        exclusion_boxes=()):
+    """Build a non-rectangular simple-polygon field containment predicate with optional exclusion boxes."""
     poly = tuple((float(x), float(y)) for x, y in polygon)
     if len(poly) < 3:
         raise ValueError('polygon requires at least 3 vertices')
@@ -237,21 +287,28 @@ def make_polygon_bounds(polygon, zone_hash=HASH_ZONE_ELWYNN_FOREST,
     subzones = None if allowed_subzones is None else (
         (allowed_subzones,) if isinstance(allowed_subzones, int) else tuple(allowed_subzones)
     )
+    excl = tuple(tuple(float(v) for v in box) for box in (exclusion_boxes or ()))
 
     def in_bounds(state):
         px = state['pos_x']
         py = state['pos_y']
-        return (
+        if not (
             state.get('map_id') == 0
             and state.get('zone_hash') == zone_hash
             and (subzones is None or state.get('subzone_hash') in subzones)
             and xmin <= px <= xmax
             and ymin <= py <= ymax
             and point_in_polygon((px, py), poly)
-        )
+        ):
+            return False
+        for ex0, ex1, ey0, ey1 in excl:
+            if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                return False
+        return True
 
     in_bounds.bounds_box = (xmin, xmax, ymin, ymax)
     in_bounds.bounds_polygon = poly
+    in_bounds.exclusion_boxes = excl
     return in_bounds
 
 
@@ -280,6 +337,7 @@ class PatrolConfig:
     waypoints: tuple = EASTVALE_SQUARE_35
     bounds_box: tuple = EASTVALE_DEFAULT_BOX
     bounds_polygon: tuple = None
+    bounds_exclusions: tuple = ()
     zone_hash: int = HASH_ZONE_ELWYNN_FOREST
     allowed_subzones: tuple = (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     time_budget_s: float = 180.0
@@ -312,6 +370,7 @@ class PatrolConfig:
     enable_chase_rng0: bool = False
     chase_rng0_budget_s: float = 2.0
     chase_rng0_cooldown_s: float = 12.0
+    skip_arrival_settle: bool = False
 
 
 def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_heading,
@@ -323,6 +382,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             cfg.bounds_polygon,
             zone_hash=cfg.zone_hash,
             allowed_subzones=cfg.allowed_subzones,
+            exclusion_boxes=cfg.bounds_exclusions,
         )
     else:
         in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
@@ -1088,12 +1148,19 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         if leg_capture_err is not None:
             state = _recover_transient_telemetry(leg_capture_err, 'patrol_leg_move')
         else:
-            # Wait briefly to settle speed == 0 and confirm target on advancing frames.
-            settle_end = runtime.clock() + 0.60
+            # Wait briefly to settle speed == 0 before casting/detouring; skip coast-down
+            # on pure waypoint arrival when `skip_arrival_settle=True` to cut corner stop drag.
             state = read_patrol_resilient('patrol_settle')
-            while runtime.running and state['speed'] > 0 and not state['combat'] and not state['dead'] and runtime.clock() < settle_end:
-                runtime.sleep(0.025)
-                state = read_patrol_resilient('patrol_settle')
+            need_settle = (
+                not cfg.skip_arrival_settle
+                or found_candidate is not None
+                or stalled
+            )
+            if need_settle:
+                settle_end = runtime.clock() + 0.60
+                while runtime.running and state['speed'] > 0 and not state['combat'] and not state['dead'] and runtime.clock() < settle_end:
+                    runtime.sleep(0.025)
+                    state = read_patrol_resilient('patrol_settle')
 
         moved_dist = world_dist(origin, xy(state), ELWYNN_XY_RATIO)
         summary['legs'].append(dict(corner=corner_idx, moved=moved_dist, stalled=stalled,

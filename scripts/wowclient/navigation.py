@@ -497,6 +497,39 @@ def westfall_plains_escape_heading(state, *, attempt=0):
     return heading_to((x, y), goal)
 
 
+def westfall_crescent_escape_bounds(state):
+    """Expanded open-field escape bounds for the 300+ yd Westfall East-South Crescent.
+
+    Covers North Plains + East Hills + South-of-Sentinel-Hill open plains while excluding
+    northern Saldean's Farm (y < 0.360), western Moonbrook (x < 0.485), and deep south.
+    """
+    x, y = state['pos_x'], state['pos_y']
+    return (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_WESTFALL
+        and 0.4850 <= x <= 0.6250
+        and 0.3600 <= y <= 0.6350
+    )
+
+
+westfall_crescent_escape_bounds.bounds_box = (0.4850, 0.6250, 0.3600, 0.6350)
+
+
+def westfall_crescent_escape_heading(state, *, attempt=0):
+    """Safe disengage heading for the Westfall Crescent: flee toward open central road/Sentinel Hill spine."""
+    x, y = xy(state)
+    if y <= 0.460:
+        return westfall_plains_escape_heading(state, attempt=attempt)
+    # In East Hills / South-of-Sentinel-Hill: flee toward open central-north Sentinel Hill road spine.
+    targets = (
+        (0.5620, 0.5100),
+        (0.5540, 0.4600),
+        (0.5780, 0.4900),
+        (0.5380, 0.5050),
+    )
+    return heading_to((x, y), targets[attempt % len(targets)])
+
+
 # Verified Goldshire town service routes (from 11-17/11-18/11-19 live trajectories in Elwynn Forest).
 # Split outdoor approach from strict indoor doorway/staircase segments so 2D trimming never cuts walls/floors.
 # Blacksmith doorway is on the southwest face (route_0.41_0.657 + route_door3: .4101,.6571 -> .4122,.6596 -> .4128,.6584 -> .4140,.6572).

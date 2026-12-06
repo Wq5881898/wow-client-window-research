@@ -45,6 +45,8 @@ from .navigation import (
     elwynn_open_road_bounds,
     elwynn_or_westfall_bounds,
     heading_to,
+    westfall_crescent_escape_bounds,
+    westfall_crescent_escape_heading,
     westfall_open_bounds,
     westfall_plains_escape_bounds,
     westfall_plains_escape_heading,
@@ -68,6 +70,10 @@ from .patrol import (
     WESTFALL_FIGURE8_LOOP,
     WESTFALL_BIGLOOP_POLYGON,
     WESTFALL_NORTH_BIGLOOP,
+    WESTFALL_CRESCENT_BOX,
+    WESTFALL_CRESCENT_EXCLUSIONS,
+    WESTFALL_CRESCENT_POLYGON,
+    WESTFALL_CRESCENT_LOOP,
     PatrolConfig,
     drill_nova_escape,
     run_patrol,
@@ -760,30 +766,38 @@ def cmd_patrol(args):
     from .targeting import TargetPolicy
 
     profiles = {
-        'eastvale30': (EASTVALE_SQUARE_30, EASTVALE_DEFAULT_BOX, None),
-        'eastvale35': (EASTVALE_SQUARE_35, EASTVALE_DEFAULT_BOX, None),
-        'eastvale-wide': (EASTVALE_WIDE_LOOP, EASTVALE_WIDE_BOX, None),
-        'eastvale-grind': (EASTVALE_GRIND_LOOP, EASTVALE_GRIND_BOX, None),
-        'westfall-plains': (WESTFALL_PLAINS_LOOP, WESTFALL_PLAINS_BOX, None),
-        'westfall-south': (WESTFALL_SOUTH_SWEEP, WESTFALL_PLAINS_BOX, None),
-        'westfall-east': (WESTFALL_EAST_EXTENSION, WESTFALL_PLAINS_BOX, None),
-        'westfall-perimeter': (WESTFALL_VALIDATED_PERIMETER, WESTFALL_PLAINS_BOX, None),
-        'westfall-figure8': (WESTFALL_FIGURE8_LOOP, WESTFALL_PLAINS_BOX, WESTFALL_HOTSPOT_POLYGON),
-        'westfall-bigloop': (WESTFALL_NORTH_BIGLOOP, WESTFALL_PLAINS_BOX, WESTFALL_BIGLOOP_POLYGON),
+        'eastvale30': (EASTVALE_SQUARE_30, EASTVALE_DEFAULT_BOX, None, ()),
+        'eastvale35': (EASTVALE_SQUARE_35, EASTVALE_DEFAULT_BOX, None, ()),
+        'eastvale-wide': (EASTVALE_WIDE_LOOP, EASTVALE_WIDE_BOX, None, ()),
+        'eastvale-grind': (EASTVALE_GRIND_LOOP, EASTVALE_GRIND_BOX, None, ()),
+        'westfall-plains': (WESTFALL_PLAINS_LOOP, WESTFALL_PLAINS_BOX, None, ()),
+        'westfall-south': (WESTFALL_SOUTH_SWEEP, WESTFALL_PLAINS_BOX, None, ()),
+        'westfall-east': (WESTFALL_EAST_EXTENSION, WESTFALL_PLAINS_BOX, None, ()),
+        'westfall-perimeter': (WESTFALL_VALIDATED_PERIMETER, WESTFALL_PLAINS_BOX, None, ()),
+        'westfall-figure8': (WESTFALL_FIGURE8_LOOP, WESTFALL_PLAINS_BOX, WESTFALL_HOTSPOT_POLYGON, ()),
+        'westfall-bigloop': (WESTFALL_NORTH_BIGLOOP, WESTFALL_PLAINS_BOX, WESTFALL_BIGLOOP_POLYGON, ()),
+        'westfall-crescent': (WESTFALL_CRESCENT_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
     }
-    wps, box, poly = profiles[args.profile]
+    wps, box, poly, excl = profiles[args.profile]
     is_westfall = args.profile.startswith('westfall-')
+    is_crescent = args.profile == 'westfall-crescent'
     zone_hash = HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST
     allowed_subzones = None if is_westfall else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
-    esc_bounds = westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds
-    esc_heading = westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading
+    esc_bounds = (
+        westfall_crescent_escape_bounds if is_crescent
+        else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+    )
+    esc_heading = (
+        westfall_crescent_escape_heading if is_crescent
+        else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+    )
     bar = ActionBarConfig(
         frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
         fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
     )
-    min_lvl = args.min_level if args.min_level is not None else (9 if is_westfall else 7)
-    max_lvl = args.max_level if args.max_level is not None else (13 if is_westfall else 10)
-    max_hp = args.max_target_hp if args.max_target_hp is not None else (290 if is_westfall else 180)
+    min_lvl = args.min_level if args.min_level is not None else (10 if is_crescent else (9 if is_westfall else 7))
+    max_lvl = args.max_level if args.max_level is not None else (15 if is_crescent else (13 if is_westfall else 10))
+    max_hp = args.max_target_hp if args.max_target_hp is not None else (360 if is_crescent else (290 if is_westfall else 180))
     policy = TargetPolicy(
         min_level=min_lvl,
         max_level=max_lvl,
@@ -795,19 +809,22 @@ def cmd_patrol(args):
         waypoints=wps,
         bounds_box=box,
         bounds_polygon=poly,
+        bounds_exclusions=excl,
         zone_hash=zone_hash,
         allowed_subzones=allowed_subzones,
         time_budget_s=args.budget,
         no_gain_limit_s=args.no_gain_limit,
+        arrival_radius=0.0024 if is_crescent else PatrolConfig.arrival_radius,
         enable_loot=not args.no_loot,
         auto_loot=args.auto_loot,
         use_consumables=(not args.no_consumables),
         target_policy=policy,
         action_bar=bar,
         stop_at_level=args.stop_at_level,
-        return_to_field_radius=0.075 if is_westfall else PatrolConfig.return_to_field_radius,
+        return_to_field_radius=0.095 if is_crescent else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
         enable_weave=args.weave,
         enable_chase_rng0=args.chase_rng0,
+        skip_arrival_settle=is_crescent,
     )
     with ClientRuntime.live(
         run_prefix='patrol_' + args.profile.replace('-', '_'),
@@ -981,6 +998,7 @@ def build_parser():
             'westfall-perimeter',
             'westfall-figure8',
             'westfall-bigloop',
+            'westfall-crescent',
         ),
         default='eastvale-grind',
     )
