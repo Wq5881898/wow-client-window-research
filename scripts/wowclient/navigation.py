@@ -616,9 +616,9 @@ DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK = (
 
 
 def duskwood_nw_escape_heading(state, *, attempt=0):
-    """Two-region L-shape safe escape: NEVER tilt north (dy < 0) on north arm because straight-line 15-30s Nova retreat crosses the Nazferiti River (y~0.245) into Elwynn."""
+    """Three-region L-shape safe escape: NEVER tilt north (dy < 0) on north arm, and use the long SW west-bank runway from the inner elbow."""
     x, y = xy(state)
-    if x >= 0.136 and y <= 0.298:
+    if x > 0.175 and y <= 0.298:
         safe_y = max(y, 0.2860)
         north_targets = (
             (0.1040, safe_y),          # Strictly due West / slight WSW (dy >= 0, NEVER crosses northern river!)
@@ -627,6 +627,14 @@ def duskwood_nw_escape_heading(state, *, attempt=0):
             (0.1060, max(y, 0.2950)),  # West-southwest staying strictly south of river
         )
         return heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
+    if x >= 0.136 and y <= 0.298:
+        elbow_targets = (
+            (0.1100, 0.3750),          # Long SW runway down open Hushed Bank (west of Forlorn Rowe & cemetery)
+            (0.1140, 0.4050),          # SSW full west-bank runway
+            (0.1040, max(y, 0.3150)),  # WSW open grass
+            (0.1040, max(y, 0.2920)),  # Due West fallback
+        )
+        return heading_to((x, y), elbow_targets[attempt % len(elbow_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
     if y <= 0.335:
         upper_west = (
             (0.1140, 0.4050),  # South along open Hushed Bank (west of cemetery x>=0.134)

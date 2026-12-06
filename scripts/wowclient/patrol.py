@@ -635,11 +635,28 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         nonlocal corner_idx, no_gain_deadline
         if in_field(cur_state):
             return True, cur_state
+        def _within_escape_overshoot(st, fn, margin=0.006):
+            box = getattr(fn, 'bounds_box', None)
+            if not box:
+                return False
+            px, py = st['pos_x'], st['pos_y']
+            xmin, xmax, ymin, ymax = box
+            if not (xmin - margin <= px <= xmax + margin and ymin - margin <= py <= ymax + margin):
+                return False
+            for ex0, ex1, ey0, ey1 in (cfg.bounds_exclusions or ()):
+                if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                    return False
+            return True
+
         if (cfg.return_to_field_radius <= 0
                 or cur_state.get('map_id') != 0
                 or cur_state.get('zone_hash') != cfg.zone_hash
                 or (cfg.allowed_subzones is not None and cur_state.get('subzone_hash') not in cfg.allowed_subzones)
-                or (escape_bounds_fn is not None and not escape_bounds_fn(cur_state))):
+                or (
+                    escape_bounds_fn is not None
+                    and not escape_bounds_fn(cur_state)
+                    and not _within_escape_overshoot(cur_state, escape_bounds_fn)
+                )):
             return False, cur_state
         safety_started = runtime.clock()
         if hazard_pos is not None and runtime.clock() < hazard_avoid_until:

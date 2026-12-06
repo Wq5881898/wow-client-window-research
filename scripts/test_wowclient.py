@@ -5591,6 +5591,11 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         # Red-line exclusion checks: Raven Hill Cemetery (Mor'Ladim), Forlorn Rowe (Morbent Fel), Sven's Camp, Lupos, dense east Corner 10.
         for bad in ((0.200, 0.420), (0.175, 0.330), (0.080, 0.340), (0.326, 0.258), (0.2815, 0.2737)):
             self.assertFalse(in_field(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=bad[0], pos_y=bad[1])), bad)
+        # Inner elbow Corner 5 (0.139, 0.291) must flee SW (vy > 0, vx < 0) down the long west-bank runway, never north into river.
+        h_c5 = duskwood_nw_escape_heading(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1389, pos_y=0.2912), attempt=0)
+        vx_c5, vy_c5 = forward_vector(h_c5, 0.6667)
+        self.assertLess(vx_c5, 0.0)
+        self.assertGreater(vy_c5, 0.0)
         self.assertEqual(DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK[0], (0.1920, 0.5140))
         self.assertTrue(in_field(make_state(
             map_id=0,
