@@ -589,7 +589,7 @@ def duskwood_nw_escape_bounds(state):
         state.get('map_id') == 0
         and state.get('zone_hash') == HASH_ZONE_DUSKWOOD
         and 0.0920 <= x <= 0.2680
-        and 0.2420 <= y <= 0.4320
+        and 0.2520 <= y <= 0.4320
     ):
         return False
     for ex0, ex1, ey0, ey1 in _DUSKWOOD_NW_EXCLUSIONS:
@@ -598,7 +598,7 @@ def duskwood_nw_escape_bounds(state):
     return True
 
 
-duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.2680, 0.2420, 0.4320)
+duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.2680, 0.2520, 0.4320)
 
 
 # Verified Raven Hill Cemetery ghost exit route (2026-12-07 live recovery t_4b43f1fffd):
@@ -616,14 +616,15 @@ DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK = (
 
 
 def duskwood_nw_escape_heading(state, *, attempt=0):
-    """Two-region L-shape safe escape: hug clear northern riverbank (y~0.252-0.256) instead of cutting through wolf-dense forest center."""
+    """Two-region L-shape safe escape: NEVER tilt north (dy < 0) on north arm because straight-line 15-30s Nova retreat crosses the Nazferiti River (y~0.245) into Elwynn."""
     x, y = xy(state)
     if x >= 0.136 and y <= 0.298:
+        safe_y = max(y, 0.2860)
         north_targets = (
-            (0.1220, 0.2560),  # Hug mob-free northern riverbank west (strictly south of river y<0.245)
-            (0.1650, 0.2520) if x > 0.185 else (0.1060, 0.2780),  # Short-hop riverbank clear bench
-            (0.1180, 0.2780),  # NW Hushed Bank open edge
-            (0.1040, 0.3150),  # West bank outer lane (east of Sven's Camp)
+            (0.1040, safe_y),          # Strictly due West / slight WSW (dy >= 0, NEVER crosses northern river!)
+            (0.1040, max(y, 0.3150)),  # WSW along open Hushed Bank west lane
+            (0.1140, max(y, 0.3450)),  # SW toward west bank (west of Forlorn Rowe)
+            (0.1060, max(y, 0.2950)),  # West-southwest staying strictly south of river
         )
         return heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
     if y <= 0.335:
