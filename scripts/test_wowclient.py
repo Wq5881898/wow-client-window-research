@@ -5097,6 +5097,77 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertIn(VK_5, tapped)
         self.assertGreaterEqual(final['power'], 480)
 
+    def test_unstuck_module_escalates_jump_then_strafe_jumps_and_respects_gates(self):
+        from wowclient.constants import VK_A, VK_D, VK_SPACE, VK_W
+        from wowclient.unstuck import attempt_unstuck
+
+        sent = []
+        pos = [0.5540, 0.4280]
+
+        def send(vk, down):
+            sent.append((vk, down))
+
+        # Stage 1: forward jump (W + SPACE) clears low stump/fence -> ok=True
+        def read_after_jump():
+            return make_state(pos_x=0.5540, pos_y=0.4270)
+
+        r1 = attempt_unstuck(
+            make_state(pos_x=pos[0], pos_y=pos[1]),
+            1,
+            read=read_after_jump,
+            send=send,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(r1['ok'])
+        self.assertEqual(r1['method'], 'jump_forward')
+        self.assertIn((VK_W, False), sent)
+        self.assertIn((VK_SPACE, False), sent)
+
+        # Stage 2: left strafe + jump
+        sent.clear()
+        r2 = attempt_unstuck(
+            make_state(pos_x=pos[0], pos_y=pos[1]),
+            2,
+            read=lambda: make_state(pos_x=pos[0], pos_y=pos[1]),
+            send=send,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertFalse(r2['ok'])
+        self.assertEqual(r2['method'], 'strafe_left_jump')
+        self.assertIn((VK_A, False), sent)
+        self.assertIn((VK_SPACE, False), sent)
+
+        # Stage 3: right strafe + jump
+        sent.clear()
+        r3 = attempt_unstuck(
+            make_state(pos_x=pos[0], pos_y=pos[1]),
+            3,
+            read=lambda: make_state(pos_x=0.5550, pos_y=pos[1]),
+            send=send,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(r3['ok'])
+        self.assertEqual(r3['method'], 'strafe_right_jump')
+        self.assertIn((VK_D, False), sent)
+        self.assertIn((VK_SPACE, False), sent)
+
+        # Gate check: must abort with 0 keys if in combat or dead
+        sent.clear()
+        r_abort = attempt_unstuck(
+            make_state(pos_x=pos[0], pos_y=pos[1], combat=True),
+            1,
+            read=read_after_jump,
+            send=send,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertFalse(r_abort['ok'])
+        self.assertEqual(r_abort['method'], 'aborted_gate')
+        self.assertEqual(sent, [])
+
     def test_patrol_moving_s_weave_taps_yaw_and_recenters(self):
         from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB
         from wowclient.patrol import (

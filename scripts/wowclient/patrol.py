@@ -60,6 +60,7 @@ from .targeting import (
     rest_until_ready,
     tab_or_macro_select,
 )
+from .unstuck import attempt_unstuck
 
 # Verified Eastvale patrol loops (Elwynn Forest normalized map coordinates).
 EASTVALE_SQUARE_30 = (
@@ -388,7 +389,7 @@ class PatrolConfig:
     ai_refresh_s: float = 1440.0
     hazard_avoid_s: float = 45.0
     stop_at_level: int = None
-    max_consecutive_stalls: int = 3
+    max_consecutive_stalls: int = 4
     max_transient_recoveries: int = 3
     enable_weave: bool = False
     weave_interval_s: float = 2.6
@@ -1216,21 +1217,43 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 return finalize_metrics(state)
         elif stalled:
             consecutive_stalls += 1
+            if consecutive_stalls < cfg.max_consecutive_stalls and runtime.running and not state['combat'] and not state['dead']:
+                unstuck = attempt_unstuck(
+                    state,
+                    consecutive_stalls,
+                    read=lambda: read_patrol_resilient('patrol_unstuck'),
+                    send=runtime.send_key,
+                    running=lambda: runtime.running,
+                    xy_ratio=ELWYNN_XY_RATIO,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+                state = unstuck['state']
+                summary['incidents'].append(dict(
+                    kind='stall_detour',
+                    consecutive=consecutive_stalls,
+                    method=unstuck['method'],
+                    moved=unstuck['moved'],
+                    ok=unstuck['ok'],
+                    corner=corner_idx,
+                    pos=unstuck['origin'],
+                    after_pos=unstuck['after_pos'],
+                    at_elapsed_s=round(runtime.clock() - started, 2),
+                ))
+                if unstuck['ok']:
+                    consecutive_stalls = 0
+                elif consecutive_stalls >= 3:
+                    corner_idx = (corner_idx + 1) % len(corners)
+                continue
             summary['incidents'].append(dict(
                 kind='stall_detour',
                 consecutive=consecutive_stalls,
+                method='exhausted',
                 corner=corner_idx,
                 pos=list(xy(state)),
                 at_elapsed_s=round(runtime.clock() - started, 2),
             ))
-            if consecutive_stalls < cfg.max_consecutive_stalls and runtime.running and not state['combat'] and not state['dead']:
-                strafe_vk = VK_A if (consecutive_stalls % 2 == 1) else VK_D
-                strafe_s = 0.55 if consecutive_stalls == 1 else 0.70
-                with lease_type(lambda down: runtime.send_key(strafe_vk, down), strafe_s):
-                    runtime.sleep(strafe_s)
-                if consecutive_stalls >= 2:
-                    corner_idx = (corner_idx + 1) % len(corners)
-                continue
             summary['result'] = 'patrol_no_progress'
             return finalize_metrics(state)
 
