@@ -79,15 +79,24 @@ PLAYER_GUID_PROBEHUMAN = '0x0000000000000008'
 HASH_EMPTY = 5381
 HASH_ZONE_ELWYNN_FOREST = 48885
 HASH_ZONE_WESTFALL = 36615
+HASH_ZONE_DUSKWOOD = 16437
 HASH_SUBZONE_TOWER_OF_AZORA = 18920
 HASH_SUBZONE_WESTBROOK_GARRISON = 39946
 HASH_SUBZONE_FURLBROWS_PUMPKIN_FARM = 57564
 HASH_SUBZONE_SALDEANS_FARM = 41309
+HASH_SUBZONE_THE_HUSHED_BANK = 23491
+HASH_SUBZONE_THE_DARKENED_BANK = 34272
+HASH_SUBZONE_DARKSHIRE = 6274
 HASH_STATIC_POPUP_BUTTON1 = 45663   # StaticPopup1Button1
 HASH_WORLD_FRAME = 24312            # WorldFrame
 HASH_GRAY_FOREST_WOLF = 3075        # Gray Forest Wolf
 HASH_WILD_TURKEY = 13209            # Wild Turkey (NPC 32820, Pilgrim's Bounty)
 HASH_DUST_DEVIL = 13977             # Dust Devil (Level 18-19 Westfall rare elemental)
+HASH_STITCHES = 44108               # Stitches (Lv35 Elite Duskwood road patrol)
+HASH_MORLADIM = 16993               # Mor'Ladim (Lv35 Elite Raven Hill Cemetery)
+HASH_LUPOS = 23032                  # Lupos (Lv23 Rare north Duskwood)
+HASH_MORBENT_FEL = 21875            # Morbent Fel (Lv32 Elite Forlorn Rowe)
+HASH_SKELETAL_MAGE = 22036          # Skeletal Mage (Lv22-23 ranged frost caster)
 
 # WoW raw UI coordinate space (GetCursorPosition / button:GetCenter()*GetEffectiveScale()).
 UI_BASE_HEIGHT = 768.0
@@ -98,6 +107,9 @@ ELWYNN_XY_RATIO = 0.666
 DEFAULT_TURN_RATE = 3.24  # rad/s empirical pulse divisor used in client_facing_cast.py
 DEFAULT_WALK_Y_RATE = 0.00308  # normalized map-y units per second (live speed 7)
 DEFAULT_GHOST_Y_RATE = 0.00462  # normalized map-y units per second (ghost speed 10.5)
+DUSKWOOD_XY_RATIO = 0.6667
+DUSKWOOD_WALK_Y_RATE = 0.00389  # 7.0 yd/s / 1800.0 yd (Duskwood WorldMapArea height)
+DUSKWOOD_GHOST_Y_RATE = 0.00583
 
 # Runtime owner defaults.
 DEFAULT_OWNER_PORT = 18793

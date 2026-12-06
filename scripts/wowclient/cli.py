@@ -18,9 +18,16 @@ from PIL import Image
 from .constants import (
     ActionBarConfig,
     DEFAULT_OWNER_PORT,
+    DEFAULT_WALK_Y_RATE,
+    DUSKWOOD_WALK_Y_RATE,
     HASH_EMPTY,
+    HASH_LUPOS,
+    HASH_MORBENT_FEL,
+    HASH_MORLADIM,
+    HASH_STITCHES,
     HASH_SUBZONE_TOWER_OF_AZORA,
     HASH_WILD_TURKEY,
+    HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTFALL,
     PLAYER_GUID_PROBEHUMAN,
@@ -41,6 +48,8 @@ from .navigation import (
     GOLDSHIRE_ROAD_TO_INN_TRAINER,
     GOLDSHIRE_ROAD_TO_THARYNN,
     GOLDSHIRE_THARYNN_TO_ROAD,
+    duskwood_nw_escape_bounds,
+    duskwood_nw_escape_heading,
     eastvale_safe_escape_bounds,
     eastvale_safe_escape_heading,
     elwynn_open_road_bounds,
@@ -55,6 +64,10 @@ from .navigation import (
 )
 from .owner import ClientRuntime
 from .patrol import (
+    DUSKWOOD_NW_BOX,
+    DUSKWOOD_NW_EXCLUSIONS,
+    DUSKWOOD_NW_LOOP,
+    DUSKWOOD_NW_POLYGON,
     EASTVALE_DEFAULT_BOX,
     EASTVALE_GRIND_BOX,
     EASTVALE_GRIND_LOOP,
@@ -781,29 +794,42 @@ def cmd_patrol(args):
         'westfall-bigloop': (WESTFALL_NORTH_BIGLOOP, WESTFALL_PLAINS_BOX, WESTFALL_BIGLOOP_POLYGON, ()),
         'westfall-crescent': (WESTFALL_CRESCENT_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
         'westfall-crescent-fast': (WESTFALL_CRESCENT_FAST_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
+        'duskwood-nw': (DUSKWOOD_NW_LOOP, DUSKWOOD_NW_BOX, DUSKWOOD_NW_POLYGON, DUSKWOOD_NW_EXCLUSIONS),
     }
     wps, box, poly, excl = profiles[args.profile]
     is_westfall = args.profile.startswith('westfall-')
+    is_duskwood = args.profile.startswith('duskwood-')
     is_crescent = args.profile in ('westfall-crescent', 'westfall-crescent-fast')
-    zone_hash = HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST
-    allowed_subzones = None if is_westfall else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
+    zone_hash = HASH_ZONE_DUSKWOOD if is_duskwood else (HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST)
+    allowed_subzones = None if (is_westfall or is_duskwood) else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     esc_bounds = (
-        westfall_crescent_escape_bounds if is_crescent
-        else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+        duskwood_nw_escape_bounds if is_duskwood
+        else (
+            westfall_crescent_escape_bounds if is_crescent
+            else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+        )
     )
     esc_heading = (
-        westfall_crescent_escape_heading if is_crescent
-        else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+        duskwood_nw_escape_heading if is_duskwood
+        else (
+            westfall_crescent_escape_heading if is_crescent
+            else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+        )
     )
     bar = ActionBarConfig(
         frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
         fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
-        prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or args.frost_rotation) else False,
+        prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or is_duskwood or args.frost_rotation) else False,
     )
-    min_lvl = args.min_level if args.min_level is not None else (10 if is_crescent else (9 if is_westfall else 7))
-    max_lvl = args.max_level if args.max_level is not None else (19 if is_crescent else (13 if is_westfall else 10))
-    max_hp = args.max_target_hp if args.max_target_hp is not None else (550 if is_crescent else (290 if is_westfall else 180))
-    excluded_hashes = frozenset({HASH_WILD_TURKEY}) if is_crescent else TargetPolicy().excluded_name_hashes
+    min_lvl = args.min_level if args.min_level is not None else (16 if is_duskwood else (10 if is_crescent else (9 if is_westfall else 7)))
+    max_lvl = args.max_level if args.max_level is not None else (20 if is_duskwood else (19 if is_crescent else (13 if is_westfall else 10)))
+    max_hp = args.max_target_hp if args.max_target_hp is not None else (520 if is_duskwood else (550 if is_crescent else (290 if is_westfall else 180)))
+    if is_duskwood:
+        excluded_hashes = frozenset({HASH_WILD_TURKEY, HASH_STITCHES, HASH_MORLADIM, HASH_LUPOS, HASH_MORBENT_FEL})
+    elif is_crescent:
+        excluded_hashes = frozenset({HASH_WILD_TURKEY})
+    else:
+        excluded_hashes = TargetPolicy().excluded_name_hashes
     policy = TargetPolicy(
         min_level=min_lvl,
         max_level=max_lvl,
@@ -821,17 +847,18 @@ def cmd_patrol(args):
         allowed_subzones=allowed_subzones,
         time_budget_s=args.budget,
         no_gain_limit_s=args.no_gain_limit,
-        arrival_radius=0.0024 if is_crescent else PatrolConfig.arrival_radius,
+        arrival_radius=0.0028 if is_duskwood else (0.0024 if is_crescent else PatrolConfig.arrival_radius),
         enable_loot=not args.no_loot,
         auto_loot=args.auto_loot,
         use_consumables=(not args.no_consumables),
         target_policy=policy,
         action_bar=bar,
         stop_at_level=args.stop_at_level,
-        return_to_field_radius=0.095 if is_crescent else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
+        return_to_field_radius=0.095 if (is_crescent or is_duskwood) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
         enable_weave=args.weave,
         enable_chase_rng0=args.chase_rng0,
-        skip_arrival_settle=is_crescent,
+        skip_arrival_settle=(is_crescent or is_duskwood),
+        walk_y_rate=DUSKWOOD_WALK_Y_RATE if is_duskwood else DEFAULT_WALK_Y_RATE,
     )
     with ClientRuntime.live(
         run_prefix='patrol_' + args.profile.replace('-', '_'),
@@ -1008,6 +1035,7 @@ def build_parser():
             'westfall-bigloop',
             'westfall-crescent',
             'westfall-crescent-fast',
+            'duskwood-nw',
         ),
         default='eastvale-grind',
     )

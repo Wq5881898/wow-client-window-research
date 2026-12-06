@@ -17,9 +17,11 @@ from client_timed_key import TimedKey
 from .constants import (
     DEFAULT_GHOST_Y_RATE,
     DEFAULT_WALK_Y_RATE,
+    DUSKWOOD_XY_RATIO,
     ELWYNN_XY_RATIO,
     HASH_EMPTY,
     HASH_SUBZONE_TOWER_OF_AZORA,
+    HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTFALL,
     VK_A,
@@ -433,10 +435,10 @@ def elwynn_open_road_bounds(state):
 
 
 def elwynn_or_westfall_bounds(state):
-    """Cross-zone Elwynn <-> Westfall road transit guard."""
+    """Cross-zone Elwynn <-> Westfall <-> Duskwood road transit guard."""
     return (
         state.get('map_id') == 0
-        and state.get('zone_hash') in (HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_WESTFALL)
+        and state.get('zone_hash') in (HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_WESTFALL, HASH_ZONE_DUSKWOOD)
     )
 
 
@@ -570,6 +572,61 @@ def westfall_crescent_escape_heading(state, *, attempt=0):
         (0.5540, 0.4280),
     )
     return heading_to((x, y), west_targets[attempt % len(west_targets)])
+
+
+_DUSKWOOD_NW_EXCLUSIONS = (
+    (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
+    (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)
+    (0.1520, 0.2750, 0.3550, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv35 Elite)
+    (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) patrol buffer
+)
+
+
+def duskwood_nw_escape_bounds(state):
+    """Open-field escape bounds for Duskwood NW (The Hushed Bank + Darkened Bank west)."""
+    x, y = state['pos_x'], state['pos_y']
+    if not (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_DUSKWOOD
+        and 0.0920 <= x <= 0.3020
+        and 0.2150 <= y <= 0.4380
+    ):
+        return False
+    for ex0, ex1, ey0, ey1 in _DUSKWOOD_NW_EXCLUSIONS:
+        if ex0 <= x <= ex1 and ey0 <= y <= ey1:
+            return False
+    return True
+
+
+duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.3020, 0.2150, 0.4380)
+
+
+def duskwood_nw_escape_heading(state, *, attempt=0):
+    """Two-region L-shape safe escape: never flee west into river, south into Mor'Ladim, or east into Lupos."""
+    x, y = xy(state)
+    if x >= 0.148 and y <= 0.298:
+        north_targets = (
+            (0.1180, 0.2580),  # West into NW Hushed Bank open corner
+            (0.1320, 0.2760),  # WSW staying strictly north of Forlorn Rowe
+            (0.1650, 0.2350),  # NW open ridge
+            (0.1100, 0.3100),  # WSW toward mid Hushed Bank
+        )
+        return heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
+    if y <= 0.335:
+        upper_west = (
+            (0.1180, 0.4150),  # South toward Westfall bridge open exit
+            (0.1120, 0.3800),  # SSW staying east of Sven's Camp
+            (0.1650, 0.2400),  # NE into Darkened Bank north corridor
+            (0.1150, 0.2550),  # North toward NW corner
+        )
+        return heading_to((x, y), upper_west[attempt % len(upper_west)], xy_ratio=DUSKWOOD_XY_RATIO)
+    lower_west = (
+        (0.1160, 0.2650),  # North along open Hushed Bank lane
+        (0.1120, 0.4180),  # SSW toward Westfall bridge safe exit
+        (0.1340, 0.2900),  # NNE toward inner elbow (west of Forlorn Rowe)
+        (0.1050, 0.3800),  # WSW open grass
+    )
+    return heading_to((x, y), lower_west[attempt % len(lower_west)], xy_ratio=DUSKWOOD_XY_RATIO)
 
 
 # Verified Goldshire town service routes (from 11-17/11-18/11-19 live trajectories in Elwynn Forest).
