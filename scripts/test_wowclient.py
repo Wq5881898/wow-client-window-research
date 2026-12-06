@@ -5448,6 +5448,28 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertGreaterEqual(final['power'], 260)
         self.assertLess(final['power'], 320)
 
+    def test_sell_junk_include_common_sells_unbound_white_but_protects_green_hearthstone_and_consumables(self):
+        from wowclient.town import is_sellable_junk_item
+
+        white_cloth = dict(bag=0, slot=2, item_id=2589, quality=1, count=10, unit_sell_price=13, flags=0)
+        green_gear = dict(bag=0, slot=3, item_id=3001, quality=2, count=1, unit_sell_price=150, flags=0)
+        hearthstone = dict(bag=0, slot=1, item_id=6948, quality=1, count=1, unit_sell_price=1, flags=0)
+        bound_white = dict(bag=0, slot=4, item_id=2200, quality=1, count=1, unit_sell_price=50, is_bound=True, flags=2)
+        consumable_white = dict(bag=0, slot=5, item_id=1179, quality=1, count=5, unit_sell_price=5, is_consumable=True, flags=4)
+
+        # Default max_quality=0 rejects white items.
+        self.assertFalse(is_sellable_junk_item(white_cloth)[0])
+        # max_quality=1 sells unbound white materials/gear/recipes...
+        ok, reason = is_sellable_junk_item(white_cloth, max_quality=1)
+        self.assertTrue(ok, reason)
+        self.assertEqual(reason, 'eligible_common_item')
+        # ...while ALWAYS protecting green+, Hearthstone, bound/conjured, and consumables (even if max_quality=2 passed).
+        self.assertFalse(is_sellable_junk_item(green_gear, max_quality=1)[0])
+        self.assertFalse(is_sellable_junk_item(green_gear, max_quality=2)[0])
+        self.assertFalse(is_sellable_junk_item(hearthstone, max_quality=1)[0])
+        self.assertFalse(is_sellable_junk_item(bound_white, max_quality=1)[0])
+        self.assertFalse(is_sellable_junk_item(consumable_white, max_quality=1)[0])
+
 
 if __name__ == '__main__':
     unittest.main()

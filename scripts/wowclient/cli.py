@@ -570,6 +570,7 @@ def cmd_sell_junk(args):
                 close_after=not args.keep_open,
                 max_sales=args.max_sales,
                 budget_s=args.budget,
+                max_quality=1 if args.include_common else 0,
             )
             rt.report['sell_junk'] = rec
         finally:
@@ -944,6 +945,7 @@ def build_parser():
     p_sell.add_argument('--no-repair', action='store_true', help='Skip MerchantRepairAllButton click after selling')
     p_sell.add_argument('--keep-open', action='store_true', help='Do not close MerchantFrame after selling')
     p_sell.add_argument('--max-sales', type=int, default=64, help='Upper bound on sold junk slots per run')
+    p_sell.add_argument('--include-common', action='store_true', help='Also sell unbound non-quest non-consumable white (quality==1) items; green+ and Hearthstone stay protected')
     p_sell.add_argument('--budget', type=float, default=300.0, help='Total time budget in seconds')
     p_sell.set_defaults(func=cmd_sell_junk)
 

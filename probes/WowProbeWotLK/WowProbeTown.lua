@@ -182,14 +182,24 @@ local function build_bag_pages(bag)
       if link then
         local _, cnt, locked, _, readable = GetContainerItemInfo(bag, s)
         local _, _, qual, _, _, item_type, _, _, _, _, sell_val = GetItemInfo(link)
-        if qual == 0 then
+        local pack_item = (qual == 0)
+        local fl = nil
+        if not pack_item and qual == 1 and (sell_val or 0) > 0 and item_type ~= "Quest" and item_type ~= "Consumable" then
+          fl = item_flags(bag, s, item_type, locked, readable)
+          if fl == 0 then
+            pack_item = true
+          end
+        end
+        if pack_item then
           local item_idx = n + 1 - s
           local rx, ry = 0, 0
           if f > 0 then
             rx, ry = raw_center(_G["ContainerFrame" .. f .. "Item" .. item_idx])
           end
           local item_id = tonumber(link:match("item:(%d+)")) or 0
-          local fl = item_flags(bag, s, item_type, locked, readable)
+          if fl == nil then
+            fl = item_flags(bag, s, item_type, locked, readable)
+          end
           push_int(p, s, 1)
           push_int(p, item_idx, 1)
           push_int(p, rx, 2)
@@ -197,7 +207,7 @@ local function build_bag_pages(bag)
           push_int(p, item_id, 4)
           push_int(p, cnt or 1, 1)
           push_int(p, sell_val or 0, 4)
-          push_int(p, 0, 1)
+          push_int(p, qual, 1)
           push_int(p, fl, 1)
           k = k + 1
           if k > 2 and s < n then

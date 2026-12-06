@@ -559,7 +559,7 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
     return rec
 
 
-def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS):
+def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS, max_quality=0):
     """Strict whitelist/protection check for vendor junk selling.
 
     Only Poor (quality == 0) bag items with positive vendor sell price and zero
@@ -583,8 +583,9 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if item.get('is_equipped') or (flags & ITEM_FLAG_EQUIPPED):
         return False, 'equipped_item'
 
+    allowed_max = 1 if int(max_quality) >= 1 else 0
     quality = item.get('quality')
-    if quality != 0:
+    if not isinstance(quality, int) or isinstance(quality, bool) or quality < 0 or quality > allowed_max:
         return False, f'quality_{quality}_protected'
 
     item_id = int(item.get('item_id', 0) or 0)
@@ -617,7 +618,7 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if unit_price <= 0:
         return False, 'zero_sell_price'
 
-    return True, 'eligible_poor_junk'
+    return True, ('eligible_poor_junk' if quality == 0 else 'eligible_common_item')
 
 
 def _ro_strip_checksum(raw_bytes):
@@ -887,7 +888,7 @@ class ReadOnlyLuaMerchantScanner:
         if self._builtin:
             _kind, _seq, payload = self._poll_builtin_strip(
                 lambda k, _p: k == expected_kind,
-                timeout=max(timeout, 2.5),
+                timeout=max(timeout, 10.0),
             )
             return payload
         res = send_chat_command(self.runtime, cmd, wait_after_s=0.10, chunk_size=self.chunk_size)
@@ -947,7 +948,7 @@ class ReadOnlyLuaMerchantScanner:
             coords[bag_idx] = (rx, ry)
         return coords
 
-    def _scan_bag_builtin(self, bag_idx, timeout=4.0):
+    def _scan_bag_builtin(self, bag_idx, timeout=16.0):
         """Passively collect a complete page chain for `bag_idx` from `WowProbeTown.lua`."""
         # Wait for a non-BAG_PAGE boundary frame (MERCHANT_STATUS or BAG_BAR) so we always
         # capture page 1 first and never join mid-bag on a trailing page.
@@ -1180,6 +1181,7 @@ def vendor_sell_junk(
     budget_s=120.0,
     confirm_timeout_s=1.6,
     protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
+    max_quality=0,
     scanner=None,
     lease_type=TimedKey,
 ):
@@ -1282,7 +1284,11 @@ def vendor_sell_junk(
             rec['non_grey_count'] += int(scan.get('non_grey_count', 0))
             eligible_in_bag = []
             for item in scan.get('items', ()):
-                ok, reason = is_sellable_junk_item(item, protected_item_ids=protected_item_ids)
+                ok, reason = is_sellable_junk_item(
+                    item,
+                    protected_item_ids=protected_item_ids,
+                    max_quality=max_quality,
+                )
                 if ok:
                     eligible_in_bag.append(item)
                 else:
@@ -1376,7 +1382,11 @@ def vendor_sell_junk(
                     aborted_reason = 'max_sales_reached'
                     break
 
-                ok, reason = is_sellable_junk_item(item, protected_item_ids=protected_item_ids)
+                ok, reason = is_sellable_junk_item(
+                    item,
+                    protected_item_ids=protected_item_ids,
+                    max_quality=max_quality,
+                )
                 if not ok:
                     continue
 
