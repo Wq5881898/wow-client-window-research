@@ -723,7 +723,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             return 'loot_error_recovered', runtime.wait_ready()
 
     def handle_combat(cur_state, source):
-        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until
+        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx
         began = runtime.clock()
         before_xp = cur_state.get('xp', 0)
         before_lvl = cur_state.get('level', 0)
@@ -788,6 +788,13 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             if is_high_threat and cfg.hazard_avoid_s > 0:
                 hazard_pos = xy(cur_state)
                 hazard_avoid_until = runtime.clock() + cfg.hazard_avoid_s
+                # Even when retreat stays inside a large polygon, skip waypoints near hazard_pos
+                # so the patrol never walks straight back into the same high-level/blocked mob.
+                if len(corners) > 1:
+                    for _ in range(len(corners) - 1):
+                        if world_dist(hazard_pos, corners[corner_idx], ELWYNN_XY_RATIO) >= 0.030:
+                            break
+                        corner_idx = (corner_idx + 1) % len(corners)
         runtime.persist(force=True)
         return after
 

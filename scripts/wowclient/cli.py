@@ -801,7 +801,7 @@ def cmd_patrol(args):
         prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or args.frost_rotation) else False,
     )
     min_lvl = args.min_level if args.min_level is not None else (10 if is_crescent else (9 if is_westfall else 7))
-    max_lvl = args.max_level if args.max_level is not None else (18 if is_crescent else (13 if is_westfall else 10))
+    max_lvl = args.max_level if args.max_level is not None else (19 if is_crescent else (13 if is_westfall else 10))
     max_hp = args.max_target_hp if args.max_target_hp is not None else (550 if is_crescent else (290 if is_westfall else 180))
     excluded_hashes = frozenset({HASH_WILD_TURKEY}) if is_crescent else TargetPolicy().excluded_name_hashes
     policy = TargetPolicy(

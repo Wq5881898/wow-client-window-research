@@ -852,7 +852,7 @@ def wilderness_counterattack_target(state):
     """
     player_lvl = state.get('level', 12) or 12
     if player_lvl >= 16:
-        max_lvl = player_lvl + 2
+        max_lvl = player_lvl + 3
         max_hp_cap = 550
     elif player_lvl >= 13:
         max_lvl = max(10, player_lvl - 1)
