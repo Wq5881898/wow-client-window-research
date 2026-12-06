@@ -464,6 +464,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
     start_xp = None
     start_xp_max = None
     consecutive_stalls = 0
+    last_stall_pos = None
+    same_spot_stalls = 0
     turn_retries = 0
     weave_side = 1
     out_of_combat_since = started
@@ -1213,6 +1215,9 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                                     at_elapsed_s=round(runtime.clock()-started, 2)))
         if not stalled and moved_dist >= 0.00020:
             consecutive_stalls = 0
+            if moved_dist >= 0.0025:
+                same_spot_stalls = 0
+                last_stall_pos = None
         if state['combat'] or state['dead']:
             continue
         if found_candidate is not None and player_ready_to_pull(state, cfg.target_policy) and is_eligible_target(
@@ -1223,11 +1228,17 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 summary['result'] = 'target_level_reached'
                 return finalize_metrics(state)
         elif stalled:
+            cur_xy = xy(state)
+            if last_stall_pos is not None and world_dist(cur_xy, last_stall_pos, ELWYNN_XY_RATIO) < 0.0025:
+                same_spot_stalls += 1
+            else:
+                same_spot_stalls = 1
+                last_stall_pos = cur_xy
             consecutive_stalls += 1
             if consecutive_stalls < cfg.max_consecutive_stalls and runtime.running and not state['combat'] and not state['dead']:
                 unstuck = attempt_unstuck(
                     state,
-                    consecutive_stalls,
+                    max(consecutive_stalls, same_spot_stalls),
                     read=lambda: read_patrol_resilient('patrol_unstuck'),
                     send=runtime.send_key,
                     running=lambda: runtime.running,
@@ -1240,6 +1251,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 summary['incidents'].append(dict(
                     kind='stall_detour',
                     consecutive=consecutive_stalls,
+                    same_spot_stalls=same_spot_stalls,
                     method=unstuck['method'],
                     moved=unstuck['moved'],
                     ok=unstuck['ok'],
@@ -1248,7 +1260,12 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                     after_pos=unstuck['after_pos'],
                     at_elapsed_s=round(runtime.clock() - started, 2),
                 ))
-                if unstuck['ok']:
+                if same_spot_stalls >= 3:
+                    corner_idx = (corner_idx + 1) % len(corners)
+                    consecutive_stalls = 0
+                    same_spot_stalls = 0
+                    last_stall_pos = None
+                elif unstuck['ok']:
                     consecutive_stalls = 0
                 elif consecutive_stalls >= 3:
                     corner_idx = (corner_idx + 1) % len(corners)
