@@ -269,6 +269,13 @@ class ClientRuntime:
                     if failed_img is not None:
                         owner_io.capture(lambda: failed_img, tag + '_failed.png')
 
+            input_backend = WindowsInputBackend()
+
+            def dodge_cursor_occlusion(_attempt):
+                if check_display_ready(hwnd, pid)['ready'] and not input_backend.modifier_held():
+                    input_backend.move_mouse_rel(0, -180)
+                    time.sleep(0.05)
+
             telemetry = TelemetryReader(
                 capture=grab_desktop,
                 display_check=lambda: check_display_ready(hwnd, pid),
@@ -276,12 +283,14 @@ class ClientRuntime:
                 frame_guard=FrameGuard(),
                 expected_player_guid=expected_player_guid,
                 on_failure=save_failure,
+                decode_retries=2,
+                on_decode_retry=dodge_cursor_occlusion,
             )
             runtime = cls(
                 run_name=run_name,
                 run_dir=run_dir,
                 telemetry=telemetry,
-                input_backend=WindowsInputBackend(),
+                input_backend=input_backend,
                 mutex=mutex,
                 status_dir=cache_dir,
                 port=port,

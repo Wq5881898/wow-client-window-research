@@ -776,6 +776,11 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         """Loot corpse while isolating transient cursor strip-occlusion errors from patrol crash."""
         try:
             loot_rec = loot_corpse_by_guid(runtime, guid, auto_loot=cfg.auto_loot, budget=cfg.loot_budget_s)
+            if runtime.telemetry.display_check()['ready']:
+                # Park cursor well above the y=664..672 v19 telemetry strip so a melee mob
+                # switching the cursor to the larger crossed-swords attack icon cannot occlude it.
+                runtime.move_mouse_rel(0, -180, require_fresh=False)
+                runtime.sleep(0.03)
             return loot_rec.get('result'), runtime.read()
         except RuntimeError as exc:
             summary['incidents'].append(dict(
@@ -785,7 +790,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 at_elapsed_s=round(runtime.clock() - started, 2),
             ))
             if runtime.telemetry.display_check()['ready']:
-                runtime.move_mouse_rel(0, -35, require_fresh=False)
+                runtime.move_mouse_rel(0, -180, require_fresh=False)
                 runtime.sleep(0.08)
             return 'loot_error_recovered', runtime.wait_ready()
 

@@ -170,7 +170,7 @@ class TelemetryReader:
     def __init__(self, *, capture, display_check, decode_fn=decode_live_frame,
                  frame_guard=None, expected_player_guid=PLAYER_GUID_PROBEHUMAN,
                  clock=time.monotonic, on_failure=None, on_interrupt=None,
-                 on_frame=None):
+                 on_frame=None, decode_retries=0, on_decode_retry=None):
         self.capture = capture
         self.display_check = display_check
         self.decode_fn = decode_fn
@@ -180,6 +180,8 @@ class TelemetryReader:
         self.on_failure = on_failure
         self.on_interrupt = on_interrupt
         self.on_frame = on_frame
+        self.decode_retries = max(0, int(decode_retries))
+        self.on_decode_retry = on_decode_retry
 
         self.latest = None
         self.last_image = None
@@ -201,11 +203,22 @@ class TelemetryReader:
         after = None
         started = self.clock()
         try:
-            image = assert_real_frame(self.capture())
-            after = self.display_check()
-            if not (before['ready'] and after['ready']):
-                raise RuntimeError('game foreground, geometry or coverage invalid during capture')
-            state = self.decode_fn(image)
+            attempt = 0
+            while True:
+                image = assert_real_frame(self.capture())
+                after = self.display_check()
+                if not (before['ready'] and after['ready']):
+                    raise RuntimeError('game foreground, geometry or coverage invalid during capture')
+                try:
+                    state = self.decode_fn(image)
+                    break
+                except ValueError:
+                    if attempt >= self.decode_retries:
+                        raise
+                    attempt += 1
+                    if self.on_decode_retry:
+                        self.on_decode_retry(attempt)
+                    before = self.display_check()
             if self.expected_player_guid and state.get('player_guid') != self.expected_player_guid:
                 raise RuntimeError('unexpected player identity')
         except (ValueError, RuntimeError) as exc:
