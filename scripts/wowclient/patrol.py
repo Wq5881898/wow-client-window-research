@@ -228,7 +228,7 @@ WESTFALL_CRESCENT_LOOP = (
     (0.5460, 0.3800),  # P4:  N-mid safe anchor
     (0.5620, 0.3760),  # P5:  NE hotspot
     (0.5750, 0.4050),  # P6:  East golden belt
-    (0.5850, 0.4100),  # P7:  East Hills north approach (clears 0.5801,0.4169 & 0.5837,0.4107)
+    (0.5855, 0.4080),  # P7:  East Hills north approach (clears 0.5834,0.4087 micro-obstacle)
     (0.5900, 0.4240),  # P8:  East Hills north entrance
     (0.5985, 0.4420),  # P9:  East Hills NE outer wing (clears 0.5942,0.4409 & farmhouse ruin)
     (0.5920, 0.4550),  # P10: East Hills north core (Lv15 Goretusk 328 HP)
@@ -258,7 +258,7 @@ WESTFALL_CRESCENT_FAST_LOOP = (
     (0.5460, 0.3800),  # P4:  N-mid safe anchor
     (0.5620, 0.3760),  # P5:  NE hotspot
     (0.5750, 0.4050),  # P6:  East golden belt
-    (0.5850, 0.4100),  # P7:  East Hills north approach
+    (0.5855, 0.4080),  # P7:  East Hills north approach (clears 0.5834,0.4087)
     (0.5900, 0.4240),  # P8:  East Hills north entrance
     (0.5985, 0.4420),  # P9:  East Hills NE outer wing (clears farmhouse ruin)
     (0.5920, 0.4550),  # P10: East Hills north core (Lv15 Goretusk 328 HP)
@@ -1190,6 +1190,14 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                     state = read_patrol_resilient('patrol_settle')
 
         moved_dist = world_dist(origin, xy(state), ELWYNN_XY_RATIO)
+        if (not stalled
+                and leg_capture_err is None
+                and found_candidate is None
+                and not state['combat']
+                and not state['dead']
+                and moved_dist < 0.00008
+                and world_dist(xy(state), dest, ELWYNN_XY_RATIO) > cfg.arrival_radius):
+            stalled = True
         summary['legs'].append(dict(corner=corner_idx, moved=moved_dist, stalled=stalled,
                                     start_pos=list(origin), end_pos=list(xy(state)),
                                     search_window_s=round(runtime.clock()-leg_started, 3),
