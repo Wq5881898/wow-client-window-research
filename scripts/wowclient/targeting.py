@@ -45,7 +45,7 @@ class TargetPolicy:
     min_player_mana: int = 300
 
 
-def is_eligible_target(state, policy=None, *, blacklist=None, now=None):
+def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_in_range=None):
     """True when `state`'s currently selected unit satisfies `policy` and is not blacklisted."""
     p = policy or TargetPolicy()
     guid = state.get('target_guid', ZERO_GUID)
@@ -63,7 +63,8 @@ def is_eligible_target(state, policy=None, *, blacklist=None, now=None):
         return False
     if not (0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= p.max_health):
         return False
-    if p.require_in_range and state.get('spell_range') != 1:
+    need_range = p.require_in_range if require_in_range is None else bool(require_in_range)
+    if need_range and state.get('spell_range') != 1:
         return False
     if state.get('target_name_hash') in p.excluded_name_hashes:
         return False

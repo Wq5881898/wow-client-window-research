@@ -35,6 +35,8 @@ from .constants import (
     HASH_ZONE_WESTFALL,
     VK_A,
     VK_D,
+    VK_LEFT,
+    VK_RIGHT,
     VK_W,
     ZERO_GUID,
 )
@@ -164,6 +166,35 @@ WESTFALL_FIGURE8_LOOP = (
     (0.5360, 0.4220),  # P6: Southwest hotspot east edge (approached from South, avoids Dust Devil)
 )
 
+# Live-verified 10-waypoint CCW single-direction non-retracing Westfall big loop (2026-12-06):
+# Chains all 5 verified spawn clusters (SE, ENE-NE, N-mid/W-mid, SW, SSW-S) for a 12-15+ mob
+# pool (eliminating the 4-min respawn wall), with zero retracing edges, while keeping x>=0.544
+# north of y=0.394 (excluding 68.8% NW ambush corner) and routing west of the central Dust Devil
+# patrol band (0.544-0.553, 0.390-0.407).
+WESTFALL_BIGLOOP_POLYGON = (
+    (0.5425, 0.3710),  # V0: N-mid west margin (strictly east of NW ambush x<=0.537)
+    (0.5680, 0.3680),  # V1: NE north margin (y>=0.368)
+    (0.5800, 0.3860),  # V2: ENE outer margin
+    (0.5820, 0.4300),  # V3: SE outer margin
+    (0.5660, 0.4450),  # V4: SSE south margin
+    (0.5440, 0.4430),  # V5: SSW south margin
+    (0.5290, 0.4320),  # V6: SW west margin
+    (0.5290, 0.4100),  # V7: W-south margin (strictly south of NW ambush y<=0.394)
+    (0.5375, 0.3970),  # V8: W-mid notch (encloses P7 while excluding NW ambush 0.532-0.537, 0.385-0.394)
+)
+WESTFALL_NORTH_BIGLOOP = (
+    (0.5540, 0.4280),  # P0: South-center golden start
+    (0.5620, 0.4380),  # P1: SSE plains extension (0-obstacle)
+    (0.5750, 0.4260),  # P2: SE outer wing (0-obstacle)
+    (0.5750, 0.4050),  # P3: East golden belt (0-obstacle)
+    (0.5720, 0.3880),  # P4: ENE cluster (0-obstacle)
+    (0.5620, 0.3760),  # P5: NE hotspot (20 kills / 0 ambush)
+    (0.5460, 0.3800),  # P6: N-mid safe anchor (x>=0.544 away from NW ambush)
+    (0.5410, 0.3980),  # P7: W-mid corridor (east of NW ambush, west of central Dust Devil)
+    (0.5360, 0.4220),  # P8: SW hotspot east edge (21 kills)
+    (0.5460, 0.4340),  # P9: SSW transition back to P0
+)
+
 
 def _point_on_segment(px, py, x1, y1, x2, y2, eps=1e-9):
     cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1)
@@ -274,6 +305,13 @@ class PatrolConfig:
     stop_at_level: int = None
     max_consecutive_stalls: int = 3
     max_transient_recoveries: int = 3
+    enable_weave: bool = False
+    weave_interval_s: float = 2.6
+    weave_tap_s: float = 0.11
+    weave_return_delay_s: float = 0.32
+    enable_chase_rng0: bool = False
+    chase_rng0_budget_s: float = 2.0
+    chase_rng0_cooldown_s: float = 12.0
 
 
 def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_heading,
@@ -322,6 +360,10 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         ai_refreshes=0,
         level_up_milestones=[],
         legs=[],
+        weaves=0,
+        chase_rng0_starts=0,
+        chase_rng0_hits=0,
+        chase_rng0_timeouts=0,
         started_mono=started,
     )
 
@@ -335,6 +377,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
     start_xp_max = None
     consecutive_stalls = 0
     turn_retries = 0
+    weave_side = 1
     out_of_combat_since = started
     consecutive_capture_recoveries = 0
 
@@ -898,6 +941,10 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         awaiting_tab_sample = False
         leg_started = runtime.clock()
         eligible_guids = set()
+        last_weave_mono = leg_started
+        weave_pending_return = None
+        chase_rng0_guid = None
+        chase_rng0_until = -1e9
 
         def record_tab_sample(frame):
             ts = summary['tab_stats']
@@ -950,14 +997,37 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                     record_tab_sample(t)
                     awaiting_tab_sample = False
 
-                if is_eligible_target(t, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
+                now = runtime.clock()
+                if is_eligible_target(t, cfg.target_policy, blacklist=blacklist, now=now):
+                    if chase_rng0_guid is not None and t['target_guid'] == chase_rng0_guid:
+                        summary['chase_rng0_hits'] += 1
                     eligible_guids.add(t['target_guid'])
                     found_candidate = t
                     break
-                if world_dist(xy(t), dest, ELWYNN_XY_RATIO) <= cfg.arrival_radius:
+
+                if cfg.enable_chase_rng0:
+                    if chase_rng0_guid is not None:
+                        if (t.get('target_guid') != chase_rng0_guid
+                                or not is_eligible_target(
+                                    t, cfg.target_policy, blacklist=blacklist, now=now, require_in_range=False
+                                )):
+                            chase_rng0_guid = None
+                        elif now >= chase_rng0_until:
+                            blacklist[chase_rng0_guid] = now + cfg.chase_rng0_cooldown_s
+                            summary['chase_rng0_timeouts'] += 1
+                            chase_rng0_guid = None
+                    elif (t.get('spell_range') == 0
+                            and is_eligible_target(
+                                t, cfg.target_policy, blacklist=blacklist, now=now, require_in_range=False
+                            )):
+                        chase_rng0_guid = t['target_guid']
+                        chase_rng0_until = now + cfg.chase_rng0_budget_s
+                        summary['chase_rng0_starts'] += 1
+
+                dist_to_dest = world_dist(xy(t), dest, ELWYNN_XY_RATIO)
+                if dist_to_dest <= cfg.arrival_radius:
                     break
 
-                now = runtime.clock()
                 if now >= next_progress_check:
                     if world_dist(progress_pos, xy(t), ELWYNN_XY_RATIO) < 0.00008:
                         stalled = True
@@ -965,8 +1035,41 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                     progress_pos = xy(t)
                     next_progress_check = now + 1.0
 
+                if cfg.enable_weave and t['speed'] > 0 and not lease.expired.is_set():
+                    if weave_pending_return is not None and now >= weave_pending_return[1]:
+                        ret_vk = weave_pending_return[0]
+                        weave_pending_return = None
+                        with lease_type(lambda down: runtime.send_key(ret_vk, down), cfg.weave_tap_s):
+                            runtime.sleep(cfg.weave_tap_s)
+                    elif (weave_pending_return is None
+                            and chase_rng0_guid is None
+                            and (now - last_weave_mono) >= cfg.weave_interval_s
+                            and (not t['target_exists'] or t['target_level'] <= 1)
+                            and dist_to_dest > max(cfg.arrival_radius * 2.5, 0.005)):
+                        turn_vk = VK_LEFT if weave_side > 0 else VK_RIGHT
+                        ret_vk = VK_RIGHT if weave_side > 0 else VK_LEFT
+                        weave_side = -weave_side
+                        with lease_type(lambda down: runtime.send_key(turn_vk, down), cfg.weave_tap_s):
+                            runtime.sleep(cfg.weave_tap_s)
+                        tab_or_macro_select(
+                            runtime.send_key,
+                            t,
+                            action_bar=cfg.action_bar,
+                            prefer_macro=cfg.prefer_target_macro,
+                            sleep=runtime.sleep,
+                            lease_type=lease_type,
+                        )
+                        summary['tabs'] += 1
+                        summary['weaves'] += 1
+                        awaiting_tab_sample = True
+                        last_scan_mono = runtime.clock()
+                        last_scan_token = cur_token
+                        last_weave_mono = last_scan_mono
+                        weave_pending_return = (ret_vk, last_scan_mono + cfg.weave_return_delay_s)
+
                 interval = cfg.critter_tab_interval_s if (t['target_exists'] and t['target_level'] <= 1) else cfg.tab_interval_s
-                if (t['speed'] > 0 and not lease.expired.is_set()
+                if (chase_rng0_guid is None
+                        and t['speed'] > 0 and not lease.expired.is_set()
                         and (now - last_scan_mono) >= interval
                         and (last_scan_token is None or FrameGuard.advances(last_scan_token, cur_token))):
                     tab_or_macro_select(

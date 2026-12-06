@@ -4905,6 +4905,257 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 st4 = rt.read()
                 self.assertTrue(rt.multiple_attackers(st4, '0xF13000010000000B'))
 
+    def test_cli_accepts_weave_and_chase_rng0_flags(self):
+        from wowclient.cli import build_parser
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.patrol import (
+            WESTFALL_BIGLOOP_POLYGON,
+            WESTFALL_NORTH_BIGLOOP,
+            make_polygon_bounds,
+        )
+
+        args = build_parser().parse_args([
+            'patrol', '--profile', 'westfall-bigloop', '--weave', '--chase-rng0', '--budget', '300',
+        ])
+        self.assertEqual(args.profile, 'westfall-bigloop')
+        self.assertTrue(args.weave)
+        self.assertTrue(args.chase_rng0)
+
+        in_big = make_polygon_bounds(
+            WESTFALL_BIGLOOP_POLYGON,
+            zone_hash=HASH_ZONE_WESTFALL,
+            allowed_subzones=None,
+        )
+        for wx, wy in WESTFALL_NORTH_BIGLOOP:
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=wx, pos_y=wy)
+            self.assertTrue(in_big(st), f'bigloop waypoint {(wx, wy)} should be inside WESTFALL_BIGLOOP_POLYGON')
+        # NW ambush cluster must remain strictly outside WESTFALL_BIGLOOP_POLYGON.
+        for bad_x, bad_y in ((0.5348, 0.3890), (0.5370, 0.3890), (0.5330, 0.3910)):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=bad_x, pos_y=bad_y)
+            self.assertFalse(in_big(st), f'NW ambush {(bad_x, bad_y)} should be outside WESTFALL_BIGLOOP_POLYGON')
+
+    def test_patrol_moving_s_weave_taps_yaw_and_recenters(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+
+        class _MultiTickLease:
+            def __init__(self, fn, duration):
+                self.fn = fn
+                self.ticks = 0
+                self.expired = self
+                self._done = False
+
+            def is_set(self):
+                return self._done
+
+            def wait(self, _dt):
+                self.ticks += 1
+                if self.ticks > 12:
+                    self._done = True
+                    return True
+                return False
+
+            def __enter__(self):
+                self.fn(True)
+                return self
+
+            def __exit__(self, *_exc):
+                self.fn(False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            pos = [0.5540, 0.4280]
+            key_events = []
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class _FakeBackend:
+                def send_key(self, vk, down):
+                    key_events.append((vk, down))
+                def move_mouse_rel(self, _dx, _dy):
+                    pass
+                def mouse_button(self, _btn, _down):
+                    pass
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                now[0] += 0.25
+                seq[0] += 1
+                pos[0] = min(0.5690, pos[0] + 0.0005)
+                return make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=5.9,
+                    speed=7.0,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    health=240,
+                    max_health=240,
+                    power=500,
+                    max_power=500,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='weave_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=2.5,
+                    cruise_heading_tolerance=6.3,  # skip turn_to so we enter W leg immediately
+                    enable_weave=True,
+                    weave_interval_s=0.4,
+                    weave_tap_s=0.1,
+                    weave_return_delay_s=0.2,
+                )
+                rec = run_patrol(rt, cfg, lease_type=_MultiTickLease)
+            self.assertGreaterEqual(rec['weaves'], 1, rec)
+            pressed = [vk for vk, down in key_events if down]
+            self.assertIn(VK_LEFT, pressed)
+            self.assertIn(VK_RIGHT, pressed)
+            self.assertIn(VK_TAB, pressed)
+
+    def test_patrol_chase_rng0_converts_and_times_out_cleanly(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+        from wowclient.targeting import TargetPolicy
+
+        class _MultiTickLease:
+            def __init__(self, fn, duration):
+                self.fn = fn
+                self.ticks = 0
+                self.expired = self
+                self._done = False
+
+            def is_set(self):
+                return self._done
+
+            def wait(self, _dt):
+                self.ticks += 1
+                if self.ticks > 15:
+                    self._done = True
+                    return True
+                return False
+
+            def __enter__(self):
+                self.fn(True)
+                return self
+
+            def __exit__(self, *_exc):
+                self.fn(False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            pos = [0.5540, 0.4280]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+            frame_n = [0]
+
+            class _FakeBackend:
+                def send_key(self, _vk, _down):
+                    pass
+                def move_mouse_rel(self, _dx, _dy):
+                    pass
+                def mouse_button(self, _btn, _down):
+                    pass
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                frame_n[0] += 1
+                now[0] += 0.25
+                seq[0] += 1
+                pos[0] = min(0.5690, pos[0] + 0.0004)
+                # Keep an eligible Lv12 mob selected at rng=0 throughout to verify bounded timeout + blacklist.
+                return make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=5.9,
+                    speed=7.0,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    health=240,
+                    max_health=240,
+                    power=500,
+                    max_power=500,
+                    target_exists=True,
+                    target_attackable=True,
+                    target_dead=False,
+                    target_class=1,
+                    target_level=12,
+                    target_health=240,
+                    target_max_health=240,
+                    target_guid='0xF13000020D009999',
+                    spell_range=0,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='chase_rng0_timeout_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=2.5,
+                    cruise_heading_tolerance=6.3,
+                    target_policy=TargetPolicy(min_level=9, max_level=13, max_health=290),
+                    enable_chase_rng0=True,
+                    chase_rng0_budget_s=0.6,
+                    chase_rng0_cooldown_s=12.0,
+                )
+                rec = run_patrol(rt, cfg, lease_type=_MultiTickLease)
+            self.assertEqual(rec['chase_rng0_starts'], 1, rec)
+            self.assertEqual(rec['chase_rng0_timeouts'], 1, rec)
+            self.assertEqual(rec['chase_rng0_hits'], 0, rec)
+
 
 if __name__ == '__main__':
     unittest.main()

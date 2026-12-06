@@ -66,6 +66,8 @@ from .patrol import (
     WESTFALL_VALIDATED_PERIMETER,
     WESTFALL_HOTSPOT_POLYGON,
     WESTFALL_FIGURE8_LOOP,
+    WESTFALL_BIGLOOP_POLYGON,
+    WESTFALL_NORTH_BIGLOOP,
     PatrolConfig,
     drill_nova_escape,
     run_patrol,
@@ -767,6 +769,7 @@ def cmd_patrol(args):
         'westfall-east': (WESTFALL_EAST_EXTENSION, WESTFALL_PLAINS_BOX, None),
         'westfall-perimeter': (WESTFALL_VALIDATED_PERIMETER, WESTFALL_PLAINS_BOX, None),
         'westfall-figure8': (WESTFALL_FIGURE8_LOOP, WESTFALL_PLAINS_BOX, WESTFALL_HOTSPOT_POLYGON),
+        'westfall-bigloop': (WESTFALL_NORTH_BIGLOOP, WESTFALL_PLAINS_BOX, WESTFALL_BIGLOOP_POLYGON),
     }
     wps, box, poly = profiles[args.profile]
     is_westfall = args.profile.startswith('westfall-')
@@ -803,6 +806,8 @@ def cmd_patrol(args):
         action_bar=bar,
         stop_at_level=args.stop_at_level,
         return_to_field_radius=0.075 if is_westfall else PatrolConfig.return_to_field_radius,
+        enable_weave=args.weave,
+        enable_chase_rng0=args.chase_rng0,
     )
     with ClientRuntime.live(
         run_prefix='patrol_' + args.profile.replace('-', '_'),
@@ -975,6 +980,7 @@ def build_parser():
             'westfall-east',
             'westfall-perimeter',
             'westfall-figure8',
+            'westfall-bigloop',
         ),
         default='eastvale-grind',
     )
@@ -992,6 +998,8 @@ def build_parser():
     p_pat.add_argument('--no-consumables', action='store_true', help='Disable drinking/eating during rest')
     p_pat.add_argument('--nova-key', type=int, default=None, help='Action bar digit (e.g. 7) bound to Frost Nova')
     p_pat.add_argument('--fire-blast-key', type=int, default=None, help='Action bar digit (e.g. 8) bound to Fire Blast')
+    p_pat.add_argument('--weave', action='store_true', help='Enable moving S-weave micro-yaw Tab scanning without releasing W')
+    p_pat.add_argument('--chase-rng0', action='store_true', help='Enable bounded in-field close-in on eligible rng=0 targets')
     p_pat.set_defaults(func=cmd_patrol)
     return parser
 
