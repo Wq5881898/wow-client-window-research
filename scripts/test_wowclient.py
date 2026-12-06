@@ -5390,6 +5390,64 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             self.assertEqual(rec['chase_rng0_timeouts'], 1, rec)
             self.assertEqual(rec['chase_rng0_hits'], 0, rec)
 
+    def test_rest_falls_back_to_min_mana_when_conjure_water_fails_on_full_bags(self):
+        from wowclient.combat import ActionBarConfig
+        from wowclient.targeting import rest_until_ready
+
+        bar = ActionBarConfig()
+        tapped = []
+        now = [0.0]
+        mana = [200.0]
+
+        class _FakeRuntime:
+            running = True
+            observed_max_power = 636
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                # Realistic passive spirit regen (~8 MP/s, never drinking).
+                mana[0] = min(636.0, mana[0] + 8.0 * dt)
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+
+            def read(self):
+                # Bags 80/80 full: has_water stays False even after conjure attempt.
+                return make_state(
+                    health=262,
+                    max_health=262,
+                    power=int(mana[0]),
+                    max_power=636,
+                    speed=0.0,
+                    casting=False,
+                    consumables_telemetry=True,
+                    has_water=False,
+                    has_food=False,
+                    drinking=False,
+                    eating=False,
+                )
+
+        rt = _FakeRuntime()
+        final = rest_until_ready(
+            rt,
+            min_hp_pct=90,
+            min_mana=260,
+            target_mana_pct=80,
+            timeout=40.0,
+        )
+        # Conjure water was tried once, failed due to full bags; water key was NOT spammed.
+        self.assertEqual(tapped.count(bar.conjure_water_key), 1, tapped)
+        self.assertEqual(tapped.count(bar.water_key), 0, tapped)
+        # Must exit as soon as power >= min_mana (260), NOT dry-sit all the way to 80% (508).
+        self.assertGreaterEqual(final['power'], 260)
+        self.assertLess(final['power'], 320)
+
 
 if __name__ == '__main__':
     unittest.main()

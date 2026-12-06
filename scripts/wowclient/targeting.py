@@ -362,15 +362,28 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
         state = _read_resilient()
         if state['dead'] or state['combat']:
             return state
+        has_tel = bool(state.get('consumables_telemetry'))
+        water_unavailable = (
+            has_tel
+            and not state.get('has_water')
+            and not state.get('drinking')
+            and (
+                conjured_water
+                or not auto_conjure
+                or bar.conjure_water_key is None
+            )
+        )
         max_mp = _effective_max_power(state)
-        target_mp = max(min_mana, int(target_mana_pct * max_mp / 100)) if (target_mana_pct and max_mp > 0) else min_mana
+        if water_unavailable:
+            target_mp = min_mana
+        else:
+            target_mp = max(min_mana, int(target_mana_pct * max_mp / 100)) if (target_mana_pct and max_mp > 0) else min_mana
         need_hp = state['health'] * 100 < min_hp_pct * state['max_health']
         need_mp = state['power'] < target_mp
         if not need_hp and not need_mp:
             return state
 
         now = runtime.clock()
-        has_tel = bool(state.get('consumables_telemetry'))
         if (use_consumables and hasattr(runtime, 'tap_key')
                 and not state['speed'] and not state['casting']
                 and not state.get('chat_open') and not state.get('game_menu')):
@@ -387,7 +400,7 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                     drank = False
                     drink_tapped_at = None
                     continue
-                if not drank:
+                if not drank and (not has_tel or state.get('has_water')):
                     runtime.tap_key(bar.water_key)
                     drank = True
                     drink_attempts += 1
@@ -442,7 +455,7 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                     ate = False
                     eat_tapped_at = None
                     continue
-                if not ate:
+                if not ate and (not has_tel or state.get('has_food')):
                     runtime.tap_key(bar.food_key)
                     ate = True
                     eat_attempts += 1
