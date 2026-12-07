@@ -5591,16 +5591,16 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         # Red-line exclusion checks: Raven Hill Cemetery (Mor'Ladim), Forlorn Rowe (Morbent Fel), Sven's Camp, Lupos, dense east Corner 10.
         for bad in ((0.200, 0.420), (0.175, 0.330), (0.080, 0.340), (0.326, 0.258), (0.2815, 0.2737)):
             self.assertFalse(in_field(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=bad[0], pos_y=bad[1])), bad)
-        # Inner elbow Corner 5 (0.139, 0.291) must flee SW (vy > 0, vx < 0) down the long west-bank runway, never north into river.
+        # Inner elbow Corner 5 (0.139, 0.291) and south west-arm (0.114, 0.378) now rush due West
+        # (vx < 0, vy >= 0) straight into the West River -> Westfall shore, NEVER north into river/wolves.
         h_c5 = duskwood_nw_escape_heading(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1389, pos_y=0.2912), attempt=0)
         vx_c5, vy_c5 = forward_vector(h_c5, 0.6667)
         self.assertLess(vx_c5, 0.0)
-        self.assertGreater(vy_c5, 0.0)
-        # South west-arm (y >= 0.35) must flee SW/S (vy > 0) toward West Bridge, NEVER north back into Lv21 wolves.
+        self.assertGreaterEqual(vy_c5, -1e-6)
         h_sw = duskwood_nw_escape_heading(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1141, pos_y=0.3783), attempt=0)
         vx_sw, vy_sw = forward_vector(h_sw, 0.6667)
         self.assertLess(vx_sw, 0.0)
-        self.assertGreater(vy_sw, 0.0)
+        self.assertGreaterEqual(vy_sw, -1e-6)
         self.assertEqual(DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK[0], (0.1920, 0.5140))
         self.assertTrue(in_field(make_state(
             map_id=0,
@@ -6168,17 +6168,19 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertLess(vx10, 0.0)
         self.assertGreater(vy10, 0.0)
 
-        # Every safe exit waypoint is inside duskwood_nw_escape_bounds, and trimming from a north-arm
-        # revive routes via the NW elbow (west of Forlorn Rowe) rather than cutting through Forlorn Rowe.
+        # Every safe exit waypoint is free of hard danger (west-river crossing is allowed), and
+        # trimming from a north-arm revive routes via the NW elbow straight west into the West River
+        # rather than cutting through Forlorn Rowe or running into the SW bank mob pack (0.106,0.440).
         for pt in DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS:
-            self.assertTrue(
-                duskwood_nw_escape_bounds(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1])),
+            self.assertFalse(
+                duskwood_nw_escape_bounds.hard_danger_fn(
+                    make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1])
+                ),
                 pt,
             )
         north_exit = trim_waypoints_from_position(DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS, (0.2198, 0.2609))
         self.assertEqual(north_exit[0], (0.1140, 0.2920))
-        self.assertIn((0.1209, 0.4255), north_exit)
-        self.assertEqual(north_exit[-1], (0.1060, 0.4400))
+        self.assertEqual(north_exit[-1], (0.0720, 0.2920))
 
         # cmd_recover --zone 16437 default routing and explicit ActionBarConfig forwarding.
         args = build_parser().parse_args(['recover', '--zone', str(HASH_ZONE_DUSKWOOD)])
@@ -6353,7 +6355,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             ambush_triggered = [False]
             combat = [False]
             ui_errors = [0]
-            hp = [95]  # 47.5% HP (< 60%) after combat!
+            hp = [155]  # Starts healthy (77.5% >= 70%) so ambush counterattack is eligible; drops to 95 (<60%) during fight.
             max_hp = 200
             target_hp = [137]
             xp = [7479]
@@ -6404,6 +6406,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                         ))
                         target_hp[0] = 0
                         combat[0] = False
+                        hp[0] = 95  # Took melee hit during fight -> 47.5% (<60%) triggers post-combat rest!
                         xp[0] += 88
                     elif vk == VK_0 and down and not combat[0]:
                         # Eating food restores HP above 68% threshold.
@@ -6848,13 +6851,13 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             def __exit__(self, *_exc):
                 self.send(False)
 
-        # Case A: Fleeing WSW (2.0 rad) inside Duskwood NW touches west bank soft edge x_min=0.0920.
-        # Must NOT boundary_stop or reverse 180 deg east; must slide <=90 deg South/SSE along the open
-        # west bank toward West Bridge until combat drops!
+        # Case A: Fleeing NW/N (0.4 rad) inside Duskwood NW touches north river soft edge y_min=0.2520
+        # (hard danger y < 0.2500). Must NOT boundary_stop or reverse 180 deg; must slide <=90 deg West
+        # along the safe north bank without entering the northern Nazferiti River!
         now = [0.0]
         seq = [1]
-        pos = [0.0935, 0.3750]  # Inside bounds, right next to west bank x_min=0.0920
-        facing = [2.0]  # WSW (dx < 0, dy > 0)
+        pos = [0.1650, 0.2535]  # Inside bounds, right next to north river y_min=0.2520
+        facing = [0.4]  # NNW (dx < 0, dy < 0)
         w_held = [False]
         combat = [True]
         clear_ticks = [0]
@@ -6874,8 +6877,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 dx, dy = forward_vector(facing[0], DUSKWOOD_XY_RATIO)
                 pos[0] += dx * 0.0035
                 pos[1] += dy * 0.0035
-                # Combat breaks once we slide south down the open west bank past y=0.405.
-                if combat[0] and pos[1] >= 0.4050:
+                # Combat breaks once we slide west along the safe bank past x=0.140.
+                if combat[0] and pos[0] <= 0.1400:
                     combat[0] = False
             elif not combat[0]:
                 clear_ticks[0] += 1
@@ -6899,7 +6902,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 read=read_a,
                 send=send_a,
                 running=lambda: True,
-                heading_fn=lambda _s: 2.0,  # WSW right into x_min=0.0920
+                heading_fn=lambda _s: 0.4,  # NNW right into north river y_min=0.2520
                 in_bounds=duskwood_nw_escape_bounds,
                 allow_nova=False,
                 max_run_s=20.0,
@@ -6912,10 +6915,10 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertGreaterEqual(len(rec_a['boundary_slides']), 1, rec_a)
         for slide in rec_a['boundary_slides']:
             self.assertLessEqual(abs(slide['turn_rad']), math.pi / 2 + 1e-6, slide)
-            _vx, vy = forward_vector(slide['to_heading'], DUSKWOOD_XY_RATIO)
-            self.assertGreater(vy, 0.0, slide)  # Slid southward along open west bank!
-        self.assertGreaterEqual(pos[1], 0.4050)
-        self.assertGreaterEqual(pos[0], 0.0880)  # Never crossed into western river water!
+            vx, _vy = forward_vector(slide['to_heading'], DUSKWOOD_XY_RATIO)
+            self.assertLess(vx, 0.0, slide)  # Slid westward along safe north bank!
+        self.assertLessEqual(pos[0], 0.1400)
+        self.assertGreaterEqual(pos[1], 0.2500)  # Never crossed into northern Nazferiti River!
 
         # Case B: Fleeing South (pi) reaches SW soft edge y_max=0.4480 while combat=True.
         # Escape-first continues south along safe West Bridge road without stopping or reversing north!
@@ -6977,6 +6980,477 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertEqual(rec_b['boundary_slides'][0]['mode'], 'soft_escape_continue', rec_b['boundary_slides'])
         self.assertLessEqual(abs(rec_b['boundary_slides'][0]['turn_rad']), math.pi / 2 + 1e-6)
         self.assertGreaterEqual(pos_b[1], 0.4560)
+
+    def test_flee_only_and_low_hp_or_no_frost_armor_gate_skips_counterattack_in_safe_finish(self):
+        from unittest.mock import patch
+        from wowclient.constants import EVENT_CAST_SUCCEEDED, SPELL_FROST_NOVA, VK_1, VK_7, VK_W
+        from wowclient.navigation import duskwood_nw_escape_bounds, duskwood_nw_escape_heading
+
+        for label, extra_state, flee_flag in (
+            ('flee_only_flag', dict(health=217, max_health=217, frost_armor=True), True),
+            ('low_hp_below_70pct', dict(health=140, max_health=217, frost_armor=True), False),
+            ('no_frost_armor', dict(health=217, max_health=217, frost_armor=False), False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                now = [100.0]
+                seq = [1]
+                keys_down = []
+                combat = [True]
+                pos = [0.1150, 0.3900]
+                facing = [math.pi / 2]
+                events = []
+                ev_serial = [1]
+                img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+                class FleeBackend:
+                    def send_key(self, vk, down):
+                        if down:
+                            keys_down.append(vk)
+                        if vk == VK_7 and down:
+                            ev_serial[0] += 1
+                            events.append(dict(
+                                serial=ev_serial[0],
+                                kind=EVENT_CAST_SUCCEEDED,
+                                spell=SPELL_FROST_NOVA,
+                                at=int(now[0] * 1000),
+                                reason=0,
+                            ))
+                        elif vk == VK_W and down:
+                            pos[0] -= 0.015
+                            combat[0] = False
+
+                    def move_mouse_rel(self, *_a): pass
+                    def mouse_button(self, *_a): pass
+                    def modifier_held(self): return False
+
+                def snap_turn(goal, st_in, **_kw):
+                    facing[0] = goal % math.tau
+                    return dict(st_in, facing=facing[0]), [dict(key=37, duration=0.05, game_ms=st_in['game_ms'])]
+
+                def decode_fake(_im):
+                    seq[0] += 1
+                    now[0] += 0.30
+                    st = make_state(
+                        seq=seq[0],
+                        game_ms=int(now[0] * 1000),
+                        combat=combat[0],
+                        pos_x=pos[0],
+                        pos_y=pos[1],
+                        facing=facing[0],
+                        map_id=0,
+                        zone_hash=16437,
+                        target_guid='0xWOLF_FLEE',
+                        target_exists=combat[0],
+                        target_attackable=combat[0],
+                        target_class=1,
+                        target_level=7,
+                        target_health=137,
+                        target_max_health=137,
+                        spell_range=1,
+                        attacker_guid='0xWOLF_FLEE' if combat[0] else ZERO_GUID,
+                        attacker_serial=1 if combat[0] else 0,
+                        attacker_at=int(now[0] * 1000),
+                        event_serial=ev_serial[0],
+                        events=events[-4:],
+                        **extra_state,
+                    )
+                    return st
+
+                tel = TelemetryReader(
+                    capture=lambda: img,
+                    display_check=lambda: dict(ready=True),
+                    decode_fn=decode_fake,
+                    clock=lambda: now[0],
+                )
+                with patch('wowclient.combat.turn_and_confirm', side_effect=snap_turn), \
+                     ClientRuntime(
+                         run_name=f'flee_gate_{label}',
+                         run_dir=Path(tmp) / 'run',
+                         telemetry=tel,
+                         input_backend=FleeBackend(),
+                         clock=lambda: now[0],
+                         sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                     ) as rt:
+                    fin = wowclient.ensure_safe_finish(
+                        rt,
+                        after='none',
+                        escape_heading_fn=duskwood_nw_escape_heading,
+                        escape_bounds_fn=duskwood_nw_escape_bounds,
+                        flee_only=flee_flag,
+                        lease_type=InstantLease,
+                    )
+                self.assertEqual(fin['result'], 'drained_no_logout', (label, fin))
+                # Must NEVER press Fireball (VK_1) / counterattack; must press instant Frost Nova (VK_7) + W!
+                self.assertNotIn(VK_1, keys_down, (label, keys_down))
+                self.assertIn(VK_7, keys_down, (label, keys_down))
+                self.assertIn(VK_W, keys_down, (label, keys_down))
+                self.assertEqual(fin['ambushes'][0]['decision'], 'flee_only_escape', (label, fin))
+
+    def test_duskwood_west_river_escape_corridor_no_oob_diverging_and_westfall_shore_push(self):
+        from unittest.mock import patch
+        from client_forward_escape import angle_error
+        from wowclient.constants import (
+            DUSKWOOD_XY_RATIO,
+            EVENT_CAST_SUCCEEDED,
+            HASH_ZONE_DUSKWOOD,
+            HASH_ZONE_ELWYNN_FOREST,
+            HASH_ZONE_WESTFALL,
+            SPELL_FROST_NOVA,
+            VK_7,
+            VK_W,
+        )
+        from wowclient.navigation import (
+            duskwood_nw_escape_bounds,
+            duskwood_nw_escape_heading,
+            forward_vector,
+        )
+        from wowclient.patrol import DUSKWOOD_NW_EXCLUSIONS, DUSKWOOD_NW_POLYGON, make_polygon_bounds
+
+        # 1. Strict separation: patrol polygon still enforces x >= 0.095, while escape hard_danger
+        #    allows West River (x < 0.088), south West Bridge (y > 0.505), and Westfall / Elwynn.
+        in_patrol = make_polygon_bounds(
+            DUSKWOOD_NW_POLYGON,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            allowed_subzones=None,
+            exclusion_boxes=DUSKWOOD_NW_EXCLUSIONS,
+        )
+        self.assertFalse(in_patrol(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.085, pos_y=0.400)))
+        hard_danger = duskwood_nw_escape_bounds.hard_danger_fn
+        self.assertFalse(hard_danger(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.075, pos_y=0.5127)))
+        self.assertFalse(hard_danger(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1014, pos_y=0.5127)))
+        self.assertFalse(hard_danger(make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.665, pos_y=0.520)))
+        self.assertFalse(hard_danger(make_state(map_id=0, zone_hash=HASH_ZONE_ELWYNN_FOREST, pos_x=0.300, pos_y=0.800)))
+        # Elites / cemetery / Forlorn Rowe / Lupos / far-east / north river remain hard danger!
+        for bad in ((0.200, 0.420), (0.175, 0.330), (0.2198, 0.2609), (0.280, 0.270), (0.150, 0.240)):
+            self.assertTrue(hard_danger(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=bad[0], pos_y=bad[1])), bad)
+
+        # 2. Escape heading on west arm (e.g. corpse 0.1014, 0.5127) and in Westfall is due West (pi/2).
+        h_corpse = duskwood_nw_escape_heading(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1014, pos_y=0.5127))
+        self.assertAlmostEqual(angle_error(h_corpse, math.pi / 2), 0.0, places=4)
+        h_wf = duskwood_nw_escape_heading(make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.670, pos_y=0.515))
+        self.assertAlmostEqual(angle_error(h_wf, math.pi / 2), 0.0, places=4)
+        # Sven's Camp band (y=0.340) tilts WSW to clear tents (0.070..0.096, 0.325..0.358).
+        h_sven = duskwood_nw_escape_heading(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1040, pos_y=0.3400))
+        vx_s, vy_s = forward_vector(h_sven, DUSKWOOD_XY_RATIO)
+        self.assertLess(vx_s, 0.0)
+        self.assertGreater(vy_s, 0.0)
+
+        # 3. retreat_with_nova starting outside soft bounds at (0.1014, 0.5127) flees due West across
+        #    West River into Westfall (zone_hash=36615) WITHOUT triggering `oob_diverging`, fires
+        #    instant Frost Nova (7), and pushes >= 2.5s onto dry Westfall shore!
+        class MultiPollLease:
+            def __init__(self, send, seconds, press=True):
+                self.send = send
+                self.press = press
+                self._polls = 0
+                self.expired = self
+            def wait(self, _timeout=0.0):
+                self._polls += 1
+                return self._polls > 120
+            def __enter__(self):
+                if self.press:
+                    self.send(True)
+                return self
+            def __exit__(self, *_exc):
+                self.send(False)
+
+        now = [0.0]
+        seq = [1]
+        pos = [0.1014, 0.5127]
+        zone = [HASH_ZONE_DUSKWOOD]
+        facing = [math.pi / 2]
+        w_held = [False]
+        combat = [True]
+        keys_down = []
+        ev_serial = [1]
+        events = []
+
+        def send(vk, down):
+            if down:
+                keys_down.append(vk)
+            if vk == VK_W:
+                w_held[0] = down
+            elif vk == VK_7 and down:
+                ev_serial[0] += 1
+                events.append(dict(
+                    serial=ev_serial[0],
+                    kind=EVENT_CAST_SUCCEEDED,
+                    spell=SPELL_FROST_NOVA,
+                    at=int(now[0] * 1000),
+                    reason=0,
+                ))
+
+        def snap_turn(goal, st_in, **_kw):
+            facing[0] = goal % math.tau
+            return dict(st_in, facing=facing[0]), [dict(key=37, duration=0.05, game_ms=st_in['game_ms'])]
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.25
+            if w_held[0]:
+                dx, dy = forward_vector(facing[0], DUSKWOOD_XY_RATIO)
+                pos[0] += dx * 0.005
+                pos[1] += dy * 0.005
+                if zone[0] == HASH_ZONE_DUSKWOOD and pos[0] <= 0.072:
+                    zone[0] = HASH_ZONE_WESTFALL
+                    pos[0] = 0.670
+                    pos[1] = 0.520
+                    combat[0] = False
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                combat=combat[0],
+                dead=False,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=facing[0],
+                speed=7.0 if w_held[0] else 0.0,
+                map_id=0,
+                zone_hash=zone[0],
+                event_serial=ev_serial[0],
+                events=events[-4:],
+            )
+
+        with patch('wowclient.combat.turn_and_confirm', side_effect=snap_turn):
+            rec = retreat_with_nova(
+                read(),
+                read=read,
+                send=send,
+                running=lambda: True,
+                heading_fn=duskwood_nw_escape_heading,
+                in_bounds=duskwood_nw_escape_bounds,
+                allow_nova=True,
+                nova_require_close=False,
+                max_run_s=25.0,
+                shore_push_s=2.5,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=MultiPollLease,
+            )
+        self.assertNotIn('boundary_stop', rec, rec)
+        self.assertNotEqual(rec.get('boundary_stop_reason'), 'oob_diverging', rec)
+        self.assertTrue(rec['combat_exit_passed'], rec)
+        self.assertTrue(rec.get('crossed_to_westfall'), rec)
+        self.assertGreaterEqual(rec.get('shore_push_s', 0.0), 2.5, rec)
+        self.assertEqual(rec['after']['zone_hash'], HASH_ZONE_WESTFALL)
+        self.assertIn(VK_7, keys_down)
+        self.assertLess(pos[0], 0.650)  # Pushed well onshore west of Westfall east bank!
+
+    def test_accept_corpse_countdown_135s_default_and_gear_damaged_detection(self):
+        import inspect
+        from wowclient.recovery import _detect_gear_damaged, accept_corpse_popup_servo
+
+        sig = inspect.signature(accept_corpse_popup_servo)
+        self.assertGreaterEqual(sig.parameters['countdown_timeout'].default, 135.0)
+
+        # Broken Lv20 gear (517 HP vs 727 intact / 600 level floor) -> gear_damaged=True.
+        damaged_floor, d1 = _detect_gear_damaged(make_state(level=20, max_health=517))
+        self.assertTrue(damaged_floor, d1)
+        self.assertEqual(d1.get('reason'), 'max_health_below_level_floor')
+
+        damaged_drop, d2 = _detect_gear_damaged(make_state(level=20, max_health=620), baseline_max_health=727)
+        self.assertTrue(damaged_drop, d2)
+        self.assertEqual(d2.get('reason'), 'max_health_dropped')
+
+        ok_intact, d3 = _detect_gear_damaged(make_state(level=20, max_health=727), baseline_max_health=727)
+        self.assertFalse(ok_intact, d3)
+
+        # Verify accept_corpse_popup_servo waits through a 120s countdown without timing out!
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+            world = FakeCursorWorld(
+                start_xy=(500, 500),
+                target_xy=(750, 620),
+                gain=(1.5, -1.5),
+                focus_field='corpse_popup_focused',
+            )
+            clicked = [False]
+
+            class CountdownBackend:
+                def send_key(self, *_a): pass
+                def move_mouse_rel(self, dx, dy): world.move_rel(dx, dy)
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        clicked[0] = True
+                def modifier_held(self): return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.25 if seq[0] < 4 else (1.0 if now[0] < 120.0 else 0.10)
+                if clicked[0]:
+                    return make_state(seq=seq[0], game_ms=int(now[0] * 1000), dead=False, health=258, max_health=517, level=20)
+                popup_state = 1 if now[0] < 120.0 else 2
+                st = world.read(dict(
+                    dead=True,
+                    health=1,
+                    max_health=517,
+                    level=20,
+                    corpse_exists=True,
+                    corpse_x=0.1014,
+                    corpse_y=0.5127,
+                    corpse_popup_state=popup_state,
+                    corpse_popup_x=750,
+                    corpse_popup_y=620,
+                ))
+                st['sequence'] = seq[0]
+                st['game_ms'] = int(now[0] * 1000)
+                return st
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='countdown_120s_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=CountdownBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                res = accept_corpse_popup_servo(rt)
+            self.assertEqual(res['result'], 'resurrected', res)
+            self.assertGreaterEqual(now[0], 120.0)
+
+    def test_patrol_startup_buffs_and_rests_before_ensure_in_field(self):
+        from wowclient.constants import (
+            EVENT_CAST_SUCCEEDED,
+            HASH_ZONE_DUSKWOOD,
+            SPELL_ARCANE_INTELLECT,
+            SPELL_FROST_ARMOR,
+            VK_0,
+            VK_2,
+            VK_4,
+            VK_W,
+        )
+        from wowclient.patrol import (
+            DUSKWOOD_NW_EXCLUSIONS,
+            DUSKWOOD_NW_LOOP,
+            DUSKWOOD_NW_POLYGON,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            # Start in Duskwood safe west-bank logout corridor OUTSIDE DUSKWOOD_NW_POLYGON (y=0.435 > 0.422),
+            # with missing Frost Armor, missing Arcane Intellect, and half HP (350/727)!
+            pos = [0.1180, 0.4350]
+            facing = [0.0]
+            st_vars = dict(
+                health=350,
+                max_health=727,
+                power=900,
+                max_power=1100,
+                frost_armor=False,
+                arcane_intellect=False,
+                eating=False,
+                ev_serial=1,
+                events=[],
+            )
+            order = []
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class StartupBackend:
+                def send_key(self, vk, down):
+                    if not down:
+                        return
+                    if vk == VK_2:
+                        order.append('frost_armor')
+                        st_vars['frost_armor'] = True
+                        st_vars['ev_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['ev_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_FROST_ARMOR,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_4:
+                        order.append('arcane_intellect')
+                        st_vars['arcane_intellect'] = True
+                        st_vars['ev_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['ev_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_ARCANE_INTELLECT,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_0:
+                        order.append('eat')
+                        st_vars['eating'] = True
+                        st_vars['health'] = st_vars['max_health']
+                    elif vk == VK_W:
+                        order.append('move_into_field')
+                        pos[1] = 0.4120
+
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.20
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(now[0] * 1000),
+                    map_id=0,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    health=st_vars['health'],
+                    max_health=st_vars['max_health'],
+                    power=st_vars['power'],
+                    max_power=st_vars['max_power'],
+                    frost_armor=st_vars['frost_armor'],
+                    arcane_intellect=st_vars['arcane_intellect'],
+                    consumables_telemetry=True,
+                    has_food=True,
+                    has_water=True,
+                    eating=st_vars['eating'],
+                    known_spells=[116, 120, 122, 133, 168, SPELL_ARCANE_INTELLECT],
+                    event_serial=st_vars['ev_serial'],
+                    events=st_vars['events'],
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='patrol_startup_order_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=StartupBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                cfg = PatrolConfig(
+                    waypoints=DUSKWOOD_NW_LOOP,
+                    bounds_polygon=DUSKWOOD_NW_POLYGON,
+                    bounds_exclusions=DUSKWOOD_NW_EXCLUSIONS,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    allowed_subzones=None,
+                    time_budget_s=6.0,
+                )
+                res = run_patrol(rt, cfg, lease_type=InstantLease)
+            self.assertNotEqual(res['result'], 'outside_patrol_bounds', res)
+            self.assertIn('frost_armor', order, order)
+            self.assertIn('arcane_intellect', order, order)
+            self.assertIn('eat', order, order)
+            self.assertIn('move_into_field', order, order)
+            # Frost Armor, Arcane Intellect, and Eat MUST all occur BEFORE first movement into the mob field!
+            first_move = order.index('move_into_field')
+            self.assertLess(order.index('frost_armor'), first_move, order)
+            self.assertLess(order.index('arcane_intellect'), first_move, order)
+            self.assertLess(order.index('eat'), first_move, order)
 
 
 if __name__ == '__main__':

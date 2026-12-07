@@ -623,13 +623,22 @@ def duskwood_nw_escape_bounds(state):
 
 
 def _duskwood_nw_hard_danger(state):
-    """Fatal hard-danger zones in Duskwood NW: river crossing, Elites, and far-east cluster."""
-    if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_DUSKWOOD:
+    """Fatal hard-danger zones in Duskwood NW escape: Elites/exclusions, north river, far-east cluster.
+
+    Western river crossing (`x < 0.0880`), south road to West Bridge (`y > 0.5050`), and
+    adjacent safe zones (`HASH_ZONE_WESTFALL`, `HASH_ZONE_ELWYNN_FOREST`) are explicitly
+    ALLOWED as emergency escape and corpse-revive exit corridors.
+    """
+    if state.get('map_id') != 0:
+        return True
+    zone = state.get('zone_hash')
+    if zone in (HASH_ZONE_WESTFALL, HASH_ZONE_ELWYNN_FOREST):
+        return False
+    if zone != HASH_ZONE_DUSKWOOD:
         return True
     x, y = state['pos_x'], state['pos_y']
-    # Northern Nazferiti River (y < 0.250), western river water (x < 0.088),
-    # far-east Lupos/Corner-10 dense cluster (x > 0.272), or far south past West Bridge road (y > 0.505).
-    if x < 0.0880 or x > 0.2720 or y < 0.2500 or y > 0.5050:
+    # Northern Nazferiti River (y < 0.250) and far-east Lupos/Corner-10 dense cluster (x > 0.272).
+    if x > 0.2720 or y < 0.2500:
         return True
     for ex0, ex1, ey0, ey1 in _DUSKWOOD_NW_EXCLUSIONS:
         if ex0 <= x <= ex1 and ey0 <= y <= ey1:
@@ -637,9 +646,25 @@ def _duskwood_nw_hard_danger(state):
     return False
 
 
+def _duskwood_nw_west_river_escape_ok(state, heading):
+    """True when fleeing westward into/across West River or pushing ashore in Westfall."""
+    if state.get('map_id') != 0:
+        return False
+    if abs(angle_error(heading % math.tau, math.pi / 2)) > 1.15:
+        return False
+    zone = state.get('zone_hash')
+    if zone == HASH_ZONE_WESTFALL:
+        return True
+    if zone == HASH_ZONE_DUSKWOOD:
+        x, y = state['pos_x'], state['pos_y']
+        return x <= 0.1550 and y >= 0.2800 and not _duskwood_nw_hard_danger(state)
+    return False
+
+
 duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.2680, 0.2520, 0.4480)
 duskwood_nw_escape_bounds.exclusion_boxes = _DUSKWOOD_NW_EXCLUSIONS
 duskwood_nw_escape_bounds.hard_danger_fn = _duskwood_nw_hard_danger
+duskwood_nw_escape_bounds.corridor_escape_fn = _duskwood_nw_west_river_escape_ok
 
 
 def duskwood_nw_safe_start_corridor(state):
@@ -667,20 +692,37 @@ DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK = (
     (0.1180, 0.4120),
 )
 
-# Verified low-mob live exit route for Duskwood NW corpse recovery:
-# Routes north-arm revives west via the open NW elbow (west of Forlorn Rowe) and then south
-# down the Hushed Bank to the low-mob SW flat (0.1209, 0.4255) and West Bridge (0.1060, 0.4400).
-# `trim_waypoints_from_position` automatically skips north waypoints when reviving on the west bank.
+# Verified safe exit route for Duskwood NW corpse recovery:
+# North-arm revives route west via the open NW elbow (west of Forlorn Rowe) and then straight west
+# into the West River -> Westfall east bank (never running into the SW bank mob pack at 0.106,0.440).
+# West-arm revives (`x <= 0.145, y >= 0.285`) go directly due West across the West River into Westfall.
 DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS = (
     (0.1140, 0.2920),
-    (0.1140, 0.3550),
-    (0.1209, 0.4255),
-    (0.1060, 0.4400),
+    (0.0720, 0.2920),
 )
 
 
 def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None):
-    """Three-region L-shape safe escape: NEVER tilt north (dy < 0), clear Lupos, and avoid >90 deg reversals."""
+    """Emergency escape heading for Duskwood NW with direct West-River -> Westfall crossing.
+
+    - Already in Westfall (`zone_hash=36615`): keep heading due West onto dry east bank until clear.
+    - West arm (`x <= 0.145, y >= 0.285`): head straight due West (`pi/2 ≈ 1.5708`) into the West
+      River and swim across to Westfall east shore (with slight WSW detour around Sven's Camp
+      tents at `y in [0.318, 0.362]`).
+    - North arm (`x > 0.145`): bypass Lupos south flank / head W/WSW toward NW elbow, never north.
+    """
+    if state.get('zone_hash') == HASH_ZONE_WESTFALL:
+        westfall_shore = (
+            math.pi / 2,
+            math.pi / 2 + 0.14,
+            math.pi / 2 - 0.14,
+            math.pi / 2 + 0.24,
+        )
+        return clamp_escape_heading(
+            westfall_shore[attempt % len(westfall_shore)],
+            prev_heading,
+            max_turn=math.pi / 2,
+        )
     x, y = xy(state)
     if x > 0.205 and y <= 0.275:
         # Near/east of Lupos west-roam pocket (0.2198, 0.2609): dip SW to the south flank
@@ -701,35 +743,43 @@ def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None):
             (0.1060, max(y, 0.2950)),  # West-southwest staying strictly south of river
         )
         h = heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
-    elif x >= 0.136 and y <= 0.298:
+    elif x <= 0.145 and y >= 0.285:
+        # West arm: rush straight West into the West River and swim across to Westfall east shore!
+        if 0.3180 <= y <= 0.3620:
+            # Clear Sven's Camp tents (0.0700..0.0960, 0.3250..0.3580) via WSW into the river
+            # (strictly dy >= 0 so escape headings NEVER tilt north).
+            sven_bypass = (
+                heading_to((x, y), (0.0600, max(y + 0.036, 0.3720)), xy_ratio=DUSKWOOD_XY_RATIO),
+                heading_to((x, y), (0.0650, max(y + 0.045, 0.3820)), xy_ratio=DUSKWOOD_XY_RATIO),
+                heading_to((x, y), (0.0680, max(y + 0.050, 0.3900)), xy_ratio=DUSKWOOD_XY_RATIO),
+                heading_to((x, y), (0.0600, max(y + 0.055, 0.3950)), xy_ratio=DUSKWOOD_XY_RATIO),
+            )
+            h = sven_bypass[attempt % len(sven_bypass)]
+        else:
+            west_river_headings = (
+                math.pi / 2,
+                math.pi / 2 + 0.12,
+                math.pi / 2 + 0.22,
+                math.pi / 2 + 0.30,
+            )
+            h = west_river_headings[attempt % len(west_river_headings)]
+    elif x > 0.145 and y <= 0.298:
         elbow_targets = (
-            (0.1100, 0.3750),          # Long SW runway down open Hushed Bank (west of Forlorn Rowe & cemetery)
-            (0.1140, 0.4050),          # SSW full west-bank runway
-            (0.1040, max(y, 0.3150)),  # WSW open grass
-            (0.1040, max(y, 0.2920)),  # Due West fallback
+            (0.0850, max(y + 0.015, 0.2950)),  # WSW straight across NW elbow toward West River
+            (0.1100, 0.3750),                  # Long SW runway down open Hushed Bank (west of Forlorn Rowe)
+            (0.1040, max(y, 0.3150)),          # WSW open grass
+            (0.1040, max(y, 0.2920)),          # Due West fallback
         )
         h = heading_to((x, y), elbow_targets[attempt % len(elbow_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
-    elif y <= 0.335:
-        # Upper west bank: ALWAYS keep target_y > y so retry attempts NEVER reverse north into pursuers.
-        upper_west = (
-            (0.1140, max(y + 0.045, 0.4050)),  # South along open Hushed Bank (west of cemetery x>=0.134)
-            (0.1100, max(y + 0.040, 0.3750)),  # SSW staying east of Sven's Camp
-            (0.1180, max(y + 0.045, 0.3950)),  # SSE/S inner west lane (strictly south, never north!)
-            (0.1060, max(y + 0.035, 0.3650)),  # South-southwest open grass
-        )
-        h = heading_to((x, y), upper_west[attempt % len(upper_west)], xy_ratio=DUSKWOOD_XY_RATIO)
     else:
-        # Lower west bank (y > 0.335): ALWAYS target_y > y so crossing y=0.395..0.448 NEVER causes
-        # a >90 deg northward reversal; when hugging the west river edge (x <= 0.098), slide S/SSE
-        # along the open bank toward West Bridge while staying strictly west of cemetery (x < 0.134).
-        bank_x = max(0.1020, x + 0.006) if x <= 0.0980 else 0.0980
-        lower_west = (
-            (bank_x, max(y + 0.035, 0.4400)),  # SW/S toward open south-west bank & West Bridge road
-            (0.1060, max(y + 0.035, 0.4450)),  # South-southwest open grass west of cemetery
-            (0.1140, max(y + 0.035, 0.4450)),  # South open bank fallback (west of cemetery x>=0.134)
-            (0.1020, max(y + 0.040, 0.4480)),  # SSW deep West Bridge runway
+        # Fallback (e.g. NW corner y < 0.285 or east of west arm): head W/WSW toward West River.
+        fallback_targets = (
+            (0.0720, max(y + 0.012, 0.2920)),
+            (0.0720, max(y + 0.025, 0.3050)),
+            (0.0850, max(y + 0.020, 0.2950)),
+            (0.0720, max(y + 0.035, 0.3150)),
         )
-        h = heading_to((x, y), lower_west[attempt % len(lower_west)], xy_ratio=DUSKWOOD_XY_RATIO)
+        h = heading_to((x, y), fallback_targets[attempt % len(fallback_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
     return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
 
 

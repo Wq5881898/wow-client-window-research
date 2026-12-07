@@ -148,7 +148,8 @@ def _maybe_enter_first(rt, args, *, expect_ghost=False):
 
 def _run_safe_finish(rt, args, action_bar=None, *,
                      escape_heading_fn=eastvale_safe_escape_heading,
-                     escape_bounds_fn=eastvale_safe_escape_bounds):
+                     escape_bounds_fn=eastvale_safe_escape_bounds,
+                     flee_only=False):
     after = getattr(args, 'after', 'logout')
     ref = _load_reference_image(getattr(args, 'logout_reference', ''), 'park_before.png')
     fin = ensure_safe_finish(
@@ -159,6 +160,7 @@ def _run_safe_finish(rt, args, action_bar=None, *,
         guard_duration_s=getattr(args, 'guard_seconds', 120.0),
         escape_heading_fn=escape_heading_fn,
         escape_bounds_fn=escape_bounds_fn,
+        flee_only=flee_only,
     )
     rt.report['safe_finish'] = fin
     return fin
@@ -323,11 +325,13 @@ def cmd_recover(args):
                 waypoints=waypoints,
                 exit_waypoints=exit_waypoints,
                 expected_zone_hash=args.zone,
+                expected_max_health=getattr(args, 'expected_max_health', None),
                 inspect_only=args.inspect_only,
                 certify_seconds=args.certify_seconds,
                 exit_heading_fn=heading_fn,
                 in_bounds=bounds_fn,
                 action_bar=action_bar,
+                flee_only=True,
             )
             if rel_rec is not None:
                 rec['release'] = rel_rec
@@ -340,6 +344,7 @@ def cmd_recover(args):
                     args,
                     escape_heading_fn=heading_fn,
                     escape_bounds_fn=bounds_fn,
+                    flee_only=True,
                 )
                 if rec is not None:
                     rec['safe_finish'] = fin
@@ -955,6 +960,7 @@ def build_parser():
     p_rec.add_argument('--no-exit', action='store_true', help='Skip live exit route after resurrection')
     p_rec.add_argument('--inspect-only', action='store_true', help='Verify popup hover without clicking')
     p_rec.add_argument('--certify-seconds', type=float, default=32.0)
+    p_rec.add_argument('--expected-max-health', type=int, default=None, help='Baseline intact max_health for gear-damage detection')
     p_rec.set_defaults(func=cmd_recover)
 
     p_walk = sub.add_parser('walk', help='Walk a verified live route with Frost Armor & ambush defense')

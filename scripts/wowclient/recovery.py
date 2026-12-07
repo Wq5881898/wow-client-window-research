@@ -17,6 +17,7 @@ import math
 import time
 
 from client_ambush_response import AmbushResponse
+from client_forward_escape import angle_error
 from client_frame_guard import FrameGuard
 from client_live_state import name_hash
 from client_read_fresh import find_logout_button, game_menu_open
@@ -27,18 +28,24 @@ from client_timed_key import TimedKey
 from .combat import NovaTracker, ensure_frost_armor, handle_ambush, retreat_with_nova
 from .constants import (
     ActionBarConfig,
+    DUSKWOOD_XY_RATIO,
     HASH_STATIC_POPUP_BUTTON1,
+    HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_WESTFALL,
     PLAYER_GUID_PROBEHUMAN,
     SCREEN_MAIN_MENU_BUTTON,
     SCREEN_MENU_RETURN_BUTTON,
     VK_RETURN,
+    VK_W,
 )
 from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
 from .navigation import (
     EASTVALE_GRASS_TO_WEST_EXIT,
     EASTVALE_GY_TO_GRASS_WAYPOINTS,
     clamp_escape_heading,
+    duskwood_nw_escape_bounds,
+    duskwood_nw_escape_heading,
     eastvale_safe_escape_bounds,
     eastvale_safe_escape_heading,
     follow_waypoints,
@@ -226,7 +233,61 @@ def release_spirit_servo(runtime, *, screen_xy=(960, 220), aim_budget=6.0, wait_
     return dict(result='ghost_wait_timeout', state=last_st)
 
 
-def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=65.0,
+def _should_flee_only(state, flee_only=False):
+    """True when combat defense must skip counterattack casting and flee immediately with Frost Nova."""
+    if flee_only:
+        return True
+    if not state:
+        return False
+    max_hp = state.get('max_health', 0) or 0
+    if max_hp > 0 and state.get('health', 0) < (max_hp * 0.70):
+        return True
+    if 'frost_armor' in state and not state.get('frost_armor'):
+        return True
+    return False
+
+
+def _detect_gear_damaged(state, *, baseline_max_health=None):
+    """Detect broken/red gear from abnormally low or dropped `max_health`."""
+    max_hp = int((state or {}).get('max_health') or 0)
+    level = int((state or {}).get('level') or 0)
+    detail = dict(max_health=max_hp, level=level)
+    if baseline_max_health and baseline_max_health > 0:
+        detail['baseline_max_health'] = int(baseline_max_health)
+        if max_hp > 0 and max_hp <= int(baseline_max_health * 0.90):
+            detail['reason'] = 'max_health_dropped'
+            return True, detail
+    if level >= 15 and max_hp > 0:
+        expected_floor = level * 30
+        detail['expected_min_max_health'] = expected_floor
+        if max_hp < expected_floor:
+            detail['reason'] = 'max_health_below_level_floor'
+            return True, detail
+    return False, detail
+
+
+def _should_use_duskwood_west_river_exit(state, expected_zone_hash, exit_heading_fn, in_bounds):
+    """True when reviving on Duskwood NW west arm and west-river crossing to Westfall is enabled."""
+    if not state or state.get('map_id') != 0:
+        return False
+    if expected_zone_hash != HASH_ZONE_DUSKWOOD and state.get('zone_hash') != HASH_ZONE_DUSKWOOD:
+        return False
+    uses_duskwood_escape = (
+        exit_heading_fn is duskwood_nw_escape_heading
+        or in_bounds is duskwood_nw_escape_bounds
+        or getattr(in_bounds, 'corridor_escape_fn', None) is not None
+    )
+    if not uses_duskwood_escape:
+        return False
+    if state.get('zone_hash') == HASH_ZONE_WESTFALL:
+        return True
+    if state.get('zone_hash') == HASH_ZONE_DUSKWOOD:
+        x, y = xy(state)
+        return x <= 0.1450 and y >= 0.2850
+    return False
+
+
+def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0,
                               aim_budget=5.0, max_steps=32,
                               max_transient_capture_failures=3):
     """Accept a v19-verified `Resurrect now?` popup using closed-loop relative cursor servo.
@@ -348,6 +409,7 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                            require_full_hp=True, ambush_state=None,
                            nova_tracker=None, exit_heading_fn=None,
                            in_bounds=None, action_bar=None,
+                           flee_only=False,
                            lease_type=TimedKey):
     """Certify continuous alive, out-of-combat, stationary survival via `SurvivalWatch`."""
     runtime.phase('certify_quiet_survival')
@@ -393,7 +455,7 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
             return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
         if state['combat']:
             rest_done_for_stretch = False
-            if state.get('max_health', 0) > 0 and state['health'] < (state['max_health'] * 0.70):
+            if _should_flee_only(state, flee_only):
                 esc = retreat_with_nova(
                     state,
                     read=lambda: runtime.read(allow_ui_open=True),
@@ -403,6 +465,7 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                     heading_fn=exit_heading_fn,
                     in_bounds=in_bounds,
                     allow_nova=True,
+                    nova_require_close=False,
                     action_bar=bar,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
@@ -518,11 +581,13 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                               direct_corpse_approach=True,
                               expected_zone_hash=HASH_ZONE_ELWYNN_FOREST,
                               expected_corpse=None,
+                              expected_max_health=None,
                               inspect_only=False,
                               certify_seconds=32.0,
                               exit_heading_fn=None,
                               in_bounds=None,
                               action_bar=None,
+                              flee_only=True,
                               ghost_timeout=110.0,
                               exit_timeout=85.0):
     """End-to-end ghost corpse run -> pre-align -> closed-loop accept -> live exit -> 32s certify.
@@ -617,12 +682,14 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             rec.update(result='corpse_approach_' + walk_reason, final=state)
             return rec
 
-    # Step 2: pre-align facing toward the first exit waypoint while still a safe ghost.
-    if exit_waypoints and not inspect_only:
-        runtime.phase('ghost_prealign_exit')
-        exit_route = trim_waypoints_from_position(exit_waypoints, xy(state))
-        if exit_route:
-            face_out = heading_to(xy(state), exit_route[0])
+    # Step 2: pre-align facing toward the open exit while still a safe ghost.
+    use_west_river_exit = _should_use_duskwood_west_river_exit(
+        state, expected_zone_hash, exit_heading_fn, in_bounds
+    )
+    if not inspect_only:
+        if use_west_river_exit:
+            runtime.phase('ghost_prealign_exit')
+            face_out = (exit_heading_fn or duskwood_nw_escape_heading)(state)
             turn_to(
                 face_out,
                 state,
@@ -634,6 +701,22 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                 clock=runtime.clock,
             )
             state = runtime.read(allow_ui_open=True)
+        elif exit_waypoints:
+            runtime.phase('ghost_prealign_exit')
+            exit_route = trim_waypoints_from_position(exit_waypoints, xy(state))
+            if exit_route:
+                face_out = heading_to(xy(state), exit_route[0])
+                turn_to(
+                    face_out,
+                    state,
+                    read=lambda: runtime.read(allow_ui_open=True),
+                    send=runtime.send_key,
+                    allowed=ghost_valid,
+                    tolerance=0.14,
+                    timeout=2.5,
+                    clock=runtime.clock,
+                )
+                state = runtime.read(allow_ui_open=True)
 
     # Step 3: closed-loop relative cursor accept.
     runtime.phase('corpse_popup_accept')
@@ -649,20 +732,136 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
 
     state = receipt['alive']
     rec['accepted'] = state
+    gear_damaged, gear_detail = _detect_gear_damaged(state, baseline_max_health=expected_max_health)
+    rec['gear_damaged'] = gear_damaged
+    rec['gear_health_check'] = gear_detail
 
-    # Step 4: immediate live exit with ambush + hotkey Frost Nova defense.
+    # Step 4: immediate live exit with flee-only hotkey Frost Nova defense.
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker((action_bar or ActionBarConfig()).nova_cooldown_s)
+    use_west_river_exit = _should_use_duskwood_west_river_exit(
+        state, expected_zone_hash, exit_heading_fn, in_bounds
+    )
 
-    if exit_waypoints:
+    if use_west_river_exit:
+        runtime.phase('live_corpse_exit_west_river')
+        exit_deadline = runtime.clock() + exit_timeout
+        shore_pushed = False
+        while runtime.running and runtime.clock() < exit_deadline and not state['dead']:
+            if state['combat']:
+                esc = retreat_with_nova(
+                    state,
+                    read=lambda: runtime.read(allow_ui_open=True),
+                    send=runtime.send_key,
+                    running=lambda: runtime.running,
+                    nova_tracker=nova,
+                    heading_fn=exit_heading_fn or duskwood_nw_escape_heading,
+                    in_bounds=in_bounds,
+                    allow_nova=True,
+                    nova_require_close=False,
+                    action_bar=action_bar,
+                    max_run_s=min(35.0, max(1.5, exit_deadline - runtime.clock())),
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                )
+                ambush_out = dict(
+                    state=esc['after'],
+                    actions=['retreat'],
+                    decision='flee_only_west_river_escape',
+                    origin='live_corpse_exit',
+                    escape=esc,
+                )
+                state = ambush_out['state']
+                rec.setdefault('exit_ambushes', []).append(ambush_out)
+                if state['dead']:
+                    rec.update(result='died_on_live_exit', final=state)
+                    return rec
+                if state['combat']:
+                    rec.update(result='exit_combat_unresolved', final=state)
+                    return rec
+                if esc.get('crossed_to_westfall') and esc.get('shore_push_s', 0.0) >= 2.0:
+                    shore_pushed = True
+                continue
+
+            if state.get('zone_hash') == HASH_ZONE_WESTFALL:
+                if not shore_pushed:
+                    target_h = math.pi / 2
+                    if abs(angle_error(target_h, state['facing'])) > 0.16:
+                        turn_to(
+                            target_h,
+                            state,
+                            read=lambda: runtime.read(allow_ui_open=True),
+                            send=runtime.send_key,
+                            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                            tolerance=0.16,
+                            timeout=2.0,
+                            clock=runtime.clock,
+                        )
+                        state = runtime.read(allow_ui_open=True)
+                    if state['dead']:
+                        rec.update(result='died_on_live_exit', final=state)
+                        return rec
+                    if state['combat']:
+                        continue
+                    push_s = min(2.5, max(0.2, exit_deadline - runtime.clock()))
+                    with TimedKey(lambda down: runtime.send_key(VK_W, down), push_s) as lease:
+                        while not lease.expired.wait(0.05):
+                            state = runtime.read(allow_ui_open=True)
+                            if not runtime.running or state['dead'] or state['combat']:
+                                break
+                    state = runtime.read(allow_ui_open=True)
+                    if state['dead']:
+                        rec.update(result='died_on_live_exit', final=state)
+                        return rec
+                    if state['combat']:
+                        continue
+                    shore_pushed = True
+                rec['west_river_crossed'] = True
+                break
+
+            target_h = (exit_heading_fn or duskwood_nw_escape_heading)(state)
+            if abs(angle_error(target_h, state['facing'])) > 0.16:
+                turn_to(
+                    target_h,
+                    state,
+                    read=lambda: runtime.read(allow_ui_open=True),
+                    send=runtime.send_key,
+                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                    tolerance=0.16,
+                    timeout=2.0,
+                    clock=runtime.clock,
+                )
+                state = runtime.read(allow_ui_open=True)
+                if state['dead']:
+                    rec.update(result='died_on_live_exit', final=state)
+                    return rec
+                if state['combat']:
+                    continue
+            step_s = min(1.5, max(0.2, exit_deadline - runtime.clock()))
+            with TimedKey(lambda down: runtime.send_key(VK_W, down), step_s) as lease:
+                while not lease.expired.wait(0.05):
+                    state = runtime.read(allow_ui_open=True)
+                    if (not runtime.running
+                            or state['dead']
+                            or state['combat']
+                            or state.get('zone_hash') == HASH_ZONE_WESTFALL):
+                        break
+            state = runtime.read(allow_ui_open=True)
+            if state['dead']:
+                rec.update(result='died_on_live_exit', final=state)
+                return rec
+        if state.get('zone_hash') != HASH_ZONE_WESTFALL and not state['dead']:
+            rec.update(result='live_exit_west_river_timeout', final=state)
+            return rec
+    elif exit_waypoints:
         runtime.phase('live_corpse_exit')
         exit_route = trim_waypoints_from_position(exit_waypoints, xy(state))
         exit_deadline = runtime.clock() + exit_timeout
         for goal in exit_route:
             while runtime.running and runtime.clock() < exit_deadline and not state['dead']:
                 if state['combat']:
-                    if state['health'] < (state['max_health'] * 0.70):
-                        # Freshly resurrected at ~50% HP with no Frost Armor: fire instant Frost Nova
+                    if _should_flee_only(state, flee_only):
+                        # Freshly resurrected / low-HP / unbuffed: fire instant Frost Nova
                         # and sprint along the verified exit vector instead of hard-casting in melee.
                         esc = retreat_with_nova(
                             state,
@@ -673,6 +872,7 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                             heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), goal)),
                             in_bounds=in_bounds,
                             allow_nova=True,
+                            nova_require_close=False,
                             action_bar=action_bar,
                             clock=runtime.clock,
                             sleep=runtime.sleep,
@@ -741,8 +941,12 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             exit_heading_fn=exit_heading_fn,
             in_bounds=in_bounds,
             action_bar=action_bar,
+            flee_only=flee_only,
         )
         rec['final'] = cert['state']
+        gear_damaged, gear_detail = _detect_gear_damaged(cert['state'], baseline_max_health=expected_max_health)
+        rec['gear_damaged'] = rec['gear_damaged'] or gear_damaged
+        rec['gear_health_check'] = gear_detail
         rec['result'] = 'revived_safe' if cert['passed'] else cert['reason']
         return rec
 
@@ -1089,6 +1293,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                         max_rounds=3, budget_s=None, confirm_clear_frames=2,
                         attempt_offset=0, max_read_failures=3,
                         prev_escape_heading=None, max_turn_rad=math.pi / 2,
+                        flee_only=False,
                         active_fn=None, lease_type=TimedKey):
     """Counterattack-first combat drain: never abandon an active wilderness fight."""
     is_active = active_fn or (lambda: not runtime.handed_off and runtime.command != 'stop')
@@ -1151,25 +1356,52 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
         round_run_s = min(35.0, max(1.5, deadline - runtime.clock())) if deadline is not None else 35.0
         runtime.phase(f'{origin}_ambush_defense')
         try:
-            out = handle_ambush(
-                state,
-                f'{origin}_round_{round_attempt + 1}',
-                ambush_state=ambush_state,
-                read=lambda: _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active),
-                send=runtime.send_key,
-                running=is_active,
-                multiple=runtime.multiple_attackers,
-                nova_tracker=nova_tracker,
-                heading_fn=round_heading_fn,
-                in_bounds=escape_bounds_fn,
-                action_bar=bar,
-                max_run_s=round_run_s,
-                prev_escape_heading=active_escape_heading,
-                max_turn_rad=max_turn_rad,
-                clock=runtime.clock,
-                sleep=runtime.sleep,
-                lease_type=lease_type,
-            )
+            if _should_flee_only(state, flee_only):
+                esc = retreat_with_nova(
+                    state,
+                    read=lambda: _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active),
+                    send=runtime.send_key,
+                    running=is_active,
+                    nova_tracker=nova_tracker,
+                    heading_fn=round_heading_fn,
+                    in_bounds=escape_bounds_fn,
+                    allow_nova=True,
+                    nova_require_close=False,
+                    prev_escape_heading=active_escape_heading,
+                    max_turn_rad=max_turn_rad,
+                    action_bar=bar,
+                    max_run_s=round_run_s,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+                out = dict(
+                    state=esc['after'],
+                    actions=['retreat'],
+                    decision='flee_only_escape',
+                    origin=f'{origin}_round_{round_attempt + 1}',
+                    retreat=esc,
+                )
+            else:
+                out = handle_ambush(
+                    state,
+                    f'{origin}_round_{round_attempt + 1}',
+                    ambush_state=ambush_state,
+                    read=lambda: _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active),
+                    send=runtime.send_key,
+                    running=is_active,
+                    multiple=runtime.multiple_attackers,
+                    nova_tracker=nova_tracker,
+                    heading_fn=round_heading_fn,
+                    in_bounds=escape_bounds_fn,
+                    action_bar=bar,
+                    max_run_s=round_run_s,
+                    prev_escape_heading=active_escape_heading,
+                    max_turn_rad=max_turn_rad,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
             consecutive_read_errors = 0
         except (RuntimeError, ValueError) as exc:
             consecutive_read_errors += 1
@@ -1256,6 +1488,7 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                     action_bar=None,
                     escape_heading_fn=eastvale_safe_escape_heading,
                     escape_bounds_fn=eastvale_safe_escape_bounds,
+                    flee_only=False,
                     max_combat_retries=3, lease_type=TimedKey):
     """Safe normal logout via UI buttons (`MainMenuMicroButton` -> `GameMenuButtonLogout`).
 
@@ -1298,6 +1531,7 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
             escape_heading_fn=escape_heading_fn,
             escape_bounds_fn=escape_bounds_fn,
             origin=origin_tag,
+            flee_only=flee_only,
             active_fn=can_act,
             lease_type=lease_type,
         )
@@ -1396,6 +1630,7 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                         escape_heading_fn=escape_heading_fn,
                         escape_bounds_fn=escape_bounds_fn,
                         origin=f'{origin_tag}_rest_ambush',
+                        flee_only=flee_only,
                         active_fn=can_act,
                         lease_type=lease_type,
                     )
@@ -1826,6 +2061,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                        combat_drain_budget_s=90.0,
                        max_drain_cycles=6,
                        confirm_clear_frames=3,
+                       flee_only=False,
                        lease_type=TimedKey):
     """Mandatory post-task safety net: drain active combat FIRST, then logout or guard.
 
@@ -1894,6 +2130,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     confirm_clear_frames=confirm_clear_frames,
                     attempt_offset=attempt_cursor,
                     prev_escape_heading=prev_escape_heading,
+                    flee_only=flee_only,
                     active_fn=is_active,
                     lease_type=lease_type,
                 )
@@ -1961,6 +2198,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     heading_fn=alt_heading,
                     in_bounds=escape_bounds_fn,
                     allow_nova=True,
+                    nova_require_close=not _should_flee_only(cur_state, flee_only),
                     prev_escape_heading=prev_escape_heading,
                     action_bar=bar,
                     max_run_s=run_s,
@@ -2130,6 +2368,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     action_bar=bar,
                     escape_heading_fn=escape_heading_fn,
                     escape_bounds_fn=escape_bounds_fn,
+                    flee_only=flee_only,
                     lease_type=lease_type,
                 )
             except (RuntimeError, ValueError) as exc:

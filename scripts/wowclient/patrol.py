@@ -737,6 +737,54 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         ))
         return (in_field(walk.state) or walk.state['combat']), walk.state
 
+    def _can_enter_field(cur_state):
+        if in_field(cur_state):
+            return True
+        def _within_escape_overshoot(st, fn, margin=0.006):
+            box = getattr(fn, 'bounds_box', None)
+            if not box:
+                return False
+            px, py = st['pos_x'], st['pos_y']
+            xmin, xmax, ymin, ymax = box
+            if not (xmin - margin <= px <= xmax + margin and ymin - margin <= py <= ymax + margin):
+                return False
+            for ex0, ex1, ey0, ey1 in (cfg.bounds_exclusions or ()):
+                if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                    return False
+            return True
+
+        safe_start_corridor = (
+            cfg.zone_hash == HASH_ZONE_DUSKWOOD
+            and duskwood_nw_safe_start_corridor(cur_state)
+        )
+        xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        effective_return_radius = (
+            max(cfg.return_to_field_radius, 0.095)
+            if safe_start_corridor and cfg.return_to_field_radius > 0
+            else cfg.return_to_field_radius
+        )
+        subzone_ok = (
+            cfg.allowed_subzones is None
+            or cur_state.get('subzone_hash') in cfg.allowed_subzones
+            or safe_start_corridor
+        )
+        bounds_ok = (
+            escape_bounds_fn is None
+            or escape_bounds_fn(cur_state)
+            or _within_escape_overshoot(cur_state, escape_bounds_fn)
+            or (safe_start_corridor and escape_bounds_fn in (duskwood_nw_escape_bounds, eastvale_safe_escape_bounds))
+        )
+        if (effective_return_radius <= 0
+                or cur_state.get('map_id') != 0
+                or cur_state.get('zone_hash') != cfg.zone_hash
+                or not subzone_ok
+                or not bounds_ok):
+            return False
+        return any(
+            world_dist(xy(cur_state), pt, xy_ratio) <= effective_return_radius
+            for pt in corners
+        )
+
     state = runtime.wait_ready()
     start_level = state.get('level', 0)
     start_xp = state.get('xp', 0)
@@ -751,16 +799,14 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
     if check_level_milestone(state):
         summary['result'] = 'target_level_reached'
         return finalize_metrics(state)
-    if not in_field(state):
-        ok_in, state = ensure_in_field(state)
-        if state['dead']:
-            summary['result'] = 'player_dead'
-            return finalize_metrics(state)
-        if not ok_in:
-            summary['result'] = 'outside_patrol_bounds'
-            return finalize_metrics(state)
+    if not _can_enter_field(state):
+        summary['result'] = 'outside_patrol_bounds'
+        return finalize_metrics(state)
 
-    if not state['combat']:
+    # Plan 4 (P1): Always buff Frost Armor + Arcane Intellect + eat/drink/conjure to ready state
+    # BEFORE walking into the patrol field (`ensure_in_field`), so we never enter mob territory
+    # half-HP or unbuffed.
+    if not state['combat'] and not state['dead']:
         summary['armor'] = ensure_frost_armor(
             state,
             read=runtime.read,
@@ -788,6 +834,27 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         if summary['arcane_intellect'].get('succeeded'):
             last_ai_mono = runtime.clock()
         state = summary['arcane_intellect']['after']
+    if not state['combat'] and not state['dead']:
+        state = rest_until_ready(
+            runtime,
+            min_hp_pct=cfg.target_policy.min_player_hp_pct,
+            min_mana=cfg.target_policy.min_player_mana,
+            use_consumables=cfg.use_consumables,
+            auto_conjure=True,
+            action_bar=cfg.action_bar,
+            timeout=min(45.0, max(1.0, total_deadline - runtime.clock())),
+        )
+    if state['dead']:
+        summary['result'] = 'player_dead'
+        return finalize_metrics(state)
+    if not in_field(state) and not state['combat']:
+        ok_in, state = ensure_in_field(state)
+        if state['dead']:
+            summary['result'] = 'player_dead'
+            return finalize_metrics(state)
+        if not ok_in:
+            summary['result'] = 'outside_patrol_bounds'
+            return finalize_metrics(state)
 
     def edge_distance(i):
         along, cross, length = project_segment(xy(state), corners[i - 1], corners[i])

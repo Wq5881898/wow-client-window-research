@@ -34,6 +34,7 @@ from .constants import (
     EVENT_CAST_SUCCEEDED,
     EVENT_UI_ERROR,
     HASH_ZONE_DUSKWOOD,
+    HASH_ZONE_WESTFALL,
     REASON_FACING,
     REASON_NOT_READY,
     REASON_RANGE,
@@ -687,8 +688,8 @@ def _is_hard_danger(state, in_bounds):
     if in_bounds is None:
         return False
     hard_fn = getattr(in_bounds, 'hard_danger_fn', None)
-    if hard_fn is not None and hard_fn(state):
-        return True
+    if hard_fn is not None:
+        return bool(hard_fn(state))
     excl = getattr(in_bounds, 'exclusion_boxes', None)
     if excl:
         px, py = state['pos_x'], state['pos_y']
@@ -696,6 +697,14 @@ def _is_hard_danger(state, in_bounds):
             if ex0 <= px <= ex1 and ey0 <= py <= ey1:
                 return True
     return False
+
+
+def _is_corridor_escape_ok(state, heading, in_bounds):
+    """True when `in_bounds` approves cross-zone/river emergency escape along `heading`."""
+    if in_bounds is None:
+        return False
+    fn = getattr(in_bounds, 'corridor_escape_fn', None)
+    return bool(fn is not None and fn(state, heading))
 
 
 def _pick_boundary_slide_heading(state, current_heading, in_bounds, *,
@@ -803,6 +812,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       nova_require_close=True,
                       prev_escape_heading=None, max_turn_rad=math.pi / 2,
                       action_bar=None, max_run_s=35.0, reentry_grace_s=4.0,
+                      shore_push_s=2.5,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
     """Single-turn forward escape with reactive instant hotkey Frost Nova (`7`).
@@ -918,7 +928,10 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     soft_escape_override = False
     max_boundary_slides = 4
     boundary_slides = 0
-    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    start_zone_hash = state.get('zone_hash')
+    westfall_entered_at = None
+    crossed_to_westfall = False
+    water_corridor_active = False
 
     while running() and not state['dead']:
         remaining_s = max(0.0, plan.deadline - clock())
@@ -933,14 +946,57 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                 rec['motion'].append(state)
                 if state['dead'] or not running():
                     break
+                cur_zone = state.get('zone_hash')
+                xy_ratio = DUSKWOOD_XY_RATIO if cur_zone == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+                corridor_ok = _is_corridor_escape_ok(state, current_heading, in_bounds)
+                if start_zone_hash == HASH_ZONE_DUSKWOOD and cur_zone == HASH_ZONE_WESTFALL:
+                    if westfall_entered_at is None:
+                        westfall_entered_at = clock()
+                    crossed_to_westfall = True
+                if (corridor_ok and cur_zone == HASH_ZONE_DUSKWOOD
+                        and in_bounds is not None and not in_bounds(state)
+                        and state['pos_x'] < 0.0920):
+                    water_corridor_active = True
+
                 decision = plan.observe(state, clock())
                 if decision == 'complete':
-                    break
+                    if (crossed_to_westfall and westfall_entered_at is not None
+                            and shore_push_s > 0
+                            and (clock() - westfall_entered_at) < shore_push_s):
+                        pass
+                    elif water_corridor_active and cur_zone == HASH_ZONE_DUSKWOOD and corridor_ok:
+                        pass
+                    else:
+                        break
                 if decision == 'budget_exhausted':
                     rec['budget_stop'] = state
                     break
                 if in_bounds is not None:
-                    if soft_escape_override:
+                    if corridor_ok:
+                        # Approved cross-zone / West-River emergency escape corridor:
+                        # forbid `oob_diverging` and soft-edge stop, while strictly enforcing
+                        # `hard_danger_fn` (Sven's Camp, Cemetery, Forlorn Rowe, Lupos).
+                        oob_diverge_steps = 0
+                        vx, vy = forward_vector(current_heading, xy_ratio)
+                        ahead = dict(state, pos_x=state['pos_x'] + vx * 0.008, pos_y=state['pos_y'] + vy * 0.008)
+                        if _is_hard_danger(state, in_bounds) or _is_hard_danger(ahead, in_bounds):
+                            if state['combat'] and boundary_slides < max_boundary_slides:
+                                cand_h, cand_m = _pick_boundary_slide_heading(
+                                    state,
+                                    current_heading,
+                                    in_bounds,
+                                    heading_fn=heading_fn,
+                                    anchor_heading=anchor_heading,
+                                    max_turn=max_turn_rad if max_turn_rad is not None else math.pi / 2,
+                                    allow_soft_continue=True,
+                                )
+                                if cand_h is not None:
+                                    slide_heading, slide_mode = cand_h, cand_m
+                                    break
+                            rec['boundary_stop'] = state
+                            rec['boundary_stop_reason'] = 'hard_danger'
+                            break
+                    elif soft_escape_override:
                         if in_bounds(state):
                             entered_bounds = True
                             soft_escape_override = False
@@ -1068,6 +1124,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     rec['after'] = state
     rec['final_heading'] = current_heading
     rec['stalled'] = bool(rec.get('collision'))
+    if crossed_to_westfall:
+        rec['crossed_to_westfall'] = True
+        rec['shore_push_s'] = round(max(0.0, clock() - westfall_entered_at), 2)
     rec['combat_exit_passed'] = (plan.observe(state, clock()) == 'complete')
     if not rec['combat_exit_passed'] and not state['dead'] and not state['combat']:
         until = clock() + 3.0
