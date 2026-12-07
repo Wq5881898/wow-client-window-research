@@ -1172,12 +1172,12 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     return rec
 
 
-def wilderness_counterattack_target(state):
+def wilderness_counterattack_target(state, *, require_in_range=True):
     """Return True if the currently targeted unit is a single ordinary mob safe to counterattack.
 
     Enforces the mage no-overlevel iron law (`target_level <= player_level + 1` whenever
-    `player_level > 0`), while refusing elites, high-HP bosses, and out-of-range units so
-    those go straight to Frost Nova + retreat.
+    `player_level > 0`), while refusing elites, high-HP bosses, and (when `require_in_range`
+    is True) out-of-range units so those go straight to Frost Nova + retreat.
     """
     player_lvl = int(state.get('level', 12) or 12)
     if player_lvl >= 16:
@@ -1198,7 +1198,7 @@ def wilderness_counterattack_target(state):
         and state.get('target_class') == 1
         and 1 <= state.get('target_level', 0) <= max_lvl
         and 0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= max_hp_cap
-        and state.get('spell_range') == 1
+        and (not require_in_range or state.get('spell_range') == 1)
     )
 
 
@@ -1259,11 +1259,18 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
             if known and multiple(state, known):
                 return state, None, 'multiple_attackers'
             if bound:
-                if not wilderness_counterattack_target(state):
+                if not wilderness_counterattack_target(state, require_in_range=False):
                     return state, None, 'attacker_not_eligible'
-                if not state['speed'] and not state['casting']:
+                if state.get('spell_range') == 1 and not state['speed'] and not state['casting']:
                     reason = 'attacker_bound_after_180' if turned_rear else 'attacker_bound'
                     return state, bound, reason
+                # Eligible single mob is temporarily at spell_range==0 (charging in):
+                # wait inside the remaining budget instead of immediately fleeing for 25s at full HP.
+                sleep(0.05)
+                if not running() or clock() >= deadline:
+                    break
+                state = read()
+                continue
 
             if not state['speed'] and not state['casting'] and clock() >= next_select:
                 hover = hover_guid(state) if hover_guid and not clicked else None

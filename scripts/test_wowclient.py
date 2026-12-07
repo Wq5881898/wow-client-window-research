@@ -8305,6 +8305,54 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]['kind'], 'emergency_escape')
 
+    def test_acquire_wilderness_attacker_waits_for_charging_mob_to_enter_spell_range(self):
+        from wowclient.combat import acquire_wilderness_attacker
+
+        now = [0.0]
+        guid = '0xF13000009A002786'
+        f1 = make_state(
+            seq=1, game_ms=1000, combat=True, level=19, health=747, max_health=762, power=1000,
+            target_guid=guid, target_exists=True, target_attackable=True, target_dead=False,
+            target_class=1, target_level=17, target_health=300, target_max_health=386,
+            target_attacking_player=True, attacker_guid=guid, attacker_serial=5, attacker_at=950,
+            spell_range=0,
+        )
+        f2 = dict(f1, sequence=2, game_ms=1200, spell_range=0)
+        f3 = dict(f1, sequence=3, game_ms=1400, spell_range=1)
+        frames = iter([f2, f3])
+        tabs = []
+
+        st, bound, reason = acquire_wilderness_attacker(
+            f1,
+            read=lambda: next(frames, f3),
+            send=lambda vk, down: tabs.append((vk, down)),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            budget=1.5,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(bound, guid)
+        self.assertEqual(reason, 'attacker_bound')
+        self.assertEqual(tabs, [])
+
+        # Elite / overleveled mob still aborts immediately on frame 1 even at spell_range==0.
+        elite = dict(f1, seq=10, game_ms=2000, target_level=22)
+        _st2, bound2, reason2 = acquire_wilderness_attacker(
+            elite,
+            read=lambda: elite,
+            send=lambda vk, down: tabs.append((vk, down)),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            budget=1.5,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound2)
+        self.assertEqual(reason2, 'attacker_not_eligible')
+
 
 if __name__ == '__main__':
     unittest.main()
