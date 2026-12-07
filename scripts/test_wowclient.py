@@ -5596,6 +5596,11 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         vx_c5, vy_c5 = forward_vector(h_c5, 0.6667)
         self.assertLess(vx_c5, 0.0)
         self.assertGreater(vy_c5, 0.0)
+        # South west-arm (y >= 0.35) must flee SW/S (vy > 0) toward West Bridge, NEVER north back into Lv21 wolves.
+        h_sw = duskwood_nw_escape_heading(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1141, pos_y=0.3783), attempt=0)
+        vx_sw, vy_sw = forward_vector(h_sw, 0.6667)
+        self.assertLess(vx_sw, 0.0)
+        self.assertGreater(vy_sw, 0.0)
         self.assertEqual(DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK[0], (0.1920, 0.5140))
         self.assertTrue(in_field(make_state(
             map_id=0,

@@ -311,7 +311,7 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=65.0,
             move_rel=runtime.move_mouse_rel,
             active=lambda: runtime.running and runtime.can_send_input(),
             focus_check=lambda s: bool(s.get('corpse_popup_focused')),
-            tolerance=8.0,
+            tolerance=3.0,
             max_steps=max_steps,
             budget=aim_budget,
             clock=runtime.clock,
@@ -1742,6 +1742,37 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         if status != 'cleared':
             rec.update(result=status, final=state)
             return rec
+
+    # Step 1.5: avoid standing still for 10s menu-logout at critically low HP (<60%) when food is available.
+    if (after == 'logout'
+            and not state['dead']
+            and not state['combat']
+            and bar.food_key is not None
+            and state.get('consumables_telemetry')
+            and state.get('has_food')
+            and state.get('max_health', 0) > 0
+            and state.get('health', 0) < int(state['max_health'] * 0.60)):
+        runtime.phase('safe_finish_pre_logout_eat')
+        target_hp = int(state['max_health'] * 0.68)
+        try:
+            runtime.tap_key(bar.food_key)
+            eat_end = runtime.clock() + 12.0
+            while is_active() and runtime.clock() < eat_end:
+                runtime.sleep(0.25)
+                state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=is_active)
+                if state['dead']:
+                    rec.update(result='player_dead', final=state)
+                    return rec
+                if state['combat']:
+                    state, status = drain_until_safe(state)
+                    if status != 'cleared':
+                        rec.update(result=status, final=state)
+                        return rec
+                    break
+                if state.get('health', 0) >= target_hp:
+                    break
+        except (RuntimeError, ValueError):
+            pass
 
     # Step 2: transition cleanly to logout or active guard_standby.
     if after == 'logout':

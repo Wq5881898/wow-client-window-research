@@ -589,7 +589,7 @@ def duskwood_nw_escape_bounds(state):
         state.get('map_id') == 0
         and state.get('zone_hash') == HASH_ZONE_DUSKWOOD
         and 0.0920 <= x <= 0.2680
-        and 0.2520 <= y <= 0.4320
+        and 0.2520 <= y <= 0.4480
     ):
         return False
     for ex0, ex1, ey0, ey1 in _DUSKWOOD_NW_EXCLUSIONS:
@@ -598,7 +598,7 @@ def duskwood_nw_escape_bounds(state):
     return True
 
 
-duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.2680, 0.2520, 0.4320)
+duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.2680, 0.2520, 0.4480)
 
 
 # Verified Raven Hill Cemetery ghost exit route (2026-12-07 live recovery t_4b43f1fffd):
@@ -644,10 +644,10 @@ def duskwood_nw_escape_heading(state, *, attempt=0):
         )
         return heading_to((x, y), upper_west[attempt % len(upper_west)], xy_ratio=DUSKWOOD_XY_RATIO)
     lower_west = (
-        (0.1140, 0.2850),  # North along open Hushed Bank lane (strictly south of river)
-        (0.1100, 0.4120),  # SSW toward open south-west bank
-        (0.1220, 0.2950),  # NNE toward inner elbow (west of Forlorn Rowe)
-        (0.1050, 0.3750),  # WSW open grass
+        (0.0980, 0.4350),  # SW toward open south-west bank & West Bridge road (NEVER north into Lv21 wolves!)
+        (0.1060, 0.4400),  # South-southwest open grass west of cemetery
+        (0.0950, 0.3950),  # Due West-southwest open river edge (south of Sven's Camp)
+        (0.1140, 0.4380),  # South open bank fallback
     )
     return heading_to((x, y), lower_west[attempt % len(lower_west)], xy_ratio=DUSKWOOD_XY_RATIO)
 
