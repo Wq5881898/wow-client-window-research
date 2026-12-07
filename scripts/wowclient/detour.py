@@ -348,9 +348,24 @@ def attempt_detour_unstuck(
                     break
                 if goal_stop is not None and goal_stop(cur):
                     break
-        sleep(0.06)
-        cur_state = cur_state if aborted_in_jump else read()
+        # Wait for landing / slope slide-back settle before measuring real displacement.
+        settle_deadline = clock() + 0.45
+        sleep(0.22)
+        if not aborted_in_jump:
+            cur_state = read()
+            while (
+                _safe(cur_state)
+                and float(cur_state.get('speed') or 0.0) > 0.05
+                and clock() < settle_deadline
+            ):
+                sleep(0.06)
+                cur_state = read()
         jump_moved = world_dist(origin, xy(cur_state), xy_ratio)
+        jump_goal_ok = (
+            True
+            if goal is None
+            else (world_dist(origin, goal, xy_ratio) - world_dist(xy(cur_state), goal, xy_ratio)) >= min_progress
+        )
         if aborted_in_jump or not _safe(cur_state):
             return dict(
                 ok=False,
@@ -365,7 +380,7 @@ def attempt_detour_unstuck(
                 side_scores={},
                 state=cur_state,
             )
-        if jump_moved >= min_progress:
+        if jump_moved >= min_progress and jump_goal_ok:
             return dict(
                 ok=True,
                 stage='layer1_jump',

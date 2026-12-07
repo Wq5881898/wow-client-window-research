@@ -156,6 +156,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
     result = WalkResult(reached=False, reason='timeout', state=state)
     stalls = 0
     strafe_side = 0
+    last_stall_pos = None
 
     while clock() < deadline:
         if stop_if is not None and stop_if(state):
@@ -231,13 +232,25 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
             return result
 
         moved = world_dist(start_pos, xy(state), xy_ratio)
-        if moved < 0.00008:
+        goal_progress = dist_now - world_dist(xy(state), goal, xy_ratio)
+        expected_move = step_s * rate
+        min_step_move = max(0.00008, min(0.00035, expected_move * 0.18))
+        stalled_step = (
+            moved < min_step_move
+            or (step_s >= 0.45 and goal_progress < 0.00020)
+        )
+        if stalled_step:
             stalls += 1
             if detour_strafe and stalls <= max_stalls:
                 from .detour import attempt_detour_unstuck
 
                 pref_side = 'left' if (strafe_side % 2 == 0) else 'right'
                 strafe_side += 1
+                same_spot = (
+                    last_stall_pos is not None
+                    and world_dist(start_pos, last_stall_pos, xy_ratio) < 0.0020
+                )
+                last_stall_pos = start_pos
                 det = attempt_detour_unstuck(
                     state,
                     goal=goal,
@@ -248,6 +261,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                     in_bounds=in_bounds,
                     exclusion_boxes=exclusion_boxes,
                     xy_ratio=xy_ratio,
+                    skip_jump=same_spot,
                     walk_rate=rate,
                     preferred_side=pref_side,
                     arrival_radius=arrival_radius,

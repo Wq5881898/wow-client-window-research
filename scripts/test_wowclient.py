@@ -9105,6 +9105,86 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertEqual(res.detours[0]['stage'], 'layer2_detour')
         self.assertTrue(res.detours[0]['ok'])
 
+    def test_detour_steep_cliff_slide_back_escalates_to_layer2_and_arrives(self):
+        """Regression from Sentinel Hill live cliff test: micro-slide + jump slide-back -> Layer 2 Detour."""
+        from wowclient.constants import VK_S, VK_SPACE, VK_W
+        from wowclient.navigation import forward_vector, walk_to_waypoint
+        import wowclient.detour as detour_mod
+        import wowclient.navigation as nav_mod
+
+        # Steep rock cliff blocks North progress for x in [0.5595, 0.5630], y in [0.4840, 0.4900]:
+        # pushing straight into it slides slightly sideways (0.00015 > 0.00008) with ~0 goal progress,
+        # and jumping slides back down so net goal progress after settle is <= 0.
+        sim = {'x': 0.5603, 'y': 0.4904, 'facing': 0.0, 'seq': 1, 'now': 0.0, 'jumping': False}
+
+        def on_cliff(x, y):
+            return 0.5598 <= x <= 0.5625 and 0.4868 <= y <= 0.4900
+
+        def send(vk, down):
+            if vk == VK_SPACE and down:
+                sim['jumping'] = True
+                return
+            if down:
+                return
+            sim['now'] += 0.1
+            if vk == VK_S:
+                fx, fy = forward_vector(sim['facing'])
+                sim['x'] -= fx * 0.0006
+                sim['y'] -= fy * 0.0006
+            elif vk == VK_W:
+                fx, fy = forward_vector(sim['facing'])
+                nx, ny = sim['x'] + fx * 0.0042, sim['y'] + fy * 0.0042
+                mx, my = sim['x'] + fx * 0.0021, sim['y'] + fy * 0.0021
+                if on_cliff(nx, ny) or on_cliff(mx, my):
+                    if sim['jumping']:
+                        # Jump hops then slides slightly back down the rock face.
+                        sim['x'] += 0.00010
+                        sim['y'] += 0.00018
+                        sim['jumping'] = False
+                    else:
+                        # Micro-slide sideways along cliff contour (>0.00008, ~0 goal progress).
+                        sim['x'] -= 0.00010
+                        sim['y'] += 0.00004
+                else:
+                    sim['x'], sim['y'] = nx, ny
+                    sim['jumping'] = False
+
+        def read():
+            sim['seq'] += 1
+            sim['now'] += 0.05
+            return make_state(seq=sim['seq'], pos_x=sim['x'], pos_y=sim['y'], facing=sim['facing'], speed=0.0)
+
+        def fake_turn(goal_facing, state, **kwargs):
+            sim['facing'] = goal_facing % math.tau
+            return sim['facing'], []
+
+        orig_nav_turn = nav_mod.turn_to
+        orig_det_turn = detour_mod.turn_to
+        nav_mod.turn_to = fake_turn
+        detour_mod.turn_to = fake_turn
+        try:
+            res = walk_to_waypoint(
+                (0.5620, 0.4830),
+                make_state(seq=1, pos_x=sim['x'], pos_y=sim['y'], facing=0.0),
+                read=read,
+                send=send,
+                allowed=lambda s: not s['dead'] and not s['combat'],
+                arrival_radius=0.0025,
+                timeout=20.0,
+                clock=lambda: sim['now'],
+                sleep=lambda _dt: None,
+                lease_type=InstantLease,
+            )
+        finally:
+            nav_mod.turn_to = orig_nav_turn
+            detour_mod.turn_to = orig_det_turn
+
+        self.assertTrue(res.reached)
+        self.assertEqual(res.reason, 'arrived')
+        self.assertGreaterEqual(len(res.detours), 1)
+        self.assertEqual(res.detours[0]['stage'], 'layer2_detour')
+        self.assertTrue(res.detours[0]['ok'])
+
     def test_train_at_mage_trainer_gossip_btn4_and_school_by_school_zero_skill1_clicks(self):
         from client_live_state import name_hash
         import wowclient.town as town_mod
