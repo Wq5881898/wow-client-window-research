@@ -9407,6 +9407,185 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertEqual(len(trained), 2)
         self.assertEqual(clicks, ['ClassTrainerSkill2', 'ClassTrainerTrainButton', 'ClassTrainerTrainButton'])
 
+    def test_estimated_water_per_cast_and_conjure_water_batch_two_stacks_at_lv20(self):
+        from wowclient.targeting import conjure_water_batch, estimated_water_per_cast
+
+        self.assertEqual(estimated_water_per_cast(20), 2)
+        self.assertEqual(estimated_water_per_cast(21), 4)
+        self.assertEqual(estimated_water_per_cast(22), 6)
+        self.assertEqual(estimated_water_per_cast(19), 20)
+        self.assertEqual(estimated_water_per_cast(0), 20)
+
+        now = [0.0]
+        seq = [1]
+        bar = ActionBarConfig()
+        taps = []
+        sim = {'power': 1600, 'has_water': False, 'casting_ticks': 0, 'drinking': False}
+
+        class _WaterRT:
+            running = True
+            observed_max_power = 1600
+
+            @staticmethod
+            def clock():
+                return now[0]
+
+            @staticmethod
+            def sleep(dt):
+                now[0] += dt
+                if sim['drinking']:
+                    sim['power'] = min(1600, sim['power'] + int(dt * 300))
+
+            @staticmethod
+            def tap_key(vk):
+                taps.append(vk)
+                if vk == bar.conjure_water_key:
+                    sim['drinking'] = False
+                    sim['power'] = max(0, sim['power'] - 180)
+                    sim['has_water'] = True
+                    sim['casting_ticks'] = 1
+                elif vk == bar.water_key:
+                    sim['drinking'] = True
+
+            @staticmethod
+            def read(allow_ui_open=True):
+                seq[0] += 1
+                casting = sim['casting_ticks'] > 0
+                if casting:
+                    sim['casting_ticks'] -= 1
+                return make_state(
+                    seq=seq[0], level=20, health=777, max_health=777,
+                    power=sim['power'], has_water=sim['has_water'],
+                    casting=casting, drinking=sim['drinking'],
+                    consumables_telemetry=True,
+                )
+
+        rt = _WaterRT()
+        st0 = rt.read()
+        st_after, casts, bottles = conjure_water_batch(
+            rt, st0, action_bar=bar, target_bottles=40, deadline=120.0,
+        )
+        self.assertEqual(casts, 20)
+        self.assertEqual(bottles, 40)
+        self.assertTrue(st_after['has_water'])
+        self.assertGreaterEqual(taps.count(bar.water_key), 2)
+        self.assertEqual(taps.count(bar.conjure_water_key), 20)
+
+    def test_cautious_scan_closes_in_on_flank_rng0_mob_and_engages(self):
+        from unittest import mock
+        import wowclient.patrol as pat_mod
+
+        now = [0.0]
+        seq = [1]
+        flank_guid = '0xF13000009A004A98'
+        sim = {
+            'facing': 0.0,
+            'pos_x': 0.610,
+            'pos_y': 0.600,
+            'w_down': False,
+            'w_steps': 0,
+            'tabbed': False,
+            'engaged': [],
+            'done': False,
+        }
+
+        class _ScanRT:
+            running = True
+            latest = None
+            report = {}
+
+            @staticmethod
+            def clock():
+                return now[0]
+
+            @staticmethod
+            def sleep(dt):
+                now[0] += dt
+
+            @staticmethod
+            def phase(_name):
+                pass
+
+            @staticmethod
+            def persist(force=False):
+                pass
+
+            @staticmethod
+            def clear_attackers():
+                pass
+
+            @staticmethod
+            def multiple_attackers(_s, _g):
+                return False
+
+            @staticmethod
+            def send_key(vk, down):
+                if vk == VK_W:
+                    sim['w_down'] = down
+                    if down and sim['tabbed']:
+                        sim['w_steps'] += 1
+                elif vk == VK_TAB and down:
+                    sim['tabbed'] = True
+
+            def read(self, allow_ui_open=True):
+                seq[0] += 1
+                now[0] += 0.08
+                if sim['w_down'] and sim['tabbed']:
+                    sim['w_steps'] += 1
+                in_rng = 1 if sim['w_steps'] >= 1 else 0
+                st = make_state(
+                    seq=seq[0], game_ms=seq[0] * 100,
+                    level=20, health=777, max_health=777, power=1400,
+                    frost_armor=True, arcane_intellect=True,
+                    has_water=True, has_food=True, consumables_telemetry=True,
+                    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+                    pos_x=sim['pos_x'], pos_y=sim['pos_y'], facing=sim['facing'],
+                    target_exists=sim['tabbed'] and not sim['done'],
+                    target_attackable=sim['tabbed'] and not sim['done'],
+                    target_dead=False,
+                    target_class=1,
+                    target_level=17,
+                    target_health=386,
+                    target_max_health=386,
+                    target_guid=flank_guid if (sim['tabbed'] and not sim['done']) else ZERO_GUID,
+                    spell_range=in_rng if (sim['tabbed'] and not sim['done']) else 2,
+                )
+                self.latest = st
+                return st
+
+            def wait_ready(self):
+                return self.read()
+
+        rt = _ScanRT()
+
+        def fake_turn(goal_heading, st, **_kw):
+            sim['facing'] = goal_heading
+            return rt.read(), None
+
+        def fake_engage(st, guid, **_kw):
+            sim['engaged'].append(guid)
+            sim['done'] = True
+            rt.running = False
+            return SimpleNamespace(after=rt.read(), outcome='out_of_combat', xp_gain=105, casts=[], facing_turns=[])
+
+        cfg = PatrolConfig(
+            waypoints=((0.610, 0.580), (0.610, 0.620)),
+            bounds_box=(0.590, 0.630, 0.570, 0.630),
+            time_budget_s=30.0,
+            enable_cautious_scan=True,
+            cautious_scan_interval_s=0.0,
+            cautious_scan_close_in_s=2.0,
+            target_policy=TargetPolicy(min_level=15, max_level=21, max_health=550),
+        )
+        with mock.patch.object(pat_mod, 'turn_to', side_effect=fake_turn), \
+             mock.patch.object(pat_mod, 'engage_single_target', side_effect=fake_engage):
+            out = run_patrol(rt, cfg, lease_type=InstantLease)
+
+        self.assertEqual(sim['engaged'], [flank_guid])
+        self.assertGreaterEqual(out['cautious_scans'], 1)
+        self.assertGreaterEqual(out['cautious_scan_close_ins'], 1)
+        self.assertGreaterEqual(out['cautious_scan_hits'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

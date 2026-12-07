@@ -404,7 +404,14 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                         and bar.conjure_water_key is not None
                         and state['power'] >= conjure_min_mana):
                     conjured_water = True
-                    state = _conjure_and_wait(bar.conjure_water_key)
+                    state, _wc, _wb = conjure_water_batch(
+                        runtime,
+                        state,
+                        action_bar=bar,
+                        target_bottles=40,
+                        conjure_min_mana=conjure_min_mana,
+                        deadline=deadline,
+                    )
                     if state['dead'] or state['combat']:
                         return state
                     drank = False
@@ -506,10 +513,119 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
     return _read_resilient()
 
 
+def estimated_water_per_cast(player_level):
+    """Estimate WotLK 3.3.5a Conjure Water bottle yield per cast for the player's level.
+
+    At exact rank unlock levels (e.g. Lv20 Conjure Water R3), a single cast yields only
+    2 bottles (`2 + 2 * (level - rank_min)` capped at 20). Returns 20 when level <= 0
+    for backward compatibility with legacy mocks.
+    """
+    lvl = int(player_level or 0)
+    if lvl <= 0:
+        return 20
+    if lvl >= 20:
+        return min(20, 2 + ((lvl - 20) % 10) * 2)
+    if lvl >= 10:
+        return min(20, 2 + (lvl - 10) * 2)
+    if lvl >= 4:
+        return min(20, 2 + (lvl - 4) * 2)
+    return 2
+
+
+def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=40,
+                        conjure_min_mana=60, deadline=None,
+                        allow_ui_open=False, in_water_fn=None,
+                        max_casts=22):
+    """Conjure a batch of water (default >= 2 full stacks = 40 bottles) out of combat.
+
+    Drinks 1 conjured water mid-batch if mana drops below cast cost, and aborts
+    immediately on combat, death, movement, water immersion, UI open, or stop.
+    """
+    bar = action_bar or ActionBarConfig()
+    water_check = in_water_fn or is_in_water
+    if bar.conjure_water_key is None or not hasattr(runtime, 'tap_key'):
+        return state, 0, 0
+
+    def _read():
+        if allow_ui_open:
+            try:
+                return runtime.read(allow_ui_open=True)
+            except TypeError:
+                return runtime.read()
+        return runtime.read()
+
+    def _can_cast(s):
+        return bool(
+            runtime.running
+            and not s.get('dead')
+            and not s.get('combat')
+            and not s.get('speed', 0)
+            and not s.get('chat_open')
+            and not s.get('game_menu')
+            and not water_check(s)
+        )
+
+    per_cast = estimated_water_per_cast(state.get('level', 0))
+    needed_casts = min(max_casts, max(1, (int(target_bottles) + per_cast - 1) // per_cast))
+    # Preserve single-cast behavior for low-level/legacy mocks (< Lv20);
+    # at Lv20+ (e.g. Conjure Water R3 = 2 bottles/cast), batch-conjure >= 2 full stacks.
+    if int(state.get('level') or 0) < 20:
+        needed_casts = 1
+
+    cast_mana_floor = max(int(conjure_min_mana), 180 if int(state.get('level') or 0) >= 20 else int(conjure_min_mana))
+    end_at = deadline if deadline is not None else (runtime.clock() + 95.0)
+    casts_done = 0
+
+    while casts_done < needed_casts and runtime.clock() < end_at:
+        if not _can_cast(state):
+            break
+        # If mana is low mid-batch and we already have water, sit and drink before continuing.
+        if state.get('power', 0) < cast_mana_floor:
+            if not state.get('has_water') or bar.water_key is None:
+                break
+            max_mp = max(state.get('power', 0), getattr(runtime, 'observed_max_power', 0) or 0)
+            drink_goal = max(cast_mana_floor * 3, int(max_mp * 0.80)) if max_mp > 0 else cast_mana_floor * 4
+            runtime.tap_key(bar.water_key)
+            drink_end = min(end_at, runtime.clock() + 15.0)
+            while runtime.running and runtime.clock() < drink_end:
+                runtime.sleep(0.20)
+                state = _read()
+                if not _can_cast(state):
+                    return state, casts_done, casts_done * per_cast
+                if state.get('power', 0) >= drink_goal:
+                    break
+            if state.get('power', 0) < cast_mana_floor:
+                break
+
+        runtime.tap_key(bar.conjure_water_key)
+        cast_end = min(end_at, runtime.clock() + 3.4)
+        saw_cast = False
+        first_cast = (casts_done == 0)
+        while runtime.running and runtime.clock() < cast_end:
+            state = _read()
+            if state.get('dead') or state.get('combat'):
+                return state, casts_done, casts_done * per_cast
+            if state.get('casting'):
+                saw_cast = True
+            elif saw_cast or (first_cast and state.get('has_water')):
+                break
+            runtime.sleep(0.10)
+        casts_done += 1
+        # If the first cast did not produce water (e.g. bags full / spell failed), stop immediately.
+        if first_cast and state.get('consumables_telemetry') and not state.get('has_water'):
+            break
+        if casts_done < needed_casts:
+            runtime.sleep(0.12)
+            state = _read()
+
+    return state, casts_done, casts_done * per_cast
+
+
 def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
                       target_mana_pct=80, eat_when_sitting_hp_pct=95,
                       use_consumables=True, auto_conjure=True,
                       conjure_min_mana=60, buff_min_mana=60,
+                      target_water_bottles=40,
                       action_bar=None, timeout=45.0,
                       allow_ui_open=False, in_water_fn=None,
                       lease_type=TimedKey):
@@ -549,6 +665,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
         armor=None,
         arcane_intellect=None,
         conjured_water=False,
+        conjured_water_casts=0,
         conjured_food=False,
         rested=False,
         after=state,
@@ -609,7 +726,17 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
                 and cur.get('power', 0) >= conjure_min_mana
                 and runtime.clock() < deadline):
             rec['conjured_water'] = True
-            cur = _conjure_supply(bar.conjure_water_key, 'has_water')
+            cur, wc, _wb = conjure_water_batch(
+                runtime,
+                cur,
+                action_bar=bar,
+                target_bottles=target_water_bottles,
+                conjure_min_mana=conjure_min_mana,
+                deadline=deadline,
+                allow_ui_open=allow_ui_open,
+                in_water_fn=water_check,
+            )
+            rec['conjured_water_casts'] = wc
             if cur.get('dead') or cur.get('combat') or not runtime.running:
                 return cur
         if (not rec['conjured_food']

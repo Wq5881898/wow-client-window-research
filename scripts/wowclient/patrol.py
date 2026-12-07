@@ -493,6 +493,7 @@ class PatrolConfig:
     enable_cautious_scan: bool = False
     cautious_scan_interval_s: float = 9.0
     cautious_scan_angle_rad: float = 0.96
+    cautious_scan_close_in_s: float = 2.2
     skip_arrival_settle: bool = False
     walk_y_rate: float = DEFAULT_WALK_Y_RATE
     fight_budget_s: float = 24.0
@@ -531,6 +532,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         weaves=0,
         cautious_scans=0,
         cautious_scan_hits=0,
+        cautious_scan_close_ins=0,
         chase_rng0_starts=0,
         chase_rng0_hits=0,
         chase_rng0_timeouts=0,
@@ -901,13 +903,14 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             use_consumables=cfg.use_consumables,
             auto_conjure=True,
             action_bar=cfg.action_bar,
-            timeout=min(45.0, max(1.0, total_deadline - runtime.clock())),
+            timeout=min(120.0, max(1.0, total_deadline - runtime.clock())),
             lease_type=lease_type,
         )
         summary['startup_prep'] = dict(
             ready=prep.get('ready', False),
             reason=prep.get('reason'),
             conjured_water=prep.get('conjured_water', False),
+            conjured_water_casts=prep.get('conjured_water_casts', 0),
             conjured_food=prep.get('conjured_food', False),
             rested=prep.get('rested', False),
         )
@@ -1035,17 +1038,58 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             last_scan_mono = runtime.clock()
             last_scan_token = prev_token
             sample_end = min(deadline(), runtime.clock() + 0.35)
+            advances_seen = 0
+            last_tok = prev_token
             while runtime.running and runtime.clock() < sample_end:
                 cur = read_patrol_resilient('patrol_cautious_scan_sample')
                 if cur['dead'] or cur['combat']:
                     return cur, None
-                if FrameGuard.advances(prev_token, (cur['sequence'], cur['game_ms'])):
-                    break
+                tok = (cur['sequence'], cur['game_ms'])
+                if FrameGuard.advances(last_tok, tok):
+                    advances_seen += 1
+                    last_tok = tok
+                    now_check = runtime.clock()
+                    if is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_check):
+                        break
+                    if advances_seen >= 2 and (now_check - last_scan_mono) >= 0.12:
+                        break
                 runtime.sleep(0.025)
             record_tab_sample(cur)
             now_s = runtime.clock()
             if is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_s):
                 return cur, cur
+            # If Tab selected an eligible flank mob just outside 30yd (spell_range == 0),
+            # close in briefly along the scanned heading while staying strictly inside `in_field`
+            # instead of turning away and walking right past it!
+            if (cfg.cautious_scan_close_in_s > 0
+                    and cur.get('spell_range') == 0
+                    and is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_s, require_in_range=False)
+                    and scan_allowed(cur)):
+                target_guid = cur.get('target_guid')
+                close_s = min(cfg.cautious_scan_close_in_s, max(0.25, deadline() - runtime.clock()))
+                summary['cautious_scan_close_ins'] += 1
+                in_range_hit = None
+                with lease_type(lambda down: runtime.send_key(VK_W, down), close_s) as close_lease:
+                    while not close_lease.expired.wait(0.02):
+                        cur = read_patrol_resilient('patrol_cautious_scan_close_in')
+                        if not scan_allowed(cur):
+                            break
+                        if cur.get('target_guid') != target_guid:
+                            break
+                        now_c = runtime.clock()
+                        if is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_c):
+                            in_range_hit = cur
+                            break
+                        if not is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_c, require_in_range=False):
+                            break
+                if in_range_hit is not None:
+                    settle_end = min(deadline(), runtime.clock() + 0.45)
+                    cur = read_patrol_resilient('patrol_cautious_scan_close_settle')
+                    while runtime.running and cur.get('speed', 0) > 0 and not cur['combat'] and not cur['dead'] and runtime.clock() < settle_end:
+                        runtime.sleep(0.025)
+                        cur = read_patrol_resilient('patrol_cautious_scan_close_settle')
+                    if not cur['dead'] and not cur['combat'] and is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
+                        return cur, cur
             return cur, None
 
         # 1) Turn left (+angle CCW in WoW) and Tab sample
@@ -1347,13 +1391,14 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             if state['dead'] or state['combat'] or not runtime.running:
                 continue
 
+        rest_timeout = 95.0 if (cfg.use_consumables and not state.get('has_water') and state.get('consumables_telemetry')) else 45.0
         state = rest_until_ready(
             runtime,
             min_hp_pct=cfg.target_policy.min_player_hp_pct,
             min_mana=cfg.target_policy.min_player_mana,
             use_consumables=cfg.use_consumables,
             action_bar=cfg.action_bar,
-            timeout=min(45.0, max(1.0, deadline() - runtime.clock())),
+            timeout=min(rest_timeout, max(1.0, deadline() - runtime.clock())),
         )
         if state['dead'] or state['combat'] or not runtime.running:
             continue
