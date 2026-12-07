@@ -20,12 +20,17 @@ from .constants import (
     DEFAULT_OWNER_PORT,
     DEFAULT_WALK_Y_RATE,
     DUSKWOOD_WALK_Y_RATE,
+    HASH_DEFIAS_PILLAGER,
+    HASH_DUST_DEVIL,
     HASH_EMPTY,
+    HASH_FOE_REAPER_4000,
     HASH_LUPOS,
     HASH_MORBENT_FEL,
     HASH_MORLADIM,
+    HASH_RIVERPAW_MYSTIC,
     HASH_STITCHES,
     HASH_SUBZONE_TOWER_OF_AZORA,
+    HASH_VULTROS,
     HASH_WILD_TURKEY,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
@@ -62,6 +67,8 @@ from .navigation import (
     westfall_open_bounds,
     westfall_plains_escape_bounds,
     westfall_plains_escape_heading,
+    westfall_south_escape_bounds,
+    westfall_south_escape_heading,
     xy,
 )
 from .owner import ClientRuntime
@@ -79,7 +86,11 @@ from .patrol import (
     EASTVALE_WIDE_LOOP,
     WESTFALL_PLAINS_BOX,
     WESTFALL_PLAINS_LOOP,
+    WESTFALL_SOUTH_BOX,
+    WESTFALL_SOUTH_EXCLUSIONS,
+    WESTFALL_SOUTH_POLYGON,
     WESTFALL_SOUTH_SWEEP,
+    WESTFALL_SOUTH_WAYPOINTS,
     WESTFALL_EAST_EXTENSION,
     WESTFALL_VALIDATED_PERIMETER,
     WESTFALL_HOTSPOT_POLYGON,
@@ -816,7 +827,7 @@ def cmd_patrol(args):
         'eastvale-wide': (EASTVALE_WIDE_LOOP, EASTVALE_WIDE_BOX, None, ()),
         'eastvale-grind': (EASTVALE_GRIND_LOOP, EASTVALE_GRIND_BOX, None, ()),
         'westfall-plains': (WESTFALL_PLAINS_LOOP, WESTFALL_PLAINS_BOX, None, ()),
-        'westfall-south': (WESTFALL_SOUTH_SWEEP, WESTFALL_PLAINS_BOX, None, ()),
+        'westfall-south': (WESTFALL_SOUTH_WAYPOINTS, WESTFALL_SOUTH_BOX, WESTFALL_SOUTH_POLYGON, WESTFALL_SOUTH_EXCLUSIONS),
         'westfall-east': (WESTFALL_EAST_EXTENSION, WESTFALL_PLAINS_BOX, None, ()),
         'westfall-perimeter': (WESTFALL_VALIDATED_PERIMETER, WESTFALL_PLAINS_BOX, None, ()),
         'westfall-figure8': (WESTFALL_FIGURE8_LOOP, WESTFALL_PLAINS_BOX, WESTFALL_HOTSPOT_POLYGON, ()),
@@ -829,32 +840,54 @@ def cmd_patrol(args):
     is_westfall = args.profile.startswith('westfall-')
     is_duskwood = args.profile.startswith('duskwood-')
     is_crescent = args.profile in ('westfall-crescent', 'westfall-crescent-fast')
+    is_westfall_south = args.profile == 'westfall-south'
     zone_hash = HASH_ZONE_DUSKWOOD if is_duskwood else (HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST)
     allowed_subzones = None if (is_westfall or is_duskwood) else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     esc_bounds = (
         duskwood_nw_escape_bounds if is_duskwood
         else (
-            westfall_crescent_escape_bounds if is_crescent
-            else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+            westfall_south_escape_bounds if is_westfall_south
+            else (
+                westfall_crescent_escape_bounds if is_crescent
+                else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+            )
         )
     )
     esc_heading = (
         duskwood_nw_escape_heading if is_duskwood
         else (
-            westfall_crescent_escape_heading if is_crescent
-            else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+            westfall_south_escape_heading if is_westfall_south
+            else (
+                westfall_crescent_escape_heading if is_crescent
+                else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+            )
         )
     )
     bar = ActionBarConfig(
         frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
         fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
-        prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or is_duskwood or args.frost_rotation) else False,
+        prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or is_westfall_south or is_duskwood or args.frost_rotation) else False,
     )
-    min_lvl = args.min_level if args.min_level is not None else (16 if is_duskwood else (10 if is_crescent else (9 if is_westfall else 7)))
-    max_lvl = args.max_level if args.max_level is not None else (21 if is_duskwood else (19 if is_crescent else (13 if is_westfall else 10)))
-    max_hp = args.max_target_hp if args.max_target_hp is not None else (550 if is_duskwood else (550 if is_crescent else (290 if is_westfall else 180)))
+    min_lvl = args.min_level if args.min_level is not None else (
+        16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7)))
+    )
+    max_lvl = args.max_level if args.max_level is not None else (
+        21 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
+    )
+    max_hp = args.max_target_hp if args.max_target_hp is not None else (
+        550 if (is_duskwood or is_crescent or is_westfall_south) else (290 if is_westfall else 180)
+    )
     if is_duskwood:
         excluded_hashes = frozenset({HASH_WILD_TURKEY, HASH_STITCHES, HASH_MORLADIM, HASH_LUPOS, HASH_MORBENT_FEL})
+    elif is_westfall_south:
+        excluded_hashes = frozenset({
+            HASH_WILD_TURKEY,
+            HASH_DUST_DEVIL,
+            HASH_VULTROS,
+            HASH_FOE_REAPER_4000,
+            HASH_DEFIAS_PILLAGER,
+            HASH_RIVERPAW_MYSTIC,
+        })
     elif is_crescent:
         excluded_hashes = frozenset({HASH_WILD_TURKEY})
     else:
@@ -876,17 +909,17 @@ def cmd_patrol(args):
         allowed_subzones=allowed_subzones,
         time_budget_s=args.budget,
         no_gain_limit_s=args.no_gain_limit,
-        arrival_radius=0.0028 if is_duskwood else (0.0024 if is_crescent else PatrolConfig.arrival_radius),
+        arrival_radius=0.0028 if is_duskwood else (0.0024 if (is_crescent or is_westfall_south) else PatrolConfig.arrival_radius),
         enable_loot=not args.no_loot,
         auto_loot=args.auto_loot,
         use_consumables=(not args.no_consumables),
         target_policy=policy,
         action_bar=bar,
         stop_at_level=args.stop_at_level,
-        return_to_field_radius=0.095 if (is_crescent or is_duskwood) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
+        return_to_field_radius=0.095 if (is_crescent or is_westfall_south or is_duskwood) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
         enable_weave=args.weave,
         enable_chase_rng0=args.chase_rng0,
-        skip_arrival_settle=(is_crescent or is_duskwood),
+        skip_arrival_settle=(is_crescent or is_westfall_south or is_duskwood),
         walk_y_rate=DUSKWOOD_WALK_Y_RATE if is_duskwood else DEFAULT_WALK_Y_RATE,
         fight_budget_s=32.0 if is_duskwood else PatrolConfig.fight_budget_s,
     )

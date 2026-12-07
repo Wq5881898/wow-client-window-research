@@ -597,6 +597,97 @@ def westfall_crescent_escape_heading(state, *, attempt=0, prev_heading=None):
     return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
 
 
+_WESTFALL_SOUTH_EXCLUSIONS = (
+    (0.5200, 0.5820, 0.5120, 0.5460),  # Sentinel Hill Inn, tower, tent, and east fence
+    (0.5940, 0.6180, 0.5680, 0.6080),  # Dead Acre farmhouse & stationary Defias Knuckleduster/Highwayman
+    (0.5150, 0.5480, 0.6180, 0.6400),  # West Gnoll camp (Riverpaw Bandit/Brute)
+    (0.5550, 0.6550, 0.6850, 0.7400),  # Dagger Hills southern Gnoll camp & Riverpaw Mystic casters
+)
+
+
+def westfall_south_escape_bounds(state):
+    """Open-field escape bounds for Westfall South (Lv14-18 Harvest Reaper / Great Goretusk / Greater Fleshripper).
+
+    Covers East Hills north retreat runway (y>=0.450), east ridge (x<=0.662 dry land),
+    and southern plains strictly north of Dagger Hills Gnoll camp (y<=0.684) and east
+    of Moonbrook Defias Pillagers (x>=0.525), while excluding Sentinel Hill east fence,
+    Dead Acre Defias cluster, and western/southern Gnoll camps.
+    """
+    x, y = state['pos_x'], state['pos_y']
+    if not (
+        state.get('map_id') == 0
+        and state.get('zone_hash') == HASH_ZONE_WESTFALL
+        and 0.5250 <= x <= 0.6620
+        and 0.4500 <= y <= 0.6840
+    ):
+        return False
+    for ex0, ex1, ey0, ey1 in _WESTFALL_SOUTH_EXCLUSIONS:
+        if ex0 <= x <= ex1 and ey0 <= y <= ey1:
+            return False
+    return True
+
+
+westfall_south_escape_bounds.bounds_box = (0.5250, 0.6620, 0.4500, 0.6840)
+westfall_south_escape_bounds.exclusion_boxes = _WESTFALL_SOUTH_EXCLUSIONS
+
+
+def westfall_south_escape_heading(state, *, attempt=0, prev_heading=None):
+    """Choose a safe open-direction disengage heading across Westfall South.
+
+    Never flees west into Sentinel Hill east fence, into Dead Acre Defias, west into
+    Moonbrook Pillagers, east into Duskwood border river, or south into Dagger Hills
+    Gnoll camp; consecutive retry attempts stay in one open hemisphere and are clamped
+    to `<= 90 deg` of `prev_heading` (no reversal).
+    """
+    x, y = xy(state)
+    if y <= 0.555:
+        # North/East-of-Sentinel-Hill corridor: flee strictly north into verified open East Hills.
+        north_targets = (
+            (0.5950, 0.4580),  # N into verified open East Hills anchor
+            (0.6150, 0.4700),  # NNE open ridge
+            (0.5860, 0.4680),  # NNW east of Sentinel Hill north road
+            (0.6250, 0.4900),  # NE open ridge
+        )
+        h = heading_to((x, y), north_targets[attempt % len(north_targets)])
+    elif x >= 0.618 and y <= 0.635:
+        # East arm (east of Dead Acre): flee north along wide-open east ridge (clear of river x>0.662).
+        east_targets = (
+            (0.6300, 0.5200),  # N along open east ridge
+            (0.6220, 0.5000),  # NNW toward NE ridge
+            (0.6400, 0.5400),  # NNE open slope
+            (0.6100, 0.4950),  # NW clearing Dead Acre north
+        )
+        h = heading_to((x, y), east_targets[attempt % len(east_targets)])
+    elif y > 0.635:
+        # Southern plains (strictly north of Dagger Hills y>=0.685): NEVER flee south.
+        if x >= 0.590:
+            se_targets = (
+                (0.5680, 0.6380),  # WNW open south-central flats
+                (0.5840, 0.6200),  # NW south-west of Dead Acre
+                (0.5580, 0.6500),  # W open meadow
+                (0.5850, 0.6050),  # NNW west-of-Dead-Acre lane
+            )
+            h = heading_to((x, y), se_targets[attempt % len(se_targets)])
+        else:
+            sw_targets = (
+                (0.5850, 0.5950),  # NNE up open lane west of Dead Acre
+                (0.5840, 0.5660),  # NNE further north
+                (0.5760, 0.6120),  # N open meadow (east of west Gnoll camp)
+                (0.5900, 0.6250),  # NE open flats
+            )
+            h = heading_to((x, y), sw_targets[attempt % len(sw_targets)])
+    else:
+        # West-of-Dead-Acre open lane (x < 0.618, 0.555 < y <= 0.635): flee N/NNE between fence & Dead Acre.
+        west_lane_targets = (
+            (0.5920, 0.5250),  # NNE clearing Sentinel Hill fence & Dead Acre
+            (0.5950, 0.4950),  # NNE straight into open north anchor
+            (0.5860, 0.5500),  # N open slope
+            (0.6020, 0.5050),  # NE open ridge
+        )
+        h = heading_to((x, y), west_lane_targets[attempt % len(west_lane_targets)])
+    return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
+
+
 _DUSKWOOD_NW_EXCLUSIONS = (
     (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
     (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)

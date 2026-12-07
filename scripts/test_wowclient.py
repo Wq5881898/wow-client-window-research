@@ -7931,6 +7931,152 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             )
             self.assertEqual(wilderness_counterattack_target(st), expected, (player_lvl, mob_lvl, expected))
 
+    def test_westfall_south_polygon_exclusions_escape_and_cli_wiring(self):
+        import math
+        from unittest import mock
+        from client_forward_escape import angle_error
+        from wowclient import cli as cli_mod
+        from wowclient.cli import build_parser
+        from wowclient.constants import (
+            HASH_DEFIAS_PILLAGER,
+            HASH_DUST_DEVIL,
+            HASH_FOE_REAPER_4000,
+            HASH_RIVERPAW_MYSTIC,
+            HASH_VULTROS,
+            HASH_WILD_TURKEY,
+            HASH_ZONE_WESTFALL,
+        )
+        from wowclient.navigation import (
+            forward_vector,
+            westfall_south_escape_bounds,
+            westfall_south_escape_heading,
+        )
+        from wowclient.patrol import (
+            WESTFALL_SOUTH_EXCLUSIONS,
+            WESTFALL_SOUTH_POLYGON,
+            WESTFALL_SOUTH_WAYPOINTS,
+            make_polygon_bounds,
+        )
+
+        # 1. CLI parses --profile westfall-south and has 16 waypoints.
+        args = build_parser().parse_args([
+            'patrol', '--profile', 'westfall-south', '--frost-rotation', '--weave', '--chase-rng0', '--budget', '300',
+        ])
+        self.assertEqual(args.profile, 'westfall-south')
+        self.assertEqual(len(WESTFALL_SOUTH_WAYPOINTS), 16)
+
+        in_south = make_polygon_bounds(
+            WESTFALL_SOUTH_POLYGON,
+            zone_hash=HASH_ZONE_WESTFALL,
+            allowed_subzones=None,
+            exclusion_boxes=WESTFALL_SOUTH_EXCLUSIONS,
+        )
+
+        # 2. Every waypoint must be strictly inside polygon & escape bounds, outside all exclusion boxes.
+        for i, (wx, wy) in enumerate(WESTFALL_SOUTH_WAYPOINTS):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=wx, pos_y=wy)
+            self.assertTrue(in_south(st), f'westfall-south P{i} {(wx, wy)} must be inside polygon & outside exclusions')
+            self.assertTrue(westfall_south_escape_bounds(st), f'westfall-south P{i} {(wx, wy)} must be inside escape bounds')
+
+        # 3. Must strictly reject Moonbrook Pillagers, Dead Acre Defias, Sentinel Hill east fence/Inn,
+        #    west Gnoll camp, Dagger Hills southern Gnoll camp/Mystic, and east border river.
+        for bad_x, bad_y, label in (
+            (0.4626, 0.6735, 'moonbrook_defias_pillager'),
+            (0.6050, 0.5925, 'dead_acre_defias_knuckleduster'),
+            (0.6061, 0.5820, 'dead_acre_defias_highwayman'),
+            (0.5789, 0.5207, 'sentinel_hill_east_fence'),
+            (0.5226, 0.5355, 'sentinel_hill_inn_wall'),
+            (0.5310, 0.6269, 'west_gnoll_camp'),
+            (0.6079, 0.6914, 'dagger_hills_riverpaw_bandit'),
+            (0.6084, 0.7259, 'dagger_hills_riverpaw_mystic'),
+            (0.6700, 0.6000, 'east_border_river'),
+        ):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=bad_x, pos_y=bad_y)
+            self.assertFalse(in_south(st), f'{label} {(bad_x, bad_y)} must be rejected by WESTFALL_SOUTH_POLYGON')
+            self.assertFalse(westfall_south_escape_bounds(st), f'{label} {(bad_x, bad_y)} must be rejected by escape bounds')
+
+        # 4. Escape headings must flee into open directions (never south into Dagger Hills, never west
+        #    into Sentinel Hill east fence or Dead Acre) and strictly enforce <= 90 deg no-reversal clamp.
+        #    (a) Southern rim: dy <= 0 (never south into Dagger Hills y>=0.685)
+        for sx, sy in ((0.6300, 0.6580), (0.6040, 0.6660), (0.5760, 0.6720), (0.5480, 0.6720)):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=sx, pos_y=sy)
+            for attempt in range(4):
+                h = westfall_south_escape_heading(st, attempt=attempt)
+                _, dy = forward_vector(h)
+                self.assertLessEqual(dy, 0.05, f'south rim {(sx, sy)} attempt={attempt} must not flee south into Dagger Hills')
+        #    (b) East of Sentinel Hill fence (0.596, 0.532): must flee north (dy < -0.5), never west into fence
+        st_fence = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.5960, pos_y=0.5320)
+        for attempt in range(4):
+            h = westfall_south_escape_heading(st_fence, attempt=attempt)
+            _, dy = forward_vector(h)
+            self.assertLess(dy, -0.5, f'east-of-fence attempt={attempt} must flee north into open East Hills')
+        #    (c) East arm (0.633, 0.582): must flee north (dy < -0.5), never straight west into Dead Acre
+        st_east = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.6330, pos_y=0.5820)
+        for attempt in range(4):
+            h = westfall_south_escape_heading(st_east, attempt=attempt)
+            _, dy = forward_vector(h)
+            self.assertLess(dy, -0.5, f'east-arm attempt={attempt} must flee north along open east ridge')
+        #    (d) <= 90 deg no-reversal clamp across all waypoints and arbitrary prev_heading values
+        for wx, wy in WESTFALL_SOUTH_WAYPOINTS:
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=wx, pos_y=wy)
+            for prev_h in (0.0, math.pi / 2, math.pi, 3 * math.pi / 2):
+                for attempt in range(4):
+                    h = westfall_south_escape_heading(st, attempt=attempt, prev_heading=prev_h)
+                    delta = abs(angle_error(h, prev_h))
+                    self.assertLessEqual(delta, math.pi / 2 + 1e-6, (wx, wy, prev_h, attempt, delta))
+
+        # 5. cmd_patrol wires westfall-south defaults, Frost rotation, exclusions, and escape callbacks.
+        captured = {}
+
+        class _FakeRT:
+            report = {}
+
+            class _IO:
+                @staticmethod
+                def capture(*_a, **_kw):
+                    pass
+
+            class _Tel:
+                @staticmethod
+                def capture(*_a, **_kw):
+                    return None
+
+            io = _IO()
+            telemetry = _Tel()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def fake_run_patrol(_rt, cfg, *, escape_heading_fn=None, escape_bounds_fn=None):
+            captured['cfg'] = cfg
+            captured['esc_h'] = escape_heading_fn
+            captured['esc_b'] = escape_bounds_fn
+            return {'result': 'time_budget_complete'}
+
+        with mock.patch.object(cli_mod.ClientRuntime, 'live', return_value=_FakeRT()), \
+             mock.patch.object(cli_mod, 'run_patrol', side_effect=fake_run_patrol), \
+             mock.patch.object(cli_mod, '_run_safe_finish', return_value={'result': 'skipped'}), \
+             mock.patch.object(cli_mod, '_emit'):
+            rc = cli_mod.cmd_patrol(build_parser().parse_args([
+                '--after', 'none', 'patrol', '--profile', 'westfall-south', '--budget', '300',
+            ]))
+        self.assertEqual(rc, 0)
+        cfg = captured['cfg']
+        self.assertEqual(cfg.waypoints, WESTFALL_SOUTH_WAYPOINTS)
+        self.assertEqual(cfg.bounds_polygon, WESTFALL_SOUTH_POLYGON)
+        self.assertEqual(cfg.bounds_exclusions, WESTFALL_SOUTH_EXCLUSIONS)
+        self.assertEqual(cfg.target_policy.min_level, 14)
+        self.assertEqual(cfg.target_policy.max_level, 19)
+        self.assertEqual(cfg.target_policy.max_health, 550)
+        self.assertTrue(cfg.action_bar.prefer_frostbolt)
+        self.assertIs(captured['esc_b'], westfall_south_escape_bounds)
+        self.assertIs(captured['esc_h'], westfall_south_escape_heading)
+        for h_val in (HASH_WILD_TURKEY, HASH_DUST_DEVIL, HASH_VULTROS, HASH_FOE_REAPER_4000, HASH_DEFIAS_PILLAGER, HASH_RIVERPAW_MYSTIC):
+            self.assertIn(h_val, cfg.target_policy.excluded_name_hashes)
+
 
 if __name__ == '__main__':
     unittest.main()

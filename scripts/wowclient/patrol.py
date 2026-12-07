@@ -44,6 +44,7 @@ from .constants import (
 )
 from .navigation import (
     _DUSKWOOD_NW_EXCLUSIONS,
+    _WESTFALL_SOUTH_EXCLUSIONS,
     duskwood_nw_escape_bounds,
     duskwood_nw_escape_heading,
     duskwood_nw_safe_start_corridor,
@@ -277,6 +278,47 @@ WESTFALL_CRESCENT_FAST_LOOP = (
     (0.5560, 0.4920),  # P15: West end of building south bypass (live-verified)
     (0.5550, 0.4720),  # P16: Open grass west of building (live-verified)
     (0.5540, 0.4520),  # P17: South-center return back to P0 (live-verified)
+)
+
+# DB-verified 1,338-yard Westfall South 16-waypoint ring (Lv14-18 Great Goretusk / Greater Fleshripper /
+# Harvest Reaper, ~30 melee targets within 45 yd):
+#   - Moonbrook Defias Pillagers >= 299 yd west
+#   - Dead Acre stationary Defias Knuckleduster/Highwayman >= 67 yd inside central exclusion box
+#   - Dagger Hills southern Gnoll camp & Riverpaw Mystic casters >= 42..112 yd south (y<=0.672 < 0.685)
+#   - Sentinel Hill east fence >= 47..49 yd west (P15 x=0.596 > 0.582, P14 y=0.566 > 0.546)
+WESTFALL_SOUTH_BOX = (0.5380, 0.6560, 0.4920, 0.6820)
+WESTFALL_SOUTH_EXCLUSIONS = _WESTFALL_SOUTH_EXCLUSIONS
+WESTFALL_SOUTH_POLYGON = (
+    (0.5860, 0.4940),  # V0:  NW entry margin (east of Sentinel Hill north road)
+    (0.6260, 0.4960),  # V1:  NE ridge margin
+    (0.6440, 0.5440),  # V2:  East upper slope margin (west of river)
+    (0.6560, 0.6060),  # V3:  Far east Harvest Reaper pocket margin (dry land x<=0.656)
+    (0.6440, 0.6560),  # V4:  SE outer margin
+    (0.6380, 0.6760),  # V5:  SE turnaround margin (strictly north of Dagger Hills y>=0.685)
+    (0.5760, 0.6820),  # V6:  South-central plains margin (strictly north of Dagger Hills)
+    (0.5400, 0.6800),  # V7:  SW turnaround margin (290+ yd east of Moonbrook)
+    (0.5480, 0.6400),  # V8:  SW meadow margin (strictly east of west Gnoll camp x<=0.548)
+    (0.5740, 0.6260),  # V9:  South-center inner bend
+    (0.5760, 0.5600),  # V10: South of Sentinel Hill margin (strictly south of fence y<=0.546)
+    (0.5860, 0.5300),  # V11: East of Sentinel Hill east fence (x>=0.586 > 0.582)
+)
+WESTFALL_SOUTH_WAYPOINTS = (
+    (0.5950, 0.5020),  # P0:  North entry anchor (east of Sentinel Hill north road)
+    (0.6180, 0.5060),  # P1:  NE open ridge
+    (0.6340, 0.5460),  # P2:  East upper field (Harvest Reaper / Fleshripper)
+    (0.6330, 0.5820),  # P3:  East mid field (east of Dead Acre)
+    (0.6480, 0.6060),  # P4:  Far east Harvest Reaper pocket
+    (0.6220, 0.6140),  # P5:  SE inner bend (south of Dead Acre)
+    (0.6280, 0.6440),  # P6:  SE Great Goretusk flat
+    (0.6300, 0.6580),  # P7:  SE turnaround (42+ yd north of Riverpaw Taskmaster)
+    (0.6040, 0.6660),  # P8:  South-east plains (north of Dagger Hills rim)
+    (0.5760, 0.6720),  # P9:  South-central Great Goretusk belt
+    (0.5480, 0.6720),  # P10: SW Great Goretusk turnaround (299 yd east of Moonbrook Pillagers)
+    (0.5560, 0.6460),  # P11: SW open meadow (east of west Gnoll camp)
+    (0.5860, 0.6360),  # P12: South-center Greater Fleshripper / Goretusk flats
+    (0.5860, 0.5960),  # P13: West of Dead Acre open lane (67 yd west of Defias)
+    (0.5840, 0.5660),  # P14: South-east of Sentinel Hill open slope
+    (0.5960, 0.5320),  # P15: East of Sentinel Hill east fence return to P0
 )
 
 # Duskwood NW (The Hushed Bank + The Darkened Bank west) 18-22 Wolf/Spider L-shape grind loop.
