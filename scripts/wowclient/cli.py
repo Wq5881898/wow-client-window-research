@@ -42,6 +42,7 @@ from .navigation import (
     GOLDSHIRE_INN_LANDING_TO_TRAINER,
     GOLDSHIRE_INN_STAIRS_UP,
     GOLDSHIRE_INN_TRAINER_TO_ROAD,
+    DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS,
     DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK,
     GOLDSHIRE_ROAD_TO_BLACKSMITH,
     GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH,
@@ -256,7 +257,7 @@ def _parse_xy_list(text):
     )
 
 
-def cmd_recover(args):
+def _resolve_recover_routing(args):
     if args.waypoints:
         waypoints = _parse_xy_list(args.waypoints)
     elif args.no_walk:
@@ -267,21 +268,29 @@ def cmd_recover(args):
         waypoints = EASTVALE_GY_TO_GRASS_WAYPOINTS
     if args.exit_waypoints:
         exit_waypoints = _parse_xy_list(args.exit_waypoints)
-    elif args.no_exit or args.zone == HASH_ZONE_DUSKWOOD:
+    elif args.no_exit:
         exit_waypoints = ()
+    elif args.zone == HASH_ZONE_DUSKWOOD:
+        exit_waypoints = DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS
     else:
         exit_waypoints = EASTVALE_GRASS_TO_WEST_EXIT
     bounds_fn = (
-        elwynn_or_westfall_bounds if args.zone == HASH_ZONE_DUSKWOOD
-        else (westfall_open_bounds if args.zone == 36615 else eastvale_safe_escape_bounds)
+        duskwood_nw_escape_bounds if args.zone == HASH_ZONE_DUSKWOOD
+        else (westfall_open_bounds if args.zone == HASH_ZONE_WESTFALL else eastvale_safe_escape_bounds)
     )
     heading_fn = (
-        (lambda s: heading_to(xy(s), exit_waypoints[-1])) if exit_waypoints
+        duskwood_nw_escape_heading if (args.zone == HASH_ZONE_DUSKWOOD and not args.exit_waypoints)
         else (
-            duskwood_nw_escape_heading if args.zone == HASH_ZONE_DUSKWOOD
-            else (westfall_plains_escape_heading if args.zone == 36615 else eastvale_safe_escape_heading)
+            (lambda s: heading_to(xy(s), exit_waypoints[-1])) if exit_waypoints
+            else (westfall_plains_escape_heading if args.zone == HASH_ZONE_WESTFALL else eastvale_safe_escape_heading)
         )
     )
+    return waypoints, exit_waypoints, bounds_fn, heading_fn
+
+
+def cmd_recover(args):
+    waypoints, exit_waypoints, bounds_fn, heading_fn = _resolve_recover_routing(args)
+    action_bar = ActionBarConfig()
     with ClientRuntime.live(
         run_prefix='recover',
         expected_player_guid=args.player_guid,
@@ -318,6 +327,7 @@ def cmd_recover(args):
                 certify_seconds=args.certify_seconds,
                 exit_heading_fn=heading_fn,
                 in_bounds=bounds_fn,
+                action_bar=action_bar,
             )
             if rel_rec is not None:
                 rec['release'] = rel_rec
@@ -938,7 +948,7 @@ def build_parser():
     p_rec.add_argument('--reference', default='', help='Reference PNG when --enter-first is set')
     p_rec.add_argument('--release-only', action='store_true', help='Click Release Spirit when dead_unreleased and capture graveyard state')
     p_rec.add_argument('--release-first', action='store_true', help='Click Release Spirit first if dead_unreleased, then run full recovery')
-    p_rec.add_argument('--zone', type=int, default=48885, help='Expected zone_hash (48885=Elwynn, 36615=Westfall)')
+    p_rec.add_argument('--zone', type=int, default=48885, help='Expected zone_hash (48885=Elwynn, 36615=Westfall, 16437=Duskwood)')
     p_rec.add_argument('--waypoints', default='', help='Custom ghost waypoints x,y;x,y')
     p_rec.add_argument('--exit-waypoints', default='', help='Custom post-revive live exit waypoints x,y;x,y')
     p_rec.add_argument('--no-walk', action='store_true', help='Skip graveyard waypoints (already near corpse)')

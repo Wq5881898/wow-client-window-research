@@ -41,6 +41,7 @@ from .constants import (
     ZERO_GUID,
 )
 from .navigation import (
+    _DUSKWOOD_NW_EXCLUSIONS,
     eastvale_safe_escape_bounds,
     eastvale_safe_escape_heading,
     heading_to,
@@ -277,12 +278,7 @@ WESTFALL_CRESCENT_FAST_LOOP = (
 # Cemetery Lv24-27 skeletons & (0.136,0.410) obstacle; north arm stays y>=0.245 clear of Nazferiti River
 # and x<=0.262 clear of the dense Corner-9/10 multi-mob & tree-stall cluster at (0.266-0.282, 0.274-0.283).
 DUSKWOOD_NW_BOX = (0.0950, 0.2620, 0.2450, 0.4220)
-DUSKWOOD_NW_EXCLUSIONS = (
-    (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
-    (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)
-    (0.1340, 0.2750, 0.3450, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv35 Elite) + west slope skeletons
-    (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) patrol buffer
-)
+DUSKWOOD_NW_EXCLUSIONS = _DUSKWOOD_NW_EXCLUSIONS
 DUSKWOOD_NW_POLYGON = (
     (0.0980, 0.2520),  # V0:  NW bank corner (south of northern river y~0.22-0.23)
     (0.1600, 0.2450),  # V1:  N-west Darkened Bank ridge (strictly south of river)
@@ -308,10 +304,10 @@ DUSKWOOD_NW_LOOP = (
     (0.2050, 0.2850),  # P7:  Central-south Darkened Bank
     (0.2380, 0.2840),  # P8:  East-south Darkened Bank
     (0.2550, 0.2800),  # P9:  East turnaround south (west of 0.266 tree & 0.282 add cluster)
-    (0.2550, 0.2560),  # P10: East turnaround north (strictly south of river)
-    (0.2350, 0.2550),  # P11: North-east Darkened Bank wolf belt
-    (0.2000, 0.2550),  # P12: North-central Darkened Bank
-    (0.1650, 0.2550),  # P13: North-west Darkened Bank ridge
+    (0.2550, 0.2600),  # P10: East turnaround north (strictly south of river, east of Lupos west-roam)
+    (0.2380, 0.2780),  # P11: North-east Darkened Bank wolf belt (clears Lupos west-roam 0.2198,0.2609)
+    (0.2000, 0.2780),  # P12: North-central Darkened Bank south-flank bypass around Lupos west-roam
+    (0.1650, 0.2560),  # P13: North-west Darkened Bank ridge
     (0.1220, 0.2600),  # P14: NW corner Hushed Bank north
     (0.1060, 0.2880),  # P15: West Hushed Bank north (east of river)
     (0.1040, 0.3350),  # P16: West Hushed Bank mid (east of Sven's Camp)

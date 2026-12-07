@@ -346,54 +346,170 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=65.0,
 def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                            require_full_hp=True, ambush_state=None,
                            nova_tracker=None, exit_heading_fn=None,
-                           in_bounds=None, action_bar=None):
+                           in_bounds=None, action_bar=None,
+                           lease_type=TimedKey):
     """Certify continuous alive, out-of-combat, stationary survival via `SurvivalWatch`."""
     runtime.phase('certify_quiet_survival')
     state = runtime.wait_ready(allow_ui_open=True)
     watcher = SurvivalWatch(required=required_s, player_guid=state['player_guid'])
+    bar = action_bar or ActionBarConfig()
     ambush = ambush_state or AmbushResponse(clock=runtime.clock)
-    nova = nova_tracker or NovaTracker()
+    nova = nova_tracker or NovaTracker(bar.nova_cooldown_s)
     deadline = runtime.clock() + max_wait_s
+    ambushes = []
+    rest_done_for_stretch = False
+    pending_state = None
+
+    def _recovery_needs(cur_state):
+        if (cur_state['dead']
+                or cur_state['combat']
+                or cur_state.get('chat_open')
+                or cur_state.get('game_menu')
+                or not cur_state.get('consumables_telemetry')):
+            return False, False, 260
+        need_hp = bool(
+            require_full_hp
+            and cur_state.get('max_health', 0) > 0
+            and cur_state.get('health', 0) < cur_state['max_health']
+        )
+        max_mp = int(cur_state.get('max_power') or 0)
+        low_mp_floor = max(260, int(max_mp * 0.55)) if max_mp > 0 else 260
+        need_mp = bool(cur_state.get('power', 0) < low_mp_floor)
+        return need_hp, need_mp, low_mp_floor
+
+    def _reset_watcher(cur_state):
+        watcher.quiet = 0.0
+        watcher.last = runtime.clock()
+        watcher.last_sequence = cur_state['sequence']
 
     while runtime.running and runtime.clock() < deadline:
-        state = runtime.read(allow_ui_open=True)
+        if pending_state is not None:
+            state = pending_state
+            pending_state = None
+        else:
+            state = runtime.read(allow_ui_open=True)
         if state['dead']:
-            return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary())
+            return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
         if state['combat']:
-            ambush_out = handle_ambush(
-                state,
-                'certify_quiet_survival',
-                ambush_state=ambush,
-                read=lambda: runtime.read(allow_ui_open=True),
-                send=runtime.send_key,
-                running=lambda: runtime.running,
-                multiple=runtime.multiple_attackers,
-                nova_tracker=nova,
-                heading_fn=exit_heading_fn,
-                in_bounds=in_bounds,
-                action_bar=action_bar,
-                clock=runtime.clock,
-                sleep=runtime.sleep,
-            )
+            rest_done_for_stretch = False
+            if state.get('max_health', 0) > 0 and state['health'] < (state['max_health'] * 0.70):
+                esc = retreat_with_nova(
+                    state,
+                    read=lambda: runtime.read(allow_ui_open=True),
+                    send=runtime.send_key,
+                    running=lambda: runtime.running,
+                    nova_tracker=nova,
+                    heading_fn=exit_heading_fn,
+                    in_bounds=in_bounds,
+                    allow_nova=True,
+                    action_bar=bar,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+                ambush_out = dict(
+                    state=esc['after'],
+                    actions=['retreat'],
+                    decision='half_hp_resurrect_escape',
+                    origin='certify_quiet_survival',
+                    escape=esc,
+                )
+            else:
+                ambush_out = handle_ambush(
+                    state,
+                    'certify_quiet_survival',
+                    ambush_state=ambush,
+                    read=lambda: runtime.read(allow_ui_open=True),
+                    send=runtime.send_key,
+                    running=lambda: runtime.running,
+                    multiple=runtime.multiple_attackers,
+                    nova_tracker=nova,
+                    heading_fn=exit_heading_fn,
+                    in_bounds=in_bounds,
+                    action_bar=bar,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+            ambushes.append(ambush_out)
             state = ambush_out['state']
             watcher.observe(state, runtime.clock())
             if state['dead']:
-                return dict(passed=False, reason='died_after_ambush', state=state, summary=watcher.summary())
+                return dict(passed=False, reason='died_after_ambush', state=state, summary=watcher.summary(), ambushes=ambushes)
             if state['combat']:
-                return dict(passed=False, reason='combat_unresolved', state=state, summary=watcher.summary())
+                return dict(passed=False, reason='combat_unresolved', state=state, summary=watcher.summary(), ambushes=ambushes)
+            pending_state = state
+            continue
+
+        need_hp, need_mp, low_mp_floor = _recovery_needs(state)
+        if (need_hp or need_mp) and not rest_done_for_stretch:
+            _reset_watcher(state)
+            if not state.get('frost_armor'):
+                armor_out = ensure_frost_armor(
+                    state,
+                    read=lambda: runtime.read(allow_ui_open=True),
+                    send=runtime.send_key,
+                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                    action_bar=bar,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+                state = armor_out['after']
+                if state['dead']:
+                    return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
+                if state['combat']:
+                    pending_state = state
+                    continue
+            rest_budget = min(28.0, max(1.0, deadline - runtime.clock()))
+            state = rest_until_ready(
+                runtime,
+                min_hp_pct=100 if require_full_hp else 90,
+                min_mana=low_mp_floor,
+                target_mana_pct=80,
+                eat_when_sitting_hp_pct=100 if require_full_hp else 95,
+                use_consumables=True,
+                auto_conjure=True,
+                action_bar=bar,
+                timeout=rest_budget,
+            )
+            runtime.phase('certify_quiet_survival')
+            if state['dead']:
+                return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
+            if state['combat']:
+                pending_state = state
+                continue
+            if not state.get('frost_armor'):
+                armor_out = ensure_frost_armor(
+                    state,
+                    read=lambda: runtime.read(allow_ui_open=True),
+                    send=runtime.send_key,
+                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                    action_bar=bar,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+                state = armor_out['after']
+                if state['dead']:
+                    return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
+                if state['combat']:
+                    pending_state = state
+                    continue
+            rest_done_for_stretch = True
+            _reset_watcher(state)
+            pending_state = state
             continue
 
         if require_full_hp and state['health'] < state['max_health']:
-            watcher.quiet = 0.0
-            watcher.last = runtime.clock()
-            watcher.last_sequence = state['sequence']
+            _reset_watcher(state)
         else:
             watcher.observe(state, runtime.clock())
             if watcher.passed:
-                return dict(passed=True, reason='certified', state=state, summary=watcher.summary())
+                return dict(passed=True, reason='certified', state=state, summary=watcher.summary(), ambushes=ambushes)
         runtime.sleep(0.15)
 
-    return dict(passed=False, reason='certification_timeout', state=state, summary=watcher.summary())
+    return dict(passed=False, reason='certification_timeout', state=state, summary=watcher.summary(), ambushes=ambushes)
 
 
 def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOINTS,
@@ -1743,36 +1859,74 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
             rec.update(result=status, final=state)
             return rec
 
-    # Step 1.5: avoid standing still for 10s menu-logout at critically low HP (<60%) when food is available.
-    if (after == 'logout'
+    # Step 1.5: avoid standing still for 10s menu-logout at critically low HP (<60%).
+    # Retry up to 3 bounded rounds if combat interrupts eating; when `has_food` is False,
+    # conjure food and eat via bounded `rest_until_ready` instead of logging out at low HP.
+    max_pre_logout_eat_rounds = 3
+    eat_round = 0
+    while (after == 'logout'
+            and is_active()
+            and eat_round < max_pre_logout_eat_rounds
             and not state['dead']
             and not state['combat']
             and bar.food_key is not None
             and state.get('consumables_telemetry')
-            and state.get('has_food')
+            and (state.get('has_food') or (bar.conjure_food_key is not None and state.get('power', 0) >= 60))
             and state.get('max_health', 0) > 0
             and state.get('health', 0) < int(state['max_health'] * 0.60)):
+        eat_round += 1
         runtime.phase('safe_finish_pre_logout_eat')
         target_hp = int(state['max_health'] * 0.68)
+        interrupted_by_combat = False
         try:
-            runtime.tap_key(bar.food_key)
-            eat_end = runtime.clock() + 12.0
-            while is_active() and runtime.clock() < eat_end:
-                runtime.sleep(0.25)
-                state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=is_active)
+            if not state.get('has_food'):
+                if not runtime.running:
+                    break
+                state = rest_until_ready(
+                    runtime,
+                    min_hp_pct=68,
+                    min_mana=0,
+                    target_mana_pct=0,
+                    eat_when_sitting_hp_pct=68,
+                    use_consumables=True,
+                    auto_conjure=True,
+                    action_bar=bar,
+                    timeout=16.0,
+                )
                 if state['dead']:
                     rec.update(result='player_dead', final=state)
                     return rec
                 if state['combat']:
+                    interrupted_by_combat = True
                     state, status = drain_until_safe(state)
                     if status != 'cleared':
                         rec.update(result=status, final=state)
                         return rec
-                    break
-                if state.get('health', 0) >= target_hp:
-                    break
+            else:
+                runtime.tap_key(bar.food_key)
+                eat_end = runtime.clock() + 12.0
+                while is_active() and runtime.clock() < eat_end:
+                    runtime.sleep(0.25)
+                    state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=is_active)
+                    if state['dead']:
+                        rec.update(result='player_dead', final=state)
+                        return rec
+                    if state['combat']:
+                        interrupted_by_combat = True
+                        state, status = drain_until_safe(state)
+                        if status != 'cleared':
+                            rec.update(result=status, final=state)
+                            return rec
+                        break
+                    if state.get('health', 0) >= target_hp:
+                        break
         except (RuntimeError, ValueError):
-            pass
+            break
+        if state['dead']:
+            rec.update(result='player_dead', final=state)
+            return rec
+        if not interrupted_by_combat:
+            break
 
     # Step 2: transition cleanly to logout or active guard_standby.
     if after == 'logout':

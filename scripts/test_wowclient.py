@@ -5611,6 +5611,607 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         args = build_parser().parse_args(['patrol', '--profile', 'duskwood-nw', '--weave', '--chase-rng0'])
         self.assertEqual(args.profile, 'duskwood-nw')
 
+    def test_certify_quiet_survival_active_rest_conjure_armor_and_mock_compat(self):
+        from wowclient.constants import (
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FROST_ARMOR,
+            VK_0,
+            VK_2,
+            VK_6,
+        )
+        from wowclient.recovery import certify_quiet_survival
+
+        # Sub-case A: revived at 50% HP, no Frost Armor, no food -> buffers Frost Armor,
+        # conjures food, eats to 100% HP, then passes quiet certification.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [100.0]
+            seq = [1]
+            keys_down = []
+            st_vars = dict(
+                health=108,
+                max_health=217,
+                power=350,
+                max_power=500,
+                frost_armor=False,
+                has_food=False,
+                has_water=True,
+                eating=False,
+                drinking=False,
+                casting=False,
+                event_serial=1,
+                events=[],
+            )
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    if not down:
+                        return
+                    keys_down.append(vk)
+                    if vk == VK_2:
+                        st_vars['frost_armor'] = True
+                        st_vars['event_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['event_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_FROST_ARMOR,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_6:
+                        st_vars['has_food'] = True
+                        st_vars['casting'] = False
+                    elif vk == VK_0 and st_vars['has_food']:
+                        st_vars['eating'] = True
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.5
+                if st_vars['eating'] and st_vars['health'] < st_vars['max_health']:
+                    st_vars['health'] = min(st_vars['max_health'], st_vars['health'] + 45)
+                if st_vars['health'] >= st_vars['max_health']:
+                    st_vars['eating'] = False
+                return make_state(
+                    seq=seq[0],
+                    health=st_vars['health'],
+                    max_health=st_vars['max_health'],
+                    power=st_vars['power'],
+                    max_power=st_vars['max_power'],
+                    frost_armor=st_vars['frost_armor'],
+                    consumables_telemetry=True,
+                    has_food=st_vars['has_food'],
+                    has_water=st_vars['has_water'],
+                    eating=st_vars['eating'],
+                    drinking=st_vars['drinking'],
+                    casting=st_vars['casting'],
+                    event_serial=st_vars['event_serial'],
+                    events=list(st_vars['events']),
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (10, 10, 10)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='certify_rest_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                cert = certify_quiet_survival(
+                    rt,
+                    required_s=4.0,
+                    max_wait_s=45.0,
+                    require_full_hp=True,
+                    action_bar=ActionBarConfig(),
+                    lease_type=InstantLease,
+                )
+            self.assertTrue(cert['passed'], cert)
+            self.assertEqual(cert['state']['health'], 217)
+            self.assertTrue(cert['state']['frost_armor'])
+            self.assertIn(VK_2, keys_down)
+            self.assertIn(VK_6, keys_down)
+            self.assertIn(VK_0, keys_down)
+
+        # Sub-case B: legacy mock without consumables_telemetry and already full HP -> zero keys pressed.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [200.0]
+            seq = [1]
+            keys_down = []
+
+            class PassiveBackend:
+                def send_key(self, vk, down):
+                    if down:
+                        keys_down.append(vk)
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_full(_im):
+                seq[0] += 1
+                now[0] += 0.5
+                return make_state(seq=seq[0], health=217, max_health=217, power=495)
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (10, 10, 10)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_full,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='certify_compat_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=PassiveBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                cert = certify_quiet_survival(
+                    rt,
+                    required_s=3.0,
+                    max_wait_s=20.0,
+                    require_full_hp=True,
+                    lease_type=InstantLease,
+                )
+            self.assertTrue(cert['passed'], cert)
+            self.assertEqual(keys_down, [])
+
+    def test_certify_quiet_survival_half_hp_ambush_uses_retreat_with_nova_then_rests(self):
+        from wowclient.constants import (
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FROST_ARMOR,
+            SPELL_FROST_NOVA,
+            VK_0,
+            VK_1,
+            VK_2,
+            VK_7,
+            VK_W,
+        )
+        from wowclient.recovery import certify_quiet_survival
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [300.0]
+            seq = [1]
+            keys_down = []
+            st_vars = dict(
+                health=108,
+                max_health=217,
+                power=350,
+                max_power=500,
+                combat=True,
+                frost_armor=False,
+                has_food=True,
+                has_water=True,
+                eating=False,
+                w_ticks=0,
+                facing=1.0,
+                pos_x=0.1200,
+                pos_y=0.3800,
+                event_serial=1,
+                events=[],
+            )
+
+            class RetreatBackend:
+                def send_key(self, vk, down):
+                    if not down:
+                        return
+                    keys_down.append(vk)
+                    if vk == VK_7:
+                        st_vars['event_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['event_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_FROST_NOVA,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_W:
+                        st_vars['w_ticks'] += 1
+                        st_vars['pos_x'] -= 0.0020
+                        st_vars['pos_y'] += 0.0020
+                        if st_vars['w_ticks'] >= 1:
+                            st_vars['combat'] = False
+                    elif vk == VK_2:
+                        st_vars['frost_armor'] = True
+                        st_vars['event_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['event_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_FROST_ARMOR,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_0:
+                        st_vars['eating'] = True
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.3
+                if st_vars['eating'] and not st_vars['combat'] and st_vars['health'] < st_vars['max_health']:
+                    st_vars['health'] = min(st_vars['max_health'], st_vars['health'] + 60)
+                if st_vars['health'] >= st_vars['max_health']:
+                    st_vars['eating'] = False
+                return make_state(
+                    seq=seq[0],
+                    health=st_vars['health'],
+                    max_health=st_vars['max_health'],
+                    power=st_vars['power'],
+                    max_power=st_vars['max_power'],
+                    combat=st_vars['combat'],
+                    frost_armor=st_vars['frost_armor'],
+                    consumables_telemetry=True,
+                    has_food=st_vars['has_food'],
+                    has_water=st_vars['has_water'],
+                    eating=st_vars['eating'],
+                    pos_x=st_vars['pos_x'],
+                    pos_y=st_vars['pos_y'],
+                    facing=st_vars['facing'],
+                    target_guid='0xWOLF_AMBUSH' if st_vars['combat'] else ZERO_GUID,
+                    target_exists=st_vars['combat'],
+                    target_attackable=st_vars['combat'],
+                    target_distance=5.0 if st_vars['combat'] else 0.0,
+                    event_serial=st_vars['event_serial'],
+                    events=list(st_vars['events']),
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (10, 10, 10)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='certify_half_hp_retreat_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=RetreatBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                cert = certify_quiet_survival(
+                    rt,
+                    required_s=3.0,
+                    max_wait_s=45.0,
+                    require_full_hp=True,
+                    exit_heading_fn=lambda _s: 1.0,
+                    action_bar=ActionBarConfig(),
+                    lease_type=InstantLease,
+                )
+            self.assertTrue(cert['passed'], cert)
+            self.assertEqual(len(cert['ambushes']), 1)
+            self.assertEqual(cert['ambushes'][0]['decision'], 'half_hp_resurrect_escape')
+            self.assertIn(VK_7, keys_down)
+            self.assertIn(VK_W, keys_down)
+            self.assertNotIn(VK_1, keys_down)
+            self.assertIn(VK_2, keys_down)
+            self.assertIn(VK_0, keys_down)
+
+    def test_ensure_safe_finish_pre_logout_eat_retries_after_combat_and_conjures_when_no_food(self):
+        from unittest.mock import patch
+        from wowclient.constants import VK_0, VK_6
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [100.0]
+            seq = [1]
+            keys_down = []
+            st_vars = dict(
+                health=100,
+                max_health=217,
+                power=320,
+                max_power=500,
+                combat=False,
+                has_food=True,
+                eating=False,
+                ambushed=False,
+                read_after_first_eat=0,
+            )
+            logout_hp = []
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+
+            class EatRetryBackend:
+                def send_key(self, vk, down):
+                    if not down:
+                        return
+                    keys_down.append(vk)
+                    if vk == VK_0 and st_vars['has_food']:
+                        if not st_vars['ambushed']:
+                            # First eat consumes last bread, then mob interrupts.
+                            st_vars['has_food'] = False
+                            st_vars['eating'] = True
+                        else:
+                            st_vars['eating'] = True
+                    elif vk == VK_6:
+                        st_vars['has_food'] = True
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                seq[0] += 1
+                now[0] += 0.25
+                if st_vars['eating'] and not st_vars['ambushed']:
+                    st_vars['read_after_first_eat'] += 1
+                    if st_vars['read_after_first_eat'] >= 1:
+                        st_vars['ambushed'] = True
+                        st_vars['eating'] = False
+                        st_vars['combat'] = True
+                elif st_vars['eating'] and st_vars['ambushed'] and not st_vars['combat']:
+                    st_vars['health'] = min(st_vars['max_health'], st_vars['health'] + 60)
+                return make_state(
+                    seq=seq[0],
+                    health=st_vars['health'],
+                    max_health=st_vars['max_health'],
+                    power=st_vars['power'],
+                    max_power=st_vars['max_power'],
+                    combat=st_vars['combat'],
+                    consumables_telemetry=True,
+                    has_food=st_vars['has_food'],
+                    has_water=True,
+                    eating=st_vars['eating'],
+                )
+
+            def fake_drain(rt, **_kw):
+                st_vars['combat'] = False
+                st_vars['health'] = 105  # Still < 60% of 217 (130), and has_food is now False!
+                cleared = make_state(
+                    seq=seq[0] + 1,
+                    health=st_vars['health'],
+                    max_health=st_vars['max_health'],
+                    power=st_vars['power'],
+                    max_power=st_vars['max_power'],
+                    combat=False,
+                    consumables_telemetry=True,
+                    has_food=False,
+                    has_water=True,
+                    eating=False,
+                )
+                seq[0] += 1
+                return cleared, [dict(actions=['fight'], decision='cleared_mock')]
+
+            def fake_logout(rt, **_kw):
+                logout_hp.append(st_vars['health'])
+                return dict(result='character_selection_confirmed', last_world_frame=rt.latest)
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='safe_finish_eat_retry_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=EatRetryBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with patch('wowclient.recovery._drain_combat_first', side_effect=fake_drain), \
+                     patch('wowclient.recovery.logout_via_menu', side_effect=fake_logout):
+                    fin = wowclient.ensure_safe_finish(
+                        rt,
+                        after='logout',
+                        selection_reference=ref_img,
+                        action_bar=ActionBarConfig(),
+                        lease_type=InstantLease,
+                    )
+            self.assertEqual(fin['result'], 'character_selection_confirmed', fin)
+            # Round 1 tapped VK_0, got interrupted & cleared at 105 HP with has_food=False;
+            # Round 2 conjured food (VK_6) and ate (VK_0) up to >=68% HP before logging out!
+            self.assertIn(VK_6, keys_down)
+            self.assertGreaterEqual(keys_down.count(VK_0), 2)
+            self.assertEqual(len(logout_hp), 1)
+            self.assertGreaterEqual(logout_hp[0], int(217 * 0.68))
+
+        # Sub-case B: repeated combat interruptions are bounded at 3 eat rounds (never infinite loop).
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [200.0]
+            seq = [1]
+            taps = []
+            combat_flag = [False]
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+
+            class AlwaysInterruptedBackend:
+                def send_key(self, vk, down):
+                    if down and vk == VK_0:
+                        taps.append(vk)
+                        combat_flag[0] = True
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_cap(_im):
+                seq[0] += 1
+                now[0] += 0.25
+                return make_state(
+                    seq=seq[0],
+                    health=100,
+                    max_health=217,
+                    power=300,
+                    combat=combat_flag[0],
+                    consumables_telemetry=True,
+                    has_food=True,
+                    has_water=True,
+                )
+
+            def fake_drain_cap(rt, **_kw):
+                combat_flag[0] = False
+                seq[0] += 1
+                return make_state(
+                    seq=seq[0],
+                    health=100,
+                    max_health=217,
+                    power=300,
+                    combat=False,
+                    consumables_telemetry=True,
+                    has_food=True,
+                    has_water=True,
+                ), [dict(actions=['fight'], decision='cleared_mock')]
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_cap,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='safe_finish_eat_cap_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=AlwaysInterruptedBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with patch('wowclient.recovery._drain_combat_first', side_effect=fake_drain_cap), \
+                     patch('wowclient.recovery.logout_via_menu', return_value=dict(result='character_selection_confirmed')):
+                    fin = wowclient.ensure_safe_finish(
+                        rt,
+                        after='logout',
+                        selection_reference=ref_img,
+                        action_bar=ActionBarConfig(),
+                        lease_type=InstantLease,
+                    )
+            self.assertEqual(fin['result'], 'character_selection_confirmed', fin)
+            self.assertEqual(len(taps), 3)
+
+    def test_duskwood_nw_lupos_west_roam_buffer_and_cmd_recover_defaults(self):
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock, patch
+        from wowclient.cli import _resolve_recover_routing, build_parser, cmd_recover
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import (
+            DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS,
+            DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK,
+            duskwood_nw_escape_bounds,
+            duskwood_nw_escape_heading,
+            forward_vector,
+            trim_waypoints_from_position,
+        )
+        from wowclient.patrol import (
+            DUSKWOOD_NW_BOX,
+            DUSKWOOD_NW_EXCLUSIONS,
+            DUSKWOOD_NW_LOOP,
+            DUSKWOOD_NW_POLYGON,
+            make_polygon_bounds,
+        )
+
+        in_field = make_polygon_bounds(
+            DUSKWOOD_NW_POLYGON,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            allowed_subzones=None,
+            exclusion_boxes=DUSKWOOD_NW_EXCLUSIONS,
+        )
+        # Lupos west-roam point (0.2198, 0.2609) must be rejected by both patrol and escape bounds.
+        lupos_st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.2198, pos_y=0.2609)
+        self.assertFalse(in_field(lupos_st))
+        self.assertFalse(duskwood_nw_escape_bounds(lupos_st))
+
+        # Every waypoint AND sampled segment along DUSKWOOD_NW_LOOP must stay in DUSKWOOD_NW_BOX
+        # and avoid all exclusion boxes (including Lupos west-roam buffer).
+        bx0, bx1, by0, by1 = DUSKWOOD_NW_BOX
+        n = len(DUSKWOOD_NW_LOOP)
+        for i, pt in enumerate(DUSKWOOD_NW_LOOP):
+            self.assertTrue(bx0 <= pt[0] <= bx1 and by0 <= pt[1] <= by1, pt)
+            nxt = DUSKWOOD_NW_LOOP[(i + 1) % n]
+            for step in range(11):
+                t = step / 10.0
+                sx = pt[0] + (nxt[0] - pt[0]) * t
+                sy = pt[1] + (nxt[1] - pt[1]) * t
+                for ex0, ex1, ey0, ey1 in DUSKWOOD_NW_EXCLUSIONS:
+                    self.assertFalse(ex0 <= sx <= ex1 and ey0 <= sy <= ey1, (pt, nxt, sx, sy))
+
+        # North-east turnaround P10 (0.2550, 0.2600) escape must dip SW (vx < 0, vy > 0) around Lupos.
+        h_p10 = duskwood_nw_escape_heading(
+            make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.2550, pos_y=0.2600),
+            attempt=0,
+        )
+        vx10, vy10 = forward_vector(h_p10, 0.6667)
+        self.assertLess(vx10, 0.0)
+        self.assertGreater(vy10, 0.0)
+
+        # Every safe exit waypoint is inside duskwood_nw_escape_bounds, and trimming from a north-arm
+        # revive routes via the NW elbow (west of Forlorn Rowe) rather than cutting through Forlorn Rowe.
+        for pt in DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS:
+            self.assertTrue(
+                duskwood_nw_escape_bounds(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1])),
+                pt,
+            )
+        north_exit = trim_waypoints_from_position(DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS, (0.2198, 0.2609))
+        self.assertEqual(north_exit[0], (0.1140, 0.2920))
+        self.assertIn((0.1209, 0.4255), north_exit)
+        self.assertEqual(north_exit[-1], (0.1060, 0.4400))
+
+        # cmd_recover --zone 16437 default routing and explicit ActionBarConfig forwarding.
+        args = build_parser().parse_args(['recover', '--zone', str(HASH_ZONE_DUSKWOOD)])
+        wps, exit_wps, bounds_fn, heading_fn = _resolve_recover_routing(args)
+        self.assertEqual(wps, DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK)
+        self.assertEqual(exit_wps, DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS)
+        self.assertIs(bounds_fn, duskwood_nw_escape_bounds)
+        self.assertIs(heading_fn, duskwood_nw_escape_heading)
+
+        captured = {}
+
+        @contextmanager
+        def fake_live(**_kw):
+            rt = MagicMock()
+            rt.report = {}
+            yield rt
+
+        def fake_recover(_rt, **kw):
+            captured.update(kw)
+            return dict(result='revived_safe')
+
+        with patch('wowclient.cli.ClientRuntime.live', side_effect=fake_live), \
+             patch('wowclient.cli._maybe_enter_first', return_value=None), \
+             patch('wowclient.cli.recover_corpse_and_revive', side_effect=fake_recover), \
+             patch('wowclient.cli._run_safe_finish', return_value=dict(result='skipped')), \
+             patch('wowclient.cli._emit'):
+            rc = cmd_recover(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured['exit_waypoints'], DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS)
+        self.assertIs(captured['in_bounds'], duskwood_nw_escape_bounds)
+        self.assertIs(captured['exit_heading_fn'], duskwood_nw_escape_heading)
+        self.assertEqual(captured['action_bar'], ActionBarConfig())
+
 
 if __name__ == '__main__':
     unittest.main()

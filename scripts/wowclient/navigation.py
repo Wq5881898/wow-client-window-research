@@ -578,7 +578,8 @@ _DUSKWOOD_NW_EXCLUSIONS = (
     (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
     (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)
     (0.1340, 0.2750, 0.3450, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv35 Elite) + west slope skeletons
-    (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) patrol buffer
+    (0.2080, 0.2340, 0.2450, 0.2730),  # Lupos (Lv23 Rare) west-roam buffer around (0.2198, 0.2609)
+    (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) east patrol buffer
 )
 
 
@@ -614,10 +615,31 @@ DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK = (
     (0.1180, 0.4120),
 )
 
+# Verified low-mob live exit route for Duskwood NW corpse recovery:
+# Routes north-arm revives west via the open NW elbow (west of Forlorn Rowe) and then south
+# down the Hushed Bank to the low-mob SW flat (0.1209, 0.4255) and West Bridge (0.1060, 0.4400).
+# `trim_waypoints_from_position` automatically skips north waypoints when reviving on the west bank.
+DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS = (
+    (0.1140, 0.2920),
+    (0.1140, 0.3550),
+    (0.1209, 0.4255),
+    (0.1060, 0.4400),
+)
+
 
 def duskwood_nw_escape_heading(state, *, attempt=0):
-    """Three-region L-shape safe escape: NEVER tilt north (dy < 0) on north arm, and use the long SW west-bank runway from the inner elbow."""
+    """Three-region L-shape safe escape: NEVER tilt north (dy < 0) on north arm, clear Lupos west-roam pocket, and use the long SW west-bank runway from the inner elbow."""
     x, y = xy(state)
+    if x > 0.205 and y <= 0.275:
+        # Near/east of Lupos west-roam pocket (0.2198, 0.2609): dip SW to the south flank
+        # (y>=0.292) first so escape vectors clear (0.2080..0.2340, 0.2450..0.2730).
+        lupos_bypass = (
+            (max(0.1800, x - 0.025), 0.2920),  # SW around Lupos west-roam south flank (dy > 0)
+            (max(0.1650, x - 0.045), 0.2940),  # WSW along safe bench north of Forlorn Rowe
+            (0.1040, 0.2920),                  # Long WSW toward west bank
+            (max(0.1950, x - 0.018), 0.2920),  # Steeper SSW drop away from river & Lupos
+        )
+        return heading_to((x, y), lupos_bypass[attempt % len(lupos_bypass)], xy_ratio=DUSKWOOD_XY_RATIO)
     if x > 0.175 and y <= 0.298:
         safe_y = max(y, 0.2860)
         north_targets = (
