@@ -778,12 +778,21 @@ class ReadOnlyLuaMerchantScanner:
 
     TEARDOWN_COMMAND = '/run if _WF then _WH()_WF:Hide()end'
 
+    VALID_SCANNER_MODES = ('builtin_addon', 'chat_run', 'auto')
+
     def __init__(self, runtime, *, decode_strip=decode_town_strip_image, chunk_size=14,
-                 prefer_builtin=True, builtin_detect_timeout=0.75):
+                 scanner_mode=None, prefer_builtin=True, builtin_detect_timeout=1.5):
+        if scanner_mode is None:
+            mode = 'builtin_addon' if prefer_builtin else 'chat_run'
+        else:
+            mode = str(scanner_mode)
+        if mode not in self.VALID_SCANNER_MODES:
+            raise ValueError(f'invalid scanner_mode: {mode!r}')
         self.runtime = runtime
         self.decode_strip = decode_strip
         self.chunk_size = chunk_size
-        self.prefer_builtin = prefer_builtin
+        self.scanner_mode = mode
+        self.prefer_builtin = (mode != 'chat_run')
         self.builtin_detect_timeout = builtin_detect_timeout
         self._seq = 0
         self._installed = False
@@ -840,10 +849,18 @@ class ReadOnlyLuaMerchantScanner:
     def setup(self):
         if self._installed:
             return dict(ok=True, commands=0, mode='builtin_addon' if self._builtin else 'chat_run')
-        if self.prefer_builtin and self._detect_builtin_strip():
-            self._builtin = True
-            self._installed = True
-            return dict(ok=True, commands=0, mode='builtin_addon')
+        if self.scanner_mode in ('builtin_addon', 'auto'):
+            if self._detect_builtin_strip():
+                self._builtin = True
+                self._installed = True
+                return dict(ok=True, commands=0, mode='builtin_addon')
+            if self.scanner_mode == 'builtin_addon':
+                return dict(
+                    ok=False,
+                    commands=0,
+                    mode='builtin_addon',
+                    reason='builtin_addon_strip_not_detected',
+                )
         for idx, cmd in enumerate(self.SETUP_COMMANDS):
             res = send_chat_command(self.runtime, cmd, wait_after_s=0.08, chunk_size=self.chunk_size)
             if not res['ok']:
@@ -1183,6 +1200,7 @@ def vendor_sell_junk(
     protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
     max_quality=0,
     scanner=None,
+    scanner_mode='builtin_addon',
     lease_type=TimedKey,
 ):
     """Sell Poor (quality == 0) junk items at a WotLK 3.3.5a merchant, then repair & audit.
@@ -1249,7 +1267,7 @@ def vendor_sell_junk(
     rec['money_before'] = state.get('money', 0)
     rec['bag_items_before'] = state.get('bag_items', 0)
 
-    sc = scanner or ReadOnlyLuaMerchantScanner(runtime)
+    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
     aborted_reason = None
     try:
         runtime.phase('town_sell_scan')

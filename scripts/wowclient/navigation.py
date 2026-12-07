@@ -605,6 +605,45 @@ _DUSKWOOD_NW_EXCLUSIONS = (
     (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) east patrol buffer
 )
 
+# West River <-> Westfall east shore dry-land confirmation thresholds:
+# Swimming speed in WoW 3.3.5a is ~4.72 yd/s; dry land running speed is ~7.0 yd/s (>= 6.5).
+# On the Westfall east bank (zone_hash=36615), x <= 0.662 is confirmed dry ground west of the river bank.
+LAND_RUN_SPEED_MIN = 6.5
+WESTFALL_EAST_DRY_LAND_X = 0.662
+DUSKWOOD_WEST_RIVER_WATER_X = 0.088
+
+
+def is_westfall_river_dry_land(state, *, min_land_speed=LAND_RUN_SPEED_MIN,
+                               dry_x=WESTFALL_EAST_DRY_LAND_X):
+    """True when a character who crossed into Westfall (`zone_hash=36615`) is confirmed on dry land.
+
+    Confirms dry ground when either:
+      - Normal land running speed has resumed (`speed >= 6.5`), OR
+      - Map coordinate has cleared the Westfall east river bank (`pos_x <= 0.662`).
+    """
+    if state.get('zone_hash') != HASH_ZONE_WESTFALL:
+        return False
+    if state.get('swimming') or state.get('in_water'):
+        return False
+    return bool(
+        state.get('pos_x', 1.0) <= dry_x
+        or state.get('speed', 0.0) >= min_land_speed
+    )
+
+
+def is_in_water(state, *, westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
+                duskwood_river_x=DUSKWOOD_WEST_RIVER_WATER_X):
+    """Best-effort telemetry check for whether the character is currently in water/river."""
+    if state.get('swimming') or state.get('in_water'):
+        return True
+    zone = state.get('zone_hash')
+    x = state.get('pos_x', 0.5)
+    if zone == HASH_ZONE_DUSKWOOD and x < duskwood_river_x:
+        return True
+    if zone == HASH_ZONE_WESTFALL and x > westfall_dry_x:
+        return True
+    return False
+
 
 def duskwood_nw_escape_bounds(state):
     """Open-field escape bounds for Duskwood NW (The Hushed Bank + Darkened Bank west)."""

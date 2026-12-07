@@ -42,7 +42,14 @@ from .constants import (
     VK_ESCAPE,
     VK_W,
 )
-from .navigation import clamp_escape_heading, forward_vector, xy
+from .navigation import (
+    LAND_RUN_SPEED_MIN,
+    WESTFALL_EAST_DRY_LAND_X,
+    clamp_escape_heading,
+    forward_vector,
+    is_westfall_river_dry_land,
+    xy,
+)
 
 OPPOSITE_THEN_SIDES = (180, 90, 270)
 QUARTER_THEN_OPPOSITE = (90, 180, 270)
@@ -812,7 +819,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       nova_require_close=True,
                       prev_escape_heading=None, max_turn_rad=math.pi / 2,
                       action_bar=None, max_run_s=35.0, reentry_grace_s=4.0,
-                      shore_push_s=2.5,
+                      shore_push_s=2.5, max_shore_push_s=12.0,
+                      dry_land_speed=LAND_RUN_SPEED_MIN,
+                      westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
     """Single-turn forward escape with reactive instant hotkey Frost Nova (`7`).
@@ -931,6 +940,8 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     start_zone_hash = state.get('zone_hash')
     westfall_entered_at = None
     crossed_to_westfall = False
+    westfall_dry_land = False
+    shore_push_cap_reached = False
     water_corridor_active = False
 
     while running() and not state['dead']:
@@ -949,10 +960,18 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                 cur_zone = state.get('zone_hash')
                 xy_ratio = DUSKWOOD_XY_RATIO if cur_zone == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
                 corridor_ok = _is_corridor_escape_ok(state, current_heading, in_bounds)
-                if start_zone_hash == HASH_ZONE_DUSKWOOD and cur_zone == HASH_ZONE_WESTFALL:
+                if ((start_zone_hash == HASH_ZONE_DUSKWOOD and cur_zone == HASH_ZONE_WESTFALL)
+                        or (corridor_ok and cur_zone == HASH_ZONE_WESTFALL and state.get('pos_x', 0.0) > westfall_dry_x)):
                     if westfall_entered_at is None:
                         westfall_entered_at = clock()
                     crossed_to_westfall = True
+                if crossed_to_westfall and cur_zone == HASH_ZONE_WESTFALL:
+                    if is_westfall_river_dry_land(
+                        state,
+                        min_land_speed=dry_land_speed,
+                        dry_x=westfall_dry_x,
+                    ):
+                        westfall_dry_land = True
                 if (corridor_ok and cur_zone == HASH_ZONE_DUSKWOOD
                         and in_bounds is not None and not in_bounds(state)
                         and state['pos_x'] < 0.0920):
@@ -960,10 +979,18 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
 
                 decision = plan.observe(state, clock())
                 if decision == 'complete':
-                    if (crossed_to_westfall and westfall_entered_at is not None
-                            and shore_push_s > 0
-                            and (clock() - westfall_entered_at) < shore_push_s):
-                        pass
+                    if crossed_to_westfall and westfall_entered_at is not None:
+                        shore_elapsed = clock() - westfall_entered_at
+                        shore_cap = max(float(shore_push_s or 0.0), float(max_shore_push_s or 0.0))
+                        if shore_cap > 0 and shore_elapsed >= shore_cap:
+                            shore_push_cap_reached = not westfall_dry_land
+                            break
+                        if shore_push_s > 0 and shore_elapsed < shore_push_s:
+                            pass
+                        elif not westfall_dry_land and shore_cap > 0:
+                            pass
+                        else:
+                            break
                     elif water_corridor_active and cur_zone == HASH_ZONE_DUSKWOOD and corridor_ok:
                         pass
                     else:
@@ -1127,6 +1154,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     if crossed_to_westfall:
         rec['crossed_to_westfall'] = True
         rec['shore_push_s'] = round(max(0.0, clock() - westfall_entered_at), 2)
+        rec['westfall_dry_land'] = bool(westfall_dry_land)
+        if shore_push_cap_reached:
+            rec['shore_push_cap_reached'] = True
     rec['combat_exit_passed'] = (plan.observe(state, clock()) == 'complete')
     if not rec['combat_exit_passed'] and not state['dead'] and not state['combat']:
         until = clock() + 3.0
@@ -1145,13 +1175,13 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
 def wilderness_counterattack_target(state):
     """Return True if the currently targeted unit is a single ordinary mob safe to counterattack.
 
-    Covers low-level wolves/kobolds (L1+), Elwynn wolves (L7-8, 137-156 HP), and
-    Young Forest Bears (L8-9, 195 HP), while refusing elites, equal/higher-level
-    mobs, and out-of-range units so those go straight to Frost Nova + retreat.
+    Enforces the mage no-overlevel iron law (`target_level <= player_level + 1` whenever
+    `player_level > 0`), while refusing elites, high-HP bosses, and out-of-range units so
+    those go straight to Frost Nova + retreat.
     """
-    player_lvl = state.get('level', 12) or 12
+    player_lvl = int(state.get('level', 12) or 12)
     if player_lvl >= 16:
-        max_lvl = player_lvl + 3
+        max_lvl = player_lvl + 1
         max_hp_cap = 550
     elif player_lvl >= 13:
         max_lvl = max(10, player_lvl - 1)
@@ -1159,6 +1189,8 @@ def wilderness_counterattack_target(state):
     else:
         max_lvl = max(10, player_lvl - 1)
         max_hp_cap = 210
+    if player_lvl > 0:
+        max_lvl = min(max_lvl, player_lvl + 1)
     return bool(
         state.get('target_exists')
         and state.get('target_attackable')

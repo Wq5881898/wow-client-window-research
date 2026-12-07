@@ -5475,14 +5475,17 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         from wowclient.constants import ActionBarConfig, HASH_DUST_DEVIL, SPELL_FIRE_BLAST, SPELL_FROSTBOLT, VK_3, VK_8
         from wowclient.navigation import forward_vector, westfall_crescent_escape_heading
 
-        # 1. Lv16 player counterattacks single Lv18 Dust Devil, refuses elites.
-        dd = make_state(
-            level=16, target_exists=True, target_attackable=True, target_dead=False,
+        # 1. Mage no-overlevel iron law (`<= player_level + 1`):
+        #    Lv17 player counterattacks single Lv18 (+1) Dust Devil, while Lv16 refuses Lv18 (+2) and elites.
+        dd_lv17 = make_state(
+            level=17, target_exists=True, target_attackable=True, target_dead=False,
             target_class=1, target_level=18, target_health=460, target_max_health=460,
             target_name_hash=HASH_DUST_DEVIL, spell_range=1,
         )
-        self.assertTrue(wilderness_counterattack_target(dd))
-        elite = dict(dd, target_class=2)
+        self.assertTrue(wilderness_counterattack_target(dd_lv17))
+        dd_lv16_over = dict(dd_lv17, level=16)
+        self.assertFalse(wilderness_counterattack_target(dd_lv16_over))
+        elite = dict(dd_lv17, target_class=2)
         self.assertFalse(wilderness_counterattack_target(elite))
 
         # 2. P9 (0.596, 0.440) escape heading moves North/NE away from farmhouse ruin box (0.578..0.586, 0.444..0.456).
@@ -7451,6 +7454,482 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             self.assertLess(order.index('frost_armor'), first_move, order)
             self.assertLess(order.index('arcane_intellect'), first_move, order)
             self.assertLess(order.index('eat'), first_move, order)
+
+    def test_ensure_mage_ready_order_dual_supplies_when_full_and_water_guard(self):
+        from wowclient.constants import (
+            EVENT_CAST_SUCCEEDED,
+            HASH_ZONE_WESTFALL,
+            SPELL_ARCANE_INTELLECT,
+            SPELL_FROST_ARMOR,
+            VK_2,
+            VK_4,
+            VK_5,
+            VK_6,
+        )
+        from wowclient.recovery import certify_quiet_survival
+        from wowclient.targeting import ensure_mage_ready
+
+        # Sub-case A: Full HP/MP (727/727, 1100/1100), dry land, missing buffs AND missing both water & food ->
+        # must execute Frost Armor -> Arcane Intellect -> Conjure Water -> Conjure Food in order!
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [10.0]
+            seq = [1]
+            order = []
+            st_vars = dict(
+                health=727,
+                max_health=727,
+                power=1100,
+                max_power=1100,
+                frost_armor=False,
+                arcane_intellect=False,
+                has_water=False,
+                has_food=False,
+                ev_serial=1,
+                events=[],
+            )
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class PrepBackend:
+                def send_key(self, vk, down):
+                    if not down:
+                        return
+                    if vk == VK_2:
+                        order.append('frost_armor')
+                        st_vars['frost_armor'] = True
+                        st_vars['ev_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['ev_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_FROST_ARMOR,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_4:
+                        order.append('arcane_intellect')
+                        st_vars['arcane_intellect'] = True
+                        st_vars['ev_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['ev_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_ARCANE_INTELLECT,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_5:
+                        order.append('conjure_water')
+                        st_vars['has_water'] = True
+                    elif vk == VK_6:
+                        order.append('conjure_food')
+                        st_vars['has_food'] = True
+
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            def decode_dry(_im):
+                seq[0] += 1
+                now[0] += 0.20
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(now[0] * 1000),
+                    map_id=0,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=0.650,
+                    pos_y=0.520,
+                    speed=0.0,
+                    health=st_vars['health'],
+                    max_health=st_vars['max_health'],
+                    power=st_vars['power'],
+                    max_power=st_vars['max_power'],
+                    frost_armor=st_vars['frost_armor'],
+                    arcane_intellect=st_vars['arcane_intellect'],
+                    consumables_telemetry=True,
+                    has_water=st_vars['has_water'],
+                    has_food=st_vars['has_food'],
+                    known_spells=[116, 120, 122, 133, 168, SPELL_ARCANE_INTELLECT],
+                    event_serial=st_vars['ev_serial'],
+                    events=list(st_vars['events']),
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_dry,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='ensure_mage_ready_full_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=PrepBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rt.wait_ready()
+                prep = ensure_mage_ready(rt, lease_type=InstantLease)
+            self.assertTrue(prep['ready'], prep)
+            self.assertTrue(prep['conjured_water'])
+            self.assertTrue(prep['conjured_food'])
+            self.assertEqual(order, ['frost_armor', 'arcane_intellect', 'conjure_water', 'conjure_food'])
+
+        # Sub-case B: In water (Westfall river east bank pos_x=0.670) or moving -> refuses cleanly, zero keys.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [20.0]
+            seq = [1]
+            keys_down = []
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class PassiveBackend:
+                def send_key(self, vk, down):
+                    if down:
+                        keys_down.append(vk)
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            def decode_water(_im):
+                seq[0] += 1
+                now[0] += 0.2
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(now[0] * 1000),
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=0.670,
+                    pos_y=0.520,
+                    speed=0.0,
+                    consumables_telemetry=True,
+                    has_water=False,
+                    has_food=False,
+                    frost_armor=False,
+                    known_spells=[116, 168, SPELL_ARCANE_INTELLECT],
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_water,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='ensure_mage_ready_water_guard',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=PassiveBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rt.wait_ready()
+                water_res = ensure_mage_ready(rt, lease_type=InstantLease)
+                moving_res = ensure_mage_ready(
+                    rt,
+                    make_state(pos_x=0.550, pos_y=0.420, speed=7.0, consumables_telemetry=True),
+                    lease_type=InstantLease,
+                )
+            self.assertFalse(water_res['ready'])
+            self.assertEqual(water_res['reason'], 'in_water')
+            self.assertFalse(moving_res['ready'])
+            self.assertEqual(moving_res['reason'], 'moving')
+            self.assertEqual(keys_down, [])
+
+        # Sub-case C: certify_quiet_survival on dry Westfall shore with full HP/MP but missing AI + water + food ->
+        # invokes ensure_mage_ready to buff AI and conjure both supplies before certifying.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [30.0]
+            seq = [1]
+            order = []
+            st_vars = dict(
+                frost_armor=True,
+                arcane_intellect=False,
+                has_water=False,
+                has_food=False,
+                ev_serial=1,
+                events=[],
+            )
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class CertBackend:
+                def send_key(self, vk, down):
+                    if not down:
+                        return
+                    if vk == VK_4:
+                        order.append('ai')
+                        st_vars['arcane_intellect'] = True
+                        st_vars['ev_serial'] += 1
+                        st_vars['events'] = [dict(
+                            serial=st_vars['ev_serial'],
+                            kind=EVENT_CAST_SUCCEEDED,
+                            spell=SPELL_ARCANE_INTELLECT,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        )]
+                    elif vk == VK_5:
+                        order.append('water')
+                        st_vars['has_water'] = True
+                    elif vk == VK_6:
+                        order.append('food')
+                        st_vars['has_food'] = True
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            def decode_cert(_im):
+                seq[0] += 1
+                now[0] += 0.5
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(now[0] * 1000),
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=0.655,
+                    pos_y=0.520,
+                    health=727,
+                    max_health=727,
+                    power=1050,
+                    max_power=1100,
+                    frost_armor=st_vars['frost_armor'],
+                    arcane_intellect=st_vars['arcane_intellect'],
+                    consumables_telemetry=True,
+                    has_water=st_vars['has_water'],
+                    has_food=st_vars['has_food'],
+                    known_spells=[116, 168, SPELL_ARCANE_INTELLECT],
+                    event_serial=st_vars['ev_serial'],
+                    events=list(st_vars['events']),
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_cert,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='certify_dual_supplies_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=CertBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                cert = certify_quiet_survival(rt, required_s=3.0, max_wait_s=30.0, lease_type=InstantLease)
+            self.assertTrue(cert['passed'], cert)
+            self.assertEqual(order, ['ai', 'water', 'food'])
+
+    def test_retreat_with_nova_west_river_waits_for_dry_land_speed_or_pos_x_with_cap(self):
+        from unittest.mock import patch
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, HASH_ZONE_WESTFALL, VK_W
+        from wowclient.navigation import duskwood_nw_escape_bounds, duskwood_nw_escape_heading
+
+        class MultiPollLease:
+            def __init__(self, send, seconds, press=True):
+                self.send = send
+                self.press = press
+                self._polls = 0
+                self.expired = self
+            def wait(self, _timeout=0.0):
+                self._polls += 1
+                return self._polls > 200
+            def __enter__(self):
+                if self.press:
+                    self.send(True)
+                return self
+            def __exit__(self, *_exc):
+                self.send(False)
+
+        def run_scenario(mode):
+            now = [0.0]
+            seq = [1]
+            zone = [HASH_ZONE_DUSKWOOD]
+            pos = [0.080, 0.420]
+            facing = [math.pi / 2]
+            w_held = [False]
+            combat = [True]
+            entered_wf_at = [None]
+
+            def send(vk, down):
+                if vk == VK_W:
+                    w_held[0] = down
+
+            def snap_turn(goal, st_in, **_kw):
+                facing[0] = goal % math.tau
+                return dict(st_in, facing=facing[0]), [dict(key=37, duration=0.05, game_ms=st_in['game_ms'])]
+
+            def read():
+                seq[0] += 1
+                now[0] += 0.25
+                spd = 0.0
+                if w_held[0]:
+                    if zone[0] == HASH_ZONE_DUSKWOOD:
+                        pos[0] -= 0.004
+                        spd = 4.72
+                        if pos[0] <= 0.072:
+                            zone[0] = HASH_ZONE_WESTFALL
+                            pos[0] = 0.674
+                            pos[1] = 0.520
+                            combat[0] = False
+                            entered_wf_at[0] = now[0]
+                    else:
+                        dt_wf = now[0] - entered_wf_at[0]
+                        if mode == 'speed_recovers_at_5s':
+                            # Swimming at 4.72 past 2.5s until t=5.25s when land speed 7.0 resumes at x=0.665
+                            pos[0] = max(0.665, 0.674 - 0.0015 * dt_wf)
+                            spd = 7.0 if dt_wf >= 5.25 else 4.72
+                        elif mode == 'pos_x_reaches_0662':
+                            # Speed stays 4.72, but pos_x crosses <= 0.662 at ~4.0s
+                            pos[0] = 0.674 - 0.0032 * dt_wf
+                            spd = 4.72
+                        elif mode == 'stuck_in_water_hits_cap':
+                            # Stuck in river bank water (speed=4.72, x=0.668 > 0.662) -> hits 12s cap
+                            pos[0] = 0.668
+                            spd = 4.72
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(now[0] * 1000),
+                    combat=combat[0],
+                    dead=False,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    speed=spd,
+                    map_id=0,
+                    zone_hash=zone[0],
+                )
+
+            with patch('wowclient.combat.turn_and_confirm', side_effect=snap_turn):
+                return retreat_with_nova(
+                    read(),
+                    read=read,
+                    send=send,
+                    running=lambda: True,
+                    heading_fn=duskwood_nw_escape_heading,
+                    in_bounds=duskwood_nw_escape_bounds,
+                    allow_nova=False,
+                    max_run_s=35.0,
+                    shore_push_s=2.5,
+                    max_shore_push_s=12.0,
+                    clock=lambda: now[0],
+                    sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                    lease_type=MultiPollLease,
+                )
+
+        # A: Keeps pushing past 2.5s while swimming at 4.72, stops once land speed >= 6.5 confirms dry land!
+        r_spd = run_scenario('speed_recovers_at_5s')
+        self.assertTrue(r_spd.get('crossed_to_westfall'), r_spd)
+        self.assertTrue(r_spd.get('westfall_dry_land'), r_spd)
+        self.assertGreaterEqual(r_spd.get('shore_push_s', 0.0), 5.0, r_spd)
+        self.assertLess(r_spd.get('shore_push_s', 99.0), 12.0, r_spd)
+
+        # B: Confirms dry land once pos_x <= 0.662 even if speed telemetry lags at 4.72.
+        r_pos = run_scenario('pos_x_reaches_0662')
+        self.assertTrue(r_pos.get('crossed_to_westfall'), r_pos)
+        self.assertTrue(r_pos.get('westfall_dry_land'), r_pos)
+        self.assertLessEqual(r_pos['after']['pos_x'], 0.662, r_pos)
+        self.assertGreater(r_pos.get('shore_push_s', 0.0), 2.5, r_pos)
+
+        # C: Bounded 12s cap prevents infinite hang if snagged in river water.
+        r_cap = run_scenario('stuck_in_water_hits_cap')
+        self.assertTrue(r_cap.get('crossed_to_westfall'), r_cap)
+        self.assertFalse(r_cap.get('westfall_dry_land'), r_cap)
+        self.assertTrue(r_cap.get('shore_push_cap_reached'), r_cap)
+        self.assertGreaterEqual(r_cap.get('shore_push_s', 0.0), 12.0, r_cap)
+
+    def test_sell_junk_defaults_to_zero_chat_builtin_addon_mode(self):
+        import inspect
+        from wowclient.cli import build_parser
+        from wowclient.town import ReadOnlyLuaMerchantScanner, vendor_sell_junk
+
+        # 1. CLI and vendor_sell_junk permanently default to zero-chat `builtin_addon`.
+        args_default = build_parser().parse_args(['sell-junk'])
+        self.assertEqual(args_default.scanner_mode, 'builtin_addon')
+        args_legacy = build_parser().parse_args(['sell-junk', '--scanner-mode', 'chat_run'])
+        self.assertEqual(args_legacy.scanner_mode, 'chat_run')
+        self.assertEqual(inspect.signature(vendor_sell_junk).parameters['scanner_mode'].default, 'builtin_addon')
+
+        # 2. Default ReadOnlyLuaMerchantScanner NEVER falls back to `/run` chat typing when strip is absent.
+        now = [0.0]
+        seq = [0]
+        chat_typed = []
+
+        class _NoStripRT:
+            running = True
+            last_image = object()
+            latest = make_state()
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.25
+                return make_state(sequence=seq[0], game_ms=seq[0] * 100)
+            def tap_key(self, vk):
+                chat_typed.append(('tap', vk))
+            def type_text(self, text, **_kw):
+                chat_typed.append(('type', text))
+
+        def always_missing(_im):
+            raise ValueError('no town strip')
+
+        sc = ReadOnlyLuaMerchantScanner(_NoStripRT(), decode_strip=always_missing, builtin_detect_timeout=0.5)
+        self.assertEqual(sc.scanner_mode, 'builtin_addon')
+        res = sc.setup()
+        self.assertFalse(res['ok'], res)
+        self.assertEqual(res['mode'], 'builtin_addon')
+        self.assertEqual(res['reason'], 'builtin_addon_strip_not_detected')
+        self.assertEqual(res['commands'], 0)
+        self.assertEqual(chat_typed, [])
+
+    def test_mage_no_overlevel_iron_law_targeting_and_counterattack(self):
+        from wowclient.combat import wilderness_counterattack_target
+        from wowclient.targeting import TargetPolicy, effective_max_target_level, is_eligible_target
+
+        # 1. Helper enforces `min(policy_max, player_level + 1)` whenever `player_level > 0`.
+        self.assertEqual(effective_max_target_level(21, 18), 19)
+        self.assertEqual(effective_max_target_level(21, 19), 20)
+        self.assertEqual(effective_max_target_level(21, 20), 21)
+        self.assertEqual(effective_max_target_level(13, 18), 13)
+        self.assertEqual(effective_max_target_level(21, 0), 21)
+
+        # 2. Target eligibility strictly rejects Lv20-22 mobs for a Lv18 mage even when policy.max_level=21.
+        duskwood_policy = TargetPolicy(min_level=16, max_level=21, max_health=550)
+        for mob_lvl, expected in ((18, True), (19, True), (20, False), (21, False), (22, False)):
+            st = make_state(
+                level=18,
+                target_guid='0xF130000100001234',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_class=1,
+                target_level=mob_lvl,
+                target_health=450,
+                target_max_health=450,
+                spell_range=1,
+            )
+            self.assertEqual(is_eligible_target(st, duskwood_policy), expected, (mob_lvl, expected))
+
+        # 3. Wilderness counterattack also strictly obeys `<= player_level + 1`.
+        for player_lvl, mob_lvl, expected in (
+            (18, 18, True),
+            (18, 19, True),
+            (18, 20, False),
+            (18, 21, False),
+            (18, 22, False),
+            (19, 20, True),
+            (19, 21, False),
+            (20, 21, True),
+            (20, 22, False),
+        ):
+            st = make_state(
+                level=player_lvl,
+                combat=True,
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_class=1,
+                target_level=mob_lvl,
+                target_health=450,
+                target_max_health=450,
+                spell_range=1,
+            )
+            self.assertEqual(wilderness_counterattack_target(st), expected, (player_lvl, mob_lvl, expected))
 
 
 if __name__ == '__main__':

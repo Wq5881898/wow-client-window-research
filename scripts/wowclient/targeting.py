@@ -5,6 +5,7 @@ import time
 from client_frame_guard import FrameGuard
 from client_timed_key import TimedKey
 
+from .combat import ensure_arcane_intellect, ensure_frost_armor
 from .constants import (
     ActionBarConfig,
     HASH_DUST_DEVIL,
@@ -14,7 +15,7 @@ from .constants import (
     ZERO_GUID,
 )
 from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
-from .navigation import xy
+from .navigation import is_in_water, xy
 
 # Candidate loot screen points (1920x1080) strictly OUTSIDE the 7px telemetry strip
 # band (screen y~637..742 / raw UI y~240..315) so cursor hover never occludes telemetry.
@@ -45,6 +46,13 @@ class TargetPolicy:
     min_player_mana: int = 300
 
 
+def effective_max_target_level(policy_max, player_level):
+    """Mage no-overlevel invariant: when `player_level > 0`, cap target level at `player_level + 1`."""
+    if player_level and player_level > 0:
+        return min(int(policy_max), int(player_level) + 1)
+    return int(policy_max)
+
+
 def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_in_range=None):
     """True when `state`'s currently selected unit satisfies `policy` and is not blacklisted."""
     p = policy or TargetPolicy()
@@ -59,7 +67,9 @@ def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_
         return False
     if p.require_ordinary and state.get('target_class') != 1:
         return False
-    if not (p.min_level <= state.get('target_level', 0) <= p.max_level):
+    player_lvl = int(state.get('level') or 0)
+    eff_max_level = effective_max_target_level(p.max_level, player_lvl)
+    if not (p.min_level <= state.get('target_level', 0) <= eff_max_level):
         return False
     if not (0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= p.max_health):
         return False
@@ -494,3 +504,241 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                     continue
         runtime.sleep(0.15)
     return _read_resilient()
+
+
+def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
+                      target_mana_pct=80, eat_when_sitting_hp_pct=95,
+                      use_consumables=True, auto_conjure=True,
+                      conjure_min_mana=60, buff_min_mana=60,
+                      action_bar=None, timeout=45.0,
+                      allow_ui_open=False, in_water_fn=None,
+                      lease_type=TimedKey):
+    """Unified out-of-combat mage preparation primitive.
+
+    When alive, out of combat, stationary (`speed == 0`), and on dry land (not in water),
+    executes in deterministic order:
+      1. `ensure_frost_armor` (Frost Armor)
+      2. `ensure_arcane_intellect` (Arcane Intellect, whenever known & mana suffices)
+      3. Dual-supply stock-up: when `consumables_telemetry=True` and mana suffices,
+         conjures Water whenever `not has_water` AND conjures Food whenever `not has_food`,
+         even if current HP and mana are already full.
+      4. `rest_until_ready` to eat/drink back to target HP/MP.
+
+    If low mana prevented buffing or conjuring before Step 4, performs a single bounded
+    post-rest follow-up pass once mana has recovered. Fully compatible with legacy mocks
+    that omit `consumables_telemetry` or already have full HP/MP/buffs.
+    """
+    bar = action_bar or ActionBarConfig()
+    water_check = in_water_fn or is_in_water
+    deadline = runtime.clock() + timeout
+
+    def _read():
+        if allow_ui_open:
+            try:
+                return runtime.read(allow_ui_open=True)
+            except TypeError:
+                return runtime.read()
+        return runtime.read()
+
+    if state is None:
+        state = _read()
+
+    rec = dict(
+        ready=False,
+        reason='init',
+        armor=None,
+        arcane_intellect=None,
+        conjured_water=False,
+        conjured_food=False,
+        rested=False,
+        after=state,
+    )
+
+    if not runtime.running:
+        rec['reason'] = 'stopped'
+        return rec
+    if state.get('dead') or state.get('combat'):
+        rec['reason'] = 'dead_or_combat'
+        return rec
+    if state.get('speed', 0) > 0:
+        rec['reason'] = 'moving'
+        return rec
+    if water_check(state):
+        rec['reason'] = 'in_water'
+        return rec
+    if state.get('casting') or state.get('chat_open') or state.get('game_menu'):
+        rec['reason'] = 'ui_or_casting'
+        return rec
+
+    def _can_prep(s):
+        return bool(
+            runtime.running
+            and not s.get('dead')
+            and not s.get('combat')
+            and not s.get('speed', 0)
+            and not s.get('chat_open')
+            and not s.get('game_menu')
+            and not water_check(s)
+        )
+
+    def _conjure_supply(key, expect_field):
+        runtime.tap_key(key)
+        cast_end = min(deadline, runtime.clock() + 3.4)
+        saw_cast = False
+        st = _read()
+        while runtime.running and runtime.clock() < cast_end:
+            st = _read()
+            if st.get('dead') or st.get('combat'):
+                return st
+            if st.get('casting'):
+                saw_cast = True
+            elif saw_cast or (expect_field and st.get(expect_field)):
+                break
+            runtime.sleep(0.10)
+        return st
+
+    def _ensure_dual_supplies(cur):
+        if not (use_consumables and auto_conjure and cur.get('consumables_telemetry') and hasattr(runtime, 'tap_key')):
+            return cur
+        if (not rec['conjured_water']
+                and _can_prep(cur)
+                and not cur.get('casting')
+                and not cur.get('has_water')
+                and not cur.get('drinking')
+                and bar.conjure_water_key is not None
+                and cur.get('power', 0) >= conjure_min_mana
+                and runtime.clock() < deadline):
+            rec['conjured_water'] = True
+            cur = _conjure_supply(bar.conjure_water_key, 'has_water')
+            if cur.get('dead') or cur.get('combat') or not runtime.running:
+                return cur
+        if (not rec['conjured_food']
+                and _can_prep(cur)
+                and not cur.get('casting')
+                and not cur.get('has_food')
+                and not cur.get('eating')
+                and bar.conjure_food_key is not None
+                and cur.get('power', 0) >= conjure_min_mana
+                and runtime.clock() < deadline):
+            rec['conjured_food'] = True
+            cur = _conjure_supply(bar.conjure_food_key, 'has_food')
+        return cur
+
+    # 1. Frost Armor
+    rec['armor'] = ensure_frost_armor(
+        state,
+        read=_read,
+        send=runtime.send_key,
+        allowed=_can_prep,
+        action_bar=bar,
+        min_mana=buff_min_mana,
+        clock=runtime.clock,
+        sleep=runtime.sleep,
+        lease_type=lease_type,
+    )
+    state = rec['armor']['after']
+    rec['after'] = state
+    if state.get('dead') or state.get('combat') or not runtime.running:
+        rec['reason'] = 'interrupted_after_armor'
+        return rec
+
+    # 2. Arcane Intellect
+    rec['arcane_intellect'] = ensure_arcane_intellect(
+        state,
+        read=_read,
+        send=runtime.send_key,
+        allowed=_can_prep,
+        action_bar=bar,
+        min_mana=buff_min_mana,
+        clock=runtime.clock,
+        sleep=runtime.sleep,
+        lease_type=lease_type,
+    )
+    state = rec['arcane_intellect']['after']
+    rec['after'] = state
+    if state.get('dead') or state.get('combat') or not runtime.running:
+        rec['reason'] = 'interrupted_after_ai'
+        return rec
+
+    # 3. Dual-supply stock-up (Water + Food) regardless of current HP/MP
+    state = _ensure_dual_supplies(state)
+    rec['after'] = state
+    if state.get('dead') or state.get('combat') or not runtime.running:
+        rec['reason'] = 'interrupted_after_conjure'
+        return rec
+
+    # 4. Rest until HP/MP ready
+    rem_budget = max(0.0, deadline - runtime.clock())
+    if _can_prep(state) and rem_budget > 0.1:
+        max_hp = state.get('max_health', 0)
+        needs_rest = (max_hp > 0 and state.get('health', 0) * 100 < min_hp_pct * max_hp) or (
+            state.get('power', 0) < min_mana
+        )
+        if needs_rest:
+            rec['rested'] = True
+            state = rest_until_ready(
+                runtime,
+                min_hp_pct=min_hp_pct,
+                min_mana=min_mana,
+                target_mana_pct=target_mana_pct,
+                eat_when_sitting_hp_pct=eat_when_sitting_hp_pct,
+                use_consumables=use_consumables,
+                auto_conjure=auto_conjure,
+                conjure_min_mana=conjure_min_mana,
+                action_bar=bar,
+                timeout=rem_budget,
+            )
+            rec['after'] = state
+            if state.get('dead') or state.get('combat') or not runtime.running:
+                rec['reason'] = 'interrupted_during_rest'
+                return rec
+
+    # Post-rest follow-up: if low mana blocked buffs or dual conjuring before Step 4,
+    # complete them now that mana has recovered.
+    if _can_prep(state) and runtime.clock() < deadline:
+        if not state.get('frost_armor'):
+            armor_post = ensure_frost_armor(
+                state,
+                read=_read,
+                send=runtime.send_key,
+                allowed=_can_prep,
+                action_bar=bar,
+                min_mana=buff_min_mana,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            rec['armor'] = armor_post
+            state = armor_post['after']
+            rec['after'] = state
+            if state.get('dead') or state.get('combat') or not runtime.running:
+                rec['reason'] = 'interrupted_post_rest_armor'
+                return rec
+        if not state.get('arcane_intellect'):
+            ai_post = ensure_arcane_intellect(
+                state,
+                read=_read,
+                send=runtime.send_key,
+                allowed=_can_prep,
+                action_bar=bar,
+                min_mana=buff_min_mana,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            rec['arcane_intellect'] = ai_post
+            state = ai_post['after']
+            rec['after'] = state
+            if state.get('dead') or state.get('combat') or not runtime.running:
+                rec['reason'] = 'interrupted_post_rest_ai'
+                return rec
+        state = _ensure_dual_supplies(state)
+        rec['after'] = state
+        if state.get('dead') or state.get('combat') or not runtime.running:
+            rec['reason'] = 'interrupted_post_rest_conjure'
+            return rec
+
+    rec['ready'] = True
+    rec['reason'] = 'ready'
+    return rec
+

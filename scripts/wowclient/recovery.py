@@ -50,12 +50,14 @@ from .navigation import (
     eastvale_safe_escape_heading,
     follow_waypoints,
     heading_to,
+    is_in_water,
+    is_westfall_river_dry_land,
     trim_waypoints_from_position,
     turn_to,
     walk_to_waypoint,
     xy,
 )
-from .targeting import loot_corpse_by_guid, rest_until_ready
+from .targeting import ensure_mage_ready, loot_corpse_by_guid, rest_until_ready
 from .telemetry import frames_advance, wait_advancing_frames
 
 
@@ -428,8 +430,10 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                 or cur_state['combat']
                 or cur_state.get('chat_open')
                 or cur_state.get('game_menu')
+                or cur_state.get('speed', 0) > 0
+                or is_in_water(cur_state)
                 or not cur_state.get('consumables_telemetry')):
-            return False, False, 260
+            return False, 260
         need_hp = bool(
             require_full_hp
             and cur_state.get('max_health', 0) > 0
@@ -437,8 +441,33 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
         )
         max_mp = int(cur_state.get('max_power') or 0)
         low_mp_floor = max(260, int(max_mp * 0.55)) if max_mp > 0 else 260
-        need_mp = bool(cur_state.get('power', 0) < low_mp_floor)
-        return need_hp, need_mp, low_mp_floor
+        power = int(cur_state.get('power') or 0)
+        need_mp = bool(power < low_mp_floor)
+        known = cur_state.get('known_spells', ())
+        need_armor = bool(
+            not cur_state.get('frost_armor')
+            and bar.frost_armor_spell in known
+            and power >= 60
+        )
+        need_ai = bool(
+            bar.arcane_intellect_key is not None
+            and not cur_state.get('arcane_intellect')
+            and bar.arcane_intellect_spell in known
+            and power >= 60
+        )
+        need_water = bool(
+            not cur_state.get('has_water')
+            and not cur_state.get('drinking')
+            and bar.conjure_water_key is not None
+            and power >= 60
+        )
+        need_food = bool(
+            not cur_state.get('has_food')
+            and not cur_state.get('eating')
+            and bar.conjure_food_key is not None
+            and power >= 60
+        )
+        return (need_hp or need_mp or need_armor or need_ai or need_water or need_food), low_mp_floor
 
     def _reset_watcher(cur_state):
         watcher.quiet = 0.0
@@ -505,29 +534,13 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
             pending_state = state
             continue
 
-        need_hp, need_mp, low_mp_floor = _recovery_needs(state)
-        if (need_hp or need_mp) and not rest_done_for_stretch:
+        need_prep, low_mp_floor = _recovery_needs(state)
+        if need_prep and not rest_done_for_stretch:
             _reset_watcher(state)
-            if not state.get('frost_armor'):
-                armor_out = ensure_frost_armor(
-                    state,
-                    read=lambda: runtime.read(allow_ui_open=True),
-                    send=runtime.send_key,
-                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
-                    action_bar=bar,
-                    clock=runtime.clock,
-                    sleep=runtime.sleep,
-                    lease_type=lease_type,
-                )
-                state = armor_out['after']
-                if state['dead']:
-                    return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
-                if state['combat']:
-                    pending_state = state
-                    continue
-            rest_budget = min(28.0, max(1.0, deadline - runtime.clock()))
-            state = rest_until_ready(
+            prep_budget = min(35.0, max(1.0, deadline - runtime.clock()))
+            prep = ensure_mage_ready(
                 runtime,
+                state,
                 min_hp_pct=100 if require_full_hp else 90,
                 min_mana=low_mp_floor,
                 target_mana_pct=80,
@@ -535,31 +548,17 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                 use_consumables=True,
                 auto_conjure=True,
                 action_bar=bar,
-                timeout=rest_budget,
+                timeout=prep_budget,
+                allow_ui_open=True,
+                lease_type=lease_type,
             )
             runtime.phase('certify_quiet_survival')
+            state = prep['after']
             if state['dead']:
                 return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
             if state['combat']:
                 pending_state = state
                 continue
-            if not state.get('frost_armor'):
-                armor_out = ensure_frost_armor(
-                    state,
-                    read=lambda: runtime.read(allow_ui_open=True),
-                    send=runtime.send_key,
-                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
-                    action_bar=bar,
-                    clock=runtime.clock,
-                    sleep=runtime.sleep,
-                    lease_type=lease_type,
-                )
-                state = armor_out['after']
-                if state['dead']:
-                    return dict(passed=False, reason='died_during_certification', state=state, summary=watcher.summary(), ambushes=ambushes)
-                if state['combat']:
-                    pending_state = state
-                    continue
             rest_done_for_stretch = True
             _reset_watcher(state)
             pending_state = state
@@ -779,7 +778,7 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                 if state['combat']:
                     rec.update(result='exit_combat_unresolved', final=state)
                     return rec
-                if esc.get('crossed_to_westfall') and esc.get('shore_push_s', 0.0) >= 2.0:
+                if esc.get('crossed_to_westfall') and esc.get('westfall_dry_land', False):
                     shore_pushed = True
                 continue
 
@@ -803,11 +802,17 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                         return rec
                     if state['combat']:
                         continue
-                    push_s = min(2.5, max(0.2, exit_deadline - runtime.clock()))
-                    with TimedKey(lambda down: runtime.send_key(VK_W, down), push_s) as lease:
+                    push_cap = min(12.0, max(0.2, exit_deadline - runtime.clock()))
+                    push_started = runtime.clock()
+                    dry_confirmed = is_westfall_river_dry_land(state)
+                    with TimedKey(lambda down: runtime.send_key(VK_W, down), push_cap) as lease:
                         while not lease.expired.wait(0.05):
                             state = runtime.read(allow_ui_open=True)
                             if not runtime.running or state['dead'] or state['combat']:
+                                break
+                            if is_westfall_river_dry_land(state):
+                                dry_confirmed = True
+                            if dry_confirmed and (runtime.clock() - push_started) >= 2.5:
                                 break
                     state = runtime.read(allow_ui_open=True)
                     if state['dead']:
@@ -815,6 +820,7 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                         return rec
                     if state['combat']:
                         continue
+                    rec['westfall_dry_land'] = bool(dry_confirmed or is_westfall_river_dry_land(state))
                     shore_pushed = True
                 rec['west_river_crossed'] = True
                 break

@@ -60,6 +60,7 @@ from .navigation import (
 )
 from .targeting import (
     TargetPolicy,
+    ensure_mage_ready,
     is_eligible_target,
     loot_corpse_by_guid,
     player_ready_to_pull,
@@ -803,47 +804,38 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         summary['result'] = 'outside_patrol_bounds'
         return finalize_metrics(state)
 
-    # Plan 4 (P1): Always buff Frost Armor + Arcane Intellect + eat/drink/conjure to ready state
-    # BEFORE walking into the patrol field (`ensure_in_field`), so we never enter mob territory
-    # half-HP or unbuffed.
+    # Plan 4 (P1): Unified out-of-combat mage startup prep (Frost Armor + Arcane Intellect +
+    # simultaneous Water & Food stock-up + eat/drink to ready state) BEFORE walking into the
+    # patrol field (`ensure_in_field`), so we never enter mob territory half-HP, unbuffed, or
+    # missing water/food.
     if not state['combat'] and not state['dead']:
-        summary['armor'] = ensure_frost_armor(
-            state,
-            read=runtime.read,
-            send=runtime.send_key,
-            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
-            action_bar=cfg.action_bar,
-            clock=runtime.clock,
-            sleep=runtime.sleep,
-            lease_type=lease_type,
-        )
-        if summary['armor'].get('succeeded'):
-            last_armor_mono = runtime.clock()
-        state = summary['armor']['after']
-    if not state['combat'] and not state['dead']:
-        summary['arcane_intellect'] = ensure_arcane_intellect(
-            state,
-            read=runtime.read,
-            send=runtime.send_key,
-            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
-            action_bar=cfg.action_bar,
-            clock=runtime.clock,
-            sleep=runtime.sleep,
-            lease_type=lease_type,
-        )
-        if summary['arcane_intellect'].get('succeeded'):
-            last_ai_mono = runtime.clock()
-        state = summary['arcane_intellect']['after']
-    if not state['combat'] and not state['dead']:
-        state = rest_until_ready(
+        prep = ensure_mage_ready(
             runtime,
+            state,
             min_hp_pct=cfg.target_policy.min_player_hp_pct,
             min_mana=cfg.target_policy.min_player_mana,
             use_consumables=cfg.use_consumables,
             auto_conjure=True,
             action_bar=cfg.action_bar,
             timeout=min(45.0, max(1.0, total_deadline - runtime.clock())),
+            lease_type=lease_type,
         )
+        summary['startup_prep'] = dict(
+            ready=prep.get('ready', False),
+            reason=prep.get('reason'),
+            conjured_water=prep.get('conjured_water', False),
+            conjured_food=prep.get('conjured_food', False),
+            rested=prep.get('rested', False),
+        )
+        if prep.get('armor') is not None:
+            summary['armor'] = prep['armor']
+            if prep['armor'].get('succeeded'):
+                last_armor_mono = runtime.clock()
+        if prep.get('arcane_intellect') is not None:
+            summary['arcane_intellect'] = prep['arcane_intellect']
+            if prep['arcane_intellect'].get('succeeded'):
+                last_ai_mono = runtime.clock()
+        state = prep['after']
     if state['dead']:
         summary['result'] = 'player_dead'
         return finalize_metrics(state)
@@ -942,12 +934,14 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             ambush.observe_clear(after)
             if hasattr(runtime, 'clear_attackers'):
                 runtime.clear_attackers()
-            # Record high-threat hazard escape (e.g. roaming Lv19 Dust Devil or skull mob)
-            # so `ensure_in_field` cools down and re-enters via an opposite-side corner.
+            # Record high-threat hazard escape (e.g. roaming Dust Devil, skull mob, or any
+            # overleveled mob > player_level + 1) so `ensure_in_field` cools down and skips
+            # waypoints near hazard_pos.
+            cur_player_lvl = int(cur_state.get('level') or 0)
             is_high_threat = (
                 cur_state.get('target_name_hash') == HASH_DUST_DEVIL
                 or after.get('target_name_hash') == HASH_DUST_DEVIL
-                or (cur_state.get('target_level', 0) >= cur_state.get('level', 0) + 4)
+                or (cur_player_lvl > 0 and cur_state.get('target_level', 0) > cur_player_lvl + 1)
                 or (xp_gain == 0 and any('retreat' in str(a) for a in out.get('actions', [])))
             )
             if is_high_threat and cfg.hazard_avoid_s > 0:
