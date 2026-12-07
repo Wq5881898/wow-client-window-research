@@ -6212,6 +6212,772 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertIs(captured['exit_heading_fn'], duskwood_nw_escape_heading)
         self.assertEqual(captured['action_bar'], ActionBarConfig())
 
+    def test_close_game_menu_prefers_main_menu_micro_button_and_falls_back_with_retract(self):
+        from wowclient.constants import SCREEN_MAIN_MENU_BUTTON, SCREEN_MENU_RETURN_BUTTON
+        from wowclient.recovery import _close_game_menu
+
+        # Sub-case A: MainMenuMicroButton closes GameMenu directly without touching the telemetry strip.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            menu_open = [True]
+            rel_moves = []
+            keys = []
+            main_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(*SCREEN_MAIN_MENU_BUTTON),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+
+            class FakeBackendA:
+                def send_key(self, vk, down):
+                    keys.append((vk, down))
+
+                def move_mouse_rel(self, dx, dy):
+                    rel_moves.append((dx, dy))
+                    main_world.move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        menu_open[0] = False
+
+                def modifier_held(self):
+                    return False
+
+            def decode_a(_im):
+                st = main_world.read(dict(game_menu=menu_open[0], combat=True))
+                now[0] = main_world.now
+                return st
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_a,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='close_menu_primary',
+                run_dir=Path(tmp) / 'run_a',
+                telemetry=tel,
+                input_backend=FakeBackendA(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                after = _close_game_menu(
+                    rt,
+                    active=lambda: True,
+                    strip_nudge=lambda dx, dy: rt.move_mouse_rel(dx, dy, require_fresh=False),
+                )
+            self.assertFalse(after['game_menu'])
+            self.assertNotIn(VK_ESCAPE, [vk for vk, _ in keys])
+            # Never needed to retract from the y=650 Return-to-Game strip fallback.
+            self.assertNotIn((0, -65), rel_moves)
+
+        # Sub-case B: MainMenuMicroButton fails to close -> falls back to Continue AND retracts upward.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            menu_open = [True]
+            rel_moves = []
+            phase = ['main']
+            cont_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(*SCREEN_MENU_RETURN_BUTTON),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonContinue'),
+            )
+            main_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(*SCREEN_MAIN_MENU_BUTTON),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+
+            class FakeBackendB:
+                def send_key(self, vk, down):
+                    pass
+
+                def move_mouse_rel(self, dx, dy):
+                    rel_moves.append((dx, dy))
+                    (main_world if phase[0] == 'main' else cont_world).move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if phase[0] == 'main':
+                            # Simulate MainMenuMicroButton click not closing menu -> triggers fallback.
+                            phase[0] = 'continue'
+                        else:
+                            menu_open[0] = False
+
+                def modifier_held(self):
+                    return False
+
+            def decode_b(_im):
+                w = main_world if phase[0] == 'main' else cont_world
+                st = w.read(dict(game_menu=menu_open[0], combat=True))
+                now[0] = max(now[0], w.now)
+                return st
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (20, 20, 20)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_b,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='close_menu_fallback',
+                run_dir=Path(tmp) / 'run_b',
+                telemetry=tel,
+                input_backend=FakeBackendB(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                after = _close_game_menu(
+                    rt,
+                    active=lambda: True,
+                    strip_nudge=lambda dx, dy: rt.move_mouse_rel(dx, dy, require_fresh=False),
+                )
+            self.assertFalse(after['game_menu'])
+            self.assertIn((0, -65), rel_moves)
+
+    def test_logout_via_menu_ui_error_and_ambush_closes_menu_counterattacks_and_rests_below_60pct(self):
+        from wowclient.constants import VK_0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            keys = []
+            menu_open = [False]
+            logged_out = [False]
+            ambush_triggered = [False]
+            combat = [False]
+            ui_errors = [0]
+            hp = [95]  # 47.5% HP (< 60%) after combat!
+            max_hp = 200
+            target_hp = [137]
+            xp = [7479]
+            ev_serial = [10]
+            events = []
+            logout_clicks = [0]
+            main_menu_clicks = [0]
+
+            main_world = FakeCursorWorld(
+                start_xy=(400, 400),
+                target_xy=screen_to_raw_ui(1285, 1055),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('MainMenuMicroButton'),
+            )
+            logout_world = FakeCursorWorld(
+                start_xy=screen_to_raw_ui(1285, 1055),
+                target_xy=screen_to_raw_ui(960, 574),
+                gain=(1.5, -1.5),
+                focus_field='mouse_focus_hash',
+                focus_hash=name_hash('GameMenuButtonLogout'),
+            )
+            ref_img = Image.new('RGB', (1920, 1080), (40, 50, 60))
+            menu_img = Image.new('RGB', (1920, 1080), (10, 10, 10))
+            px = menu_img.load()
+            for row_y in (360, 410, 460, 510, 574, 624, 674):
+                for rx in range(880, 1040):
+                    for rdy in range(-5, 6):
+                        px[rx, row_y + rdy] = (180, 20, 20)
+
+            def active_world():
+                # While in combat with menu open, _close_game_menu aims MainMenuMicroButton!
+                if menu_open[0] and not combat[0] and not (ambush_triggered[0] and ui_errors[0] > 0 and hp[0] < 136):
+                    return logout_world
+                return main_world
+
+            class FakeBackend:
+                def send_key(self, vk, down):
+                    keys.append((vk, down))
+                    if vk == VK_1 and down and combat[0] and not menu_open[0]:
+                        ev_serial[0] += 1
+                        events.append(dict(
+                            serial=ev_serial[0],
+                            kind=EVENT_CAST_START,
+                            spell=SPELL_FIREBALL,
+                            at=main_world.seq * 100,
+                            reason=0,
+                        ))
+                        target_hp[0] = 0
+                        combat[0] = False
+                        xp[0] += 88
+                    elif vk == VK_0 and down and not combat[0]:
+                        # Eating food restores HP above 68% threshold.
+                        hp[0] = 160
+
+                def move_mouse_rel(self, dx, dy):
+                    active_world().move_rel(dx, dy)
+
+                def mouse_button(self, btn, down):
+                    if btn == 'left' and not down:
+                        if active_world() is main_world:
+                            main_menu_clicks[0] += 1
+                            menu_open[0] = not menu_open[0]
+                        else:
+                            logout_clicks[0] += 1
+                            if not ambush_triggered[0]:
+                                # Clicking Logout in combat fails with UI_ERROR ("cannot logout in combat")
+                                # and GameMenu stays open while ambushed!
+                                ambush_triggered[0] = True
+                                ui_errors[0] += 1
+                                combat[0] = True
+                                menu_open[0] = True
+                            else:
+                                menu_open[0] = False
+                                logged_out[0] = True
+
+                def modifier_held(self):
+                    return False
+
+            def capture():
+                if logged_out[0]:
+                    return ref_img
+                return menu_img if menu_open[0] else Image.new('RGB', (1920, 1080), (20, 20, 20))
+
+            def decode_fake(_im):
+                if logged_out[0]:
+                    raise ValueError('telemetry absent on character selection')
+                w = active_world()
+                extra = dict(
+                    game_menu=menu_open[0],
+                    combat=combat[0],
+                    health=hp[0],
+                    max_health=max_hp,
+                    ui_errors=ui_errors[0],
+                    xp=xp[0],
+                    consumables_telemetry=True,
+                    has_food=True,
+                    event_serial=ev_serial[0],
+                    events=events[-4:],
+                )
+                if combat[0]:
+                    extra.update(
+                        target_guid='0xLOGOUT_WOLF',
+                        target_exists=True,
+                        target_attackable=True,
+                        target_dead=False,
+                        target_class=1,
+                        target_level=7,
+                        target_health=target_hp[0],
+                        target_max_health=137,
+                        target_attacking_player=True,
+                        spell_range=1,
+                        attacker_guid='0xLOGOUT_WOLF',
+                        attacker_serial=1,
+                        attacker_at=(w.seq + 1) * 100,
+                    )
+                st = w.read(extra)
+                now[0] = max(now[0], w.now)
+                return st
+
+            tel = TelemetryReader(
+                capture=capture,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='logout_ui_error_ambush_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rec = logout_via_menu(
+                    rt,
+                    selection_reference=ref_img,
+                    defend_on_combat=True,
+                    action_bar=ActionBarConfig(fire_blast_key=None, food_key=VK_0),
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(rec['result'], 'character_selection_confirmed', rec)
+            self.assertTrue(rec.get('logout_ui_error'), rec)
+            self.assertTrue(rec.get('post_combat_rested'), rec)
+            # Only 2 Logout clicks total (1 interrupted by combat+ui_error, 1 clean retry after fight+eat).
+            self.assertEqual(logout_clicks[0], 2)
+            # MainMenuMicroButton clicked 3 times: open -> close on ambush -> re-open after fight+eat.
+            self.assertEqual(main_menu_clicks[0], 3)
+            self.assertEqual(len(rec['ambushes']), 1)
+            self.assertEqual(rec['ambushes'][0]['actions'], ['fight'])
+            self.assertEqual(rec['ambushes'][0]['xp_gain'], 88)
+            self.assertIn(VK_0, [vk for vk, down in keys if down])
+            self.assertGreaterEqual(hp[0], 136)
+            self.assertNotIn(VK_ESCAPE, [vk for vk, _ in keys])
+
+    def test_patrol_ensure_in_field_enters_directly_from_duskwood_west_bank_logout_zone(self):
+        from unittest.mock import MagicMock
+        from wowclient.constants import DUSKWOOD_XY_RATIO, HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import (
+            duskwood_nw_escape_bounds,
+            duskwood_nw_escape_heading,
+            duskwood_nw_safe_start_corridor,
+            forward_vector,
+            heading_to,
+        )
+        from wowclient.patrol import (
+            DUSKWOOD_NW_BOX,
+            DUSKWOOD_NW_EXCLUSIONS,
+            DUSKWOOD_NW_LOOP,
+            DUSKWOOD_NW_POLYGON,
+            PatrolConfig,
+            run_patrol,
+        )
+
+        # Safe logout points (0.1209, 0.4255), (0.1226, 0.4437), (0.1060, 0.4400) are inside the safe start corridor,
+        # whereas Raven Hill Cemetery (0.1450, 0.4350) and deep south (0.1226, 0.4650) are rejected.
+        for ok_pt in ((0.1209, 0.4255), (0.1226, 0.4437), (0.1060, 0.4400)):
+            self.assertTrue(duskwood_nw_safe_start_corridor(
+                make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=ok_pt[0], pos_y=ok_pt[1])
+            ), ok_pt)
+        for bad_pt in ((0.1450, 0.4350), (0.1226, 0.4650), (0.0820, 0.3400)):
+            self.assertFalse(duskwood_nw_safe_start_corridor(
+                make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=bad_pt[0], pos_y=bad_pt[1])
+            ), bad_pt)
+
+        # Starting patrol directly at (0.1226, 0.4437) must walk straight back into DUSKWOOD_NW_POLYGON.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            pos = [0.1226, 0.4437]
+            facing = [math.pi]
+            goal_p0 = DUSKWOOD_NW_LOOP[0]  # (0.1180, 0.4120)
+
+            class FakeWalkBackend:
+                def send_key(self, vk, down):
+                    if vk in (0x25, 0x27) and not down:
+                        facing[0] = heading_to((pos[0], pos[1]), goal_p0, xy_ratio=DUSKWOOD_XY_RATIO)
+                    elif vk == VK_W and down:
+                        dx, dy = forward_vector(facing[0], DUSKWOOD_XY_RATIO)
+                        pos[0] += dx * 0.012
+                        pos[1] += dy * 0.012
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_walk(_im):
+                seq[0] += 1
+                now[0] += 0.25
+                return make_state(
+                    sequence=seq[0],
+                    game_ms=seq[0] * 250,
+                    map_id=0,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    subzone_hash=23491,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    health=400,
+                    max_health=400,
+                    power=600,
+                    max_power=600,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (10, 10, 10)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_walk,
+                clock=lambda: now[0],
+            )
+            cfg = PatrolConfig(
+                waypoints=DUSKWOOD_NW_LOOP,
+                bounds_box=DUSKWOOD_NW_BOX,
+                bounds_polygon=DUSKWOOD_NW_POLYGON,
+                bounds_exclusions=DUSKWOOD_NW_EXCLUSIONS,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                allowed_subzones=None,
+                time_budget_s=6.0,
+                arrival_radius=0.0028,
+                return_to_field_radius=0.055,
+            )
+            with ClientRuntime(
+                run_name='duskwood_safe_start_patrol',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=FakeWalkBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                summary = run_patrol(
+                    rt,
+                    cfg,
+                    escape_heading_fn=duskwood_nw_escape_heading,
+                    escape_bounds_fn=duskwood_nw_escape_bounds,
+                    lease_type=InstantLease,
+                )
+            self.assertNotEqual(summary['result'], 'outside_patrol_bounds', summary)
+            return_legs = [leg for leg in summary['legs'] if leg.get('kind') == 'return_to_field']
+            self.assertGreaterEqual(len(return_legs), 1, summary)
+            self.assertTrue(return_legs[0]['safe_start_corridor'], return_legs[0])
+            self.assertTrue(return_legs[0]['reached'], return_legs[0])
+            self.assertLessEqual(pos[1], 0.4220)
+
+        # Starting inside Raven Hill Cemetery exclusion (0.1450, 0.4350) must still be rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+
+            def decode_bad(_im):
+                seq[0] += 1
+                now[0] += 0.10
+                return make_state(
+                    sequence=seq[0],
+                    game_ms=seq[0] * 100,
+                    map_id=0,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    subzone_hash=23491,
+                    pos_x=0.1450,
+                    pos_y=0.4350,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (10, 10, 10)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_bad,
+                clock=lambda: now[0],
+            )
+            cfg = PatrolConfig(
+                waypoints=DUSKWOOD_NW_LOOP,
+                bounds_box=DUSKWOOD_NW_BOX,
+                bounds_polygon=DUSKWOOD_NW_POLYGON,
+                bounds_exclusions=DUSKWOOD_NW_EXCLUSIONS,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                allowed_subzones=None,
+                time_budget_s=6.0,
+            )
+            with ClientRuntime(
+                run_name='duskwood_bad_start_patrol',
+                run_dir=Path(tmp) / 'run_bad',
+                telemetry=tel,
+                input_backend=MagicMock(modifier_held=lambda: False),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                summary = run_patrol(
+                    rt,
+                    cfg,
+                    escape_heading_fn=duskwood_nw_escape_heading,
+                    escape_bounds_fn=duskwood_nw_escape_bounds,
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(summary['result'], 'outside_patrol_bounds', summary)
+
+    def test_escape_heading_continuity_never_reverses_over_90_deg_across_rounds_and_regions(self):
+        from unittest.mock import patch
+        from client_forward_escape import angle_error
+        from wowclient.constants import DUSKWOOD_XY_RATIO, HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import (
+            clamp_escape_heading,
+            duskwood_nw_escape_bounds,
+            duskwood_nw_escape_heading,
+            forward_vector,
+        )
+        from wowclient.recovery import _heading_fn_for_attempt
+
+        # 1. duskwood_nw_escape_heading across all regions & attempts must NEVER tilt north (vy < 0)
+        # and must keep consecutive transitions strictly <= 90 deg (pi/2).
+        sample_pts = (
+            (0.245, 0.265),  # Lupos bypass
+            (0.195, 0.285),  # North arm
+            (0.145, 0.290),  # Inner elbow
+            (0.110, 0.330),  # Upper west bank (former attempt=2 north reversal bug!)
+            (0.114, 0.380),  # Mid-lower west bank
+            (0.094, 0.415),  # Hugging west river bank
+            (0.105, 0.438),  # Near West Bridge south edge (former attempt=0/2 north reversal bug!)
+            (0.122, 0.445),  # South west-bank logout zone
+        )
+        for pt in sample_pts:
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1])
+            prev_h = None
+            for attempt in range(8):
+                h = duskwood_nw_escape_heading(st, attempt=attempt, prev_heading=prev_h)
+                _vx, vy = forward_vector(h, DUSKWOOD_XY_RATIO)
+                self.assertGreaterEqual(vy, -1e-6, (pt, attempt, h, vy))
+                if prev_h is not None:
+                    self.assertLessEqual(abs(angle_error(h, prev_h)), math.pi / 2 + 1e-6, (pt, attempt, prev_h, h))
+                prev_h = h
+
+        # 2. _heading_fn_for_attempt must clamp both attempt-aware and non-attempt-aware reversals <= 90 deg.
+        reversing_fn = lambda _s, *, attempt=0: (math.pi if attempt % 2 == 0 else 0.0)
+        st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.114, pos_y=0.380)
+        h0 = _heading_fn_for_attempt(reversing_fn, 0, prev_heading=None)(st)
+        h1 = _heading_fn_for_attempt(reversing_fn, 1, prev_heading=h0)(st)
+        self.assertLessEqual(abs(angle_error(h1, h0)), math.pi / 2 + 1e-6)
+        # Non-attempt-aware function across consecutive attempts must also stay <= 90 deg.
+        const_fn = lambda _s: math.pi
+        prev_h = None
+        for att in range(8):
+            h = _heading_fn_for_attempt(const_fn, att, prev_heading=prev_h)(st)
+            if prev_h is not None:
+                self.assertLessEqual(abs(angle_error(h, prev_h)), math.pi / 2 + 1e-6)
+            prev_h = h
+
+        # 3. ensure_safe_finish multi-round escape with a 180-deg-flipping heading_fn NEVER turns >90 deg.
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            pos = [0.114, 0.360]
+            facing = [math.pi]
+            combat = [True]
+            rounds_seen = [0]
+            headings_executed = []
+
+            class TurningBackend:
+                def send_key(self, vk, down):
+                    if vk == 0x25 and down:
+                        facing[0] = (facing[0] + 0.35) % math.tau
+                    elif vk == 0x27 and down:
+                        facing[0] = (facing[0] - 0.35) % math.tau
+                    elif vk == VK_W and down:
+                        dx, dy = forward_vector(facing[0], DUSKWOOD_XY_RATIO)
+                        pos[0] += dx * 0.004
+                        pos[1] += dy * 0.004
+                        rounds_seen[0] += 1
+                        if rounds_seen[0] >= 5:
+                            combat[0] = False
+
+                def move_mouse_rel(self, dx, dy):
+                    pass
+
+                def mouse_button(self, btn, down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_loop(_im):
+                seq[0] += 1
+                now[0] += 0.10
+                return make_state(
+                    sequence=seq[0],
+                    game_ms=seq[0] * 100,
+                    map_id=0,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    combat=combat[0],
+                    health=100,
+                    max_health=400,  # < 30% -> triggers retreat immediately
+                    power=400,
+                    target_guid='0xELITE',
+                    target_exists=True,
+                    target_attackable=True,
+                    target_dead=False,
+                    target_class=2,  # Elite -> forces retreat
+                    target_level=35,
+                    target_health=900,
+                    target_max_health=900,
+                    attacker_guid='0xELITE',
+                    attacker_serial=1,
+                    attacker_at=seq[0] * 100,
+                )
+
+            # Force turn_and_confirm to succeed immediately with the exact requested target heading.
+            orig_turn = wowclient.combat.turn_and_confirm
+
+            def snap_turn(goal, st_in, **kw):
+                headings_executed.append(goal % math.tau)
+                facing[0] = goal % math.tau
+                return dict(st_in, facing=facing[0]), [dict(key=37, duration=0.05, game_ms=st_in['game_ms'])]
+
+            tel = TelemetryReader(
+                capture=lambda: Image.new('RGB', (1920, 1080), (10, 10, 10)),
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_loop,
+                clock=lambda: now[0],
+            )
+            with patch('wowclient.combat.turn_and_confirm', side_effect=snap_turn), \
+                 ClientRuntime(
+                     run_name='escape_continuity_test',
+                     run_dir=Path(tmp) / 'run',
+                     telemetry=tel,
+                     input_backend=TurningBackend(),
+                     clock=lambda: now[0],
+                     sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                 ) as rt:
+                fin = wowclient.ensure_safe_finish(
+                    rt,
+                    after='none',
+                    escape_heading_fn=reversing_fn,
+                    escape_bounds_fn=duskwood_nw_escape_bounds,
+                    combat_drain_budget_s=30.0,
+                    lease_type=InstantLease,
+                )
+            self.assertEqual(fin['result'], 'drained_no_logout', fin)
+            self.assertGreaterEqual(len(headings_executed), 4, headings_executed)
+            for i in range(1, len(headings_executed)):
+                step_turn = abs(angle_error(headings_executed[i], headings_executed[i - 1]))
+                self.assertLessEqual(step_turn, math.pi / 2 + 1e-6, headings_executed)
+
+    def test_retreat_with_nova_soft_boundary_slides_tangent_under_90_deg_escape_first(self):
+        from unittest.mock import patch
+        from client_forward_escape import angle_error
+        from wowclient.constants import DUSKWOOD_XY_RATIO, HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import duskwood_nw_escape_bounds, forward_vector
+
+        class MultiPollLease:
+            def __init__(self, send, seconds, press=True):
+                self.send = send
+                self.seconds = seconds
+                self.press = press
+                self._polls = 0
+                self.expired = self
+
+            def wait(self, _timeout=0.0):
+                self._polls += 1
+                return self._polls > 80
+
+            def __enter__(self):
+                if self.press:
+                    self.send(True)
+                return self
+
+            def __exit__(self, *_exc):
+                self.send(False)
+
+        # Case A: Fleeing WSW (2.0 rad) inside Duskwood NW touches west bank soft edge x_min=0.0920.
+        # Must NOT boundary_stop or reverse 180 deg east; must slide <=90 deg South/SSE along the open
+        # west bank toward West Bridge until combat drops!
+        now = [0.0]
+        seq = [1]
+        pos = [0.0935, 0.3750]  # Inside bounds, right next to west bank x_min=0.0920
+        facing = [2.0]  # WSW (dx < 0, dy > 0)
+        w_held = [False]
+        combat = [True]
+        clear_ticks = [0]
+
+        def send_a(vk, down):
+            if vk == VK_W:
+                w_held[0] = down
+
+        def snap_turn_a(goal, st_in, **_kw):
+            facing[0] = goal % math.tau
+            return dict(st_in, facing=facing[0]), [dict(key=37, duration=0.05, game_ms=st_in['game_ms'])]
+
+        def read_a():
+            seq[0] += 1
+            now[0] += 0.20
+            if w_held[0]:
+                dx, dy = forward_vector(facing[0], DUSKWOOD_XY_RATIO)
+                pos[0] += dx * 0.0035
+                pos[1] += dy * 0.0035
+                # Combat breaks once we slide south down the open west bank past y=0.405.
+                if combat[0] and pos[1] >= 0.4050:
+                    combat[0] = False
+            elif not combat[0]:
+                clear_ticks[0] += 1
+            return make_state(
+                sequence=seq[0],
+                game_ms=seq[0] * 200,
+                combat=combat[0],
+                dead=False,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=facing[0],
+                speed=7.0 if w_held[0] else 0.0,
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                subzone_hash=23491,
+            )
+
+        with patch('wowclient.combat.turn_and_confirm', side_effect=snap_turn_a):
+            rec_a = retreat_with_nova(
+                read_a(),
+                read=read_a,
+                send=send_a,
+                running=lambda: True,
+                heading_fn=lambda _s: 2.0,  # WSW right into x_min=0.0920
+                in_bounds=duskwood_nw_escape_bounds,
+                allow_nova=False,
+                max_run_s=20.0,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=MultiPollLease,
+            )
+        self.assertNotIn('boundary_stop', rec_a, rec_a)
+        self.assertTrue(rec_a['combat_exit_passed'], rec_a)
+        self.assertGreaterEqual(len(rec_a['boundary_slides']), 1, rec_a)
+        for slide in rec_a['boundary_slides']:
+            self.assertLessEqual(abs(slide['turn_rad']), math.pi / 2 + 1e-6, slide)
+            _vx, vy = forward_vector(slide['to_heading'], DUSKWOOD_XY_RATIO)
+            self.assertGreater(vy, 0.0, slide)  # Slid southward along open west bank!
+        self.assertGreaterEqual(pos[1], 0.4050)
+        self.assertGreaterEqual(pos[0], 0.0880)  # Never crossed into western river water!
+
+        # Case B: Fleeing South (pi) reaches SW soft edge y_max=0.4480 while combat=True.
+        # Escape-first continues south along safe West Bridge road without stopping or reversing north!
+        now_b = [0.0]
+        seq_b = [1]
+        pos_b = [0.1060, 0.4465]
+        facing_b = [math.pi]
+        w_held_b = [False]
+        combat_b = [True]
+
+        def send_b(vk, down):
+            if vk == VK_W:
+                w_held_b[0] = down
+
+        def snap_turn_b(goal, st_in, **_kw):
+            facing_b[0] = goal % math.tau
+            return dict(st_in, facing=facing_b[0]), [dict(key=37, duration=0.05, game_ms=st_in['game_ms'])]
+
+        def read_b():
+            seq_b[0] += 1
+            now_b[0] += 0.20
+            if w_held_b[0]:
+                dx, dy = forward_vector(facing_b[0], DUSKWOOD_XY_RATIO)
+                pos_b[0] += dx * 0.0025
+                pos_b[1] += dy * 0.0025
+                if combat_b[0] and pos_b[1] >= 0.4560:
+                    combat_b[0] = False
+            return make_state(
+                sequence=seq_b[0],
+                game_ms=seq_b[0] * 200,
+                combat=combat_b[0],
+                dead=False,
+                pos_x=pos_b[0],
+                pos_y=pos_b[1],
+                facing=facing_b[0],
+                speed=7.0 if w_held_b[0] else 0.0,
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                subzone_hash=23491,
+            )
+
+        with patch('wowclient.combat.turn_and_confirm', side_effect=snap_turn_b):
+            rec_b = retreat_with_nova(
+                read_b(),
+                read=read_b,
+                send=send_b,
+                running=lambda: True,
+                heading_fn=lambda _s: math.pi,
+                in_bounds=duskwood_nw_escape_bounds,
+                allow_nova=False,
+                max_run_s=20.0,
+                clock=lambda: now_b[0],
+                sleep=lambda dt: now_b.__setitem__(0, now_b[0] + dt),
+                lease_type=MultiPollLease,
+            )
+        self.assertNotIn('boundary_stop', rec_b, rec_b)
+        self.assertTrue(rec_b['combat_exit_passed'], rec_b)
+        self.assertGreaterEqual(len(rec_b['boundary_slides']), 1, rec_b)
+        self.assertEqual(rec_b['boundary_slides'][0]['mode'], 'soft_escape_continue', rec_b['boundary_slides'])
+        self.assertLessEqual(abs(rec_b['boundary_slides'][0]['turn_rad']), math.pi / 2 + 1e-6)
+        self.assertGreaterEqual(pos_b[1], 0.4560)
+
 
 if __name__ == '__main__':
     unittest.main()

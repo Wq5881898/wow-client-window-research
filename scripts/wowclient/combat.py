@@ -29,9 +29,11 @@ from client_timed_key import TimedKey
 
 from .constants import (
     ActionBarConfig,
+    DUSKWOOD_XY_RATIO,
     ELWYNN_XY_RATIO,
     EVENT_CAST_SUCCEEDED,
     EVENT_UI_ERROR,
+    HASH_ZONE_DUSKWOOD,
     REASON_FACING,
     REASON_NOT_READY,
     REASON_RANGE,
@@ -39,7 +41,7 @@ from .constants import (
     VK_ESCAPE,
     VK_W,
 )
-from .navigation import xy
+from .navigation import clamp_escape_heading, forward_vector, xy
 
 OPPOSITE_THEN_SIDES = (180, 90, 270)
 QUARTER_THEN_OPPOSITE = (90, 180, 270)
@@ -680,9 +682,126 @@ def _melee_threat_for_nova(cur_state, start_hp, *, melee_dist=10.0):
     return 0 < dist <= melee_dist
 
 
+def _is_hard_danger(state, in_bounds):
+    """Return True if `state` lies inside a fatal hard-danger zone (river/elite/exclusion)."""
+    if in_bounds is None:
+        return False
+    hard_fn = getattr(in_bounds, 'hard_danger_fn', None)
+    if hard_fn is not None and hard_fn(state):
+        return True
+    excl = getattr(in_bounds, 'exclusion_boxes', None)
+    if excl:
+        px, py = state['pos_x'], state['pos_y']
+        for ex0, ex1, ey0, ey1 in excl:
+            if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                return True
+    return False
+
+
+def _pick_boundary_slide_heading(state, current_heading, in_bounds, *,
+                                 heading_fn=None, anchor_heading=None,
+                                 max_turn=math.pi / 2,
+                                 allow_soft_continue=False):
+    """Choose an open escape heading within `+-max_turn` (<= 90 deg) of `current_heading`.
+
+    When fleeing in combat and touching a soft `in_bounds` boundary, prefers a tangent
+    heading (deflected <= 90 deg from the current flee direction AND `anchor_heading` so
+    multi-slide chains never accumulate into a >90 deg U-turn) that re-enters `in_bounds`
+    along an open runway while avoiding fatal hard dangers (rivers/elites/exclusions).
+    If no in-bounds tangent exists and `allow_soft_continue=True`, prioritizes survival
+    over the soft boundary by continuing along the straightest non-hard-danger heading <= 90 deg.
+    Returns `(heading, mode)` where `mode` is `'in_bounds_tangent'`, `'soft_escape_continue'`,
+    or `(None, None)` if every <= 90 deg path leads into hard danger / OOB divergence.
+    """
+    if in_bounds is None:
+        return None, None
+    x, y = state['pos_x'], state['pos_y']
+    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    base = current_heading % math.tau
+    anchor = (anchor_heading % math.tau) if anchor_heading is not None else None
+
+    raw_candidates = []
+    for delta in (0.0, 0.25, -0.25, 0.50, -0.50, 0.75, -0.75, 1.00, -1.00,
+                  1.25, -1.25, 1.45, -1.45, max_turn, -max_turn):
+        if abs(delta) <= max_turn + 1e-9:
+            raw_candidates.append((base + delta) % math.tau)
+    if heading_fn is not None:
+        directed = heading_fn(state)
+        if directed is not None:
+            raw_candidates.append(clamp_escape_heading(directed, base, max_turn=max_turn))
+    box = getattr(in_bounds, 'bounds_box', None)
+    if box is not None and len(box) == 4:
+        x0, x1, y0, y1 = box
+        edge_tangents = []
+        if x <= x0 + 0.006:
+            edge_tangents.extend((math.pi, math.pi + 0.16, 0.0, math.tau - 0.16))
+        if x >= x1 - 0.006:
+            edge_tangents.extend((math.pi, math.pi - 0.16, 0.0, 0.16))
+        if y <= y0 + 0.006:
+            edge_tangents.extend((math.pi / 2, math.pi / 2 + 0.16, 1.5 * math.pi, 1.5 * math.pi - 0.16))
+        if y >= y1 - 0.006:
+            edge_tangents.extend((math.pi / 2, math.pi / 2 - 0.16, 1.5 * math.pi, 1.5 * math.pi + 0.16))
+        for cand in edge_tangents:
+            if abs(angle_error(cand % math.tau, base)) <= max_turn + 1e-9:
+                raw_candidates.append(cand % math.tau)
+
+    candidates = []
+    for cand in raw_candidates:
+        if all(abs(angle_error(cand, seen)) > 0.02 for seen in candidates):
+            candidates.append(cand)
+
+    probe_dists = (0.004, 0.008, 0.014, 0.022, 0.032)
+    in_bounds_best = None
+    soft_best = None
+    for cand in candidates:
+        turn_cost = abs(angle_error(cand, base))
+        if turn_cost > max_turn + 1e-6:
+            continue
+        if anchor is not None and abs(angle_error(cand, anchor)) > max_turn + 1e-6:
+            continue
+        vx, vy = forward_vector(cand, xy_ratio)
+        hits_hard = False
+        in_count = 0
+        first_in = False
+        mid_probe = None
+        for idx, d in enumerate(probe_dists):
+            probe = dict(state, pos_x=x + vx * d, pos_y=y + vy * d)
+            if _is_hard_danger(probe, in_bounds):
+                hits_hard = True
+                break
+            if in_bounds(probe):
+                in_count += 1
+                if idx == 0:
+                    first_in = True
+            if idx == 2:
+                mid_probe = probe
+        if hits_hard:
+            continue
+        if in_count >= 2 or (in_count >= 1 and first_in):
+            score = (in_count, -turn_cost)
+            if in_bounds_best is None or score > in_bounds_best[0]:
+                in_bounds_best = (score, cand)
+        elif allow_soft_continue:
+            # Escape-first past a soft boundary (strictly clear of hard dangers):
+            # prefer minimal deflection from current flee direction over hugging the soft edge!
+            dist_mid = _distance_to_bounds(mid_probe, in_bounds) if mid_probe is not None else 0.0
+            if dist_mid is None:
+                dist_mid = 1.0
+            score = (-round(turn_cost, 4), -round(dist_mid, 5))
+            if soft_best is None or score > soft_best[0]:
+                soft_best = (score, cand)
+
+    if in_bounds_best is not None:
+        return in_bounds_best[1], 'in_bounds_tangent'
+    if soft_best is not None:
+        return soft_best[1], 'soft_escape_continue'
+    return None, None
+
+
 def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       heading_fn=None, in_bounds=None, allow_nova=True,
                       nova_require_close=True,
+                      prev_escape_heading=None, max_turn_rad=math.pi / 2,
                       action_bar=None, max_run_s=35.0, reentry_grace_s=4.0,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
@@ -694,9 +813,12 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
          `not nova_require_close`), fire instant hotkey `7` before turning; otherwise
          turn and run immediately without whiffing Nova at long range, and fire Nova
          reactively while running the moment the player takes melee damage (`health < start_hp`).
-      3. Turn ONCE to `heading_fn(state)` (if provided) or opposite (`facing + pi`).
+      3. Turn ONCE to `heading_fn(state)` (if provided) or opposite (`facing + pi`),
+         clamped within `+-max_turn_rad` (default <= 90 deg) of `prev_escape_heading`
+         whenever continuing an unresolved combat escape without a physical stall.
       4. Hold `W` continuously until `ForwardEscape` confirms >= 3 advancing out-of-combat
-         frames over >= 2s, or boundary/deadline/death stops motion; local strafe on stall.
+         frames over >= 2s; if touching a soft `in_bounds` edge while still in combat,
+         slide along an open tangent (<= 90 deg) instead of stopping or reversing 180 deg.
     """
     bar = action_bar or ActionBarConfig()
     tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
@@ -706,7 +828,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
         nova=None,
         turned=None,
         motion=[],
+        boundary_slides=[],
         combat_exit_passed=False,
+        stalled=False,
     )
 
     if state['dead'] or not running():
@@ -740,11 +864,31 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     directed = heading_fn(state) if heading_fn is not None else None
     if directed is not None:
         plan.target = directed
-    rec['target_heading'] = plan.target
+    if prev_escape_heading is not None and max_turn_rad is not None:
+        delta = angle_error(plan.target % math.tau, prev_escape_heading % math.tau)
+        if abs(delta) > max_turn_rad:
+            clamped = None
+            if in_bounds is not None and abs(abs(delta) - math.pi) < 0.25:
+                clamped, _ = _pick_boundary_slide_heading(
+                    state,
+                    prev_escape_heading,
+                    in_bounds,
+                    heading_fn=None,
+                    max_turn=max_turn_rad,
+                    allow_soft_continue=True,
+                )
+            if clamped is None:
+                clamped = clamp_escape_heading(plan.target, prev_escape_heading, max_turn=max_turn_rad)
+            rec['heading_clamped_from'] = plan.target
+            plan.target = clamped
+    current_heading = plan.target % math.tau
+    anchor_heading = (prev_escape_heading % math.tau) if prev_escape_heading is not None else current_heading
+    rec['target_heading'] = current_heading
+    rec['final_heading'] = current_heading
     rec['directed'] = directed is not None
 
     confirmed, pulses = turn_and_confirm(
-        plan.target,
+        current_heading,
         state,
         read=read,
         send=send,
@@ -771,63 +915,159 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     oob_best_dist = None if entered_bounds else _distance_to_bounds(state, in_bounds)
     oob_prev_dist = oob_best_dist
     oob_diverge_steps = 0
-    with lease_type(lambda down: send(VK_W, down), max_run_s) as lease:
-        while not lease.expired.wait(0.05):
-            state = read()
-            rec['motion'].append(state)
-            if state['dead'] or not running():
-                break
-            decision = plan.observe(state, clock())
-            if decision == 'complete':
-                break
-            if decision == 'budget_exhausted':
-                rec['budget_stop'] = state
-                break
-            if in_bounds is not None:
-                if in_bounds(state):
-                    entered_bounds = True
-                elif entered_bounds or (clock() - run_started) >= grace_s:
-                    rec['boundary_stop'] = state
+    soft_escape_override = False
+    max_boundary_slides = 4
+    boundary_slides = 0
+    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+
+    while running() and not state['dead']:
+        remaining_s = max(0.0, plan.deadline - clock())
+        if remaining_s <= 0.05:
+            rec['budget_stop'] = state
+            break
+        slide_heading = None
+        slide_mode = None
+        with lease_type(lambda down: send(VK_W, down), remaining_s) as lease:
+            while not lease.expired.wait(0.05):
+                state = read()
+                rec['motion'].append(state)
+                if state['dead'] or not running():
                     break
-                else:
-                    cur_dist = _distance_to_bounds(state, in_bounds)
-                    if cur_dist is not None and oob_prev_dist is not None:
-                        if cur_dist > oob_prev_dist + 1e-5:
-                            oob_diverge_steps += 1
-                        elif cur_dist < oob_prev_dist - 1e-5:
-                            oob_diverge_steps = 0
-                            oob_best_dist = min(oob_best_dist, cur_dist)
-                        oob_prev_dist = cur_dist
-                        if oob_diverge_steps >= 2 and (cur_dist - oob_best_dist) >= 0.0004:
-                            rec['boundary_stop'] = state
-                            rec['boundary_stop_reason'] = 'oob_diverging'
-                            break
-            if (allow_nova and state['combat']
-                    and (not nova_require_close or _melee_threat_for_nova(state, retreat_start_hp))
-                    and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell)):
-                rec['moving_nova'] = try_hotkey_nova(
+                decision = plan.observe(state, clock())
+                if decision == 'complete':
+                    break
+                if decision == 'budget_exhausted':
+                    rec['budget_stop'] = state
+                    break
+                if in_bounds is not None:
+                    if soft_escape_override:
+                        if in_bounds(state):
+                            entered_bounds = True
+                            soft_escape_override = False
+                        else:
+                            vx, vy = forward_vector(current_heading, xy_ratio)
+                            ahead = dict(state, pos_x=state['pos_x'] + vx * 0.008, pos_y=state['pos_y'] + vy * 0.008)
+                            if _is_hard_danger(state, in_bounds) or _is_hard_danger(ahead, in_bounds):
+                                if state['combat'] and boundary_slides < max_boundary_slides:
+                                    cand_h, cand_m = _pick_boundary_slide_heading(
+                                        state,
+                                        current_heading,
+                                        in_bounds,
+                                        heading_fn=heading_fn,
+                                        anchor_heading=anchor_heading,
+                                        max_turn=max_turn_rad if max_turn_rad is not None else math.pi / 2,
+                                        allow_soft_continue=True,
+                                    )
+                                    if cand_h is not None:
+                                        slide_heading, slide_mode = cand_h, cand_m
+                                        break
+                                rec['boundary_stop'] = state
+                                rec['boundary_stop_reason'] = 'hard_danger'
+                                break
+                    elif in_bounds(state):
+                        entered_bounds = True
+                    elif entered_bounds or (clock() - run_started) >= grace_s:
+                        # Escape-first when still in combat: slide along an open tangent (<= 90 deg)
+                        # instead of stopping dead or reversing 180 deg into the pursuer.
+                        if state['combat'] and boundary_slides < max_boundary_slides:
+                            cand_h, cand_m = _pick_boundary_slide_heading(
+                                state,
+                                current_heading,
+                                in_bounds,
+                                heading_fn=heading_fn,
+                                anchor_heading=anchor_heading,
+                                max_turn=max_turn_rad if max_turn_rad is not None else math.pi / 2,
+                                allow_soft_continue=entered_bounds,
+                            )
+                            if cand_h is not None:
+                                slide_heading, slide_mode = cand_h, cand_m
+                                break
+                        rec['boundary_stop'] = state
+                        break
+                    else:
+                        cur_dist = _distance_to_bounds(state, in_bounds)
+                        if cur_dist is not None and oob_prev_dist is not None:
+                            if cur_dist > oob_prev_dist + 1e-5:
+                                oob_diverge_steps += 1
+                            elif cur_dist < oob_prev_dist - 1e-5:
+                                oob_diverge_steps = 0
+                                oob_best_dist = min(oob_best_dist, cur_dist)
+                            oob_prev_dist = cur_dist
+                            if oob_diverge_steps >= 2 and (cur_dist - oob_best_dist) >= 0.0004:
+                                rec['boundary_stop'] = state
+                                rec['boundary_stop_reason'] = 'oob_diverging'
+                                break
+                if (allow_nova and state['combat']
+                        and (not nova_require_close or _melee_threat_for_nova(state, retreat_start_hp))
+                        and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell)):
+                    rec['moving_nova'] = try_hotkey_nova(
+                        state,
+                        read=read,
+                        send=send,
+                        allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                        tracker=tracker,
+                        action_bar=bar,
+                        clock=clock,
+                        sleep=sleep,
+                        lease_type=lease_type,
+                    )
+                    if rec['moving_nova'].get('succeeded'):
+                        retreat_start_hp = rec['moving_nova']['after'].get('health', retreat_start_hp)
+                if clock() - motion_at > 0.85:
+                    if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
+                        rec['collision'] = state
+                        rec['stalled'] = True
+                        with lease_type(lambda down: send(VK_A, down), 0.35):
+                            sleep(0.35)
+                    motion_anchor = state
+                    motion_at = clock()
+
+        if slide_heading is not None and running() and not state['dead'] and state['combat']:
+            boundary_slides += 1
+            prev_h = current_heading
+            turn_delta = angle_error(slide_heading, prev_h)
+            rec['boundary_slides'].append(dict(
+                slide=boundary_slides,
+                mode=slide_mode,
+                from_heading=prev_h,
+                to_heading=slide_heading,
+                turn_rad=turn_delta,
+                pos=list(xy(state)),
+            ))
+            if abs(angle_error(slide_heading, state['facing'])) > 0.12:
+                confirmed, slide_pulses = turn_and_confirm(
+                    slide_heading,
                     state,
                     read=read,
                     send=send,
                     allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
-                    tracker=tracker,
-                    action_bar=bar,
+                    deadline=min(plan.deadline, clock() + 2.0),
                     clock=clock,
-                    sleep=sleep,
                     lease_type=lease_type,
+                    tolerance=0.14,
                 )
-                if rec['moving_nova'].get('succeeded'):
-                    retreat_start_hp = rec['moving_nova']['after'].get('health', retreat_start_hp)
-            if clock() - motion_at > 0.85:
-                if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
-                    rec['collision'] = state
-                    with lease_type(lambda down: send(VK_A, down), 0.35):
-                        sleep(0.35)
-                motion_anchor = state
-                motion_at = clock()
+                rec['turn_pulses'] += slide_pulses
+                if confirmed is not None:
+                    state = confirmed
+            current_heading = slide_heading % math.tau
+            plan.target = current_heading
+            rec['final_heading'] = current_heading
+            soft_escape_override = (slide_mode == 'soft_escape_continue')
+            entered_bounds = bool(in_bounds(state))
+            run_started = clock()
+            grace_s = min(reentry_grace_s, max(0.5, plan.deadline - clock()))
+            oob_best_dist = None if entered_bounds else _distance_to_bounds(state, in_bounds)
+            oob_prev_dist = oob_best_dist
+            oob_diverge_steps = 0
+            motion_anchor = state
+            motion_at = clock()
+            continue
+        break
 
     state = read()
     rec['after'] = state
+    rec['final_heading'] = current_heading
+    rec['stalled'] = bool(rec.get('collision'))
     rec['combat_exit_passed'] = (plan.observe(state, clock()) == 'complete')
     if not rec['combat_exit_passed'] and not state['dead'] and not state['combat']:
         until = clock() + 3.0
@@ -978,6 +1218,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   multiple, nova_tracker=None, heading_fn=None, in_bounds=None,
                   action_bar=None, facing_offsets=OPPOSITE_THEN_SIDES,
                   hover_guid=None, select_hovered=None, max_run_s=35.0,
+                  prev_escape_heading=None, max_turn_rad=math.pi / 2,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
 
@@ -1027,6 +1268,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
         )
         return res.after
 
+    last_retreat = [None]
+
     def retreat_fn(s):
         res = retreat_with_nova(
             s,
@@ -1037,12 +1280,15 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             heading_fn=heading_fn,
             in_bounds=in_bounds,
             allow_nova=True,
+            prev_escape_heading=prev_escape_heading,
+            max_turn_rad=max_turn_rad,
             action_bar=bar,
             max_run_s=max_run_s,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
         )
+        last_retreat[0] = res
         return res['after']
 
     out = ambush_state.respond(
@@ -1054,6 +1300,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
         recheck=lambda s: wilderness_actionable_attacker(s, multiple),
     )
     out['origin'] = origin
+    if last_retreat[0] is not None:
+        out['retreat'] = last_retreat[0]
     return out
 
 

@@ -26,11 +26,13 @@ from .combat import (
 from .constants import (
     ActionBarConfig,
     DEFAULT_WALK_Y_RATE,
+    DUSKWOOD_XY_RATIO,
     ELWYNN_XY_RATIO,
     HASH_DUST_DEVIL,
     HASH_EMPTY,
     HASH_SUBZONE_TOWER_OF_AZORA,
     HASH_WILD_TURKEY,
+    HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTFALL,
     VK_A,
@@ -42,6 +44,9 @@ from .constants import (
 )
 from .navigation import (
     _DUSKWOOD_NW_EXCLUSIONS,
+    duskwood_nw_escape_bounds,
+    duskwood_nw_escape_heading,
+    duskwood_nw_safe_start_corridor,
     eastvale_safe_escape_bounds,
     eastvale_safe_escape_heading,
     heading_to,
@@ -449,6 +454,11 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
     """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
     cfg = config or PatrolConfig()
+    if cfg.zone_hash == HASH_ZONE_DUSKWOOD:
+        if escape_bounds_fn is eastvale_safe_escape_bounds:
+            escape_bounds_fn = duskwood_nw_escape_bounds
+        if escape_heading_fn is eastvale_safe_escape_heading:
+            escape_heading_fn = duskwood_nw_escape_heading
     if cfg.bounds_polygon:
         in_field = make_polygon_bounds(
             cfg.bounds_polygon,
@@ -644,15 +654,33 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                     return False
             return True
 
-        if (cfg.return_to_field_radius <= 0
+        safe_start_corridor = (
+            cfg.zone_hash == HASH_ZONE_DUSKWOOD
+            and duskwood_nw_safe_start_corridor(cur_state)
+        )
+        xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        effective_return_radius = (
+            max(cfg.return_to_field_radius, 0.095)
+            if safe_start_corridor and cfg.return_to_field_radius > 0
+            else cfg.return_to_field_radius
+        )
+        subzone_ok = (
+            cfg.allowed_subzones is None
+            or cur_state.get('subzone_hash') in cfg.allowed_subzones
+            or safe_start_corridor
+        )
+        bounds_ok = (
+            escape_bounds_fn is None
+            or escape_bounds_fn(cur_state)
+            or _within_escape_overshoot(cur_state, escape_bounds_fn)
+            or (safe_start_corridor and escape_bounds_fn in (duskwood_nw_escape_bounds, eastvale_safe_escape_bounds))
+        )
+
+        if (effective_return_radius <= 0
                 or cur_state.get('map_id') != 0
                 or cur_state.get('zone_hash') != cfg.zone_hash
-                or (cfg.allowed_subzones is not None and cur_state.get('subzone_hash') not in cfg.allowed_subzones)
-                or (
-                    escape_bounds_fn is not None
-                    and not escape_bounds_fn(cur_state)
-                    and not _within_escape_overshoot(cur_state, escape_bounds_fn)
-                )):
+                or not subzone_ok
+                or not bounds_ok):
             return False, cur_state
         safety_started = runtime.clock()
         if hazard_pos is not None and runtime.clock() < hazard_avoid_until:
@@ -666,7 +694,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 runtime.sleep(0.25)
         reachable = [
             (i, pt) for i, pt in enumerate(corners)
-            if world_dist(xy(cur_state), pt, ELWYNN_XY_RATIO) <= cfg.return_to_field_radius
+            if world_dist(xy(cur_state), pt, xy_ratio) <= effective_return_radius
         ]
         if not reachable:
             no_gain_deadline += max(0.0, runtime.clock() - safety_started)
@@ -674,13 +702,13 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         if hazard_pos is not None:
             chosen_idx, target_corner = max(
                 reachable,
-                key=lambda item: world_dist(hazard_pos, item[1], ELWYNN_XY_RATIO),
+                key=lambda item: world_dist(hazard_pos, item[1], xy_ratio),
             )
             corner_idx = chosen_idx
         else:
             chosen_idx, target_corner = min(
                 reachable,
-                key=lambda item: world_dist(xy(cur_state), item[1], ELWYNN_XY_RATIO),
+                key=lambda item: world_dist(xy(cur_state), item[1], xy_ratio),
             )
         runtime.phase('patrol_return_to_field')
         walk = walk_to_waypoint(
@@ -692,6 +720,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             arrival_radius=cfg.arrival_radius,
             stop_if=lambda s: s['dead'] or s['combat'] or in_field(s),
             timeout=min(25.0, max(1.0, total_deadline - runtime.clock())),
+            xy_ratio=xy_ratio,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -701,9 +730,10 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             kind='return_to_field',
             goal=list(target_corner),
             hazard_avoided=hazard_pos is not None,
+            safe_start_corridor=safe_start_corridor,
             reason=walk.reason,
             reached=walk.reached,
-            moved=world_dist(xy(cur_state), xy(walk.state), ELWYNN_XY_RATIO),
+            moved=world_dist(xy(cur_state), xy(walk.state), xy_ratio),
         ))
         return (in_field(walk.state) or walk.state['combat']), walk.state
 

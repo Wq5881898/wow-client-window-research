@@ -38,6 +38,7 @@ from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
 from .navigation import (
     EASTVALE_GRASS_TO_WEST_EXIT,
     EASTVALE_GY_TO_GRASS_WAYPOINTS,
+    clamp_escape_heading,
     eastvale_safe_escape_bounds,
     eastvale_safe_escape_heading,
     follow_waypoints,
@@ -936,26 +937,41 @@ def _read_fresh_for_safety(runtime, *, allow_ui_open=True, timeout=2.0, active_f
     return runtime.read(allow_ui_open=allow_ui_open)
 
 
-def _heading_fn_for_attempt(escape_heading_fn, attempt):
-    """Bind retry `attempt` to attempt-aware escape heading functions, or deflect safely."""
+def _heading_fn_for_attempt(escape_heading_fn, attempt, *, prev_heading=None, max_turn=math.pi / 2):
+    """Bind retry `attempt` to escape heading functions while capping turns <= 90 deg from `prev_heading`."""
     if escape_heading_fn is None:
-        return None
+        if prev_heading is None:
+            return None
+        return lambda _s: prev_heading % math.tau
     try:
         sig = inspect.signature(escape_heading_fn)
     except (TypeError, ValueError):
         sig = None
-    if sig is not None and 'attempt' in sig.parameters:
-        return lambda s: escape_heading_fn(s, attempt=attempt)
-    if attempt <= 0:
-        return escape_heading_fn
-    offsets = (0.0, 0.55, -0.55, 1.05, -1.05)
-    delta = offsets[attempt % len(offsets)]
+    params = sig.parameters if sig is not None else {}
+    if 'attempt' in params:
+        if 'prev_heading' in params and prev_heading is not None:
+            base_fn = lambda s: escape_heading_fn(s, attempt=attempt, prev_heading=prev_heading)
+        else:
+            base_fn = lambda s: escape_heading_fn(s, attempt=attempt)
+    elif attempt <= 0:
+        base_fn = escape_heading_fn
+    else:
+        # Bounded safe offsets (max +-45 deg from base, max <= 71 deg step between consecutive attempts).
+        offsets = (0.0, 0.45, -0.45, 0.78, -0.78)
+        delta = offsets[attempt % len(offsets)]
 
-    def shifted(s):
-        base = escape_heading_fn(s)
-        return None if base is None else (base + delta) % math.tau
+        def base_fn(s):
+            base = escape_heading_fn(s)
+            return None if base is None else (base + delta) % math.tau
 
-    return shifted
+    if prev_heading is None or max_turn is None:
+        return base_fn
+
+    def clamped_fn(s):
+        h = base_fn(s)
+        return clamp_escape_heading(h, prev_heading, max_turn=max_turn)
+
+    return clamped_fn
 
 
 def _confirm_out_of_combat(runtime, state, *, required_frames=3, timeout=1.5, active_fn=None):
@@ -983,12 +999,59 @@ def _confirm_out_of_combat(runtime, state, *, required_frames=3, timeout=1.5, ac
 
 
 def _close_game_menu(runtime, *, active, strip_nudge, can_act=None):
-    """Close WoW's GameMenu via `GameMenuButtonContinue` (never pressing Esc)."""
+    """Close WoW's GameMenu reliably without pressing Esc or occluding the telemetry strip.
+
+    Primary path clicks `MainMenuMicroButton` (`SCREEN_MAIN_MENU_BUTTON = (1285, 1055)`,
+    400px clear of the 7px telemetry strip at rows 650..686), which toggles `GameMenuFrame`
+    closed in WoW 3.3.5a. Only if `game_menu` remains True does it fall back to
+    `GameMenuButtonContinue` (`SCREEN_MENU_RETURN_BUTTON = (960, 650)`), immediately
+    retracting the cursor upward after every click or failure to keep telemetry clear.
+    """
     is_alive = can_act or (lambda: not runtime.handed_off and runtime.command != 'stop')
     try:
-        _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_alive)
-    except RuntimeError:
+        cur = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_alive)
+    except (RuntimeError, ValueError):
         return runtime.latest
+    if cur is not None and not cur.get('game_menu'):
+        return cur
+
+    def _wait_menu_closed(wait_s=1.2):
+        end = runtime.clock() + wait_s
+        while is_alive() and runtime.clock() < end:
+            try:
+                st = runtime.read(allow_ui_open=True)
+            except (RuntimeError, ValueError):
+                runtime.sleep(0.04)
+                continue
+            if not st.get('game_menu'):
+                return st
+            runtime.sleep(0.04)
+        return None
+
+    # Primary: toggle GameMenu closed via MainMenuMicroButton (far away from rows 650..686).
+    main_hash = name_hash('MainMenuMicroButton')
+    main_res = aim_and_click(
+        screen_to_raw_ui(*SCREEN_MAIN_MENU_BUTTON),
+        read=lambda: _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.2, active_fn=is_alive),
+        move_rel=runtime.move_mouse_rel,
+        click=lambda: runtime.click_mouse('left'),
+        active=active,
+        focus_check=lambda s: s.get('mouse_focus_hash') == main_hash,
+        strip_nudge=strip_nudge,
+        budget=2.2,
+        clock=runtime.clock,
+        sleep=runtime.sleep,
+    )
+    if main_res.ok:
+        closed = _wait_menu_closed(1.2)
+        if closed is not None:
+            return closed
+
+    latest = runtime.latest
+    if latest is not None and not latest.get('game_menu'):
+        return latest
+
+    # Fallback: GameMenuButtonContinue (sits over telemetry rows 650..686 -> ALWAYS retract upward).
     cont_hash = name_hash('GameMenuButtonContinue')
 
     def click_and_retract():
@@ -1012,17 +1075,12 @@ def _close_game_menu(runtime, *, active, strip_nudge, can_act=None):
         # Even if aiming failed near the strip, retract cursor upward so telemetry stays readable.
         if runtime.telemetry.display_check()['ready']:
             runtime.move_mouse_rel(0, -65, require_fresh=False)
-    if res.ok:
-        end = runtime.clock() + 1.2
-        while is_alive() and runtime.clock() < end:
-            try:
-                st = runtime.read(allow_ui_open=True)
-            except RuntimeError:
-                runtime.sleep(0.04)
-                continue
-            if not st.get('game_menu'):
-                return st
-            runtime.sleep(0.04)
+    else:
+        closed = _wait_menu_closed(1.2)
+        if closed is not None:
+            return closed
+        if runtime.telemetry.display_check()['ready']:
+            runtime.move_mouse_rel(0, -65, require_fresh=False)
     return runtime.latest
 
 
@@ -1030,6 +1088,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                         escape_heading_fn, escape_bounds_fn, origin,
                         max_rounds=3, budget_s=None, confirm_clear_frames=2,
                         attempt_offset=0, max_read_failures=3,
+                        prev_escape_heading=None, max_turn_rad=math.pi / 2,
                         active_fn=None, lease_type=TimedKey):
     """Counterattack-first combat drain: never abandon an active wilderness fight."""
     is_active = active_fn or (lambda: not runtime.handed_off and runtime.command != 'stop')
@@ -1038,6 +1097,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
     state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=is_active)
     deadline = (runtime.clock() + budget_s) if budget_s is not None else None
     consecutive_read_errors = 0
+    active_escape_heading = prev_escape_heading
 
     def active_input():
         return is_active() and runtime.can_send_input()
@@ -1063,7 +1123,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                 runtime.sleep(0.08)
                 continue
         if state.get('game_menu'):
-            _close_game_menu(runtime, active=active_input, strip_nudge=strip_nudge)
+            _close_game_menu(runtime, active=active_input, strip_nudge=strip_nudge, can_act=is_active)
             state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_active)
             if state['dead'] or not state['combat']:
                 cleared, state = _confirm_out_of_combat(
@@ -1082,7 +1142,12 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
         before_lvl = state.get('level', 0)
         before_max = state.get('xp_max', 0)
         round_attempt = attempt_offset + round_idx
-        round_heading_fn = _heading_fn_for_attempt(escape_heading_fn, round_attempt)
+        round_heading_fn = _heading_fn_for_attempt(
+            escape_heading_fn,
+            round_attempt,
+            prev_heading=active_escape_heading,
+            max_turn=max_turn_rad,
+        )
         round_run_s = min(35.0, max(1.5, deadline - runtime.clock())) if deadline is not None else 35.0
         runtime.phase(f'{origin}_ambush_defense')
         try:
@@ -1099,6 +1164,8 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                 in_bounds=escape_bounds_fn,
                 action_bar=bar,
                 max_run_s=round_run_s,
+                prev_escape_heading=active_escape_heading,
+                max_turn_rad=max_turn_rad,
                 clock=runtime.clock,
                 sleep=runtime.sleep,
                 lease_type=lease_type,
@@ -1123,6 +1190,15 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
             continue
 
         state = out['state']
+        ret_info = out.get('retreat')
+        if ret_info is not None:
+            if ret_info.get('stalled'):
+                # Real physical obstacle ahead: allow wider detour on the next round.
+                active_escape_heading = None
+            elif ret_info.get('final_heading') is not None:
+                active_escape_heading = ret_info['final_heading']
+            elif ret_info.get('target_heading') is not None:
+                active_escape_heading = ret_info['target_heading']
         if state.get('level', 0) == before_lvl:
             xp_gain = max(0, state.get('xp', 0) - before_xp)
         else:
@@ -1142,6 +1218,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
             )
             if cleared:
                 ambush_state.observe_clear(state)
+                active_escape_heading = None
                 break
             if state['dead']:
                 break
@@ -1163,6 +1240,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
             )
             if cleared:
                 ambush_state.observe_clear(state)
+                active_escape_heading = None
                 break
             if state['dead']:
                 break
@@ -1207,6 +1285,128 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
 
     attempt = 0
 
+    def _defend_and_rest(origin_tag, cur_state=None):
+        """Close GameMenu first, counterattack/drain combat, then rest if HP < 60%."""
+        st_now = cur_state or runtime.latest
+        if st_now is None or st_now.get('game_menu'):
+            _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
+        after_fight, fought = _drain_combat_first(
+            runtime,
+            ambush_state=ambush,
+            nova_tracker=nova,
+            action_bar=bar,
+            escape_heading_fn=escape_heading_fn,
+            escape_bounds_fn=escape_bounds_fn,
+            origin=origin_tag,
+            active_fn=can_act,
+            lease_type=lease_type,
+        )
+        rec['ambushes'].extend(fought)
+        if after_fight['dead'] or after_fight['combat']:
+            return after_fight, False
+
+        # Post-combat low HP (< 60%): rest / eat bread before attempting to log out again.
+        max_hp = after_fight.get('max_health') or 0
+        if (can_act()
+                and not after_fight['dead']
+                and not after_fight['combat']
+                and max_hp > 0
+                and after_fight.get('health', 0) * 100 < 60 * max_hp):
+            rec['post_combat_rested'] = True
+            for _rest_round in range(2):
+                if not can_act() or after_fight['dead'] or after_fight['combat']:
+                    break
+                max_hp = after_fight.get('max_health') or 0
+                if max_hp <= 0 or after_fight.get('health', 0) * 100 >= 60 * max_hp:
+                    break
+                if after_fight.get('game_menu'):
+                    _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
+                runtime.phase('logout_post_combat_rest')
+                target_hp = int(max_hp * 0.68)
+                has_tel = bool(after_fight.get('consumables_telemetry'))
+                try:
+                    if has_tel and not after_fight.get('has_food'):
+                        if bar.conjure_food_key is not None and after_fight.get('power', 0) >= 60 and hasattr(runtime, 'tap_key'):
+                            if runtime.running:
+                                after_fight = rest_until_ready(
+                                    runtime,
+                                    min_hp_pct=68,
+                                    min_mana=0,
+                                    target_mana_pct=0,
+                                    eat_when_sitting_hp_pct=68,
+                                    use_consumables=True,
+                                    auto_conjure=True,
+                                    action_bar=bar,
+                                    timeout=14.0,
+                                )
+                            else:
+                                runtime.tap_key(bar.conjure_food_key)
+                                cast_end = runtime.clock() + 3.4
+                                saw_cast = False
+                                while can_act() and runtime.clock() < cast_end:
+                                    runtime.sleep(0.10)
+                                    after_fight = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=can_act)
+                                    if after_fight['dead'] or after_fight['combat']:
+                                        break
+                                    if after_fight.get('casting'):
+                                        saw_cast = True
+                                    elif saw_cast:
+                                        break
+                                if (not after_fight['dead'] and not after_fight['combat']
+                                        and bar.food_key is not None):
+                                    runtime.tap_key(bar.food_key)
+                                    eat_end = runtime.clock() + 12.0
+                                    while can_act() and runtime.clock() < eat_end:
+                                        runtime.sleep(0.25)
+                                        after_fight = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=can_act)
+                                        if after_fight['dead'] or after_fight['combat'] or after_fight.get('health', 0) >= target_hp:
+                                            break
+                        else:
+                            wait_end = runtime.clock() + 10.0
+                            while can_act() and runtime.clock() < wait_end:
+                                runtime.sleep(0.25)
+                                after_fight = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=can_act)
+                                if after_fight['dead'] or after_fight['combat'] or after_fight.get('health', 0) >= target_hp:
+                                    break
+                    elif bar.food_key is not None and hasattr(runtime, 'tap_key'):
+                        runtime.tap_key(bar.food_key)
+                        eat_end = runtime.clock() + 12.0
+                        while can_act() and runtime.clock() < eat_end:
+                            runtime.sleep(0.25)
+                            after_fight = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=can_act)
+                            if after_fight['dead'] or after_fight['combat'] or after_fight.get('health', 0) >= target_hp:
+                                break
+                    else:
+                        wait_end = runtime.clock() + 10.0
+                        while can_act() and runtime.clock() < wait_end:
+                            runtime.sleep(0.25)
+                            after_fight = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=can_act)
+                            if after_fight['dead'] or after_fight['combat'] or after_fight.get('health', 0) >= target_hp:
+                                break
+                except (RuntimeError, ValueError):
+                    break
+                if after_fight['dead']:
+                    return after_fight, False
+                if after_fight['combat']:
+                    after_fight, fought2 = _drain_combat_first(
+                        runtime,
+                        ambush_state=ambush,
+                        nova_tracker=nova,
+                        action_bar=bar,
+                        escape_heading_fn=escape_heading_fn,
+                        escape_bounds_fn=escape_bounds_fn,
+                        origin=f'{origin_tag}_rest_ambush',
+                        active_fn=can_act,
+                        lease_type=lease_type,
+                    )
+                    rec['ambushes'].extend(fought2)
+                    if after_fight['dead'] or after_fight['combat']:
+                        return after_fight, False
+                    continue
+                break
+        runtime.phase('safe_menu_logout')
+        return after_fight, True
+
     def quiet(s):
         return bool(
             can_act()
@@ -1248,26 +1448,16 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
 
         if probe_state['combat']:
             if not defend_on_combat:
+                if probe_state.get('game_menu'):
+                    _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
                 rec['result'] = 'quiet_precondition'
                 rec['last_world_frame'] = probe_state
                 return rec
-            probe_state, fought = _drain_combat_first(
-                runtime,
-                ambush_state=ambush,
-                nova_tracker=nova,
-                action_bar=bar,
-                escape_heading_fn=escape_heading_fn,
-                escape_bounds_fn=escape_bounds_fn,
-                origin='logout_preflight',
-                active_fn=can_act,
-                lease_type=lease_type,
-            )
-            rec['ambushes'].extend(fought)
-            if probe_state['dead'] or probe_state['combat']:
+            probe_state, ok_continue = _defend_and_rest('logout_preflight', probe_state)
+            if not ok_continue:
                 rec['result'] = 'logout_interrupted_by_combat_or_death'
                 rec['last_world_frame'] = probe_state
                 return rec
-            runtime.phase('safe_menu_logout')
 
         frames, err = wait_advancing_frames(
             lambda: runtime.read(allow_ui_open=True),
@@ -1282,23 +1472,11 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
         if err is not None:
             latest = frames[-1] if frames else runtime.latest
             if defend_on_combat and latest and latest.get('combat') and not latest.get('dead'):
-                after_fight, fought = _drain_combat_first(
-                    runtime,
-                    ambush_state=ambush,
-                    nova_tracker=nova,
-                    action_bar=bar,
-                    escape_heading_fn=escape_heading_fn,
-                    escape_bounds_fn=escape_bounds_fn,
-                    origin='logout_quiet_wait',
-                    active_fn=can_act,
-                    lease_type=lease_type,
-                )
-                rec['ambushes'].extend(fought)
-                if after_fight['dead'] or after_fight['combat']:
+                after_fight, ok_continue = _defend_and_rest('logout_quiet_wait', latest)
+                if not ok_continue:
                     rec['result'] = 'logout_interrupted_by_combat_or_death'
                     rec['last_world_frame'] = after_fight
                     return rec
-                runtime.phase('safe_menu_logout')
                 continue
             if latest is not None:
                 rec['last_world_frame'] = latest
@@ -1331,23 +1509,11 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                         rec['result'] = 'logout_interrupted_by_combat_or_death'
                         rec['last_world_frame'] = latest
                         return rec
-                    after_fight, fought = _drain_combat_first(
-                        runtime,
-                        ambush_state=ambush,
-                        nova_tracker=nova,
-                        action_bar=bar,
-                        escape_heading_fn=escape_heading_fn,
-                        escape_bounds_fn=escape_bounds_fn,
-                        origin='logout_menu_aim',
-                        active_fn=can_act,
-                        lease_type=lease_type,
-                    )
-                    rec['ambushes'].extend(fought)
-                    if after_fight['dead'] or after_fight['combat']:
+                    after_fight, ok_continue = _defend_and_rest('logout_menu_aim', latest)
+                    if not ok_continue:
                         rec['result'] = 'logout_interrupted_by_combat_or_death'
                         rec['last_world_frame'] = after_fight
                         return rec
-                    runtime.phase('safe_menu_logout')
                     continue
                 if menu_res.reason in ('frame_timeout_during_aim', 'focus_lost_before_click', 'inactive') and attempt < max_combat_retries:
                     runtime.sleep(0.18)
@@ -1395,25 +1561,15 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
 
             if interrupted_combat:
                 if not defend_on_combat:
+                    if rec.get('last_world_frame', {}).get('game_menu'):
+                        _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
                     rec['result'] = 'logout_interrupted_by_combat_or_death'
                     return rec
-                after_fight, fought = _drain_combat_first(
-                    runtime,
-                    ambush_state=ambush,
-                    nova_tracker=nova,
-                    action_bar=bar,
-                    escape_heading_fn=escape_heading_fn,
-                    escape_bounds_fn=escape_bounds_fn,
-                    origin='logout_menu_open',
-                    active_fn=can_act,
-                    lease_type=lease_type,
-                )
-                rec['ambushes'].extend(fought)
-                if after_fight['dead'] or after_fight['combat']:
+                after_fight, ok_continue = _defend_and_rest('logout_menu_open', rec.get('last_world_frame'))
+                if not ok_continue:
                     rec['result'] = 'logout_interrupted_by_combat_or_death'
                     rec['last_world_frame'] = after_fight
                     return rec
-                runtime.phase('safe_menu_logout')
                 continue
 
             if opened is None:
@@ -1428,11 +1584,20 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
         runtime.io.capture(lambda: img, 'logout_menu.png')
         logout_screen = find_logout_button(img) if (img is not None and game_menu_open(img)) else None
         if logout_screen is None:
+            latest = runtime.latest
+            if defend_on_combat and latest and latest.get('combat') and not latest.get('dead'):
+                after_fight, ok_continue = _defend_and_rest('logout_menu_missing', latest)
+                if not ok_continue:
+                    rec['result'] = 'logout_interrupted_by_combat_or_death'
+                    rec['last_world_frame'] = after_fight
+                    return rec
+                continue
             rec['result'] = 'logout_button_not_detected'
-            if runtime.latest is not None:
-                rec['last_world_frame'] = runtime.latest
+            if latest is not None:
+                rec['last_world_frame'] = latest
             return rec
 
+        ui_errors_before_logout = state.get('ui_errors', 0) or 0
         logout_hash = name_hash('GameMenuButtonLogout')
         click_res = aim_and_click(
             screen_to_raw_ui(*logout_screen),
@@ -1440,7 +1605,12 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
             move_rel=runtime.move_mouse_rel,
             click=lambda: runtime.click_mouse('left'),
             active=active,
-            focus_check=lambda s: s.get('mouse_focus_hash') == logout_hash and not s.get('combat') and not s.get('dead'),
+            focus_check=lambda s: (
+                s.get('mouse_focus_hash') == logout_hash
+                and not s.get('combat')
+                and not s.get('dead')
+                and (s.get('ui_errors', 0) or 0) <= ui_errors_before_logout
+            ),
             strip_nudge=strip_nudge,
             clock=runtime.clock,
             sleep=runtime.sleep,
@@ -1451,29 +1621,20 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                 rec['result'] = 'logout_interrupted_by_combat_or_death'
                 rec['last_world_frame'] = latest
                 return rec
-            if latest and latest.get('combat'):
+            ui_err_bumped = bool(latest and (latest.get('ui_errors', 0) or 0) > ui_errors_before_logout)
+            if latest and (latest.get('combat') or ui_err_bumped):
+                if ui_err_bumped:
+                    rec['logout_ui_error'] = True
                 if not defend_on_combat:
+                    _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
                     rec['result'] = 'logout_interrupted_by_combat_or_death'
                     rec['last_world_frame'] = latest
                     return rec
-                _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
-                after_fight, fought = _drain_combat_first(
-                    runtime,
-                    ambush_state=ambush,
-                    nova_tracker=nova,
-                    action_bar=bar,
-                    escape_heading_fn=escape_heading_fn,
-                    escape_bounds_fn=escape_bounds_fn,
-                    origin='logout_click_ambush',
-                    active_fn=can_act,
-                    lease_type=lease_type,
-                )
-                rec['ambushes'].extend(fought)
-                if after_fight['dead'] or after_fight['combat']:
+                after_fight, ok_continue = _defend_and_rest('logout_click_ambush', latest)
+                if not ok_continue:
                     rec['result'] = 'logout_interrupted_by_combat_or_death'
                     rec['last_world_frame'] = after_fight
                     return rec
-                runtime.phase('safe_menu_logout')
                 continue
             retryable_aim = (
                 'frame_timeout_during_aim',
@@ -1513,32 +1674,25 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                 if state['dead']:
                     rec['result'] = 'logout_interrupted_by_combat_or_death'
                     return rec
-                if state['combat']:
+                ui_err_bumped = (state.get('ui_errors', 0) or 0) > ui_errors_before_logout
+                if state['combat'] or ui_err_bumped:
+                    if ui_err_bumped:
+                        rec['logout_ui_error'] = True
                     countdown_ambushed = True
                     break
             runtime.sleep(0.18)
 
         if countdown_ambushed:
             if not defend_on_combat:
+                if state.get('game_menu'):
+                    _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
                 rec['result'] = 'logout_interrupted_by_combat_or_death'
                 return rec
-            after_fight, fought = _drain_combat_first(
-                runtime,
-                ambush_state=ambush,
-                nova_tracker=nova,
-                action_bar=bar,
-                escape_heading_fn=escape_heading_fn,
-                escape_bounds_fn=escape_bounds_fn,
-                origin='logout_countdown',
-                active_fn=can_act,
-                lease_type=lease_type,
-            )
-            rec['ambushes'].extend(fought)
-            if after_fight['dead'] or after_fight['combat']:
+            after_fight, ok_continue = _defend_and_rest('logout_countdown', state)
+            if not ok_continue:
                 rec['result'] = 'logout_interrupted_by_combat_or_death'
                 rec['last_world_frame'] = after_fight
                 return rec
-            runtime.phase('safe_menu_logout')
             continue
 
         return rec
@@ -1721,6 +1875,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
     def drain_until_safe(cur_state):
         nonlocal attempt_cursor
         cycle = 0
+        prev_escape_heading = None
         while is_active() and not cur_state['dead'] and cur_state['combat'] and runtime.clock() < drain_deadline:
             if cycle >= max_drain_cycles:
                 break
@@ -1738,6 +1893,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     budget_s=remaining,
                     confirm_clear_frames=confirm_clear_frames,
                     attempt_offset=attempt_cursor,
+                    prev_escape_heading=prev_escape_heading,
                     active_fn=is_active,
                     lease_type=lease_type,
                 )
@@ -1749,6 +1905,16 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                 return latest, 'telemetry_unavailable'
 
             rec['ambushes'].extend(fought)
+            for item in reversed(fought):
+                ret_info = item.get('retreat')
+                if ret_info is not None:
+                    if ret_info.get('stalled'):
+                        prev_escape_heading = None
+                    elif ret_info.get('final_heading') is not None:
+                        prev_escape_heading = ret_info['final_heading']
+                    elif ret_info.get('target_heading') is not None:
+                        prev_escape_heading = ret_info['target_heading']
+                    break
             attempt_cursor += max(1, len(fought))
             cycle += 1
 
@@ -1764,18 +1930,24 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                 if cur_state['dead']:
                     return cur_state, 'player_dead'
                 if cleared:
+                    prev_escape_heading = None
                     return cur_state, 'cleared'
                 if not cur_state['combat']:
                     runtime.sleep(0.10)
                     continue
 
-            # Still alive and in combat: NEVER abandon control! Actively switch escape
-            # heading, trigger Frost Nova if CD opened, and keep pulling disengage distance.
+            # Still alive and in combat: NEVER abandon control! Actively continue escape
+            # heading (clamped <= 90 deg from prev_escape_heading unless physically stalled),
+            # trigger Frost Nova if CD opened, and keep pulling disengage distance.
             if not is_active() or runtime.clock() >= drain_deadline:
                 break
             ambush.fight_used = False
             ambush.retreat_used = False
-            alt_heading = _heading_fn_for_attempt(escape_heading_fn, attempt_cursor)
+            alt_heading = _heading_fn_for_attempt(
+                escape_heading_fn,
+                attempt_cursor,
+                prev_heading=prev_escape_heading,
+            )
             attempt_cursor += 1
             run_s = min(18.0, max(1.5, drain_deadline - runtime.clock()))
             runtime.phase('safe_finish_persistent_escape')
@@ -1789,6 +1961,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     heading_fn=alt_heading,
                     in_bounds=escape_bounds_fn,
                     allow_nova=True,
+                    prev_escape_heading=prev_escape_heading,
                     action_bar=bar,
                     max_run_s=run_s,
                     clock=runtime.clock,
@@ -1805,10 +1978,19 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                 continue
 
             cur_state = esc['after']
+            if esc.get('stalled'):
+                prev_escape_heading = None
+            elif esc.get('final_heading') is not None:
+                prev_escape_heading = esc['final_heading']
+            elif esc.get('target_heading') is not None:
+                prev_escape_heading = esc['target_heading']
             rec['escape_cycles'].append(dict(
                 cycle=cycle,
                 attempt=attempt_cursor,
                 target_heading=esc.get('target_heading'),
+                final_heading=esc.get('final_heading'),
+                heading_clamped_from=esc.get('heading_clamped_from'),
+                boundary_slides=esc.get('boundary_slides', []),
                 combat_exit_passed=esc.get('combat_exit_passed', False),
                 boundary_stop=bool(esc.get('boundary_stop')),
                 nova_succeeded=bool((esc.get('nova') or {}).get('succeeded') or (esc.get('moving_nova') or {}).get('succeeded')),
@@ -1829,6 +2011,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                 if cur_state['dead']:
                     return cur_state, 'player_dead'
                 if cleared:
+                    prev_escape_heading = None
                     return cur_state, 'cleared'
                 if not cur_state['combat']:
                     runtime.sleep(0.10)
