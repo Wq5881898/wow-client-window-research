@@ -82,7 +82,13 @@ def extract_life_threatening_events(patrol_rec=None, recover_rec=None, *,
                     at_elapsed_s=inc.get('at_elapsed_s'),
                     detail=decision or ','.join(actions),
                 ))
-        for fight in patrol_rec.get('fights') or ():
+        raw_fights = patrol_rec.get('fight_log')
+        if not isinstance(raw_fights, list):
+            cand = patrol_rec.get('fights')
+            raw_fights = cand if isinstance(cand, list) else ()
+        for fight in raw_fights:
+            if not isinstance(fight, dict):
+                continue
             hp_after = fight.get('hp_after')
             hp_pct = _pct(hp_after, max_hp)
             outcome = str(fight.get('outcome') or '')
@@ -280,16 +286,18 @@ def run_auto_leveling(runtime, config, *, build_patrol_fn,
             escape_heading_fn=esc_heading,
             escape_bounds_fn=esc_bounds,
         )
+        slice_xp = int(p_out.get('xp_total_gain') if p_out.get('xp_total_gain') is not None else (p_out.get('xp_gain') or 0))
+        slice_kills = int(p_out.get('kills_with_xp') if p_out.get('kills_with_xp') is not None else (p_out.get('kills') or 0))
         rec['slices'].append(dict(
             profile=active_profile,
             result=p_out.get('result'),
             elapsed_s=p_out.get('elapsed_s'),
-            xp_gain=p_out.get('xp_gain', 0),
-            kills=p_out.get('kills', 0),
+            xp_gain=slice_xp,
+            kills=slice_kills,
             xp_per_hour=p_out.get('xp_per_hour', 0.0),
         ))
-        rec['total_xp_gain'] += int(p_out.get('xp_gain') or 0)
-        rec['total_kills'] += int(p_out.get('kills') or 0)
+        rec['total_xp_gain'] += slice_xp
+        rec['total_kills'] += slice_kills
         rec['life_threatening_events'].extend(
             extract_life_threatening_events(
                 patrol_rec=p_out,

@@ -8285,6 +8285,26 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertEqual(args.bag_full_limit, 72)
         self.assertEqual(args.max_deaths, 2)
 
+    def test_extract_life_threatening_events_accepts_real_patrol_schema_fight_log_and_int_fights(self):
+        from wowclient.auto import extract_life_threatening_events
+        real_like = {
+            'result': 'time_budget_complete',
+            'fights': 62,
+            'xp_total_gain': 5846,
+            'kills_with_xp': 55,
+            'fight_log': [
+                {'outcome': 'killed', 'hp_after': 680, 'at_elapsed_s': 40.0},
+                {'outcome': 'multiple_attackers', 'hp_after': 581, 'at_elapsed_s': 1922.9},
+            ],
+            'incidents': [
+                {'kind': 'ambush', 'source': 'patrol_after_fight', 'decision': 'retreat', 'actions': ['retreat'], 'hp_after': 581, 'end_pos': [0.62, 0.53], 'at_elapsed_s': 1948.9},
+            ],
+            'final': {'health': 762, 'max_health': 762, 'dead': False, 'pos_x': 0.55, 'pos_y': 0.65},
+        }
+        events = extract_life_threatening_events(real_like)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['kind'], 'emergency_escape')
+
 
 if __name__ == '__main__':
     unittest.main()
