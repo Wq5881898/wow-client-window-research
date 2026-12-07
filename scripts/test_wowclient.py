@@ -8353,6 +8353,375 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertIsNone(bound2)
         self.assertEqual(reason2, 'attacker_not_eligible')
 
+    def test_patrol_cautious_scan_sweeps_left_right_and_recenters_when_no_target(self):
+        import math
+        from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB, VK_W
+        from wowclient.navigation import angle_error, heading_to
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+
+        class _MultiTickLease:
+            def __init__(self, fn, duration):
+                self.fn = fn
+                self.duration = duration
+                self.ticks = 0
+                self.expired = self
+                self._done = False
+
+            def is_set(self):
+                return self._done
+
+            def wait(self, _dt):
+                self.ticks += 1
+                if self.ticks > 10:
+                    self._done = True
+                    return True
+                return False
+
+            def __enter__(self):
+                self.fn(True)
+                return self
+
+            def __exit__(self, *_exc):
+                self.fn(False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            pos = [0.5540, 0.4280]
+            orig_heading = heading_to(tuple(pos), WESTFALL_FIGURE8_LOOP[1])
+            facing = [orig_heading]
+            w_held = [False]
+            key_events = []
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class _FakeBackend:
+                def send_key(self, vk, down):
+                    key_events.append((vk, down))
+                    if vk == VK_W:
+                        w_held[0] = down
+                    elif vk == VK_LEFT and down:
+                        facing[0] = (facing[0] + 0.96) % math.tau
+                    elif vk == VK_RIGHT and down:
+                        facing[0] = (facing[0] - 0.96) % math.tau
+
+                def move_mouse_rel(self, _dx, _dy):
+                    pass
+
+                def mouse_button(self, _btn, _down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                now[0] += 0.25
+                seq[0] += 1
+                if w_held[0]:
+                    pos[0] = min(0.5690, pos[0] + 0.0005)
+                return make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    speed=7.0 if w_held[0] else 0.0,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    health=777,
+                    max_health=777,
+                    power=1200,
+                    max_power=1200,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='cautious_scan_miss_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=6.0,
+                    cruise_heading_tolerance=0.25,
+                    enable_cautious_scan=True,
+                    cautious_scan_interval_s=1.5,
+                    cautious_scan_angle_rad=0.96,
+                    skip_arrival_settle=True,
+                )
+                rec = run_patrol(rt, cfg, lease_type=_MultiTickLease)
+
+            self.assertGreaterEqual(rec['cautious_scans'], 1, rec)
+            self.assertEqual(rec['cautious_scan_hits'], 0, rec)
+            pressed = [vk for vk, down in key_events if down]
+            self.assertIn(VK_LEFT, pressed)
+            self.assertIn(VK_RIGHT, pressed)
+            self.assertIn(VK_TAB, pressed)
+            # Ensure W was never held while turning during cautious scan.
+            self.assertFalse(w_held[0])
+            # Final heading should be recentered near the patrol leg heading (not stuck off at +-55 deg).
+            self.assertLessEqual(abs(angle_error(rec['final']['facing'], orig_heading)), 0.30)
+
+    def test_patrol_cautious_scan_aborts_on_left_hit_and_engages_immediately(self):
+        import math
+        from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB, VK_W
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+        from wowclient.targeting import TargetPolicy
+
+        class _MultiTickLease:
+            def __init__(self, fn, duration):
+                self.fn = fn
+                self.ticks = 0
+                self.expired = self
+                self._done = False
+
+            def is_set(self):
+                return self._done
+
+            def wait(self, _dt):
+                self.ticks += 1
+                if self.ticks > 12:
+                    self._done = True
+                    return True
+                return False
+
+            def __enter__(self):
+                self.fn(True)
+                return self
+
+            def __exit__(self, *_exc):
+                self.fn(False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [10]
+            pos = [0.5540, 0.4280]
+            facing = [0.0]
+            w_held = [False]
+            saw_left_turn = [False]
+            tab_after_left = [False]
+            mob_dead = [False]
+            key_events = []
+            mob_guid = '0xF13000009A009999'
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class _FakeBackend:
+                def send_key(self, vk, down):
+                    key_events.append((vk, down))
+                    if vk == VK_W:
+                        w_held[0] = down
+                    elif vk == VK_LEFT and down:
+                        facing[0] = (facing[0] + 0.96) % math.tau
+                        saw_left_turn[0] = True
+                    elif vk == VK_RIGHT and down:
+                        facing[0] = (facing[0] - 0.96) % math.tau
+                    elif vk == VK_TAB and down and saw_left_turn[0] and not mob_dead[0]:
+                        tab_after_left[0] = True
+                    elif vk in (0x31, 0x32, 0x33) and down and tab_after_left[0]:
+                        mob_dead[0] = True
+
+                def move_mouse_rel(self, _dx, _dy):
+                    pass
+
+                def mouse_button(self, _btn, _down):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                now[0] += 0.25
+                seq[0] += 1
+                if w_held[0]:
+                    pos[0] = min(0.5690, pos[0] + 0.0005)
+                has_target = tab_after_left[0] and not mob_dead[0]
+                return make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    speed=7.0 if w_held[0] else 0.0,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    level=20,
+                    xp=200 if mob_dead[0] else 100,
+                    xp_max=20800,
+                    health=777,
+                    max_health=777,
+                    power=1200,
+                    max_power=1200,
+                    target_exists=has_target or mob_dead[0],
+                    target_guid=mob_guid if (has_target or mob_dead[0]) else '0x0000000000000000',
+                    target_attackable=has_target,
+                    target_dead=mob_dead[0],
+                    target_class=1,
+                    target_level=17,
+                    target_health=0 if mob_dead[0] else 350,
+                    target_max_health=350,
+                    spell_range=1 if has_target else 0,
+                )
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='cautious_scan_hit_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_FakeBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=5.0,
+                    cruise_heading_tolerance=6.3,  # skip initial leg turn; cautious_scan still turns by angle_rad
+                    enable_cautious_scan=True,
+                    cautious_scan_interval_s=1.0,
+                    cautious_scan_angle_rad=0.96,
+                    enable_loot=False,
+                    target_policy=TargetPolicy(min_level=14, max_level=19, max_health=550),
+                )
+                # Use normal tolerance for cautious scan? cruise_heading_tolerance=0.25 with aligned start heading:
+                # Set facing directly to heading_to(start, first_dest) so leg turn is skipped while cautious scan turns.
+                from wowclient.navigation import heading_to
+                facing[0] = heading_to(tuple(pos), WESTFALL_FIGURE8_LOOP[1])
+                cfg.cruise_heading_tolerance = 0.25
+                rec = run_patrol(rt, cfg, lease_type=_MultiTickLease)
+
+            self.assertGreaterEqual(rec['cautious_scans'], 1, rec)
+            self.assertEqual(rec['cautious_scan_hits'], 1, rec)
+            self.assertGreaterEqual(rec['fights'], 1, rec)
+            # Left hit should abort scan before any VK_RIGHT sweep turn.
+            right_downs = [vk for vk, down in key_events if down and vk == VK_RIGHT]
+            self.assertEqual(right_downs, [], key_events)
+
+    def test_cli_cautious_scan_flag_passes_through_patrol_and_auto(self):
+        from wowclient.cli import _build_patrol_spec, build_parser
+        from wowclient.patrol import PatrolConfig
+
+        self.assertFalse(PatrolConfig().enable_cautious_scan)
+        self.assertEqual(PatrolConfig().cautious_scan_interval_s, 9.0)
+        self.assertAlmostEqual(PatrolConfig().cautious_scan_angle_rad, 0.96)
+
+        p_default = build_parser().parse_args(['patrol', '--profile', 'westfall-south'])
+        self.assertFalse(p_default.cautious_scan)
+        p_on = build_parser().parse_args(['patrol', '--profile', 'westfall-south', '--cautious-scan'])
+        self.assertTrue(p_on.cautious_scan)
+
+        a_default = build_parser().parse_args(['auto', '--profile', 'westfall-south'])
+        self.assertFalse(a_default.cautious_scan)
+        a_on = build_parser().parse_args(['auto', '--profile', 'westfall-south', '--cautious-scan'])
+        self.assertTrue(a_on.cautious_scan)
+
+        cfg_off, _, _, _ = _build_patrol_spec('westfall-south', cautious_scan=False)
+        cfg_on, _, _, _ = _build_patrol_spec('westfall-south', cautious_scan=True)
+        self.assertFalse(cfg_off.enable_cautious_scan)
+        self.assertTrue(cfg_on.enable_cautious_scan)
+
+    def test_selection_screen_matches_handles_level_up_and_mild_drift_with_bottom_anchors(self):
+        from wowclient.recovery import selection_screen_matches
+
+        ref = Image.new('RGB', (1920, 1080), (40, 50, 60))
+        # Exact match passes.
+        self.assertTrue(selection_screen_matches(ref.copy(), ref))
+
+        # Simulate Level 19 -> Level 20 change in character slot + mild background cloud drift (~3.6 <= 8.0),
+        # while bottom static UI anchor buttons (AddOns / Enter World / Back) remain identical.
+        lv20 = Image.new('RGB', (1920, 1080), (44, 54, 64))
+        lv20.paste((120, 120, 120), (1577, 440, 1711, 485))  # character slot text changed heavily
+        for box in ((62, 1005, 198, 1030), (880, 980, 1036, 1004), (1707, 1011, 1850, 1027)):
+            lv20.paste((40, 50, 60), box)
+        self.assertTrue(selection_screen_matches(lv20, ref))
+
+        # Reject if bottom static anchor (e.g., Enter World button) does not match.
+        bad_anchor = lv20.copy()
+        bad_anchor.paste((180, 30, 30), (880, 980, 1036, 1004))
+        self.assertFalse(selection_screen_matches(bad_anchor, ref))
+
+        # Reject if full-image diff exceeds 8.0 even when bottom anchors match.
+        too_different = Image.new('RGB', (1920, 1080), (60, 70, 80))
+        for box in ((62, 1005, 198, 1030), (880, 980, 1036, 1004), (1707, 1011, 1850, 1027)):
+            too_different.paste((40, 50, 60), box)
+        self.assertFalse(selection_screen_matches(too_different, ref))
+
+    def test_patrol_persists_accumulated_summary_to_runtime_report_on_capture_interrupted(self):
+        import json
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.patrol import (
+            PatrolConfig,
+            WESTFALL_FIGURE8_LOOP,
+            WESTFALL_HOTSPOT_POLYGON,
+            run_patrol,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, _, _ = self._make_resilience_runtime(
+                tmp,
+                read_side_effects={
+                    6: RuntimeError('capture interrupted by external popup'),
+                },
+                drop_display_on_call=6,
+            )
+            with rt:
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=5.0,
+                    max_transient_recoveries=2,
+                )
+                with self.assertRaisesRegex(RuntimeError, 'capture interrupted'):
+                    run_patrol(rt, cfg, lease_type=InstantLease)
+
+            self.assertIn('patrol', rt.report)
+            pat = rt.report['patrol']
+            self.assertEqual(pat['result'], 'interrupted')
+            self.assertIn('capture interrupted', pat['error'])
+            self.assertIn('elapsed_s', pat)
+            self.assertIn('cautious_scans', pat)
+            self.assertIn('cautious_scan_hits', pat)
+            # Confirm persisted report.json on disk also preserved patrol summary.
+            disk_report = json.loads((Path(tmp) / 'run' / 'report.json').read_text(encoding='utf-8'))
+            self.assertIn('patrol', disk_report)
+            self.assertEqual(disk_report['patrol']['result'], 'interrupted')
+
 
 if __name__ == '__main__':
     unittest.main()

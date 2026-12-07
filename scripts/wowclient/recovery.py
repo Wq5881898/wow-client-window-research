@@ -61,17 +61,48 @@ from .targeting import ensure_mage_ready, loot_corpse_by_guid, rest_until_ready
 from .telemetry import frames_advance, wait_advancing_frames
 
 
-def selection_screen_matches(image, reference, max_channel_diff=3.0):
-    """Recognize the selected character on character-select UI (ignoring animated 3D scene)."""
+SELECTION_STRICT_BOXES = (
+    (880, 980, 1036, 1004),   # Enter World button
+    (1577, 440, 1711, 485),   # Selected character slot (name / level / zone)
+    (1707, 1011, 1850, 1027), # Back button
+)
+SELECTION_BOTTOM_ANCHOR_BOXES = (
+    (62, 1005, 198, 1030),    # AddOns button
+    (880, 980, 1036, 1004),   # Enter World button
+    (1707, 1011, 1850, 1027), # Back button
+)
+
+
+def selection_screen_matches(image, reference, max_channel_diff=3.0, *, max_full_diff=8.0):
+    """Recognize the selected character on character-select UI (ignoring animated 3D scene).
+
+    Retains the original strict 3-box check (Enter World / character slot / Back).
+    When the character slot or background drifts slightly across a level-up
+    (e.g. Level 19 -> Level 20) or minor sky/cloud drift, accepts the match if
+    the full-image mean diff stays within ``max_full_diff`` AND the bottom static
+    UI anchor buttons (AddOns / Enter World / Back) remain tightly matched
+    (``<= max_channel_diff``).
+    """
     from PIL import ImageChops, ImageStat
 
     if image is None or reference is None or image.size != (1920, 1080) or reference.size != image.size:
         return False
-    for box in ((880, 980, 1036, 1004), (1577, 440, 1711, 485), (1707, 1011, 1850, 1027)):
-        diff = ImageChops.difference(image.crop(box).convert('RGB'), reference.crop(box).convert('RGB'))
-        if max(ImageStat.Stat(diff).mean) > max_channel_diff:
-            return False
-    return True
+
+    img_rgb = image.convert('RGB')
+    ref_rgb = reference.convert('RGB')
+
+    def _mean_max_diff(box=None):
+        a = img_rgb.crop(box) if box is not None else img_rgb
+        b = ref_rgb.crop(box) if box is not None else ref_rgb
+        return max(ImageStat.Stat(ImageChops.difference(a, b)).mean)
+
+    if all(_mean_max_diff(box) <= max_channel_diff for box in SELECTION_STRICT_BOXES):
+        return True
+
+    if _mean_max_diff(None) <= max_full_diff:
+        if all(_mean_max_diff(box) <= max_channel_diff for box in SELECTION_BOTTOM_ANCHOR_BOXES):
+            return True
+    return False
 
 
 def enter_world_from_selection(runtime, *, reference_image, expect_ghost=False,

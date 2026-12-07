@@ -831,7 +831,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
                        min_hp_pct=90, min_mana=260,
                        no_loot=False, auto_loot=False, no_consumables=False,
                        nova_key=None, fire_blast_key=None,
-                       weave=False, chase_rng0=False,
+                       weave=False, chase_rng0=False, cautious_scan=False,
                        frost_rotation=False, fireball_rotation=False):
     from .targeting import TargetPolicy
 
@@ -934,6 +934,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         return_to_field_radius=0.095 if (is_crescent or is_westfall_south or is_duskwood) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
         enable_weave=weave,
         enable_chase_rng0=chase_rng0,
+        enable_cautious_scan=cautious_scan,
         skip_arrival_settle=(is_crescent or is_westfall_south or is_duskwood),
         walk_y_rate=DUSKWOOD_WALK_Y_RATE if is_duskwood else DEFAULT_WALK_Y_RATE,
         fight_budget_s=32.0 if is_duskwood else PatrolConfig.fight_budget_s,
@@ -960,6 +961,7 @@ def cmd_patrol(args):
         fire_blast_key=args.fire_blast_key,
         weave=args.weave,
         chase_rng0=args.chase_rng0,
+        cautious_scan=args.cautious_scan,
         frost_rotation=args.frost_rotation,
         fireball_rotation=args.fireball_rotation,
     )
@@ -1019,6 +1021,7 @@ def cmd_auto(args):
             no_consumables=args.no_consumables,
             nova_key=args.nova_key,
             fire_blast_key=args.fire_blast_key,
+            cautious_scan=args.cautious_scan,
             frost_rotation=True,
         )
         last_esc[0], last_esc[1] = eh, eb
@@ -1258,6 +1261,7 @@ def build_parser():
     p_pat.add_argument('--fire-blast-key', type=int, default=None, help='Action bar digit (e.g. 8) bound to Fire Blast')
     p_pat.add_argument('--weave', action='store_true', help='Enable moving S-weave micro-yaw Tab scanning without releasing W')
     p_pat.add_argument('--chase-rng0', action='store_true', help='Enable bounded in-field close-in on eligible rng=0 targets')
+    p_pat.add_argument('--cautious-scan', action='store_true', help='Pause periodically during non-combat patrol_leg to sweep left/right (~55 deg) with Tab sampling')
     p_pat.add_argument('--frost-rotation', action='store_true', help='Use Frost Mage rotation (3x Frostbolt -> Fire Blast -> Frostbolt); default on crescent profiles')
     p_pat.add_argument('--fireball-rotation', action='store_true', help='Force Fireball primary rotation even on crescent profiles')
     p_pat.set_defaults(func=cmd_patrol)
@@ -1288,6 +1292,7 @@ def build_parser():
     p_auto.add_argument('--no-consumables', action='store_true')
     p_auto.add_argument('--nova-key', type=int, default=None)
     p_auto.add_argument('--fire-blast-key', type=int, default=None)
+    p_auto.add_argument('--cautious-scan', action='store_true', help='Pause periodically during non-combat patrol_leg to sweep left/right (~55 deg) with Tab sampling')
     p_auto.set_defaults(func=cmd_auto)
     return parser
 

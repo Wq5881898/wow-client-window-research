@@ -489,6 +489,9 @@ class PatrolConfig:
     enable_chase_rng0: bool = False
     chase_rng0_budget_s: float = 2.0
     chase_rng0_cooldown_s: float = 12.0
+    enable_cautious_scan: bool = False
+    cautious_scan_interval_s: float = 9.0
+    cautious_scan_angle_rad: float = 0.96
     skip_arrival_settle: bool = False
     walk_y_rate: float = DEFAULT_WALK_Y_RATE
     fight_budget_s: float = 24.0
@@ -498,29 +501,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
     """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
     cfg = config or PatrolConfig()
-    if cfg.zone_hash == HASH_ZONE_DUSKWOOD:
-        if escape_bounds_fn is eastvale_safe_escape_bounds:
-            escape_bounds_fn = duskwood_nw_escape_bounds
-        if escape_heading_fn is eastvale_safe_escape_heading:
-            escape_heading_fn = duskwood_nw_escape_heading
-    if cfg.bounds_polygon:
-        in_field = make_polygon_bounds(
-            cfg.bounds_polygon,
-            zone_hash=cfg.zone_hash,
-            allowed_subzones=cfg.allowed_subzones,
-            exclusion_boxes=cfg.bounds_exclusions,
-        )
-    else:
-        in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
-    ambush = AmbushResponse(clock=runtime.clock)
-    nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
-    blacklist = {}
-
     started = runtime.clock()
-    total_deadline = started + cfg.time_budget_s
-    quiet_since = started
-    no_gain_deadline = started + cfg.no_gain_limit_s
-
     summary = dict(
         result='running',
         gains=[],
@@ -547,11 +528,83 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         level_up_milestones=[],
         legs=[],
         weaves=0,
+        cautious_scans=0,
+        cautious_scan_hits=0,
         chase_rng0_starts=0,
         chase_rng0_hits=0,
         chase_rng0_timeouts=0,
         started_mono=started,
     )
+    if isinstance(getattr(runtime, 'report', None), dict):
+        runtime.report['patrol'] = summary
+
+    def finalize_metrics(end_state):
+        elapsed = max(0.001, runtime.clock() - started)
+        total_xp = sum(g.get('xp', 0) for g in summary['gains'])
+        gain_times = [g['at_mono'] for g in summary['gains'] if 'at_mono' in g]
+        gaps = [gain_times[i] - gain_times[i - 1] for i in range(1, len(gain_times))]
+        summary['elapsed_s'] = round(elapsed, 2)
+        summary['xp_total_gain'] = total_xp
+        summary['xp_per_hour'] = round(total_xp * 3600.0 / elapsed, 1)
+        summary['kills_with_xp'] = len(summary['gains'])
+        summary['max_gap_between_kills_s'] = round(max(gaps), 2) if gaps else None
+        if end_state is not None:
+            summary['final'] = end_state
+        return summary
+
+    try:
+        return _run_patrol_impl(
+            runtime,
+            cfg,
+            summary=summary,
+            started=started,
+            finalize_metrics=finalize_metrics,
+            escape_heading_fn=escape_heading_fn,
+            escape_bounds_fn=escape_bounds_fn,
+            lease_type=lease_type,
+        )
+    except BaseException as exc:
+        if summary.get('result') == 'running':
+            summary['result'] = 'interrupted'
+        summary['error'] = f'{type(exc).__name__}: {exc}'
+        finalize_metrics(getattr(runtime, 'latest', None))
+        raise
+    finally:
+        if 'elapsed_s' not in summary:
+            finalize_metrics(getattr(runtime, 'latest', None))
+        if isinstance(getattr(runtime, 'report', None), dict):
+            runtime.report['patrol'] = summary
+        if hasattr(runtime, 'persist'):
+            try:
+                runtime.persist(force=True)
+            except Exception:
+                pass
+
+
+def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
+                     escape_heading_fn=eastvale_safe_escape_heading,
+                     escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
+    if cfg.zone_hash == HASH_ZONE_DUSKWOOD:
+        if escape_bounds_fn is eastvale_safe_escape_bounds:
+            escape_bounds_fn = duskwood_nw_escape_bounds
+        if escape_heading_fn is eastvale_safe_escape_heading:
+            escape_heading_fn = duskwood_nw_escape_heading
+    if cfg.bounds_polygon:
+        in_field = make_polygon_bounds(
+            cfg.bounds_polygon,
+            zone_hash=cfg.zone_hash,
+            allowed_subzones=cfg.allowed_subzones,
+            exclusion_boxes=cfg.bounds_exclusions,
+        )
+    else:
+        in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
+    ambush = AmbushResponse(clock=runtime.clock)
+    nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
+    blacklist = {}
+
+    total_deadline = started + cfg.time_budget_s
+    quiet_since = started
+    no_gain_deadline = started + cfg.no_gain_limit_s
 
     corners = tuple(cfg.waypoints)
     last_armor_mono = -1e9
@@ -639,20 +692,6 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
 
     def deadline():
         return min(total_deadline, no_gain_deadline)
-
-    def finalize_metrics(end_state):
-        elapsed = max(0.001, runtime.clock() - started)
-        total_xp = sum(g.get('xp', 0) for g in summary['gains'])
-        gain_times = [g['at_mono'] for g in summary['gains'] if 'at_mono' in g]
-        gaps = [gain_times[i] - gain_times[i - 1] for i in range(1, len(gain_times))]
-        summary['elapsed_s'] = round(elapsed, 2)
-        summary['xp_total_gain'] = total_xp
-        summary['xp_per_hour'] = round(total_xp * 3600.0 / elapsed, 1)
-        summary['kills_with_xp'] = len(summary['gains'])
-        summary['max_gap_between_kills_s'] = round(max(gaps), 2) if gaps else None
-        if end_state is not None:
-            summary['final'] = end_state
-        return summary
 
     def check_level_milestone(cur_state):
         nonlocal start_level
@@ -899,6 +938,154 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
     advances = 0
     last_scan_mono = -1e9
     last_scan_token = None
+    last_cautious_activity_mono = runtime.clock()
+
+    def record_tab_sample(frame):
+        ts = summary['tab_stats']
+        ts['total'] += 1
+        guid = frame.get('target_guid', ZERO_GUID)
+        if not frame.get('target_exists') or not guid or guid == ZERO_GUID:
+            ts['no_target'] += 1
+        elif frame.get('target_name_hash') == HASH_WILD_TURKEY:
+            ts['wild_turkey'] += 1
+        elif frame.get('target_level', 0) <= 1:
+            ts['other_critter'] += 1
+        elif is_eligible_target(frame, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
+            ts['eligible'] += 1
+            if guid not in ts['eligible_guids']:
+                ts['eligible_guids'].append(guid)
+        else:
+            ts['other_hostile'] += 1
+            if len(ts['other_hostile_samples']) < 16:
+                sample = dict(
+                    guid=guid,
+                    lvl=frame.get('target_level'),
+                    hp=frame.get('target_health'),
+                    max_hp=frame.get('target_max_health'),
+                    cls=frame.get('target_class'),
+                    rng=frame.get('spell_range'),
+                    name_hash=frame.get('target_name_hash'),
+                )
+                if not any(s['guid'] == guid and s['rng'] == sample['rng'] for s in ts['other_hostile_samples']):
+                    ts['other_hostile_samples'].append(sample)
+
+    def run_cautious_scan(cur_state):
+        """Non-combat patrol_leg pause-and-sweep: left (+angle) Tab, right (-angle) Tab, then recenter."""
+        nonlocal last_cautious_activity_mono, last_scan_mono, last_scan_token
+        if cur_state.get('speed', 0) > 0:
+            stop_end = min(deadline(), runtime.clock() + 0.45)
+            while runtime.running and cur_state.get('speed', 0) > 0 and not cur_state['combat'] and not cur_state['dead'] and runtime.clock() < stop_end:
+                runtime.sleep(0.025)
+                cur_state = read_patrol_resilient('patrol_cautious_scan_settle')
+        if cur_state['dead'] or cur_state['combat'] or not runtime.running or not in_field(cur_state) or runtime.clock() >= deadline():
+            last_cautious_activity_mono = runtime.clock()
+            return cur_state, None
+
+        orig_heading = cur_state['facing']
+        angle = abs(cfg.cautious_scan_angle_rad)
+        summary['cautious_scans'] += 1
+        last_cautious_activity_mono = runtime.clock()
+
+        def scan_allowed(s):
+            return (
+                runtime.running
+                and not s['dead']
+                and not s['combat']
+                and in_field(s)
+                and runtime.clock() < deadline()
+            )
+
+        def _sweep_side(goal_facing, cur):
+            nonlocal last_scan_mono, last_scan_token
+            if not scan_allowed(cur):
+                return cur, None
+            try:
+                turn_to(
+                    goal_facing % math.tau,
+                    cur,
+                    read=runtime.read,
+                    send=runtime.send_key,
+                    allowed=scan_allowed,
+                    tolerance=cfg.cruise_heading_tolerance,
+                    timeout=min(1.5, max(0.25, deadline() - runtime.clock())),
+                    clock=runtime.clock,
+                    lease_type=lease_type,
+                )
+            except (ValueError, RuntimeError) as exc:
+                cur = _recover_transient_telemetry(exc, 'patrol_cautious_scan_turn')
+                return cur, None
+            cur = read_patrol_resilient('patrol_cautious_scan_post_turn')
+            if cur['dead'] or cur['combat'] or not runtime.running or runtime.clock() >= deadline():
+                return cur, None
+            now_s = runtime.clock()
+            if is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_s):
+                return cur, cur
+            prev_token = (cur['sequence'], cur['game_ms'])
+            tab_or_macro_select(
+                runtime.send_key,
+                cur,
+                action_bar=cfg.action_bar,
+                prefer_macro=cfg.prefer_target_macro,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            summary['tabs'] += 1
+            last_scan_mono = runtime.clock()
+            last_scan_token = prev_token
+            sample_end = min(deadline(), runtime.clock() + 0.35)
+            while runtime.running and runtime.clock() < sample_end:
+                cur = read_patrol_resilient('patrol_cautious_scan_sample')
+                if cur['dead'] or cur['combat']:
+                    return cur, None
+                if FrameGuard.advances(prev_token, (cur['sequence'], cur['game_ms'])):
+                    break
+                runtime.sleep(0.025)
+            record_tab_sample(cur)
+            now_s = runtime.clock()
+            if is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_s):
+                return cur, cur
+            return cur, None
+
+        # 1) Turn left (+angle CCW in WoW) and Tab sample
+        cur_state, hit = _sweep_side((orig_heading + angle) % math.tau, cur_state)
+        if hit is not None:
+            summary['cautious_scan_hits'] += 1
+            last_cautious_activity_mono = runtime.clock()
+            return cur_state, hit
+        if not scan_allowed(cur_state):
+            last_cautious_activity_mono = runtime.clock()
+            return cur_state, None
+
+        # 2) Turn right (-angle CW from original heading) and Tab sample
+        cur_state, hit = _sweep_side((orig_heading - angle) % math.tau, cur_state)
+        if hit is not None:
+            summary['cautious_scan_hits'] += 1
+            last_cautious_activity_mono = runtime.clock()
+            return cur_state, hit
+        if not scan_allowed(cur_state):
+            last_cautious_activity_mono = runtime.clock()
+            return cur_state, None
+
+        # 3) No eligible target found; recenter to original heading
+        if abs(angle_error(orig_heading, cur_state['facing'])) > cfg.cruise_heading_tolerance:
+            try:
+                turn_to(
+                    orig_heading % math.tau,
+                    cur_state,
+                    read=runtime.read,
+                    send=runtime.send_key,
+                    allowed=scan_allowed,
+                    tolerance=cfg.cruise_heading_tolerance,
+                    timeout=min(1.5, max(0.25, deadline() - runtime.clock())),
+                    clock=runtime.clock,
+                    lease_type=lease_type,
+                )
+            except (ValueError, RuntimeError) as exc:
+                cur_state = _recover_transient_telemetry(exc, 'patrol_cautious_scan_recenter')
+            else:
+                cur_state = read_patrol_resilient('patrol_cautious_scan_recenter')
+        last_cautious_activity_mono = runtime.clock()
+        return cur_state, None
 
     def safe_loot_after_kill(guid, cur_after):
         """Loot corpse while isolating transient cursor strip-occlusion errors from patrol crash."""
@@ -923,7 +1110,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             return 'loot_error_recovered', runtime.wait_ready()
 
     def handle_combat(cur_state, source):
-        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx
+        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx, last_cautious_activity_mono
         began = runtime.clock()
         before_xp = cur_state.get('xp', 0)
         before_lvl = cur_state.get('level', 0)
@@ -997,11 +1184,12 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                         if world_dist(hazard_pos, corners[corner_idx], ELWYNN_XY_RATIO) >= 0.030:
                             break
                         corner_idx = (corner_idx + 1) % len(corners)
+        last_cautious_activity_mono = runtime.clock()
         runtime.persist(force=True)
         return after
 
     def do_engage_and_loot(cur_state):
-        nonlocal quiet_since, no_gain_deadline
+        nonlocal quiet_since, no_gain_deadline, last_cautious_activity_mono
         # A brand-new intentional out-of-combat pull must never inherit stale retreat/fight
         # budget or prior dead-mob attacker GUIDs from an earlier unrelated fight.
         reset_ambush_if_peaceful(cur_state, force=True)
@@ -1086,6 +1274,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             after = handle_combat(after, 'patrol_after_fight')
         elif not after['combat'] and not after['dead'] and hasattr(runtime, 'clear_attackers'):
             runtime.clear_attackers()
+        last_cautious_activity_mono = runtime.clock()
         runtime.persist(force=True)
         return after
 
@@ -1249,35 +1438,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         weave_pending_return = None
         chase_rng0_guid = None
         chase_rng0_until = -1e9
-
-        def record_tab_sample(frame):
-            ts = summary['tab_stats']
-            ts['total'] += 1
-            guid = frame.get('target_guid', ZERO_GUID)
-            if not frame.get('target_exists') or not guid or guid == ZERO_GUID:
-                ts['no_target'] += 1
-            elif frame.get('target_name_hash') == HASH_WILD_TURKEY:
-                ts['wild_turkey'] += 1
-            elif frame.get('target_level', 0) <= 1:
-                ts['other_critter'] += 1
-            elif is_eligible_target(frame, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
-                ts['eligible'] += 1
-                if guid not in ts['eligible_guids']:
-                    ts['eligible_guids'].append(guid)
-            else:
-                ts['other_hostile'] += 1
-                if len(ts['other_hostile_samples']) < 16:
-                    sample = dict(
-                        guid=guid,
-                        lvl=frame.get('target_level'),
-                        hp=frame.get('target_health'),
-                        max_hp=frame.get('target_max_health'),
-                        cls=frame.get('target_class'),
-                        rng=frame.get('spell_range'),
-                        name_hash=frame.get('target_name_hash'),
-                    )
-                    if not any(s['guid'] == guid and s['rng'] == sample['rng'] for s in ts['other_hostile_samples']):
-                        ts['other_hostile_samples'].append(sample)
+        cautious_scan_due = False
 
         leg_capture_err = None
         with lease_type(lambda down: runtime.send_key(VK_W, down), travel_s) as lease:
@@ -1330,6 +1491,13 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
 
                 dist_to_dest = world_dist(xy(t), dest, ELWYNN_XY_RATIO)
                 if dist_to_dest <= cfg.arrival_radius:
+                    break
+
+                if (cfg.enable_cautious_scan
+                        and chase_rng0_guid is None
+                        and (now - last_cautious_activity_mono) >= cfg.cautious_scan_interval_s
+                        and player_ready_to_pull(t, cfg.target_policy)):
+                    cautious_scan_due = True
                     break
 
                 if now >= next_progress_check:
@@ -1399,6 +1567,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                 not cfg.skip_arrival_settle
                 or found_candidate is not None
                 or stalled
+                or cautious_scan_due
             )
             if need_settle:
                 settle_end = runtime.clock() + 0.60
@@ -1410,11 +1579,27 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         if (not stalled
                 and leg_capture_err is None
                 and found_candidate is None
+                and not cautious_scan_due
                 and not state['combat']
                 and not state['dead']
                 and moved_dist < 0.00008
                 and world_dist(xy(state), dest, ELWYNN_XY_RATIO) > cfg.arrival_radius):
             stalled = True
+        if (cfg.enable_cautious_scan
+                and leg_capture_err is None
+                and found_candidate is None
+                and not stalled
+                and runtime.running
+                and not state['combat']
+                and not state['dead']
+                and in_field(state)
+                and runtime.clock() < deadline()
+                and player_ready_to_pull(state, cfg.target_policy)
+                and (cautious_scan_due or (runtime.clock() - last_cautious_activity_mono) >= cfg.cautious_scan_interval_s)):
+            state, scan_hit = run_cautious_scan(state)
+            if scan_hit is not None:
+                found_candidate = scan_hit
+                eligible_guids.add(scan_hit['target_guid'])
         summary['legs'].append(dict(corner=corner_idx, moved=moved_dist, stalled=stalled,
                                     start_pos=list(origin), end_pos=list(xy(state)),
                                     search_window_s=round(runtime.clock()-leg_started, 3),
