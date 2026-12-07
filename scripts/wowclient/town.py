@@ -21,9 +21,27 @@ UIPARENT_MERCHANT_REPAIR_ALL = (149, 491)
 UIPARENT_MERCHANT_REPAIR_ALL_ALT = (149, 495)
 UIPARENT_MERCHANT_CLOSE = (333, 127)
 UIPARENT_GOSSIP_BTN_1 = (101, 261)
+UIPARENT_GOSSIP_ROW_2 = (101, 281)
 UIPARENT_GOSSIP_BTN_2 = (101, 301)
 UIPARENT_GOSSIP_BTN_3 = (101, 318)
+UIPARENT_GOSSIP_BTN_4 = (101, 318)
 UIPARENT_GOSSIP_CLOSE = (343, 133)
+
+# Safe probe order across GossipTitleButton1..4 in WoW 3.3.5a GossipFrame.lua:
+#   - 1 quest:  Btn1=Quest1, Btn2=hidden spacer, Btn3=Train (y~301), Btn4=Unlearn
+#   - 2 quests: Btn1=Quest1, Btn2=Quest2, Btn3=hidden spacer, Btn4=Train (y~318), Btn5=Unlearn
+#   - 0 quests: Btn1=Train (y~261), Btn2=Unlearn, Btn3/Btn4=hidden
+# Probing Btn3 -> Btn4 -> Btn1 -> Btn2 hits Training for 0/1/2-quest layouts without
+# clicking the second gossip option ("I wish to unlearn my talents").
+DEFAULT_TRAINER_GOSSIP_CANDIDATES = (
+    (UIPARENT_GOSSIP_BTN_2, 'GossipTitleButton3'),
+    ((UIPARENT_GOSSIP_BTN_2[0], UIPARENT_GOSSIP_BTN_2[1] - 4), 'GossipTitleButton3'),
+    (UIPARENT_GOSSIP_BTN_4, 'GossipTitleButton4'),
+    ((UIPARENT_GOSSIP_BTN_4[0], UIPARENT_GOSSIP_BTN_4[1] + 4), 'GossipTitleButton4'),
+    (UIPARENT_GOSSIP_BTN_1, 'GossipTitleButton1'),
+    (UIPARENT_GOSSIP_ROW_2, 'GossipTitleButton2'),
+)
+DEFAULT_TRAINER_CLICK_INTERVAL_S = 1.35
 UIPARENT_TRAINER_FILTER_ARROW = (332, 179)
 UIPARENT_TRAINER_FILTER_UNAVAIL = (260, 230)
 UIPARENT_TRAINER_FILTER_UNAVAIL_ALT = (260, 218)
@@ -406,10 +424,119 @@ def repair_and_audit_at_merchant(runtime, *, npc_name='Kurran Steele',
     return rec
 
 
+def _open_trainer_gossip(runtime, *, gossip_candidates=None, budget=4.5):
+    """Locate and click the trainer gossip option across `GossipTitleButton1..4`."""
+    candidates = tuple(gossip_candidates) if gossip_candidates is not None else DEFAULT_TRAINER_GOSSIP_CANDIDATES
+    gossip_res = None
+    gossip_attempts = []
+    for xy_pt, bname in candidates:
+        cand = click_named_button(runtime, xy_pt, bname, budget=budget)
+        gossip_attempts.append(dict(
+            button_name=bname,
+            ok=cand['ok'],
+            reason=cand['reason'],
+            expected_hash=cand['expected_hash'],
+            observed_hash=cand.get('observed_hash'),
+            cursor=cand.get('cursor'),
+            target_raw=cand.get('target_raw'),
+        ))
+        if cand['ok']:
+            gossip_res = cand
+            break
+    return gossip_res, gossip_attempts
+
+
+def _train_available_spells_by_school(runtime, *, max_trains=10,
+                                      train_interval_s=DEFAULT_TRAINER_CLICK_INTERVAL_S):
+    """Train all available spells after filtering, skipping header `ClassTrainerSkill1`.
+
+    Algorithm:
+      1. Select `ClassTrainerSkill2` once (skipping row 1 school header `ClassTrainerSkill1`).
+      2. Repeatedly click `ClassTrainerTrainButton` every `1.2-1.5s` while `money`
+         decreases (`spent > 0`), without re-clicking the left skill list.
+      3. Only when `spent == 0` (current school exhausted) click `ClassTrainerSkill2`
+         once to advance into the next school and resume clicking `Train`.
+      4. Stop as soon as a fresh `ClassTrainerSkill2` selection yields `spent == 0`
+         (or `ClassTrainerSkill2` is no longer focusable, or `max_trains` is reached).
+    """
+    interval_s = max(1.2, min(1.5, float(train_interval_s)))
+    trained = []
+    spells_trained = 0
+    school_switches = 0
+    max_school_switches = max(1, int(max_trains)) + 4
+    need_select = True
+    step = 0
+
+    while runtime.running and spells_trained < max_trains:
+        sel = None
+        just_selected = False
+        if need_select:
+            if school_switches >= max_school_switches:
+                break
+            sel = click_named_button(runtime, UIPARENT_TRAINER_SKILL_2, 'ClassTrainerSkill2', budget=3.5)
+            school_switches += 1
+            if not sel['ok']:
+                step += 1
+                cur_money = _read_advancing(runtime).get('money', 0)
+                trained.append(dict(
+                    step=step,
+                    select_ok=False,
+                    select_button='ClassTrainerSkill2',
+                    reselected=True,
+                    button_ok=False,
+                    button_reason='skill2_not_focused',
+                    money_before=cur_money,
+                    money_after=cur_money,
+                    spent=0,
+                ))
+                break
+            runtime.sleep(0.20)
+            need_select = False
+            just_selected = True
+
+        before_st = _read_advancing(runtime)
+        before_money = before_st.get('money', 0)
+        btn = click_named_button(runtime, UIPARENT_TRAINER_TRAIN_BTN, 'ClassTrainerTrainButton', budget=4.5)
+        if btn['ok']:
+            runtime.sleep(interval_s)
+        after_st = _read_advancing(runtime)
+        after_money = after_st.get('money', 0)
+        spent = before_money - after_money
+        step += 1
+
+        trained.append(dict(
+            step=step,
+            select_ok=True,
+            select_button=sel['button_name'] if sel is not None else None,
+            reselected=just_selected,
+            button_ok=bool(btn['ok']),
+            button_reason=btn['reason'],
+            money_before=before_money,
+            money_after=after_money,
+            spent=spent,
+        ))
+        if not btn['ok']:
+            break
+        if spent > 0:
+            spells_trained += 1
+            runtime.io.capture(runtime.telemetry.capture, f'trainer_after_step_{spells_trained}.png')
+            continue
+
+        # spent <= 0: if we just selected Skill2, all schools are empty -> done.
+        if just_selected:
+            break
+        # Otherwise current school is exhausted -> select Skill2 once to switch school.
+        need_select = True
+
+    return trained, spells_trained, school_switches
+
+
 def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
                           face_heading=1.60,
                           scan_points=ZALDIMAR_SCAN_POINTS,
                           max_trains=10, close_after=True,
+                          train_interval_s=DEFAULT_TRAINER_CLICK_INTERVAL_S,
+                          gossip_candidates=None,
                           lease_type=TimedKey):
     """Interact with Mage Trainer, open training list, train available spells, and audit action bar 1..8."""
     rec = dict(result='init', npc_name=npc_name, interact=None, gossip=None, trained=[], queries=[], close=None)
@@ -427,31 +554,10 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
 
     runtime.io.capture(runtime.telemetry.capture, 'trainer_gossip.png')
 
-    # Click "I am interested in mage training."
-    # In WoW 3.3.5a GossipFrame.lua, a quest occupies GossipTitleButton1 and a hidden
-    # spacer occupies GossipTitleButton2, placing the first gossip option on GossipTitleButton3
-    # at UIParent (101, 301). When no quest is listed, the first option is GossipTitleButton1
-    # at UIParent (101, 261). Never click the second gossip option ("unlearn my Talents").
+    # Click "I am interested in mage training." supporting GossipTitleButton1..4
+    # (0 quests -> Btn1, 1 quest -> Btn3, 2 quests e.g. Lv20 -> Btn4, fallback Btn2).
     runtime.phase('town_open_trainer')
-    gossip_res = None
-    gossip_attempts = []
-    for xy_pt, bname in (
-        (UIPARENT_GOSSIP_BTN_2, 'GossipTitleButton3'),
-        ((UIPARENT_GOSSIP_BTN_2[0], UIPARENT_GOSSIP_BTN_2[1] - 4), 'GossipTitleButton3'),
-    ):
-        cand = click_named_button(runtime, xy_pt, bname, budget=4.5)
-        gossip_attempts.append(dict(
-            button_name=bname,
-            ok=cand['ok'],
-            reason=cand['reason'],
-            expected_hash=cand['expected_hash'],
-            observed_hash=cand.get('observed_hash'),
-            cursor=cand.get('cursor'),
-            target_raw=cand.get('target_raw'),
-        ))
-        if cand['ok']:
-            gossip_res = cand
-            break
+    gossip_res, gossip_attempts = _open_trainer_gossip(runtime, gossip_candidates=gossip_candidates)
     rec['gossip_attempts'] = gossip_attempts
     rec['gossip'] = gossip_res
     if not gossip_res or not gossip_res['ok']:
@@ -472,7 +578,7 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
     runtime.io.capture(runtime.telemetry.capture, 'trainer_avail_before.png')
 
     # Hide unavailable (red) trainer services via the standard Filter dropdown so all
-    # available spells across every school (Arcane / Fire / Frost) rise to Skill1..N.
+    # available spells across every school (Arcane / Fire / Frost) rise under Skill1..N.
     runtime.phase('town_filter_trainer')
     filt_open = click_named_button(runtime, UIPARENT_TRAINER_FILTER_ARROW, 'ClassTrainerFrameFilterDropDownButton', budget=4.0)
     filt_unavail = None
@@ -487,48 +593,16 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
         runtime.io.capture(runtime.telemetry.capture, 'trainer_filtered.png')
     rec['filter'] = dict(open=filt_open, hide_unavailable=filt_unavail)
 
-    # Train top available spell iteratively while money decreases.
-    # In 3.3.5a ClassTrainerFrame, Skill1 is the first visible service row (fallback Skill2/Skill3).
+    # Train all available spells school-by-school without ever clicking header Skill1.
     runtime.phase('town_train_spells')
-    skill_candidates = (
-        (UIPARENT_TRAINER_SKILL_1, 'ClassTrainerSkill1'),
-        (UIPARENT_TRAINER_SKILL_2, 'ClassTrainerSkill2'),
-        (UIPARENT_TRAINER_SKILL_3, 'ClassTrainerSkill3'),
+    trained, spells_trained, school_switches = _train_available_spells_by_school(
+        runtime,
+        max_trains=max_trains,
+        train_interval_s=train_interval_s,
     )
-    for step in range(max_trains):
-        before_st = _read_advancing(runtime)
-        before_money = before_st.get('money', 0)
-        sel = None
-        btn = None
-        after_money = before_money
-        spent = 0
-
-        for skill_xy, skill_name in skill_candidates:
-            sel = click_named_button(runtime, skill_xy, skill_name, budget=3.5)
-            if not sel['ok']:
-                continue
-            runtime.sleep(0.20)
-            btn = click_named_button(runtime, UIPARENT_TRAINER_TRAIN_BTN, 'ClassTrainerTrainButton', budget=4.5)
-            runtime.sleep(0.45)
-            after_st = _read_advancing(runtime)
-            after_money = after_st.get('money', 0)
-            spent = before_money - after_money
-            if spent > 0:
-                break
-
-        rec['trained'].append(dict(
-            step=step + 1,
-            select_ok=bool(sel and sel['ok']),
-            select_button=sel['button_name'] if sel else None,
-            button_ok=bool(btn and btn['ok']),
-            button_reason=btn['reason'] if btn else 'no_skill_focused',
-            money_before=before_money,
-            money_after=after_money,
-            spent=spent,
-        ))
-        if not btn or not btn['ok'] or spent <= 0:
-            break
-        runtime.io.capture(runtime.telemetry.capture, f'trainer_after_step_{step + 1}.png')
+    rec['trained'] = trained
+    rec['spells_trained'] = spells_trained
+    rec['school_switches'] = school_switches
 
     # Read-only verification of remaining available spells and Action Bar 1..8 (<=255 chars each).
     q_after = send_chat_command(

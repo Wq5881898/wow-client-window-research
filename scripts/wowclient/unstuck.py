@@ -14,7 +14,10 @@ import time
 from client_timed_key import TimedKey
 
 from .constants import ELWYNN_XY_RATIO, VK_A, VK_D, VK_SPACE, VK_W
+from .detour import attempt_detour_unstuck, pick_detour_side_order
 from .navigation import world_dist, xy
+
+__all__ = ['attempt_unstuck', 'attempt_detour_unstuck', 'pick_detour_side_order']
 
 
 def attempt_unstuck(

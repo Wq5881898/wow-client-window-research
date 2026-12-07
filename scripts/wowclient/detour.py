@@ -1,0 +1,659 @@
+"""Layered bounded Detour obstacle-avoidance state machine for WoW 3.3.5a client navigation.
+
+Designed under the read-only telemetry probe + external-input boundary (no memory reading,
+no in-game navmesh API), combining the bounded/checkpointed principles from offline Detour
+navigation with real-displacement verification on normalized 2D map coordinates:
+
+  Layer 1 (Small ledge / stump / low fence):
+    - Single bounded `jump_forward` (`VK_W` + `VK_SPACE`), verified by real `world_dist`
+      displacement (`>= min_progress`). Fast recovery without extra turning.
+
+  Layer 2 (True obstacle: tree trunk, building wall, fence corner, steep slope):
+    - Triggered automatically when Layer 1 displacement `< min_progress` (or `skip_jump=True`).
+    - Computes left/right tangent headings (`+-65..90 deg`, default `78 deg`) perpendicular to
+      the original heading toward `goal`, scoring candidate sides against `in_bounds` and
+      `exclusion_boxes` so the safer in-bounds side farther from exclusion zones is tried first.
+    - Executes a bounded arc detour on the preferred side:
+        1) Brief backoff (`VK_S`, default `0.25s`) to unstick from collision geometry;
+        2) Closed-loop turn to the tangent heading;
+        3) Lateral advance (`VK_W`, default `1.5s`, clamped to `1.2..2.0s`) with real
+           displacement check (`>= detour_min_progress`);
+        4) Turn back toward the original goal/heading and advance (`1.2..2.0s`) to rejoin.
+    - If the preferred side is blocked (displacement below threshold), automatically switches
+      once to the opposite eligible side (`left -> right` or `right -> left`). Never wall-grinds
+      or loops indefinitely.
+    - Strictly respects `in_bounds`, `exclusion_boxes`, and aborts immediately on combat,
+      death, UI menus, or runtime stop.
+"""
+import math
+import time
+
+from client_timed_key import TimedKey
+
+from .constants import (
+    DEFAULT_WALK_Y_RATE,
+    ELWYNN_XY_RATIO,
+    VK_S,
+    VK_SPACE,
+    VK_W,
+)
+from .navigation import forward_vector, heading_to, turn_to, world_dist, xy
+
+DEFAULT_DETOUR_TANGENT_RAD = math.radians(78.0)
+MIN_DETOUR_TANGENT_RAD = math.radians(65.0)
+MAX_DETOUR_TANGENT_RAD = math.radians(90.0)
+DEFAULT_BACKOFF_S = 0.25
+DEFAULT_LATERAL_S = 1.5
+DEFAULT_REJOIN_S = 1.5
+MIN_DETOUR_LEG_S = 1.2
+MAX_DETOUR_LEG_S = 2.0
+
+
+def _resolve_exclusion_boxes(in_bounds=None, exclusion_boxes=()):
+    """Collect explicit exclusion boxes plus any attached to `in_bounds`."""
+    merged = []
+    seen = set()
+    for src in (exclusion_boxes or (), getattr(in_bounds, 'exclusion_boxes', ()) or ()):
+        for box in src:
+            key = tuple(float(v) for v in box)
+            if len(key) == 4 and key not in seen:
+                seen.add(key)
+                merged.append(key)
+    return tuple(merged)
+
+
+def _point_in_exclusion_boxes(pt, exclusion_boxes):
+    """Return True if normalized map point `pt=(x, y)` lies inside any exclusion box."""
+    px, py = pt
+    for ex0, ex1, ey0, ey1 in exclusion_boxes:
+        if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+            return True
+    return False
+
+
+def _min_exclusion_clearance(pt, exclusion_boxes, xy_ratio=ELWYNN_XY_RATIO):
+    """Minimum aspect-corrected distance from `pt` to any exclusion box (0.0 if inside)."""
+    if not exclusion_boxes:
+        return 1e9
+    px, py = pt
+    best = 1e9
+    for ex0, ex1, ey0, ey1 in exclusion_boxes:
+        cx = min(max(px, ex0), ex1)
+        cy = min(max(py, ey0), ey1)
+        dist = world_dist((px, py), (cx, cy), xy_ratio)
+        if dist < best:
+            best = dist
+    return best
+
+
+def _probe_point(origin, heading, dist, xy_ratio=ELWYNN_XY_RATIO):
+    """Project `origin` along `heading` by aspect-corrected `world_dist == dist`."""
+    fx, fy = forward_vector(heading, xy_ratio)
+    return (origin[0] + fx * dist, origin[1] + fy * dist)
+
+
+def _state_with_xy(state, pt):
+    """Build a synthetic telemetry dict at `pt=(x, y)` for `in_bounds` probing."""
+    out = dict(state or {})
+    out['pos_x'] = float(pt[0])
+    out['pos_y'] = float(pt[1])
+    return out
+
+
+def pick_detour_side_order(
+    origin,
+    target_heading,
+    *,
+    state=None,
+    in_bounds=None,
+    exclusion_boxes=(),
+    probe_dist=None,
+    tangent_angle_rad=DEFAULT_DETOUR_TANGENT_RAD,
+    xy_ratio=ELWYNN_XY_RATIO,
+    preferred_side=None,
+):
+    """Rank `'left'` vs `'right'` tangent detour sides by `in_bounds` & exclusion clearance.
+
+    Returns `(ordered_sides, diagnostics)` where `ordered_sides` contains at most two
+    eligible sides (`'left'`, `'right'`) in priority order, excluding any side whose
+    lateral probe immediately violates `in_bounds` or enters an exclusion box when the
+    origin itself is currently inside bounds.
+    """
+    angle = max(MIN_DETOUR_TANGENT_RAD, min(MAX_DETOUR_TANGENT_RAD, float(tangent_angle_rad)))
+    dist = float(probe_dist) if probe_dist is not None else (DEFAULT_LATERAL_S * DEFAULT_WALK_Y_RATE)
+    excl = _resolve_exclusion_boxes(in_bounds, exclusion_boxes)
+    origin_in_bounds = True if in_bounds is None else bool(in_bounds(_state_with_xy(state, origin)))
+
+    diagnostics = {}
+    scored = []
+    for side in ('left', 'right'):
+        sign = 1.0 if side == 'left' else -1.0
+        side_heading = (target_heading + sign * angle) % math.tau
+        mid_lat = _probe_point(origin, side_heading, 0.5 * dist, xy_ratio)
+        end_lat = _probe_point(origin, side_heading, dist, xy_ratio)
+        end_rejoin = _probe_point(end_lat, target_heading, dist, xy_ratio)
+
+        lat_excluded = (
+            _point_in_exclusion_boxes(mid_lat, excl)
+            or _point_in_exclusion_boxes(end_lat, excl)
+        )
+        rejoin_excluded = _point_in_exclusion_boxes(end_rejoin, excl)
+
+        if in_bounds is None:
+            lat_in_bounds = not lat_excluded
+            rejoin_in_bounds = not rejoin_excluded
+            any_in_bounds = lat_in_bounds or rejoin_in_bounds
+        else:
+            mid_ok = bool(in_bounds(_state_with_xy(state, mid_lat))) and not _point_in_exclusion_boxes(mid_lat, excl)
+            end_ok = bool(in_bounds(_state_with_xy(state, end_lat))) and not _point_in_exclusion_boxes(end_lat, excl)
+            rej_ok = bool(in_bounds(_state_with_xy(state, end_rejoin))) and not rejoin_excluded
+            lat_in_bounds = mid_ok and end_ok
+            rejoin_in_bounds = rej_ok
+            any_in_bounds = mid_ok or end_ok or rej_ok
+
+        clearance = min(
+            _min_exclusion_clearance(mid_lat, excl, xy_ratio),
+            _min_exclusion_clearance(end_lat, excl, xy_ratio),
+            _min_exclusion_clearance(end_rejoin, excl, xy_ratio),
+        )
+        lat_clearance = min(
+            _min_exclusion_clearance(mid_lat, excl, xy_ratio),
+            _min_exclusion_clearance(end_lat, excl, xy_ratio),
+        )
+
+        # Strict boundary respect: if currently inside bounds, never pick a side whose
+        # lateral probe leaves `in_bounds` or enters an exclusion box.
+        eligible = (not lat_excluded) and (lat_in_bounds if origin_in_bounds else True)
+        diagnostics[side] = dict(
+            tangent_heading=round(side_heading, 4),
+            mid_lat=[round(mid_lat[0], 6), round(mid_lat[1], 6)],
+            end_lat=[round(end_lat[0], 6), round(end_lat[1], 6)],
+            end_rejoin=[round(end_rejoin[0], 6), round(end_rejoin[1], 6)],
+            lat_in_bounds=bool(lat_in_bounds),
+            rejoin_in_bounds=bool(rejoin_in_bounds),
+            lat_excluded=bool(lat_excluded),
+            rejoin_excluded=bool(rejoin_excluded),
+            clearance=round(clearance, 6) if clearance < 1e8 else None,
+            eligible=bool(eligible),
+        )
+        if not eligible:
+            continue
+
+        pref_rank = 1 if (preferred_side is not None and side == preferred_side) else (1 if preferred_side is None and side == 'left' else 0)
+        scored.append((
+            1 if (lat_in_bounds and rejoin_in_bounds and not rejoin_excluded) else 0,
+            1 if lat_in_bounds else 0,
+            1 if any_in_bounds else 0,
+            round(clearance, 6),
+            round(lat_clearance, 6),
+            pref_rank,
+            side,
+        ))
+
+    scored.sort(reverse=True)
+    ordered = [item[-1] for item in scored]
+    return ordered, diagnostics
+
+
+def _hold_key_bounded(
+    vk,
+    duration_s,
+    *,
+    read,
+    send,
+    safe_fn,
+    area_ok_fn=None,
+    stop_pos_fn=None,
+    sleep=time.sleep,
+    lease_type=TimedKey,
+):
+    """Hold a single movement key under a bounded `TimedKey` lease with live safety/bounds gating."""
+    stop_reason = 'completed'
+    with lease_type(lambda down: send(vk, down), duration_s) as lease:
+        while not lease.expired.wait(0.035):
+            cur = read()
+            if not safe_fn(cur):
+                return cur, 'aborted_gate'
+            if area_ok_fn is not None and not area_ok_fn(cur):
+                stop_reason = 'bounds_stop'
+                break
+            if stop_pos_fn is not None and stop_pos_fn(cur):
+                stop_reason = 'goal_reached'
+                break
+    sleep(0.06)
+    after = read()
+    if not safe_fn(after):
+        return after, 'aborted_gate'
+    return after, stop_reason
+
+
+def attempt_detour_unstuck(
+    state,
+    *,
+    goal=None,
+    target_heading=None,
+    read,
+    send,
+    running=lambda: True,
+    allowed=None,
+    stop_if=None,
+    in_bounds=None,
+    exclusion_boxes=(),
+    xy_ratio=ELWYNN_XY_RATIO,
+    min_progress=0.00020,
+    detour_min_progress=0.00045,
+    skip_jump=False,
+    tangent_angle_rad=DEFAULT_DETOUR_TANGENT_RAD,
+    backoff_s=DEFAULT_BACKOFF_S,
+    lateral_s=DEFAULT_LATERAL_S,
+    rejoin_s=DEFAULT_REJOIN_S,
+    walk_rate=DEFAULT_WALK_Y_RATE,
+    preferred_side=None,
+    arrival_radius=0.00050,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    lease_type=TimedKey,
+    turn_fn=None,
+):
+    """Execute layered obstacle avoidance (Layer 1 jump -> Layer 2 bounded lateral arc detour).
+
+    Returns a structured dict containing:
+      ok: bool (True if verified real displacement cleared the obstacle safely)
+      stage: 'layer1_jump' | 'layer2_detour' | 'layer2_failed' | 'layer2_bounds_blocked' | 'aborted_gate'
+      method: 'jump_forward' | 'detour_left' | 'detour_right' | 'detour_blocked' | 'detour_bounds_blocked' | 'aborted_gate'
+      side: None | 'left' | 'right'
+      moved: total world_dist displacement from initial stall position
+      jump_moved: Layer 1 displacement (0.0 if skipped)
+      origin: [x, y]
+      after_pos: [x, y]
+      attempts: list of per-side detour diagnostics
+      side_scores: boundary/exclusion scoring diagnostics for left & right
+      state: latest telemetry frame
+    """
+    origin = xy(state)
+    excl = _resolve_exclusion_boxes(in_bounds, exclusion_boxes)
+    turn_impl = turn_fn or turn_to
+
+    lat_s = max(MIN_DETOUR_LEG_S, min(MAX_DETOUR_LEG_S, float(lateral_s)))
+    rej_s = max(MIN_DETOUR_LEG_S, min(MAX_DETOUR_LEG_S, float(rejoin_s)))
+    back_s = max(0.10, min(0.50, float(backoff_s)))
+    tangent_rad = max(MIN_DETOUR_TANGENT_RAD, min(MAX_DETOUR_TANGENT_RAD, float(tangent_angle_rad)))
+
+    def _safe(st):
+        if not running():
+            return False
+        if stop_if is not None and stop_if(st):
+            return False
+        if allowed is not None:
+            return bool(allowed(st))
+        return bool(
+            not st.get('dead')
+            and not st.get('combat')
+            and not st.get('chat_open')
+            and not st.get('game_menu')
+        )
+
+    def _in_safe_area(st):
+        pt = xy(st)
+        if _point_in_exclusion_boxes(pt, excl):
+            return False
+        if in_bounds is not None and not in_bounds(st):
+            return False
+        return True
+
+    if not _safe(state):
+        return dict(
+            ok=False,
+            stage='aborted_gate',
+            method='aborted_gate',
+            side=None,
+            moved=0.0,
+            jump_moved=0.0,
+            origin=list(origin),
+            after_pos=list(origin),
+            attempts=[],
+            side_scores={},
+            state=state,
+        )
+
+    if target_heading is None:
+        if goal is not None:
+            base_heading = heading_to(origin, goal, xy_ratio)
+        else:
+            base_heading = float(state.get('facing', 0.0)) % math.tau
+    else:
+        base_heading = float(target_heading) % math.tau
+
+    cur_state = state
+    enforce_bounds = (in_bounds is not None or bool(excl)) and _in_safe_area(cur_state)
+    area_guard = _in_safe_area if enforce_bounds else None
+    goal_stop = (lambda s: world_dist(xy(s), goal, xy_ratio) <= arrival_radius) if goal is not None else None
+
+    # ── Layer 1: Small ledge / stump -> quick forward jump ──────────────────
+    jump_moved = 0.0
+    if not skip_jump:
+        aborted_in_jump = False
+        with lease_type(lambda down: send(VK_W, down), 0.55) as lease:
+            sleep(0.06)
+            if running():
+                with lease_type(lambda down: send(VK_SPACE, down), 0.08):
+                    sleep(0.08)
+            while not lease.expired.wait(0.035):
+                cur = read()
+                if not _safe(cur):
+                    cur_state = cur
+                    aborted_in_jump = True
+                    break
+                if area_guard is not None and not area_guard(cur):
+                    break
+                if goal_stop is not None and goal_stop(cur):
+                    break
+        sleep(0.06)
+        cur_state = cur_state if aborted_in_jump else read()
+        jump_moved = world_dist(origin, xy(cur_state), xy_ratio)
+        if aborted_in_jump or not _safe(cur_state):
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=None,
+                moved=round(jump_moved, 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=[],
+                side_scores={},
+                state=cur_state,
+            )
+        if jump_moved >= min_progress:
+            return dict(
+                ok=True,
+                stage='layer1_jump',
+                method='jump_forward',
+                side=None,
+                moved=round(jump_moved, 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=[],
+                side_scores={},
+                state=cur_state,
+            )
+
+    # ── Layer 2: True obstacle -> bounded lateral arc detour ────────────────
+    probe_dist = lat_s * float(walk_rate)
+    side_order, side_scores = pick_detour_side_order(
+        xy(cur_state),
+        base_heading,
+        state=cur_state,
+        in_bounds=in_bounds,
+        exclusion_boxes=excl,
+        probe_dist=probe_dist,
+        tangent_angle_rad=tangent_rad,
+        xy_ratio=xy_ratio,
+        preferred_side=preferred_side,
+    )
+    if not side_order:
+        return dict(
+            ok=False,
+            stage='layer2_bounds_blocked',
+            method='detour_bounds_blocked',
+            side=None,
+            moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+            jump_moved=round(jump_moved, 6),
+            origin=list(origin),
+            after_pos=list(xy(cur_state)),
+            attempts=[],
+            side_scores=side_scores,
+            state=cur_state,
+        )
+
+    attempts = []
+    for side in side_order:
+        if not _safe(cur_state):
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        sign = 1.0 if side == 'left' else -1.0
+        tangent_heading = (base_heading + sign * tangent_rad) % math.tau
+        attempt_rec = dict(
+            side=side,
+            tangent_heading=round(tangent_heading, 4),
+            start_pos=list(xy(cur_state)),
+            backoff_moved=0.0,
+            lateral_moved=0.0,
+            rejoin_moved=0.0,
+            outcome='init',
+        )
+
+        # 2a. Brief backoff (0.25s) to separate from wall / trunk collision box.
+        backoff_start = xy(cur_state)
+        cur_state, back_reason = _hold_key_bounded(
+            VK_S,
+            back_s,
+            read=read,
+            send=send,
+            safe_fn=_safe,
+            area_ok_fn=area_guard,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+        attempt_rec['backoff_moved'] = round(world_dist(backoff_start, xy(cur_state), xy_ratio), 6)
+        if back_reason == 'aborted_gate':
+            attempt_rec['outcome'] = 'aborted_backoff'
+            attempts.append(attempt_rec)
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        # 2b. Turn to tangent heading (+-65..90 deg).
+        turn_impl(
+            tangent_heading,
+            cur_state,
+            read=read,
+            send=send,
+            allowed=_safe,
+            tolerance=0.16,
+            timeout=2.0,
+            clock=clock,
+            lease_type=lease_type,
+        )
+        cur_state = read()
+        if not _safe(cur_state):
+            attempt_rec['outcome'] = 'aborted_tangent_turn'
+            attempts.append(attempt_rec)
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        # 2c. Lateral advance (1.2-2.0s) and verify real displacement.
+        lat_start = xy(cur_state)
+        cur_state, lat_reason = _hold_key_bounded(
+            VK_W,
+            lat_s,
+            read=read,
+            send=send,
+            safe_fn=_safe,
+            area_ok_fn=area_guard,
+            stop_pos_fn=goal_stop,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+        lat_moved = world_dist(lat_start, xy(cur_state), xy_ratio)
+        attempt_rec['lateral_moved'] = round(lat_moved, 6)
+        attempt_rec['lateral_stop_reason'] = lat_reason
+        if lat_reason == 'aborted_gate':
+            attempt_rec['outcome'] = 'aborted_lateral'
+            attempts.append(attempt_rec)
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+        if lat_reason == 'goal_reached':
+            total_moved = world_dist(origin, xy(cur_state), xy_ratio)
+            attempt_rec['outcome'] = 'cleared_on_lateral'
+            attempt_rec['end_pos'] = list(xy(cur_state))
+            attempts.append(attempt_rec)
+            return dict(
+                ok=True,
+                stage='layer2_detour',
+                method=f'detour_{side}',
+                side=side,
+                moved=round(total_moved, 6),
+                jump_moved=round(jump_moved, 6),
+                lateral_moved=round(lat_moved, 6),
+                rejoin_moved=0.0,
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+        if lat_moved < detour_min_progress:
+            attempt_rec['outcome'] = 'lateral_blocked'
+            attempt_rec['end_pos'] = list(xy(cur_state))
+            attempts.append(attempt_rec)
+            continue
+
+        # 2d. Cut back toward original goal / heading (1.2-2.0s) and verify progress.
+        rejoin_heading = heading_to(xy(cur_state), goal, xy_ratio) if goal is not None else base_heading
+        attempt_rec['rejoin_heading'] = round(rejoin_heading, 4)
+        turn_impl(
+            rejoin_heading,
+            cur_state,
+            read=read,
+            send=send,
+            allowed=_safe,
+            tolerance=0.16,
+            timeout=2.0,
+            clock=clock,
+            lease_type=lease_type,
+        )
+        cur_state = read()
+        if not _safe(cur_state):
+            attempt_rec['outcome'] = 'aborted_rejoin_turn'
+            attempts.append(attempt_rec)
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        rejoin_start = xy(cur_state)
+        cur_state, rej_reason = _hold_key_bounded(
+            VK_W,
+            rej_s,
+            read=read,
+            send=send,
+            safe_fn=_safe,
+            area_ok_fn=area_guard,
+            stop_pos_fn=goal_stop,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+        rejoin_moved = world_dist(rejoin_start, xy(cur_state), xy_ratio)
+        total_moved = world_dist(origin, xy(cur_state), xy_ratio)
+        attempt_rec['rejoin_moved'] = round(rejoin_moved, 6)
+        attempt_rec['rejoin_stop_reason'] = rej_reason
+        attempt_rec['end_pos'] = list(xy(cur_state))
+        if rej_reason == 'aborted_gate':
+            attempt_rec['outcome'] = 'aborted_rejoin'
+            attempts.append(attempt_rec)
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=side,
+                moved=round(total_moved, 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        reached_goal = bool(goal is not None and world_dist(xy(cur_state), goal, xy_ratio) <= arrival_radius)
+        if (rejoin_moved >= min_progress or reached_goal) and total_moved >= detour_min_progress:
+            attempt_rec['outcome'] = 'cleared'
+            attempts.append(attempt_rec)
+            return dict(
+                ok=True,
+                stage='layer2_detour',
+                method=f'detour_{side}',
+                side=side,
+                moved=round(total_moved, 6),
+                jump_moved=round(jump_moved, 6),
+                lateral_moved=round(lat_moved, 6),
+                rejoin_moved=round(rejoin_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        attempt_rec['outcome'] = 'rejoin_blocked'
+        attempts.append(attempt_rec)
+
+    return dict(
+        ok=False,
+        stage='layer2_failed',
+        method='detour_blocked',
+        side=None,
+        moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+        jump_moved=round(jump_moved, 6),
+        origin=list(origin),
+        after_pos=list(xy(cur_state)),
+        attempts=attempts,
+        side_scores=side_scores,
+        state=cur_state,
+    )

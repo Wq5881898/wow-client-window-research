@@ -11,12 +11,16 @@ Layered modules (no `exec()` patching, fully injectable for offline tests):
   - `targeting`  : TargetPolicy, is_eligible_target, red_name_probes, loot_corpse_by_guid, rest_until_ready.
   - `patrol`     : PatrolConfig, run_patrol.
 """
-from . import auto, combat, constants, cursor, navigation, owner, patrol, recovery, spellbook, targeting, telemetry, town
+from . import auto, combat, constants, cursor, detour, navigation, owner, patrol, recovery, spellbook, targeting, telemetry, town, unstuck
 from .auto import (
     AutoConfig,
     extract_life_threatening_events,
     run_auto_leveling,
     select_auto_profile,
+)
+from .detour import (
+    attempt_detour_unstuck,
+    pick_detour_side_order,
 )
 from .combat import (
     NovaTracker,
@@ -201,6 +205,7 @@ __all__ = [
     'acquire_wilderness_attacker',
     'aim_and_click',
     'aim_ui_point',
+    'attempt_detour_unstuck',
     'bind_spells_to_bar',
     'boundary_retrace',
     'cast_instant_hotkey',
@@ -214,6 +219,7 @@ __all__ = [
     'cursor',
     'decode_live_frame',
     'decode_town_strip_image',
+    'detour',
     'drag_ui_to_ui',
     'drill_nova_escape',
     'eastvale_safe_escape_bounds',
@@ -246,6 +252,7 @@ __all__ = [
     'north_east_exit_heading',
     'owner',
     'patrol',
+    'pick_detour_side_order',
     'player_ready_to_pull',
     'probe_visual_target',
     'recover_corpse_and_revive',

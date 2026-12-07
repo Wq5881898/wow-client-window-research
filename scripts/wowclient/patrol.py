@@ -68,6 +68,7 @@ from .targeting import (
     rest_until_ready,
     tab_or_macro_select,
 )
+from .detour import attempt_detour_unstuck
 from .unstuck import attempt_unstuck
 
 # Verified Eastvale patrol loops (Elwynn Forest normalized map coordinates).
@@ -802,6 +803,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
             arrival_radius=cfg.arrival_radius,
             stop_if=lambda s: s['dead'] or s['combat'] or in_field(s),
+            exclusion_boxes=cfg.bounds_exclusions,
             timeout=min(25.0, max(1.0, total_deadline - runtime.clock())),
             xy_ratio=xy_ratio,
             clock=runtime.clock,
@@ -1628,13 +1630,19 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 last_stall_pos = cur_xy
             consecutive_stalls += 1
             if consecutive_stalls < cfg.max_consecutive_stalls and runtime.running and not state['combat'] and not state['dead']:
-                unstuck = attempt_unstuck(
+                patrol_xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+                unstuck = attempt_detour_unstuck(
                     state,
-                    max(consecutive_stalls, same_spot_stalls),
+                    goal=dest,
                     read=lambda: read_patrol_resilient('patrol_unstuck'),
                     send=runtime.send_key,
                     running=lambda: runtime.running,
-                    xy_ratio=ELWYNN_XY_RATIO,
+                    in_bounds=in_field,
+                    exclusion_boxes=cfg.bounds_exclusions,
+                    xy_ratio=patrol_xy_ratio,
+                    walk_rate=cfg.walk_y_rate,
+                    preferred_side='left' if (consecutive_stalls % 2 == 1) else 'right',
+                    arrival_radius=cfg.arrival_radius,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                     lease_type=lease_type,
@@ -1644,9 +1652,13 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     kind='stall_detour',
                     consecutive=consecutive_stalls,
                     same_spot_stalls=same_spot_stalls,
+                    stage=unstuck.get('stage'),
                     method=unstuck['method'],
+                    side=unstuck.get('side'),
                     moved=unstuck['moved'],
+                    jump_moved=unstuck.get('jump_moved'),
                     ok=unstuck['ok'],
+                    attempts=unstuck.get('attempts'),
                     corner=corner_idx,
                     pos=unstuck['origin'],
                     after_pos=unstuck['after_pos'],
@@ -1659,7 +1671,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     last_stall_pos = None
                 elif unstuck['ok']:
                     consecutive_stalls = 0
-                elif consecutive_stalls >= 3:
+                elif unstuck.get('stage') in ('layer2_failed', 'layer2_bounds_blocked') or consecutive_stalls >= 3:
                     corner_idx = (corner_idx + 1) % len(corners)
                 continue
             summary['incidents'].append(dict(

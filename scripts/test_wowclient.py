@@ -8722,6 +8722,611 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             self.assertIn('patrol', disk_report)
             self.assertEqual(disk_report['patrol']['result'], 'interrupted')
 
+    def test_detour_layer1_jump_clears_small_ledge(self):
+        from wowclient.constants import VK_S, VK_SPACE, VK_W
+        from wowclient.detour import attempt_detour_unstuck
+
+        sent = []
+        pos = [0.5540, 0.4280]
+        seq = [1]
+
+        def send(vk, down):
+            sent.append((vk, down))
+            if vk == VK_SPACE and not down:
+                # Hopped cleanly over small wooden stump / ledge.
+                pos[1] -= 0.0012
+
+        def read():
+            seq[0] += 1
+            return make_state(seq=seq[0], pos_x=pos[0], pos_y=pos[1], facing=0.0)
+
+        res = attempt_detour_unstuck(
+            make_state(seq=1, pos_x=pos[0], pos_y=pos[1], facing=0.0),
+            goal=(0.5540, 0.4150),
+            read=read,
+            send=send,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['stage'], 'layer1_jump')
+        self.assertEqual(res['method'], 'jump_forward')
+        self.assertGreaterEqual(res['moved'], 0.0010)
+        self.assertIn((VK_W, False), sent)
+        self.assertIn((VK_SPACE, False), sent)
+        # Never escalated to Layer 2 backoff.
+        self.assertNotIn((VK_S, True), sent)
+        self.assertEqual(res['attempts'], [])
+
+    def test_detour_layer2_tree_trunk_clears_on_preferred_side(self):
+        from wowclient.constants import VK_S, VK_SPACE, VK_W
+        from wowclient.detour import attempt_detour_unstuck
+        from wowclient.navigation import forward_vector
+
+        sent = []
+        # Player facing North (0.0) blocked directly ahead by a tree trunk at (0.5540, 0.4272).
+        sim = {'x': 0.5540, 'y': 0.4280, 'facing': 0.0, 'seq': 1, 'jump_done': False}
+
+        def send(vk, down):
+            sent.append((vk, down))
+            if down:
+                return
+            if vk == VK_SPACE:
+                sim['jump_done'] = True
+            elif vk == VK_S:
+                fx, fy = forward_vector(sim['facing'])
+                sim['x'] -= fx * 0.0007
+                sim['y'] -= fy * 0.0007
+            elif vk == VK_W:
+                if not sim['jump_done']:
+                    return  # Layer 1 jump forward blocked by trunk
+                fx, fy = forward_vector(sim['facing'])
+                # Blocked only when heading straight North near x=0.5540.
+                if abs(sim['x'] - 0.5540) < 0.0008 and fy < -0.5:
+                    return
+                sim['x'] += fx * 0.0040
+                sim['y'] += fy * 0.0040
+
+        def fake_turn(goal_facing, state, **kwargs):
+            sim['facing'] = goal_facing % math.tau
+            return sim['facing'], []
+
+        def read():
+            sim['seq'] += 1
+            return make_state(seq=sim['seq'], pos_x=sim['x'], pos_y=sim['y'], facing=sim['facing'])
+
+        res = attempt_detour_unstuck(
+            make_state(seq=1, pos_x=sim['x'], pos_y=sim['y'], facing=sim['facing']),
+            goal=(0.5540, 0.4120),
+            read=read,
+            send=send,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+            turn_fn=fake_turn,
+        )
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['stage'], 'layer2_detour')
+        self.assertEqual(res['method'], 'detour_left')
+        self.assertEqual(res['side'], 'left')
+        self.assertLess(res['jump_moved'], 0.00020)
+        self.assertGreaterEqual(res['lateral_moved'], 0.0030)
+        self.assertGreaterEqual(res['rejoin_moved'], 0.0030)
+        self.assertIn((VK_S, False), sent)
+        self.assertEqual(len(res['attempts']), 1)
+        self.assertEqual(res['attempts'][0]['outcome'], 'cleared')
+
+    def test_detour_layer2_left_wall_switches_to_right_and_clears(self):
+        from wowclient.constants import VK_S, VK_SPACE, VK_W
+        from wowclient.detour import attempt_detour_unstuck
+        from wowclient.navigation import forward_vector
+
+        # Wall blocks both straight North AND anything to the West (left side, x < 0.5538).
+        sim = {'x': 0.5540, 'y': 0.4280, 'facing': 0.0, 'seq': 1, 'jump_done': False}
+
+        def send(vk, down):
+            if down:
+                return
+            if vk == VK_SPACE:
+                sim['jump_done'] = True
+            elif vk == VK_S:
+                fx, fy = forward_vector(sim['facing'])
+                nx = sim['x'] - fx * 0.0004
+                ny = sim['y'] - fy * 0.0004
+                if nx >= 0.5536:
+                    sim['x'], sim['y'] = nx, ny
+            elif vk == VK_W:
+                if not sim['jump_done']:
+                    return  # jump blocked by wall
+                fx, fy = forward_vector(sim['facing'])
+                nx = sim['x'] + fx * 0.0040
+                ny = sim['y'] + fy * 0.0040
+                # Left wall blocks any westward step (fx < -0.2); straight wall blocks North when x < 0.5555.
+                if fx < -0.2:
+                    return
+                if sim['x'] < 0.5555 and fy < -0.5:
+                    return
+                sim['x'], sim['y'] = nx, ny
+
+        def fake_turn(goal_facing, state, **kwargs):
+            sim['facing'] = goal_facing % math.tau
+            return sim['facing'], []
+
+        def read():
+            sim['seq'] += 1
+            return make_state(seq=sim['seq'], pos_x=sim['x'], pos_y=sim['y'], facing=sim['facing'])
+
+        res = attempt_detour_unstuck(
+            make_state(seq=1, pos_x=sim['x'], pos_y=sim['y'], facing=sim['facing']),
+            goal=(0.5540, 0.4100),
+            read=read,
+            send=send,
+            preferred_side='left',
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+            turn_fn=fake_turn,
+        )
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['stage'], 'layer2_detour')
+        self.assertEqual(res['method'], 'detour_right')
+        self.assertEqual(res['side'], 'right')
+        self.assertEqual(len(res['attempts']), 2)
+        self.assertEqual(res['attempts'][0]['side'], 'left')
+        self.assertEqual(res['attempts'][0]['outcome'], 'lateral_blocked')
+        self.assertEqual(res['attempts'][1]['side'], 'right')
+        self.assertEqual(res['attempts'][1]['outcome'], 'cleared')
+
+    def test_detour_layer2_both_sides_blocked_returns_bounded_failure(self):
+        from wowclient.detour import attempt_detour_unstuck
+
+        seq = [1]
+        turns = []
+
+        def read():
+            seq[0] += 1
+            return make_state(seq=seq[0], pos_x=0.5540, pos_y=0.4280, facing=0.0)
+
+        def fake_turn(goal_facing, state, **kwargs):
+            turns.append(goal_facing)
+            return goal_facing, []
+
+        res = attempt_detour_unstuck(
+            make_state(seq=1, pos_x=0.5540, pos_y=0.4280, facing=0.0),
+            goal=(0.5540, 0.4100),
+            read=read,
+            send=lambda vk, down: None,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+            turn_fn=fake_turn,
+        )
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['stage'], 'layer2_failed')
+        self.assertEqual(res['method'], 'detour_blocked')
+        # Strictly bounded: tried left once + right once, never looped.
+        self.assertEqual(len(res['attempts']), 2)
+        self.assertEqual([a['side'] for a in res['attempts']], ['left', 'right'])
+        self.assertEqual([a['outcome'] for a in res['attempts']], ['lateral_blocked', 'lateral_blocked'])
+        self.assertEqual(len(turns), 2)
+
+    def test_detour_aborts_immediately_on_combat_and_stop(self):
+        from wowclient.detour import attempt_detour_unstuck
+
+        sent = []
+        # Case 1: already in combat -> 0 keys, immediate abort.
+        res0 = attempt_detour_unstuck(
+            make_state(seq=1, pos_x=0.5540, pos_y=0.4280, combat=True),
+            goal=(0.5540, 0.4100),
+            read=lambda: make_state(seq=2, pos_x=0.5540, pos_y=0.4280, combat=True),
+            send=lambda vk, down: sent.append((vk, down)),
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertFalse(res0['ok'])
+        self.assertEqual(res0['stage'], 'aborted_gate')
+        self.assertEqual(sent, [])
+
+        # Case 2: combat starts mid-detour (during lateral move) -> aborts before rejoin.
+        turns = []
+        in_combat = [False]
+        seq = [1]
+
+        def send_mid(vk, down):
+            sent.append((vk, down))
+            if vk == 0x57 and not down and len(turns) == 1:
+                in_combat[0] = True
+
+        def read_combat_on_lateral():
+            seq[0] += 1
+            return make_state(seq=seq[0], pos_x=0.5540, pos_y=0.4280, combat=in_combat[0])
+
+        def fake_turn(goal_facing, state, **kwargs):
+            turns.append(goal_facing)
+            return goal_facing, []
+
+        res_mid = attempt_detour_unstuck(
+            make_state(seq=1, pos_x=0.5540, pos_y=0.4280, facing=0.0),
+            goal=(0.5540, 0.4100),
+            read=read_combat_on_lateral,
+            send=send_mid,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+            turn_fn=fake_turn,
+        )
+        self.assertFalse(res_mid['ok'])
+        self.assertEqual(res_mid['stage'], 'aborted_gate')
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(res_mid['attempts'][0]['outcome'], 'aborted_lateral')
+
+        # Case 3: running() becomes False mid-detour (after tangent turn) -> immediate abort.
+        running_flag = [True]
+        turns2 = []
+
+        def fake_turn_stop(goal_facing, state, **kwargs):
+            turns2.append(goal_facing)
+            running_flag[0] = False
+            return goal_facing, []
+
+        res_stop = attempt_detour_unstuck(
+            make_state(seq=1, pos_x=0.5540, pos_y=0.4280, facing=0.0),
+            goal=(0.5540, 0.4100),
+            read=lambda: make_state(seq=2, pos_x=0.5540, pos_y=0.4280, facing=0.0),
+            send=lambda vk, down: None,
+            running=lambda: running_flag[0],
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+            turn_fn=fake_turn_stop,
+        )
+        self.assertFalse(res_stop['ok'])
+        self.assertEqual(res_stop['stage'], 'aborted_gate')
+        self.assertEqual(len(turns2), 1)
+        self.assertEqual(res_stop['attempts'][0]['outcome'], 'aborted_tangent_turn')
+
+    def test_detour_respects_in_bounds_and_exclusion_boxes(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.detour import attempt_detour_unstuck, pick_detour_side_order
+        from wowclient.patrol import make_box_bounds
+
+        # Facing North (0.0) near left edge x=0.5205 of box [0.520, 0.560, 0.400, 0.450]:
+        # left tangent goes West (out of bounds), right tangent stays in bounds.
+        box_fn = make_box_bounds(
+            (0.520, 0.560, 0.400, 0.450),
+            zone_hash=HASH_ZONE_WESTFALL,
+            allowed_subzones=None,
+        )
+        st_left_edge = make_state(
+            pos_x=0.5205, pos_y=0.4300, facing=0.0, zone_hash=HASH_ZONE_WESTFALL,
+        )
+        order, diag = pick_detour_side_order(
+            (0.5205, 0.4300),
+            0.0,
+            state=st_left_edge,
+            in_bounds=box_fn,
+        )
+        self.assertEqual(order, ['right'])
+        self.assertFalse(diag['left']['eligible'])
+        self.assertTrue(diag['right']['eligible'])
+
+        # Exclusion box close to right side -> left side must be prioritized first.
+        st_center = make_state(
+            pos_x=0.5400, pos_y=0.4300, facing=0.0, zone_hash=HASH_ZONE_WESTFALL,
+        )
+        excl_right = ((0.5455, 0.5550, 0.4200, 0.4400),)
+        order_excl, _ = pick_detour_side_order(
+            (0.5400, 0.4300),
+            0.0,
+            state=st_center,
+            in_bounds=box_fn,
+            exclusion_boxes=excl_right,
+            preferred_side='right',
+        )
+        self.assertEqual(order_excl[0], 'left')
+
+        # Tight corridor where both left and right probes exit bounds -> bounded bounds_blocked.
+        tiny_box = make_box_bounds(
+            (0.5395, 0.5405, 0.400, 0.450),
+            zone_hash=HASH_ZONE_WESTFALL,
+            allowed_subzones=None,
+        )
+        res_blocked = attempt_detour_unstuck(
+            st_center,
+            goal=(0.5400, 0.4100),
+            read=lambda: st_center,
+            send=lambda vk, down: None,
+            in_bounds=tiny_box,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertFalse(res_blocked['ok'])
+        self.assertEqual(res_blocked['stage'], 'layer2_bounds_blocked')
+        self.assertEqual(res_blocked['method'], 'detour_bounds_blocked')
+
+    def test_walk_to_waypoint_uses_layered_detour_to_bypass_tree(self):
+        from wowclient.constants import VK_S, VK_SPACE, VK_W
+        from wowclient.navigation import forward_vector, walk_to_waypoint
+        import wowclient.detour as detour_mod
+
+        # Tree blocks straight North path when x in [0.5535, 0.5545] and y in [0.4220, 0.4265].
+        sim = {'x': 0.5540, 'y': 0.4270, 'facing': 0.0, 'seq': 1, 'now': 0.0}
+
+        def hits_tree(x, y):
+            return 0.5535 <= x <= 0.5545 and 0.4220 <= y <= 0.4265
+
+        def send(vk, down):
+            if down:
+                return
+            sim['now'] += 0.1
+            if vk == VK_S:
+                fx, fy = forward_vector(sim['facing'])
+                nx, ny = sim['x'] - fx * 0.0006, sim['y'] - fy * 0.0006
+                if not hits_tree(nx, ny):
+                    sim['x'], sim['y'] = nx, ny
+            elif vk == VK_W:
+                fx, fy = forward_vector(sim['facing'])
+                step = 0.0040
+                nx, ny = sim['x'] + fx * step, sim['y'] + fy * step
+                # Check midpoint too so straight walk through tree is blocked.
+                mx, my = sim['x'] + fx * (step * 0.5), sim['y'] + fy * (step * 0.5)
+                if not hits_tree(nx, ny) and not hits_tree(mx, my):
+                    sim['x'], sim['y'] = nx, ny
+
+        def read():
+            sim['seq'] += 1
+            sim['now'] += 0.05
+            return make_state(seq=sim['seq'], pos_x=sim['x'], pos_y=sim['y'], facing=sim['facing'])
+
+        def fake_turn(goal_facing, state, **kwargs):
+            sim['facing'] = goal_facing % math.tau
+            return sim['facing'], []
+
+        import wowclient.navigation as nav_mod
+        orig_nav_turn = nav_mod.turn_to
+        orig_det_turn = detour_mod.turn_to
+        nav_mod.turn_to = fake_turn
+        detour_mod.turn_to = fake_turn
+        try:
+            res = walk_to_waypoint(
+                (0.5540, 0.4200),
+                make_state(seq=1, pos_x=sim['x'], pos_y=sim['y'], facing=0.0),
+                read=read,
+                send=send,
+                allowed=lambda s: not s['dead'] and not s['combat'],
+                arrival_radius=0.0025,
+                timeout=20.0,
+                clock=lambda: sim['now'],
+                sleep=lambda _dt: None,
+                lease_type=InstantLease,
+            )
+        finally:
+            nav_mod.turn_to = orig_nav_turn
+            detour_mod.turn_to = orig_det_turn
+
+        self.assertTrue(res.reached)
+        self.assertEqual(res.reason, 'arrived')
+        self.assertGreaterEqual(len(res.detours), 1)
+        self.assertEqual(res.detours[0]['stage'], 'layer2_detour')
+        self.assertTrue(res.detours[0]['ok'])
+
+    def test_train_at_mage_trainer_gossip_btn4_and_school_by_school_zero_skill1_clicks(self):
+        from client_live_state import name_hash
+        import wowclient.town as town_mod
+
+        # Simulate Lv20 Zaldimar with 2 quests -> GossipTitleButton3 hidden spacer,
+        # GossipTitleButton4 is "I am interested in mage training.", followed by
+        # 2 schools after Filter: Arcane [100c, 120c], Fire [150c, 180c], then empty.
+        sim = {
+            'money': 5000,
+            'schools': [[100, 120], [150, 180]],
+            'active_school_selected': False,
+            'clicks': [],
+            'sleeps': [],
+            'seq': 1,
+        }
+
+        class _FakeIO:
+            def capture(self, *_args, **_kwargs):
+                pass
+
+        class _FakeTel:
+            def capture(self):
+                return None
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.io = _FakeIO()
+                self.telemetry = _FakeTel()
+                self.latest = make_state(seq=1, money=sim['money'])
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return float(sim['seq']) * 0.1
+
+            def sleep(self, dt):
+                sim['sleeps'].append(dt)
+
+            def read(self, allow_ui_open=True):
+                sim['seq'] += 1
+                self.latest = make_state(seq=sim['seq'], money=sim['money'])
+                return self.latest
+
+        def fake_interact(runtime, npc_name, **kwargs):
+            return dict(ok=True, reason='interacted', npc_name=npc_name, state=runtime.read())
+
+        def fake_chat(runtime, text, **kwargs):
+            return dict(ok=True, reason='sent', state=runtime.read())
+
+        def fake_click(runtime, target_xy, button_name, **kwargs):
+            sim['clicks'].append(button_name)
+            st = runtime.read()
+            base = dict(
+                button_name=button_name,
+                expected_hash=name_hash(button_name),
+                observed_hash=name_hash(button_name),
+                cursor=[0, 0],
+                target_raw=[0, 0],
+                steps=1,
+                state=st,
+            )
+            # Lv20 double-quest gossip: GossipTitleButton3 is hidden spacer, Btn4 is Train.
+            if button_name == 'GossipTitleButton3':
+                return dict(base, ok=False, reason='timeout', clicked=False, observed_hash=0)
+            if button_name == 'GossipTitleButton4':
+                return dict(base, ok=True, reason='clicked', clicked=True)
+            if button_name in ('ClassTrainerFrameFilterDropDownButton', 'DropDownList1Button2', 'ClassTrainerFrameCloseButton'):
+                return dict(base, ok=True, reason='clicked', clicked=True)
+            if button_name == 'ClassTrainerSkill2':
+                # Drop any now-empty leading school when user re-clicks Skill2.
+                while sim['schools'] and not sim['schools'][0]:
+                    sim['schools'].pop(0)
+                if not sim['schools']:
+                    # No more trainable spells left in any school.
+                    sim['active_school_selected'] = False
+                    return dict(base, ok=True, reason='clicked', clicked=True)
+                sim['active_school_selected'] = True
+                return dict(base, ok=True, reason='clicked', clicked=True)
+            if button_name == 'ClassTrainerTrainButton':
+                if sim['active_school_selected'] and sim['schools'] and sim['schools'][0]:
+                    cost = sim['schools'][0].pop(0)
+                    sim['money'] -= cost
+                    if not sim['schools'][0]:
+                        # Current school exhausted; next Train click yields spent == 0.
+                        sim['active_school_selected'] = False
+                return dict(base, ok=True, reason='clicked', clicked=True)
+            return dict(base, ok=False, reason='unexpected_button', clicked=False)
+
+        orig_interact = town_mod.interact_with_target_npc
+        orig_chat = town_mod.send_chat_command
+        orig_click = town_mod.click_named_button
+        town_mod.interact_with_target_npc = fake_interact
+        town_mod.send_chat_command = fake_chat
+        town_mod.click_named_button = fake_click
+        try:
+            rt = _FakeRT()
+            rec = town_mod.train_at_mage_trainer(rt, max_trains=10, train_interval_s=1.35)
+        finally:
+            town_mod.interact_with_target_npc = orig_interact
+            town_mod.send_chat_command = orig_chat
+            town_mod.click_named_button = orig_click
+
+        self.assertEqual(rec['result'], 'trained')
+        self.assertEqual(rec['gossip']['button_name'], 'GossipTitleButton4')
+        self.assertEqual(rec['spells_trained'], 4)
+        self.assertEqual(rec['total_spent'], 550)
+        self.assertEqual(sim['money'], 4450)
+        # Strict invariant: 0 clicks on ClassTrainerSkill1 (school header).
+        self.assertEqual(sim['clicks'].count('ClassTrainerSkill1'), 0)
+        # Verify exact Skill2/Train click sequence:
+        #   Select Skill2 (School 1) -> Train(100) -> Train(120) -> Train(0, school1 empty)
+        #   -> Select Skill2 (School 2) -> Train(150) -> Train(180) -> Train(0, school2 empty)
+        #   -> Select Skill2 (empty) -> Train(0, exit)
+        train_clicks = [c for c in sim['clicks'] if c.startswith('ClassTrainerSkill') or c == 'ClassTrainerTrainButton']
+        self.assertEqual(
+            train_clicks,
+            [
+                'ClassTrainerSkill2',
+                'ClassTrainerTrainButton',
+                'ClassTrainerTrainButton',
+                'ClassTrainerTrainButton',
+                'ClassTrainerSkill2',
+                'ClassTrainerTrainButton',
+                'ClassTrainerTrainButton',
+                'ClassTrainerTrainButton',
+                'ClassTrainerSkill2',
+                'ClassTrainerTrainButton',
+            ],
+        )
+        # Verify Train click interval sleeps are within 1.2-1.5s.
+        train_sleeps = [dt for dt in sim['sleeps'] if 1.2 <= dt <= 1.5]
+        self.assertEqual(len(train_sleeps), 7)
+
+    def test_trainer_gossip_supports_buttons_1_to_4_and_respects_max_trains(self):
+        from client_live_state import name_hash
+        import wowclient.town as town_mod
+
+        class _MinimalRT:
+            running = True
+            def read(self, allow_ui_open=True):
+                return make_state(seq=1, money=9000)
+            def clock(self):
+                return 0.0
+            def sleep(self, _dt):
+                pass
+
+        # Verify _open_trainer_gossip hits each of GossipTitleButton1..4 accurately
+        # without ever touching GossipTitleButton4 when 1-quest GossipTitleButton3 is present.
+        for active_buttons, expected_hit in (
+            ({'GossipTitleButton1', 'GossipTitleButton2'}, 'GossipTitleButton1'),
+            ({'GossipTitleButton1', 'GossipTitleButton3', 'GossipTitleButton4'}, 'GossipTitleButton3'),
+            ({'GossipTitleButton1', 'GossipTitleButton2', 'GossipTitleButton4'}, 'GossipTitleButton4'),
+            ({'GossipTitleButton2'}, 'GossipTitleButton2'),
+        ):
+            probed = []
+
+            def fake_click(runtime, target_xy, button_name, **kwargs):
+                probed.append(button_name)
+                hit = button_name in active_buttons
+                return dict(
+                    ok=hit,
+                    reason='clicked' if hit else 'timeout',
+                    button_name=button_name,
+                    expected_hash=name_hash(button_name),
+                    observed_hash=name_hash(button_name) if hit else 0,
+                    cursor=[0, 0],
+                    target_raw=[0, 0],
+                    clicked=hit,
+                    state=runtime.read(),
+                )
+
+            orig_click = town_mod.click_named_button
+            town_mod.click_named_button = fake_click
+            try:
+                res, _attempts = town_mod._open_trainer_gossip(_MinimalRT())
+            finally:
+                town_mod.click_named_button = orig_click
+
+            self.assertIsNotNone(res)
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['button_name'], expected_hit)
+            if expected_hit == 'GossipTitleButton3':
+                self.assertNotIn('GossipTitleButton4', probed)
+
+        # Verify max_trains cap stops early with 0 Skill1 clicks.
+        money = [5000]
+        clicks = []
+
+        class _CapRT(_MinimalRT):
+            class io:
+                @staticmethod
+                def capture(*_a, **_kw):
+                    pass
+            class telemetry:
+                @staticmethod
+                def capture():
+                    return None
+            def read(self, allow_ui_open=True):
+                return make_state(seq=1, money=money[0])
+
+        def fake_click_cap(runtime, target_xy, button_name, **kwargs):
+            clicks.append(button_name)
+            if button_name == 'ClassTrainerTrainButton':
+                money[0] -= 200
+            return dict(ok=True, reason='clicked', button_name=button_name, state=runtime.read())
+
+        orig_click = town_mod.click_named_button
+        town_mod.click_named_button = fake_click_cap
+        try:
+            trained, count, switches = town_mod._train_available_spells_by_school(
+                _CapRT(), max_trains=2, train_interval_s=1.25,
+            )
+        finally:
+            town_mod.click_named_button = orig_click
+
+        self.assertEqual(count, 2)
+        self.assertEqual(switches, 1)
+        self.assertEqual(len(trained), 2)
+        self.assertEqual(clicks, ['ClassTrainerSkill2', 'ClassTrainerTrainButton', 'ClassTrainerTrainButton'])
+
 
 if __name__ == '__main__':
     unittest.main()

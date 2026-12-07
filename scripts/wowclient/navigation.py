@@ -131,11 +131,13 @@ class WalkResult:
     steps: list = field(default_factory=list)
     first_displacement_mono: float = None
     first_displacement_pos: tuple = None
+    detours: list = field(default_factory=list)
 
 
 def walk_to_waypoint(goal, state, *, read, send, allowed,
                      arrival_radius=0.00050, heading_tolerance=0.12,
                      stop_if=None, max_stalls=2, detour_strafe=True,
+                     in_bounds=None, exclusion_boxes=(),
                      max_step_s=1.4, timeout=35.0, xy_ratio=ELWYNN_XY_RATIO,
                      ghost=False, clock=time.monotonic, sleep=time.sleep,
                      lease_type=TimedKey):
@@ -232,19 +234,48 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
         if moved < 0.00008:
             stalls += 1
             if detour_strafe and stalls <= max_stalls:
-                # One bounded local strafe around a tree/fence corner, alternating sides.
-                strafe_key = VK_A if (strafe_side % 2 == 0) else VK_D
+                from .detour import attempt_detour_unstuck
+
+                pref_side = 'left' if (strafe_side % 2 == 0) else 'right'
                 strafe_side += 1
-                with lease_type(lambda down: send(strafe_key, down), 0.45) as lease:
-                    while not lease.expired.wait(0.04):
-                        cur = read()
-                        result.steps.append(cur)
-                        if not allowed(cur) or (stop_if is not None and stop_if(cur)):
-                            break
-                sleep(0.08)
-                state = read()
+                det = attempt_detour_unstuck(
+                    state,
+                    goal=goal,
+                    read=read,
+                    send=send,
+                    allowed=allowed,
+                    stop_if=stop_if,
+                    in_bounds=in_bounds,
+                    exclusion_boxes=exclusion_boxes,
+                    xy_ratio=xy_ratio,
+                    walk_rate=rate,
+                    preferred_side=pref_side,
+                    arrival_radius=arrival_radius,
+                    clock=clock,
+                    sleep=sleep,
+                    lease_type=lease_type,
+                )
+                result.detours.append({k: v for k, v in det.items() if k != 'state'})
+                state = det['state']
                 result.steps.append(state)
                 result.state = state
+                if stop_if is not None and stop_if(state):
+                    result.reached = True
+                    result.reason = 'stop_condition'
+                    return result
+                if not allowed(state) or det.get('stage') == 'aborted_gate':
+                    result.reason = 'gate_closed'
+                    return result
+                if world_dist(xy(state), goal, xy_ratio) <= arrival_radius:
+                    result.reached = True
+                    result.reason = 'arrived'
+                    return result
+                if det['ok']:
+                    stalls = 0
+                    continue
+                if det.get('stage') in ('layer2_failed', 'layer2_bounds_blocked'):
+                    result.reason = 'no_progress'
+                    return result
                 continue
             result.reason = 'no_progress'
             return result
@@ -256,8 +287,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
 
 def follow_waypoints(waypoints, state, *, read, send, allowed,
                      stop_if=None, arrival_radius=0.00050,
-                     detour_strafe=True, ghost=False,
-                     total_timeout=120.0, per_leg_timeout=35.0,
+                     detour_strafe=True, in_bounds=None, exclusion_boxes=(),
+                     ghost=False, total_timeout=120.0, per_leg_timeout=35.0,
                      clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Sequentially follow ordered `waypoints`, returning `(ok, reason, last_state, leg_records)`."""
     deadline = clock() + total_timeout
@@ -277,6 +308,8 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
             arrival_radius=arrival_radius,
             stop_if=stop_if,
             detour_strafe=detour_strafe,
+            in_bounds=in_bounds,
+            exclusion_boxes=exclusion_boxes,
             timeout=min(per_leg_timeout, remaining),
             ghost=ghost,
             clock=clock,
@@ -289,6 +322,7 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
             reason=leg.reason,
             steps_count=len(leg.steps),
             first_displacement_mono=leg.first_displacement_mono,
+            detours=list(leg.detours),
             after=leg.state,
         ))
         state = leg.state
