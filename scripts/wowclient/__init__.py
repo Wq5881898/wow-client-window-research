@@ -11,7 +11,13 @@ Layered modules (no `exec()` patching, fully injectable for offline tests):
   - `targeting`  : TargetPolicy, is_eligible_target, red_name_probes, loot_corpse_by_guid, rest_until_ready.
   - `patrol`     : PatrolConfig, run_patrol.
 """
-from . import combat, constants, cursor, navigation, owner, patrol, recovery, spellbook, targeting, telemetry, town
+from . import auto, combat, constants, cursor, navigation, owner, patrol, recovery, spellbook, targeting, telemetry, town
+from .auto import (
+    AutoConfig,
+    extract_life_threatening_events,
+    run_auto_leveling,
+    select_auto_profile,
+)
 from .combat import (
     NovaTracker,
     OPPOSITE_THEN_SIDES,

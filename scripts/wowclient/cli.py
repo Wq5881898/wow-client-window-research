@@ -7,6 +7,7 @@ Subcommands:
   recover      Full ghost corpse run -> pre-align -> closed-loop accept -> exit -> 32s certify.
   logout       Safe non-Esc menu logout (`MainMenuMicroButton` -> `GameMenuButtonLogout`).
   patrol       Bounded open-field patrol using a named route profile.
+  auto         Autonomous leveling state machine (classify -> recover -> town -> grind).
 """
 import argparse
 import json
@@ -15,6 +16,12 @@ import sys
 
 from PIL import Image
 
+from .auto import (
+    AutoConfig,
+    extract_life_threatening_events,
+    run_auto_leveling,
+    select_auto_profile,
+)
 from .constants import (
     ActionBarConfig,
     DEFAULT_OWNER_PORT,
@@ -818,7 +825,14 @@ def cmd_bind_spells(args):
         return 0 if rec and rec['result'] == 'bound' else 1
 
 
-def cmd_patrol(args):
+def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
+                       stop_at_level=None, bag_full_limit=0,
+                       min_level=None, max_level=None, max_target_hp=None,
+                       min_hp_pct=90, min_mana=260,
+                       no_loot=False, auto_loot=False, no_consumables=False,
+                       nova_key=None, fire_blast_key=None,
+                       weave=False, chase_rng0=False,
+                       frost_rotation=False, fireball_rotation=False):
     from .targeting import TargetPolicy
 
     profiles = {
@@ -836,11 +850,11 @@ def cmd_patrol(args):
         'westfall-crescent-fast': (WESTFALL_CRESCENT_FAST_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
         'duskwood-nw': (DUSKWOOD_NW_LOOP, DUSKWOOD_NW_BOX, DUSKWOOD_NW_POLYGON, DUSKWOOD_NW_EXCLUSIONS),
     }
-    wps, box, poly, excl = profiles[args.profile]
-    is_westfall = args.profile.startswith('westfall-')
-    is_duskwood = args.profile.startswith('duskwood-')
-    is_crescent = args.profile in ('westfall-crescent', 'westfall-crescent-fast')
-    is_westfall_south = args.profile == 'westfall-south'
+    wps, box, poly, excl = profiles[profile]
+    is_westfall = profile.startswith('westfall-')
+    is_duskwood = profile.startswith('duskwood-')
+    is_crescent = profile in ('westfall-crescent', 'westfall-crescent-fast')
+    is_westfall_south = profile == 'westfall-south'
     zone_hash = HASH_ZONE_DUSKWOOD if is_duskwood else (HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST)
     allowed_subzones = None if (is_westfall or is_duskwood) else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     esc_bounds = (
@@ -864,17 +878,17 @@ def cmd_patrol(args):
         )
     )
     bar = ActionBarConfig(
-        frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
-        fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
-        prefer_frostbolt=(not args.fireball_rotation) if (is_crescent or is_westfall_south or is_duskwood or args.frost_rotation) else False,
+        frost_nova_key=_digit_vk(nova_key) if nova_key is not None else ActionBarConfig().frost_nova_key,
+        fire_blast_key=_digit_vk(fire_blast_key) if fire_blast_key is not None else ActionBarConfig().fire_blast_key,
+        prefer_frostbolt=(not fireball_rotation) if (is_crescent or is_westfall_south or is_duskwood or frost_rotation) else False,
     )
-    min_lvl = args.min_level if args.min_level is not None else (
+    min_lvl = min_level if min_level is not None else (
         16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7)))
     )
-    max_lvl = args.max_level if args.max_level is not None else (
+    max_lvl = max_level if max_level is not None else (
         21 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
     )
-    max_hp = args.max_target_hp if args.max_target_hp is not None else (
+    max_hp = max_target_hp if max_target_hp is not None else (
         550 if (is_duskwood or is_crescent or is_westfall_south) else (290 if is_westfall else 180)
     )
     if is_duskwood:
@@ -897,8 +911,8 @@ def cmd_patrol(args):
         max_level=max_lvl,
         max_health=max_hp,
         excluded_name_hashes=excluded_hashes,
-        min_player_hp_pct=args.min_hp_pct,
-        min_player_mana=args.min_mana,
+        min_player_hp_pct=min_hp_pct,
+        min_player_mana=min_mana,
     )
     cfg = PatrolConfig(
         waypoints=wps,
@@ -907,21 +921,47 @@ def cmd_patrol(args):
         bounds_exclusions=excl,
         zone_hash=zone_hash,
         allowed_subzones=allowed_subzones,
-        time_budget_s=args.budget,
-        no_gain_limit_s=args.no_gain_limit,
+        time_budget_s=budget,
+        no_gain_limit_s=no_gain_limit,
         arrival_radius=0.0028 if is_duskwood else (0.0024 if (is_crescent or is_westfall_south) else PatrolConfig.arrival_radius),
-        enable_loot=not args.no_loot,
-        auto_loot=args.auto_loot,
-        use_consumables=(not args.no_consumables),
+        enable_loot=not no_loot,
+        auto_loot=auto_loot,
+        use_consumables=(not no_consumables),
         target_policy=policy,
         action_bar=bar,
-        stop_at_level=args.stop_at_level,
+        stop_at_level=stop_at_level,
+        bag_full_limit=bag_full_limit,
         return_to_field_radius=0.095 if (is_crescent or is_westfall_south or is_duskwood) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
-        enable_weave=args.weave,
-        enable_chase_rng0=args.chase_rng0,
+        enable_weave=weave,
+        enable_chase_rng0=chase_rng0,
         skip_arrival_settle=(is_crescent or is_westfall_south or is_duskwood),
         walk_y_rate=DUSKWOOD_WALK_Y_RATE if is_duskwood else DEFAULT_WALK_Y_RATE,
         fight_budget_s=32.0 if is_duskwood else PatrolConfig.fight_budget_s,
+    )
+    return cfg, esc_heading, esc_bounds, bar
+
+
+def cmd_patrol(args):
+    cfg, esc_heading, esc_bounds, bar = _build_patrol_spec(
+        args.profile,
+        budget=args.budget,
+        no_gain_limit=args.no_gain_limit,
+        stop_at_level=args.stop_at_level,
+        bag_full_limit=getattr(args, 'bag_full_limit', 0),
+        min_level=args.min_level,
+        max_level=args.max_level,
+        max_target_hp=args.max_target_hp,
+        min_hp_pct=args.min_hp_pct,
+        min_mana=args.min_mana,
+        no_loot=args.no_loot,
+        auto_loot=args.auto_loot,
+        no_consumables=args.no_consumables,
+        nova_key=args.nova_key,
+        fire_blast_key=args.fire_blast_key,
+        weave=args.weave,
+        chase_rng0=args.chase_rng0,
+        frost_rotation=args.frost_rotation,
+        fireball_rotation=args.fireball_rotation,
     )
     with ClientRuntime.live(
         run_prefix='patrol_' + args.profile.replace('-', '_'),
@@ -949,7 +989,104 @@ def cmd_patrol(args):
             if rec is not None:
                 rec['safe_finish'] = fin
         _emit(rec, args.out)
-        ok_results = ('time_budget_complete', 'stopped_by_command', 'target_level_reached')
+        ok_results = ('time_budget_complete', 'stopped_by_command', 'target_level_reached', 'bags_full')
+        return 0 if rec and rec['result'] in ok_results else 1
+
+
+def cmd_auto(args):
+    """Autonomous leveling state machine: classify -> recover -> town -> grind -> safe finish."""
+    bar = ActionBarConfig(
+        frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else ActionBarConfig().frost_nova_key,
+        fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else ActionBarConfig().fire_blast_key,
+        prefer_frostbolt=True,
+    )
+    last_esc = [westfall_south_escape_heading, westfall_south_escape_bounds]
+
+    def build_patrol_fn(profile, slice_s, _state):
+        cfg, eh, eb, _bar = _build_patrol_spec(
+            profile,
+            budget=slice_s,
+            no_gain_limit=args.no_gain_limit,
+            stop_at_level=args.target_level,
+            bag_full_limit=args.bag_full_limit,
+            min_level=args.min_level,
+            max_level=args.max_level,
+            max_target_hp=args.max_target_hp,
+            min_hp_pct=args.min_hp_pct,
+            min_mana=args.min_mana,
+            no_loot=args.no_loot,
+            auto_loot=args.auto_loot,
+            no_consumables=args.no_consumables,
+            nova_key=args.nova_key,
+            fire_blast_key=args.fire_blast_key,
+            frost_rotation=True,
+        )
+        last_esc[0], last_esc[1] = eh, eb
+        return cfg, eh, eb
+
+    def recover_fn(rt, state):
+        if classify_world_state(state) == 'dead_unreleased':
+            rel = release_spirit_servo(rt)
+            if rel.get('result') != 'released_to_graveyard':
+                return dict(result='release_failed', release=rel, final=rt.latest or state)
+            state = rel.get('after') or rt.read(allow_ui_open=True)
+        zone = state.get('zone_hash', HASH_ZONE_WESTFALL)
+        exit_wps = DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS if zone == HASH_ZONE_DUSKWOOD else ()
+        return recover_corpse_and_revive(
+            rt,
+            zone_hash=zone,
+            exit_waypoints=exit_wps,
+            action_bar=bar,
+            exit_heading_fn=last_esc[0],
+            in_bounds=last_esc[1],
+            expected_max_health=args.expected_max_health,
+            flee_only=True,
+        )
+
+    auto_cfg = AutoConfig(
+        profile=args.profile,
+        total_budget_s=args.budget,
+        slice_budget_s=args.slice_budget,
+        target_level=args.target_level,
+        bag_full_limit=args.bag_full_limit,
+        max_deaths=args.max_deaths,
+        expected_max_health=args.expected_max_health,
+        enable_recovery=not args.no_recovery,
+        enable_town_service=False,  # Town walk-in/out hooks enabled per verified route
+    )
+    with ClientRuntime.live(
+        run_prefix='auto_' + args.profile.replace('-', '_'),
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = run_auto_leveling(
+                rt,
+                auto_cfg,
+                build_patrol_fn=build_patrol_fn,
+                recover_fn=recover_fn,
+                town_service_fn=None,
+            )
+            rt.report['auto'] = rec
+            rt.io.capture(rt.telemetry.capture, 'auto_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                action_bar=bar,
+                escape_heading_fn=last_esc[0],
+                escape_bounds_fn=last_esc[1],
+            )
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        ok_results = ('time_budget_complete', 'stopped_by_command', 'target_level_reached', 'town_service_needed')
         return 0 if rec and rec['result'] in ok_results else 1
 
 
@@ -1107,6 +1244,7 @@ def build_parser():
     p_pat.add_argument('--budget', type=float, default=90.0)
     p_pat.add_argument('--no-gain-limit', type=float, default=480.0)
     p_pat.add_argument('--stop-at-level', type=int, default=None, help='Explicitly stop & safe-finish upon reaching this level')
+    p_pat.add_argument('--bag-full-limit', type=int, default=0, help='Exit patrol cleanly with bags_full when bag_items >= N (0=disabled)')
     p_pat.add_argument('--min-level', type=int, default=None, help='Minimum ordinary target level (profile default: 7 Eastvale / 9 Westfall)')
     p_pat.add_argument('--max-level', type=int, default=None, help='Maximum ordinary target level (profile default: 10 Eastvale / 13 Westfall)')
     p_pat.add_argument('--max-target-hp', type=int, default=None, help='Maximum ordinary target max_health (profile default: 180 Eastvale / 290 Westfall)')
@@ -1123,6 +1261,34 @@ def build_parser():
     p_pat.add_argument('--frost-rotation', action='store_true', help='Use Frost Mage rotation (3x Frostbolt -> Fire Blast -> Frostbolt); default on crescent profiles')
     p_pat.add_argument('--fireball-rotation', action='store_true', help='Force Fireball primary rotation even on crescent profiles')
     p_pat.set_defaults(func=cmd_patrol)
+
+    p_auto = sub.add_parser('auto', help='Autonomous leveling state machine (classify -> recover -> town -> grind)')
+    p_auto.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_auto.add_argument(
+        '--profile',
+        choices=('auto', 'westfall-south', 'westfall-crescent', 'duskwood-nw'),
+        default='auto',
+        help='Grind profile (default: auto selects westfall-south <Lv20, duskwood-nw >=Lv20)',
+    )
+    p_auto.add_argument('--target-level', type=int, default=None, help='Stop cleanly upon reaching this level (e.g. 20)')
+    p_auto.add_argument('--budget', type=float, default=2100.0, help='Total autonomous session budget in seconds')
+    p_auto.add_argument('--slice-budget', type=float, default=1800.0, help='Max patrol slice budget in seconds')
+    p_auto.add_argument('--no-gain-limit', type=float, default=480.0)
+    p_auto.add_argument('--bag-full-limit', type=int, default=72, help='Pause/trigger town service when bag_items >= N (0=disabled)')
+    p_auto.add_argument('--max-deaths', type=int, default=2, help='Hard death circuit-breaker limit')
+    p_auto.add_argument('--expected-max-health', type=int, default=None, help='Baseline intact max_health for gear-damage detection')
+    p_auto.add_argument('--no-recovery', action='store_true', help='Disable automatic corpse recovery on death')
+    p_auto.add_argument('--min-level', type=int, default=None)
+    p_auto.add_argument('--max-level', type=int, default=None)
+    p_auto.add_argument('--max-target-hp', type=int, default=None)
+    p_auto.add_argument('--min-hp-pct', type=int, default=90)
+    p_auto.add_argument('--min-mana', type=int, default=260)
+    p_auto.add_argument('--no-loot', action='store_true')
+    p_auto.add_argument('--auto-loot', action='store_true')
+    p_auto.add_argument('--no-consumables', action='store_true')
+    p_auto.add_argument('--nova-key', type=int, default=None)
+    p_auto.add_argument('--fire-blast-key', type=int, default=None)
+    p_auto.set_defaults(func=cmd_auto)
     return parser
 
 

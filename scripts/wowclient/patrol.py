@@ -479,6 +479,7 @@ class PatrolConfig:
     ai_refresh_s: float = 1440.0
     hazard_avoid_s: float = 45.0
     stop_at_level: int = None
+    bag_full_limit: int = 0
     max_consecutive_stalls: int = 4
     max_transient_recoveries: int = 3
     enable_weave: bool = False
@@ -1104,6 +1105,12 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
 
         if check_level_milestone(state):
             summary['result'] = 'target_level_reached'
+            return finalize_metrics(state)
+        if (cfg.bag_full_limit > 0
+                and not state['combat']
+                and not state['dead']
+                and (state.get('bag_items') or 0) >= cfg.bag_full_limit):
+            summary['result'] = 'bags_full'
             return finalize_metrics(state)
 
         # Refresh Frost Armor if buff expired or after ~24 minutes on long runs (buff lasts 30m).

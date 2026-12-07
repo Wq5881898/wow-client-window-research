@@ -2079,6 +2079,8 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
     or confirmed death are observed (bounded by `combat_drain_budget_s`).
     """
     bar = action_bar or ActionBarConfig()
+    if runtime.command == 'logout':
+        after = 'logout'
     rec = dict(after=after, result='init', ambushes=[], escape_cycles=[], logout=None, guard=None)
 
     def is_active():
@@ -2307,7 +2309,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         interrupted_by_combat = False
         try:
             if not state.get('has_food'):
-                if not runtime.running:
+                if not is_active():
                     break
                 state = rest_until_ready(
                     runtime,

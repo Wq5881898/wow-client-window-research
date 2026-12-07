@@ -8077,6 +8077,214 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         for h_val in (HASH_WILD_TURKEY, HASH_DUST_DEVIL, HASH_VULTROS, HASH_FOE_REAPER_4000, HASH_DEFIAS_PILLAGER, HASH_RIVERPAW_MYSTIC):
             self.assertIn(h_val, cfg.target_policy.excluded_name_hashes)
 
+    def test_auto_profile_selection_enforces_westfall_until_lv20(self):
+        from wowclient.auto import select_auto_profile
+        self.assertEqual(select_auto_profile(18), 'westfall-south')
+        self.assertEqual(select_auto_profile(19), 'westfall-south')
+        self.assertEqual(select_auto_profile(20), 'duskwood-nw')
+        self.assertEqual(select_auto_profile(21), 'duskwood-nw')
+
+    def test_extract_life_threatening_events_captures_low_hp_escape_and_death(self):
+        from wowclient.auto import extract_life_threatening_events
+        patrol_rec = {
+            'result': 'time_budget_complete',
+            'start': {'max_health': 762},
+            'final': {'health': 700, 'max_health': 762, 'dead': False, 'pos_x': 0.62, 'pos_y': 0.55},
+            'incidents': [
+                {
+                    'kind': 'ambush',
+                    'source': 'patrol_leg',
+                    'decision': 'retreat_multi_add',
+                    'actions': ['retreat'],
+                    'hp_after': 240,
+                    'end_pos': [0.63, 0.54],
+                    'at_elapsed_s': 123.4,
+                },
+                {
+                    'kind': 'ambush',
+                    'source': 'patrol_leg',
+                    'decision': 'fight_single',
+                    'actions': ['fight'],
+                    'hp_after': 680,
+                    'end_pos': [0.62, 0.55],
+                    'at_elapsed_s': 200.0,
+                },
+            ],
+            'fights': [
+                {'outcome': 'killed', 'hp_after': 650, 'at_elapsed_s': 50.0},
+                {'outcome': 'low_hp_retreat', 'hp_after': 190, 'at_elapsed_s': 300.0},
+            ],
+        }
+        recover_rec = {
+            'result': 'revived_safe',
+            'gear_damaged': True,
+            'gear_health_check': {'drop': 200},
+            'final': {'health': 350, 'max_health': 562, 'dead': False, 'pos_x': 0.60, 'pos_y': 0.52},
+        }
+        events = extract_life_threatening_events(patrol_rec, recover_rec, hp_threshold_pct=40.0)
+        kinds = [e['kind'] for e in events]
+        self.assertIn('low_hp_escape', kinds)
+        self.assertIn('low_hp_fight', kinds)
+        self.assertIn('gear_damaged', kinds)
+        self.assertEqual(len(events), 3)
+
+    def test_auto_leveling_state_machine_handles_bags_full_and_target_level(self):
+        from wowclient.auto import AutoConfig, run_auto_leveling
+        from wowclient.patrol import PatrolConfig
+
+        now = [0.0]
+        cur_state = [make_state(seq=1, level=19, xp=18000, xp_max=19300, health=762, max_health=762, bag_items=70)]
+
+        class _FakeAutoRT:
+            running = True
+            command = 'run'
+
+            @staticmethod
+            def clock():
+                return now[0]
+
+            @staticmethod
+            def wait_ready():
+                return cur_state[0]
+
+            @staticmethod
+            def read(allow_ui_open=True):
+                return cur_state[0]
+
+        patrol_calls = []
+        town_calls = []
+
+        def build_patrol(profile, slice_s, _st):
+            return PatrolConfig(time_budget_s=slice_s), (lambda _s: 0.0), (lambda _s: True)
+
+        def fake_patrol(_rt, cfg, **_kw):
+            patrol_calls.append(cfg)
+            now[0] += 100.0
+            if len(patrol_calls) == 1:
+                cur_state[0] = make_state(seq=2, level=19, xp=19000, xp_max=19300, health=762, max_health=762, bag_items=72)
+                return dict(result='bags_full', elapsed_s=100.0, xp_gain=1000, kills=8, xp_per_hour=36000.0, final=cur_state[0])
+            cur_state[0] = make_state(seq=4, level=20, xp=100, xp_max=20800, health=780, max_health=780, bag_items=35)
+            return dict(result='target_level_reached', elapsed_s=100.0, xp_gain=400, kills=3, xp_per_hour=14400.0, final=cur_state[0])
+
+        def fake_town(_rt, _st, reason):
+            town_calls.append(reason)
+            now[0] += 60.0
+            cur_state[0] = make_state(seq=3, level=19, xp=19000, xp_max=19300, health=762, max_health=762, bag_items=30)
+            return dict(ok=True, final=cur_state[0])
+
+        out = run_auto_leveling(
+            _FakeAutoRT(),
+            AutoConfig(profile='auto', total_budget_s=1800.0, target_level=20, bag_full_limit=72),
+            build_patrol_fn=build_patrol,
+            patrol_fn=fake_patrol,
+            town_service_fn=fake_town,
+        )
+        self.assertEqual(out['result'], 'target_level_reached')
+        self.assertEqual(len(patrol_calls), 2)
+        self.assertEqual(town_calls, ['bags_full'])
+        self.assertEqual(out['total_xp_gain'], 1400)
+        self.assertEqual(out['total_kills'], 11)
+        self.assertEqual(out['deaths'], 0)
+
+    def test_auto_leveling_circuit_breaker_stops_on_max_deaths(self):
+        from wowclient.auto import AutoConfig, run_auto_leveling
+        from wowclient.patrol import PatrolConfig
+
+        now = [0.0]
+        cur_state = [make_state(seq=1, level=19, dead=True, health=0, max_health=762)]
+
+        class _FakeAutoRT:
+            running = True
+            command = 'run'
+
+            @staticmethod
+            def clock():
+                return now[0]
+
+            @staticmethod
+            def wait_ready():
+                return cur_state[0]
+
+            @staticmethod
+            def read(allow_ui_open=True):
+                return cur_state[0]
+
+        recover_calls = []
+
+        def fake_recover(_rt, _st):
+            recover_calls.append(1)
+            now[0] += 30.0
+            # Revive succeeds first time, then dies again in patrol -> triggers circuit breaker on 2nd death.
+            cur_state[0] = make_state(seq=2, level=19, dead=False, health=762, max_health=762)
+            return dict(result='revived_safe', gear_damaged=False, final=cur_state[0])
+
+        def fake_patrol(_rt, _cfg, **_kw):
+            now[0] += 20.0
+            cur_state[0] = make_state(seq=3, level=19, dead=True, health=0, max_health=762)
+            return dict(result='player_dead', elapsed_s=20.0, xp_gain=0, kills=0, final=cur_state[0])
+
+        out = run_auto_leveling(
+            _FakeAutoRT(),
+            AutoConfig(profile='westfall-south', total_budget_s=600.0, max_deaths=2),
+            build_patrol_fn=lambda p, s, st: (PatrolConfig(time_budget_s=s), (lambda _s: 0.0), (lambda _s: True)),
+            patrol_fn=fake_patrol,
+            recover_fn=fake_recover,
+        )
+        self.assertEqual(out['result'], 'max_deaths_circuit_breaker')
+        self.assertEqual(out['deaths'], 2)
+        self.assertEqual(len(recover_calls), 1)
+        self.assertTrue(any(e['kind'] == 'death' for e in out['life_threatening_events']))
+
+    def test_ensure_safe_finish_promotes_post_logout_command_even_when_after_none(self):
+        from unittest import mock
+        from wowclient.recovery import ensure_safe_finish
+        import wowclient.recovery as rec_mod
+
+        now = [0.0]
+        st = make_state(seq=1, combat=False, dead=False, health=700, max_health=762)
+
+        class _FakeRT:
+            handed_off = False
+            command = 'logout'
+            running = False
+            latest = st
+
+            @staticmethod
+            def clock():
+                return now[0]
+
+            @staticmethod
+            def sleep(dt):
+                now[0] += dt
+
+            @staticmethod
+            def phase(_name):
+                pass
+
+            @staticmethod
+            def read(allow_ui_open=True):
+                return st
+
+        ref_img = Image.new('RGB', (16, 16), (0, 0, 0))
+        with mock.patch.object(rec_mod, '_read_fresh_for_safety', return_value=st), \
+             mock.patch.object(rec_mod, 'logout_via_menu', return_value={'result': 'character_selection_confirmed', 'last_world_frame': st}) as m_logout:
+            fin = ensure_safe_finish(_FakeRT(), after='none', selection_reference=ref_img)
+        self.assertEqual(fin['after'], 'logout')
+        self.assertEqual(fin['result'], 'character_selection_confirmed')
+        self.assertEqual(m_logout.call_count, 1)
+
+    def test_cli_auto_parser_wires_defaults(self):
+        from wowclient.cli import build_parser, cmd_auto
+        args = build_parser().parse_args([
+            '--after', 'logout', 'auto', '--profile', 'auto', '--target-level', '20', '--budget', '2100',
+        ])
+        self.assertIs(args.func, cmd_auto)
+        self.assertEqual(args.profile, 'auto')
+        self.assertEqual(args.target_level, 20)
+        self.assertEqual(args.budget, 2100.0)
+        self.assertEqual(args.bag_full_limit, 72)
+        self.assertEqual(args.max_deaths, 2)
+
 
 if __name__ == '__main__':
     unittest.main()
