@@ -68,6 +68,12 @@ from wowclient.constants import (
     VK_4,
     VK_7,
     VK_ESCAPE,
+    VK_F1,
+    VK_F2,
+    VK_F3,
+    VK_F4,
+    VK_F5,
+    VK_F6,
     VK_TAB,
     VK_W,
     ZERO_GUID,
@@ -825,7 +831,7 @@ class CombatTests(unittest.TestCase):
                 return
             keys.append(vk)
             ev_serial[0] += 1
-            if vk == VK_1:
+            if vk == VK_F6:
                 fireballs_cast[0] += 1
                 events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
                 target_hp[0] = max(0, target_hp[0] - 55)
@@ -876,7 +882,7 @@ class CombatTests(unittest.TestCase):
             lease_type=InstantLease,
         )
         self.assertEqual(res.xp_gain, 60)
-        self.assertIn(VK_1, keys)
+        self.assertIn(VK_F6, keys)
         self.assertIn(VK_8, keys)
         fb_records = [c for c in res.casts if c.get('spell') == 'fire_blast']
         self.assertTrue(any(c['result'] == 'out_of_range' for c in fb_records))
@@ -1119,7 +1125,7 @@ class CombatTests(unittest.TestCase):
         events = []
 
         def send(vk, down):
-            if vk == VK_1 and down:
+            if vk == VK_F6 and down:
                 ev_serial[0] += 1
                 if abs(facing[0] - math.pi) > 0.3:
                     # Target is behind the player -> emit error_5
@@ -1657,7 +1663,7 @@ class TargetingAndLootTests(unittest.TestCase):
 
         def send(vk, down):
             keys.append((vk, down))
-            if vk == 0x32 and not down:
+            if vk == VK_F2 and not down:
                 cast_done[0] = True
 
         def read():
@@ -1683,7 +1689,7 @@ class TargetingAndLootTests(unittest.TestCase):
         )
         self.assertTrue(rec['submitted'])
         self.assertTrue(rec['succeeded'])
-        self.assertIn((0x32, True), keys)
+        self.assertIn((VK_F2, True), keys)
 
     def test_eastvale_safe_escape_covers_wide_patrol_without_premature_boundary_stop(self):
         from wowclient.navigation import eastvale_safe_escape_bounds, eastvale_safe_escape_heading
@@ -1775,7 +1781,7 @@ class TargetingAndLootTests(unittest.TestCase):
         fireball_presses = [0]
 
         def send(vk, down):
-            if vk == VK_1 and down:
+            if vk == VK_F6 and down:
                 fireball_presses[0] += 1
                 ev_serial[0] += 1
                 if fireball_presses[0] == 1:
@@ -1864,7 +1870,7 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
                 # Front cone has nothing; only after turning 180 deg does Tab select the rear ambusher.
                 if abs(facing[0] - math.pi) < 0.4:
                     target_guid[0] = '0xREAR_WOLF'
-            elif vk == VK_1 and down and target_guid[0] == '0xREAR_WOLF':
+            elif vk == VK_F6 and down and target_guid[0] == '0xREAR_WOLF':
                 ev_serial[0] += 1
                 events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
                 target_hp[0] = 0
@@ -1956,7 +1962,7 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
             class FakeBackend:
                 def send_key(self, vk, down):
                     keys.append((vk, down))
-                    if vk == VK_1 and down and combat[0]:
+                    if vk == VK_F6 and down and combat[0]:
                         ev_serial[0] += 1
                         events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=logout_world.seq * 100, reason=0))
                         target_hp[0] = 0
@@ -2080,7 +2086,7 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
 
             class FakeBackend:
                 def send_key(self, vk, down):
-                    if vk == VK_1 and down and combat[0]:
+                    if vk == VK_F6 and down and combat[0]:
                         ev_serial[0] += 1
                         events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=menu_world.seq * 100, reason=0))
                         combat[0] = False
@@ -2190,7 +2196,7 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
 
             class FakeBackend:
                 def send_key(self, vk, down):
-                    if vk == VK_1 and down and combat[0]:
+                    if vk == VK_F6 and down and combat[0]:
                         ev_serial[0] += 1
                         events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=menu_world.seq * 100, reason=0))
                         combat[0] = False
@@ -4275,7 +4281,7 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
                 return
             keys.append(vk)
             ev_serial[0] += 1
-            if vk == VK_1:
+            if vk == VK_F6:
                 fireballs[0] += 1
                 events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
                 target_hp[0] = max(1, target_hp[0] - 80)
@@ -4317,7 +4323,7 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
             lease_type=InstantLease,
         )
         # Default ActionBarConfig requires 3 Fireballs before weaving Fire Blast.
-        self.assertEqual(keys[:4], [VK_1, VK_1, VK_1, VK_8])
+        self.assertEqual(keys[:4], [VK_F6, VK_F6, VK_F6, VK_8])
         fb_records = [c for c in res.casts if c.get('spell') == 'fire_blast']
         self.assertEqual(len(fb_records), 1)
         self.assertEqual(fb_records[0]['result'], 'succeeded')
@@ -4409,14 +4415,14 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
         self.assertFalse(res_skip['submitted'])
         self.assertEqual(keys, [])
 
-        # Missing -> taps VK_4 and confirms spell 1459.
+        # Missing -> taps VK_F3 (Bar 2 Arcane Intellect) and confirms spell 1459.
         now = [0.0]
         ev_serial = [5]
         cast_done = [False]
 
         def send(vk, down):
             keys.append((vk, down))
-            if vk == VK_4 and down:
+            if vk == VK_F3 and down:
                 cast_done[0] = True
                 ev_serial[0] += 1
 
@@ -4442,10 +4448,10 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
         )
         self.assertTrue(res_cast['submitted'])
         self.assertTrue(res_cast['succeeded'])
-        self.assertIn((VK_4, True), keys)
+        self.assertIn((VK_F3, True), keys)
 
     def test_rest_until_ready_drinks_eats_and_auto_conjures_when_depleted(self):
-        from wowclient.constants import VK_0, VK_5, VK_9
+        from wowclient.constants import VK_0, VK_F4, VK_9
         from wowclient.targeting import rest_until_ready
 
         now = [0.0]
@@ -4467,7 +4473,7 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
                 pass
             def tap_key(self, vk):
                 tapped.append(vk)
-                if vk == VK_5:
+                if vk == VK_F4:
                     has_water[0] = True
                 elif vk == VK_9 and has_water[0]:
                     drinking[0] = True
@@ -4485,8 +4491,8 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
             timeout=20.0,
         )
         self.assertGreaterEqual(after['power'], 320)
-        # First tapped VK_9 (empty) -> auto-conjured VK_5 -> re-tapped VK_9 to drink!
-        self.assertEqual(tapped, [VK_9, VK_5, VK_9])
+        # First tapped VK_9 (empty) -> auto-conjured VK_F4 -> re-tapped VK_9 to drink!
+        self.assertEqual(tapped, [VK_9, VK_F4, VK_9])
         self.assertNotIn(VK_0, tapped)
 
     def test_rest_until_ready_aborts_immediately_on_combat(self):
@@ -4991,7 +4997,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertNotAlmostEqual(h0, 1.57, delta=0.55)
 
     def test_rest_drinks_to_80pct_eats_simultaneously_and_conjures_when_empty(self):
-        from wowclient.constants import VK_0, VK_5, VK_9
+        from wowclient.constants import VK_0, VK_F4, VK_9
         from wowclient.targeting import rest_until_ready
 
         now = [0.0]
@@ -5021,7 +5027,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
 
             def tap_key(self, vk):
                 tapped.append(vk)
-                if vk == VK_5:
+                if vk == VK_F4:
                     has_water[0] = True
                 elif vk == VK_9 and has_water[0]:
                     drinking[0] = True
@@ -5042,17 +5048,17 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 )
 
         final = rest_until_ready(_FakeRT(), min_hp_pct=90, min_mana=260, target_mana_pct=80)
-        # Must immediately conjure water (VK_5) because has_water=False, then drink (VK_9) AND eat (VK_0) simultaneously.
-        self.assertIn(VK_5, tapped)
+        # Must immediately conjure water (VK_F4) because has_water=False, then drink (VK_9) AND eat (VK_0) simultaneously.
+        self.assertIn(VK_F4, tapped)
         self.assertIn(VK_9, tapped)
         self.assertIn(VK_0, tapped)
-        self.assertLess(tapped.index(VK_5), tapped.index(VK_9))
+        self.assertLess(tapped.index(VK_F4), tapped.index(VK_9))
         # Must drink all the way to >= 80% of 600 (480), NOT stop at 260!
         self.assertGreaterEqual(final['power'], 480)
         self.assertGreaterEqual(final['health'] * 100, 90 * 262)
 
     def test_rest_fallback_conjures_despite_passive_spirit_regen(self):
-        from wowclient.constants import VK_5, VK_9
+        from wowclient.constants import VK_F4, VK_9
         from wowclient.targeting import rest_until_ready
 
         now = [0.0]
@@ -5080,7 +5086,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
 
             def tap_key(self, vk):
                 tapped.append(vk)
-                if vk == VK_5:
+                if vk == VK_F4:
                     conjured[0] = True
 
             def read(self):
@@ -5094,7 +5100,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
 
         final = rest_until_ready(_FakeRT(), min_hp_pct=90, min_mana=260, target_mana_pct=80, timeout=20.0)
         self.assertIn(VK_9, tapped)
-        self.assertIn(VK_5, tapped)
+        self.assertIn(VK_F4, tapped)
         self.assertGreaterEqual(final['power'], 480)
 
     def test_unstuck_module_escalates_jump_then_strafe_jumps_and_respects_gates(self):
@@ -5619,8 +5625,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             EVENT_CAST_SUCCEEDED,
             SPELL_FROST_ARMOR,
             VK_0,
-            VK_2,
-            VK_6,
+            VK_F2,
+            VK_F5,
         )
         from wowclient.recovery import certify_quiet_survival
 
@@ -5650,7 +5656,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                     if not down:
                         return
                     keys_down.append(vk)
-                    if vk == VK_2:
+                    if vk == VK_F2:
                         st_vars['frost_armor'] = True
                         st_vars['event_serial'] += 1
                         st_vars['events'] = [dict(
@@ -5660,7 +5666,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                             at=int(now[0] * 1000),
                             reason=0,
                         )]
-                    elif vk == VK_6:
+                    elif vk == VK_F5:
                         st_vars['has_food'] = True
                         st_vars['casting'] = False
                     elif vk == VK_0 and st_vars['has_food']:
@@ -5724,8 +5730,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             self.assertTrue(cert['passed'], cert)
             self.assertEqual(cert['state']['health'], 217)
             self.assertTrue(cert['state']['frost_armor'])
-            self.assertIn(VK_2, keys_down)
-            self.assertIn(VK_6, keys_down)
+            self.assertIn(VK_F2, keys_down)
+            self.assertIn(VK_F5, keys_down)
             self.assertIn(VK_0, keys_down)
 
         # Sub-case B: legacy mock without consumables_telemetry and already full HP -> zero keys pressed.
@@ -5832,7 +5838,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                         st_vars['pos_y'] += 0.0020
                         if st_vars['w_ticks'] >= 1:
                             st_vars['combat'] = False
-                    elif vk == VK_2:
+                    elif vk == VK_F2:
                         st_vars['frost_armor'] = True
                         st_vars['event_serial'] += 1
                         st_vars['events'] = [dict(
@@ -5912,8 +5918,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             self.assertEqual(cert['ambushes'][0]['decision'], 'half_hp_resurrect_escape')
             self.assertIn(VK_7, keys_down)
             self.assertIn(VK_W, keys_down)
-            self.assertNotIn(VK_1, keys_down)
-            self.assertIn(VK_2, keys_down)
+            self.assertNotIn(VK_F6, keys_down)
+            self.assertIn(VK_F2, keys_down)
             self.assertIn(VK_0, keys_down)
 
     def test_ensure_safe_finish_pre_logout_eat_retries_after_combat_and_conjures_when_no_food(self):
@@ -5950,7 +5956,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                             st_vars['eating'] = True
                         else:
                             st_vars['eating'] = True
-                    elif vk == VK_6:
+                    elif vk == VK_F5:
                         st_vars['has_food'] = True
 
                 def move_mouse_rel(self, dx, dy):
@@ -6033,8 +6039,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                     )
             self.assertEqual(fin['result'], 'character_selection_confirmed', fin)
             # Round 1 tapped VK_0, got interrupted & cleared at 105 HP with has_food=False;
-            # Round 2 conjured food (VK_6) and ate (VK_0) up to >=68% HP before logging out!
-            self.assertIn(VK_6, keys_down)
+            # Round 2 conjured food (VK_F5) and ate (VK_0) up to >=68% HP before logging out!
+            self.assertIn(VK_F5, keys_down)
             self.assertGreaterEqual(keys_down.count(VK_0), 2)
             self.assertEqual(len(logout_hp), 1)
             self.assertGreaterEqual(logout_hp[0], int(217 * 0.68))
@@ -6398,7 +6404,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             class FakeBackend:
                 def send_key(self, vk, down):
                     keys.append((vk, down))
-                    if vk == VK_1 and down and combat[0] and not menu_open[0]:
+                    if vk == VK_F6 and down and combat[0] and not menu_open[0]:
                         ev_serial[0] += 1
                         events.append(dict(
                             serial=ev_serial[0],
@@ -7361,7 +7367,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 def send_key(self, vk, down):
                     if not down:
                         return
-                    if vk == VK_2:
+                    if vk == VK_F2:
                         order.append('frost_armor')
                         st_vars['frost_armor'] = True
                         st_vars['ev_serial'] += 1
@@ -7372,7 +7378,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                             at=int(now[0] * 1000),
                             reason=0,
                         )]
-                    elif vk == VK_4:
+                    elif vk == VK_F3:
                         order.append('arcane_intellect')
                         st_vars['arcane_intellect'] = True
                         st_vars['ev_serial'] += 1
@@ -7493,7 +7499,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 def send_key(self, vk, down):
                     if not down:
                         return
-                    if vk == VK_2:
+                    if vk == VK_F2:
                         order.append('frost_armor')
                         st_vars['frost_armor'] = True
                         st_vars['ev_serial'] += 1
@@ -7504,7 +7510,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                             at=int(now[0] * 1000),
                             reason=0,
                         )]
-                    elif vk == VK_4:
+                    elif vk == VK_F3:
                         order.append('arcane_intellect')
                         st_vars['arcane_intellect'] = True
                         st_vars['ev_serial'] += 1
@@ -7515,10 +7521,10 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                             at=int(now[0] * 1000),
                             reason=0,
                         )]
-                    elif vk == VK_5:
+                    elif vk == VK_F4:
                         order.append('conjure_water')
                         st_vars['has_water'] = True
-                    elif vk == VK_6:
+                    elif vk == VK_F5:
                         order.append('conjure_food')
                         st_vars['has_food'] = True
 
@@ -7651,7 +7657,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 def send_key(self, vk, down):
                     if not down:
                         return
-                    if vk == VK_4:
+                    if vk == VK_F3:
                         order.append('ai')
                         st_vars['arcane_intellect'] = True
                         st_vars['ev_serial'] += 1
@@ -7662,10 +7668,10 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                             at=int(now[0] * 1000),
                             reason=0,
                         )]
-                    elif vk == VK_5:
+                    elif vk == VK_F4:
                         order.append('water')
                         st_vars['has_water'] = True
-                    elif vk == VK_6:
+                    elif vk == VK_F5:
                         order.append('food')
                         st_vars['has_food'] = True
                 def move_mouse_rel(self, *_a): pass
@@ -9765,7 +9771,7 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
         self.assertEqual(out2['result'], 'logout_blocked_in_water')
 
     def test_ensure_mage_ready_allocates_fresh_post_conjure_rest_budget_to_80pct(self):
-        from wowclient.constants import VK_5, VK_9
+        from wowclient.constants import VK_F4, VK_9
         from wowclient.targeting import ensure_mage_ready
 
         now = [0.0]
@@ -9788,7 +9794,7 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
                 pass
             def tap_key(self, vk):
                 tapped.append(vk)
-                if vk == VK_5:
+                if vk == VK_F4:
                     # Simulate slow batch conjure consuming the initial 45s timeout and draining mana to 400
                     # (still > min_mana=260, but far below 80% = 1600!).
                     sim['water_casts'] += 1
@@ -10337,6 +10343,455 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
         self.assertEqual(len(out['river_returns']), 1)
         self.assertTrue(out['river_returns'][0]['arrived'])
         self.assertEqual(out['escape_skills']['blink_succeeded'], 1)
+
+
+class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
+    def test_probe_v19_free_bits_blink_icy_veins_evocation_and_buff_bit7(self):
+        from pathlib import Path
+        from client_live_state import SPELL_BIT_ORDER, SPELL_BITS, V19_OFFSETS, _base_state, _decode_v8
+
+        # Protocol v19 spell_bits free bits 8, 9, 10 map to Blink(1953), Icy Veins(12472), Evocation(12051).
+        self.assertEqual(SPELL_BIT_ORDER[8], 1953)
+        self.assertEqual(SPELL_BIT_ORDER[9], 12472)
+        self.assertEqual(SPELL_BIT_ORDER[10], 12051)
+        self.assertEqual(SPELL_BITS[1953], 'Blink')
+        self.assertEqual(SPELL_BITS[12472], 'Icy Veins')
+        self.assertEqual(SPELL_BITS[12051], 'Evocation')
+
+        buf = bytearray(194)
+        sb_off, sb_sz = V19_OFFSETS['spell_bits']
+        bits_val = (1 << 0) | (1 << 8) | (1 << 9) | (1 << 10)
+        buf[sb_off:sb_off + sb_sz] = bits_val.to_bytes(sb_sz, 'little')
+        buff_off = V19_OFFSETS['frost_armor'][0]
+        # bit0=frost_armor(1), bit1=ai(2), bit4=has_water(16), bit6=cap(64), bit7=icy_veins(128)
+        buf[buff_off] = 1 | 2 | 16 | 64 | 128
+
+        st = _decode_v8(bytes(buf))
+        self.assertIn(116, st['known_spells'])
+        self.assertIn(1953, st['known_spells'])
+        self.assertIn(12472, st['known_spells'])
+        self.assertIn(12051, st['known_spells'])
+        self.assertTrue(st['frost_armor'])
+        self.assertTrue(st['arcane_intellect'])
+        self.assertTrue(st['has_water'])
+        self.assertTrue(st['consumables_telemetry'])
+        self.assertTrue(st['icy_veins'])
+
+        buf[buff_off] = 1 | 2 | 16 | 64
+        st2 = _base_state(bytes(buf), V19_OFFSETS)
+        self.assertFalse(st2['icy_veins'])
+
+        # Lua probe file stays strictly Protocol v19 (194 data bytes) and includes new IDs + UnitChannelInfo.
+        lua_text = (Path(__file__).resolve().parent.parent / 'probes' / 'WowProbeWotLK' / 'WowProbeLive.lua').read_text(encoding='utf-8')
+        self.assertIn('local PROTOCOL = 19', lua_text)
+        self.assertIn('local DATA_BYTES = 194', lua_text)
+        self.assertIn('[1953]  = 8', lua_text)
+        self.assertIn('[12472] = 9', lua_text)
+        self.assertIn('[12051] = 10', lua_text)
+        self.assertIn('has_icy_veins() * 128', lua_text)
+        self.assertIn('UnitChannelInfo', lua_text)
+
+    def test_icy_veins_0gcd_fallthrough_haste_window_and_session_180s_cd(self):
+        from wowclient.constants import (
+            SPELL_FIRE_BLAST,
+            SPELL_FROSTBOLT,
+            SPELL_ICY_VEINS,
+            VK_3,
+            VK_8,
+            VK_OEM_PLUS,
+        )
+        from wowclient.rotation import IcyVeinsTracker, build_combat_rotation
+
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            fire_blast_after_fireballs=2,
+            fire_blast_execute_hp_pct=0.25,
+            fire_blast_execute_hp_abs=125,
+        )
+        rot = build_combat_rotation(bar)
+        self.assertEqual(rot.names(), ['icy_veins', 'fire_blast', 'frostbolt', 'fireball'])
+
+        now = [100.0]
+        seq = [1]
+        ev_serial = [10]
+        events = []
+        keys = []
+        iv_buff_until = [-1e9]
+        session_cd = {'icy_veins': IcyVeinsTracker(cooldown_s=180.0, duration_s=20.0)}
+
+        def run_one_fight(guid, start_hp, lvl=20, known=(116, 122, 133, 168, 1459, 2136, 12472)):
+            hp = [start_hp]
+            combat = [False]
+
+            def send(vk, down):
+                if not down:
+                    return
+                keys.append((guid, vk, round(now[0], 2)))
+                ev_serial[0] += 1
+                if vk == VK_OEM_PLUS:
+                    iv_buff_until[0] = now[0] + 20.0
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_ICY_VEINS, at=int(now[0] * 1000), reason=0))
+                elif vk == VK_3:
+                    combat[0] = True
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                    hp[0] = max(0, hp[0] - 120)
+                    if hp[0] <= 0:
+                        combat[0] = False
+                elif vk == VK_8:
+                    combat[0] = True
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=int(now[0] * 1000), reason=0))
+                    hp[0] = max(0, hp[0] - 130)
+                    if hp[0] <= 0:
+                        combat[0] = False
+
+            def read():
+                seq[0] += 1
+                now[0] += 0.05
+                dead_t = hp[0] <= 0
+                return make_state(
+                    seq=seq[0],
+                    level=lvl,
+                    health=937,
+                    max_health=937,
+                    power=1500,
+                    max_power=2000,
+                    combat=combat[0] and not dead_t,
+                    icy_veins=(now[0] < iv_buff_until[0]),
+                    target_guid=guid,
+                    target_exists=not dead_t,
+                    target_attackable=not dead_t,
+                    target_dead=dead_t,
+                    target_level=21,
+                    target_health=hp[0],
+                    target_max_health=start_hp,
+                    target_attacking_player=combat[0] and not dead_t,
+                    spell_range=1,
+                    known_spells=list(known),
+                    event_serial=ev_serial[0],
+                    events=events[-4:],
+                    xp=15090 if not dead_t else 15242,
+                )
+
+            return engage_single_target(
+                read(),
+                guid,
+                read=read,
+                send=send,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                action_bar=bar,
+                session_cooldowns=session_cd,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+
+        # Fight 1: Icy Veins pops first (0-GCD fallthrough) -> Frostbolt starts in the same tick!
+        r1 = run_one_fight('0xMOB1', 480)
+        self.assertEqual(r1.skill_stats['icy_veins_succeeded'], 1)
+        f1_keys = [vk for g, vk, _t in keys if g == '0xMOB1']
+        self.assertEqual(f1_keys[:2], [VK_OEM_PLUS, VK_3], f1_keys)
+        self.assertTrue(session_cd['icy_veins'].is_active({}, now[0]))
+
+        # Fight 2 (30s later, well inside 180s CD): must NOT press VK_OEM_PLUS again!
+        now[0] += 30.0
+        r2 = run_one_fight('0xMOB2', 480)
+        self.assertEqual(r2.skill_stats['icy_veins_attempts'], 0)
+        f2_keys = [vk for g, vk, _t in keys if g == '0xMOB2']
+        self.assertNotIn(VK_OEM_PLUS, f2_keys)
+
+        # Fight 3 (190s after Fight 1, off CD, but low-HP mob 140 < 180 min_target_hp_abs): must NOT waste CD!
+        now[0] += 190.0
+        r3 = run_one_fight('0xMOB3_LOW', 140)
+        self.assertEqual(r3.skill_stats['icy_veins_attempts'], 0)
+
+        # Fight 4 (still off CD, healthy 480 HP mob): pops Icy Veins again!
+        r4 = run_one_fight('0xMOB4', 480)
+        self.assertEqual(r4.skill_stats['icy_veins_succeeded'], 1)
+
+    def test_bar2_action_bar_defaults_and_spellbook_multibar_bottom_left(self):
+        from wowclient.constants import (
+            VK_0,
+            VK_3,
+            VK_7,
+            VK_8,
+            VK_9,
+            VK_F1,
+            VK_F2,
+            VK_F3,
+            VK_F4,
+            VK_F5,
+            VK_F6,
+            VK_OEM_MINUS,
+            VK_OEM_PLUS,
+        )
+        from wowclient.spellbook import (
+            ACTION_BUTTON_POINTS,
+            MULTI_BAR_BOTTOM_LEFT_POINTS,
+            action_bar_slot_target,
+            bind_spells_to_bar,
+        )
+
+        bar = ActionBarConfig()
+        # Bar 1 untouched
+        self.assertEqual(bar.frostbolt_key, VK_3)
+        self.assertEqual(bar.frost_nova_key, VK_7)
+        self.assertEqual(bar.fire_blast_key, VK_8)
+        self.assertEqual(bar.water_key, VK_9)
+        self.assertEqual(bar.food_key, VK_0)
+        self.assertEqual(bar.blink_key, VK_OEM_MINUS)
+        self.assertEqual(bar.icy_veins_key, VK_OEM_PLUS)
+        # Bar 2 mapped to F1..F6
+        self.assertEqual(bar.evocation_key, VK_F1)
+        self.assertEqual(bar.frost_armor_key, VK_F2)
+        self.assertEqual(bar.arcane_intellect_key, VK_F3)
+        self.assertEqual(bar.conjure_water_key, VK_F4)
+        self.assertEqual(bar.conjure_food_key, VK_F5)
+        self.assertEqual(bar.fireball_key, VK_F6)
+
+        # Slot resolver supports Bar 1 (1..12) and Bar 2 (61..72 or bar=2, 1..12)
+        n1, h1, xy1 = action_bar_slot_target(12)
+        self.assertEqual(n1, 'ActionButton12')
+        self.assertEqual(h1, name_hash('ActionButton12'))
+        self.assertEqual(xy1, ACTION_BUTTON_POINTS[12])
+
+        n2, h2, xy2 = action_bar_slot_target(61)
+        self.assertEqual(n2, 'MultiBarBottomLeftButton1')
+        self.assertEqual(h2, name_hash('MultiBarBottomLeftButton1'))
+        self.assertEqual(xy2, MULTI_BAR_BOTTOM_LEFT_POINTS[1])
+
+        n2b, h2b, xy2b = action_bar_slot_target(6, bar=2)
+        self.assertEqual(n2b, 'MultiBarBottomLeftButton6')
+        self.assertEqual(h2b, name_hash('MultiBarBottomLeftButton6'))
+        self.assertEqual(xy2b, MULTI_BAR_BOTTOM_LEFT_POINTS[6])
+
+        with self.assertRaises(ValueError):
+            action_bar_slot_target(99)
+
+        # Closed-loop bind_spells_to_bar drags to MultiBarBottomLeftButton1 (slot=61)
+        from unittest import mock
+        from wowclient.cursor import CursorResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+            captured_hashes = []
+
+            class DummyBackend:
+                def send_key(self, *_a): pass
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=lambda _i: (seq.__setitem__(0, seq[0] + 1) or now.__setitem__(0, now[0] + 0.1) or make_state(seq=seq[0], game_ms=int(now[0] * 1000))),
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='bind_bar2_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=DummyBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                def fake_aim_click(_pt, **kw):
+                    return CursorResult(ok=True, reason='clicked', state=make_state(seq=10), steps=1)
+
+                def fake_drag(_src, _dst, **kw):
+                    # Verify end_focus_check accepts MultiBarBottomLeftButton1 hash and rejects ActionButton1
+                    self.assertTrue(kw['end_focus_check'](make_state(mouse_focus_hash=name_hash('MultiBarBottomLeftButton1'))))
+                    self.assertFalse(kw['end_focus_check'](make_state(mouse_focus_hash=name_hash('ActionButton1'))))
+                    captured_hashes.append('MultiBarBottomLeftButton1')
+                    return CursorResult(ok=True, reason='dragged', state=make_state(seq=11), steps=2)
+
+                with mock.patch('wowclient.spellbook.aim_and_click', side_effect=fake_aim_click), \
+                     mock.patch('wowclient.spellbook.drag_ui_to_ui', side_effect=fake_drag):
+                    rec = bind_spells_to_bar(rt, [dict(tab=2, spell_button=3, slot=61)])
+            self.assertEqual(rec['result'], 'bound')
+            self.assertEqual(rec['bindings'][0]['dst_frame'], 'MultiBarBottomLeftButton1')
+            self.assertEqual(captured_hashes, ['MultiBarBottomLeftButton1'])
+
+    def test_evocation_out_of_combat_rest_240s_cd_and_water_topoff(self):
+        from wowclient.constants import SPELL_EVOCATION, VK_9, VK_F1
+        from wowclient.rotation import EvocationTracker
+        from wowclient.targeting import rest_until_ready
+
+        now = [100.0]
+        mp = [200]       # 10% of 2000 (<= 35% threshold!)
+        casting_until = [-1e9]
+        drinking = [False]
+        tapped = []
+        evo_tracker = EvocationTracker(cooldown_s=240.0)
+
+        class _EvoRT:
+            running = True
+            observed_max_power = 2000
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if now[0] < casting_until[0]:
+                    # Evocation restores 60% max mana over 8s (~150 mp/s -> +1200 total: 200 -> 1400)
+                    mp[0] = min(1400, mp[0] + int(dt * 160))
+                if drinking[0]:
+                    mp[0] = min(2000, mp[0] + int(dt * 90))
+
+            def phase(self, _p):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_F1:
+                    casting_until[0] = now[0] + 8.0
+                elif vk == VK_9:
+                    drinking[0] = True
+
+            def read(self):
+                return make_state(
+                    level=20,
+                    health=937,
+                    max_health=937,
+                    power=mp[0],
+                    max_power=2000,
+                    casting=(now[0] < casting_until[0]),
+                    drinking=drinking[0],
+                    consumables_telemetry=True,
+                    has_water=True,
+                    has_food=True,
+                    known_spells=[116, 122, 133, 168, 1459, 1953, 2136, 12472, SPELL_EVOCATION],
+                )
+
+        rt = _EvoRT()
+        # Rest 1: at 10% mana (200/2000) -> pops Evocation (VK_F1) first to 1400 (70%), then drinks VK_9 to >= 1600 (80%)!
+        after1 = rest_until_ready(rt, min_hp_pct=90, min_mana=260, target_mana_pct=80, evocation_tracker=evo_tracker)
+        self.assertGreaterEqual(after1['power'], 1600)
+        self.assertEqual(tapped[0], VK_F1)
+        self.assertIn(VK_9, tapped)
+        self.assertEqual(evo_tracker.successes, 1)
+
+        # Rest 2 (40s later, still inside 240s CD, mana=250/2000): must NOT tap VK_F1, goes straight to VK_9!
+        now[0] += 40.0
+        mp[0] = 250
+        drinking[0] = False
+        tapped.clear()
+        after2 = rest_until_ready(rt, min_hp_pct=90, min_mana=260, target_mana_pct=80, evocation_tracker=evo_tracker)
+        self.assertGreaterEqual(after2['power'], 1600)
+        self.assertNotIn(VK_F1, tapped)
+        self.assertEqual(tapped, [VK_9])
+
+        # Rest 3 (250s later, off CD, but mana=900/2000 = 45% > 35% threshold): skips Evocation!
+        now[0] += 250.0
+        mp[0] = 900
+        drinking[0] = False
+        tapped.clear()
+        after3 = rest_until_ready(rt, min_hp_pct=90, min_mana=1000, target_mana_pct=80, evocation_tracker=evo_tracker)
+        self.assertGreaterEqual(after3['power'], 1600)
+        self.assertNotIn(VK_F1, tapped)
+
+    def test_key_chord_parsing_forbidden_chords_send_key_and_release_all(self):
+        from wowclient.cli import build_parser, _action_key_vk
+        from wowclient.constants import (
+            FORBIDDEN_CHORDS,
+            KeyChord,
+            MOVEMENT_KEYS,
+            VK_CONTROL,
+            VK_ESCAPE,
+            VK_F1,
+            VK_F4,
+            VK_F12,
+            VK_MENU,
+            VK_OEM_MINUS,
+            VK_OEM_PLUS,
+            VK_SHIFT,
+            VK_SPACE,
+            VK_TAB,
+            VK_Z,
+            is_forbidden_chord,
+            parse_key_spec,
+        )
+
+        # Plain keys and extended F1..F12 + Shift/Ctrl chords
+        self.assertEqual(parse_key_spec('3'), 0x33)
+        self.assertEqual(parse_key_spec('0'), 0x30)
+        self.assertEqual(parse_key_spec('-'), VK_OEM_MINUS)
+        self.assertEqual(parse_key_spec('='), VK_OEM_PLUS)
+        self.assertEqual(parse_key_spec('F1'), VK_F1)
+        self.assertEqual(parse_key_spec('f12'), VK_F12)
+        self.assertEqual(parse_key_spec('none'), None)
+        self.assertEqual(parse_key_spec('Shift+F1'), KeyChord(VK_F1, (VK_SHIFT,)))
+        self.assertEqual(parse_key_spec('ctrl+f12'), KeyChord(VK_F12, (VK_CONTROL,)))
+
+        # Forbidden chords rejected by both is_forbidden_chord and parse_key_spec
+        self.assertIn(KeyChord(VK_F4, (VK_MENU,)), FORBIDDEN_CHORDS)
+        for bad in ('Alt+F4', 'Alt+Tab', 'Alt+Space', 'Alt+Z', 'Ctrl+Esc', 'Ctrl+Alt+F4'):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_key_spec(bad)
+        self.assertTrue(is_forbidden_chord(KeyChord(VK_Z, (VK_MENU,))))
+        self.assertTrue(is_forbidden_chord(KeyChord(VK_ESCAPE, (VK_CONTROL,))))
+        self.assertFalse(is_forbidden_chord(KeyChord(VK_F1, (VK_SHIFT,))))
+
+        # ClientRuntime.send_key expands KeyChord cleanly & releases (Shift, Ctrl, Alt) in release_all_keys
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [0.0]
+            seq = [1]
+            sent = []
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class RecBackend:
+                def send_key(self, vk, down):
+                    sent.append((vk, down))
+                def move_mouse_rel(self, *_a): pass
+                def mouse_button(self, *_a): pass
+                def modifier_held(self): return False
+
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=lambda _i: (seq.__setitem__(0, seq[0] + 1) or now.__setitem__(0, now[0] + 0.1) or make_state(seq=seq[0], game_ms=int(now[0] * 1000))),
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='chord_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=RecBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rt.wait_ready()
+                chord = parse_key_spec('Shift+F1')
+                rt.send_key(chord, True)
+                rt.send_key(chord, False)
+                self.assertEqual(sent, [
+                    (VK_SHIFT, True),
+                    (VK_F1, True),
+                    (VK_F1, False),
+                    (VK_SHIFT, False),
+                ])
+                with self.assertRaises(ValueError):
+                    rt.send_key(KeyChord(VK_F4, (VK_MENU,)), True)
+                sent.clear()
+                rt.release_all_keys()
+                released_vks = [vk for vk, down in sent if not down]
+                for vk in MOVEMENT_KEYS + (VK_SHIFT, VK_CONTROL, VK_MENU):
+                    self.assertIn(vk, released_vks)
+
+        # CLI accepts --icy-veins-key, --evocation-key, and KeyChord specs; rejects Alt+F4
+        args = build_parser().parse_args([
+            'auto', '--profile', 'duskwood-nw', '--icy-veins-key', '=',
+            '--evocation-key', 'F1', '--blink-key', 'Shift+F2',
+        ])
+        self.assertEqual(_action_key_vk(args.icy_veins_key), VK_OEM_PLUS)
+        self.assertEqual(_action_key_vk(args.evocation_key), VK_F1)
+        self.assertEqual(_action_key_vk(args.blink_key), KeyChord(VK_F2, (VK_SHIFT,)))
+        with self.assertRaises(SystemExit):
+            _action_key_vk('Alt+F4')
 
 
 if __name__ == '__main__':

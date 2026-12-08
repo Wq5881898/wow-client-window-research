@@ -21,10 +21,15 @@ from client_timed_key import TimedKey
 from .constants import (
     DEFAULT_MUTEX_NAME,
     DEFAULT_OWNER_PORT,
+    KeyChord,
     MODIFIER_KEYS,
     MOVEMENT_KEYS,
     PLAYER_GUID_PROBEHUMAN,
+    VK_CONTROL,
+    VK_MENU,
+    VK_SHIFT,
     ZERO_GUID,
+    is_forbidden_chord,
 )
 from .telemetry import TelemetryReader, check_display_ready, decode_live_frame, wait_advancing_frames
 
@@ -116,12 +121,50 @@ class WindowsInputBackend:
         import lab_driver5 as d
         self._d = d
 
-    def send_key(self, vk, down):
+    def _send_single_vk(self, vk, down):
+        vk_int = int(vk)
+        scan = 0
+        try:
+            map_fn = getattr(self._d.u, 'MapVirtualKeyW', None)
+            if map_fn is not None:
+                scan = int(map_fn(vk_int, 0)) & 0xFF
+        except Exception:
+            scan = 0
         inp = self._d.INPUT()
         inp.type = 1
-        inp.union.ki = self._d.KEYBDINPUT(vk, 0, 0 if down else 2, 0, None)
+        inp.union.ki = self._d.KEYBDINPUT(vk_int, scan, 0 if down else 2, 0, None)
         if self._d.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp)) != 1:
-            raise RuntimeError(f'SendInput failed for vk={vk:#x} down={down}')
+            raise RuntimeError(f'SendInput failed for vk={vk_int:#x} down={down}')
+
+    def send_key(self, vk, down):
+        if is_forbidden_chord(vk):
+            raise ValueError(f'forbidden key chord: {vk!r}')
+        if isinstance(vk, KeyChord):
+            if down:
+                pressed = []
+                try:
+                    for mod in vk.modifiers:
+                        self._send_single_vk(mod, True)
+                        pressed.append(mod)
+                    self._send_single_vk(vk.vk, True)
+                except Exception:
+                    for mod in reversed(pressed):
+                        try:
+                            self._send_single_vk(mod, False)
+                        except Exception:
+                            pass
+                    raise
+            else:
+                try:
+                    self._send_single_vk(vk.vk, False)
+                finally:
+                    for mod in reversed(vk.modifiers):
+                        try:
+                            self._send_single_vk(mod, False)
+                        except Exception:
+                            pass
+            return
+        self._send_single_vk(vk, down)
 
     def move_mouse_rel(self, dx, dy):
         self._d.u.mouse_event(1, int(dx), int(dy), 0, 0)
@@ -415,8 +458,35 @@ class ClientRuntime:
             self._ignored_attacker_serial = latest.get('attacker_serial')
 
     def send_key(self, vk, down, *, require_fresh=True):
+        if is_forbidden_chord(vk):
+            raise ValueError(f'forbidden key chord: {vk!r}')
         if down and not self.can_send_input(require_fresh=require_fresh):
             raise RuntimeError('input prohibited without fresh foreground observation')
+        if isinstance(vk, KeyChord):
+            if down:
+                pressed = []
+                try:
+                    for mod in vk.modifiers:
+                        self.input_backend.send_key(mod, True)
+                        pressed.append(mod)
+                    self.input_backend.send_key(vk.vk, True)
+                except Exception:
+                    for mod in reversed(pressed):
+                        try:
+                            self.input_backend.send_key(mod, False)
+                        except Exception:
+                            pass
+                    raise
+            else:
+                try:
+                    self.input_backend.send_key(vk.vk, False)
+                finally:
+                    for mod in reversed(vk.modifiers):
+                        try:
+                            self.input_backend.send_key(mod, False)
+                        except Exception:
+                            pass
+            return
         self.input_backend.send_key(vk, down)
 
     def tap_key(self, vk, duration=0.065, *, require_fresh=True):
@@ -454,7 +524,7 @@ class ClientRuntime:
                 self.send_key(0x10, False)
 
     def release_all_keys(self):
-        for vk in MOVEMENT_KEYS + (0x10,):
+        for vk in MOVEMENT_KEYS + (VK_SHIFT, VK_CONTROL, VK_MENU):
             try:
                 self.input_backend.send_key(vk, False)
             except Exception:

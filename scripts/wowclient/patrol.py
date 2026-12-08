@@ -61,7 +61,7 @@ from .navigation import (
     world_dist,
     xy,
 )
-from .rotation import BlinkTracker
+from .rotation import BlinkTracker, EvocationTracker, IcyVeinsTracker
 from .targeting import (
     TargetPolicy,
     ensure_mage_ready,
@@ -543,6 +543,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         combat_skills=dict(
             frostbolt_started=0,
             fireball_started=0,
+            icy_veins_attempts=0,
+            icy_veins_succeeded=0,
             fire_blast_attempts=0,
             fire_blast_succeeded=0,
             fire_blast_executes=0,
@@ -558,6 +560,10 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             blink_attempts=0,
             blink_succeeded=0,
             blink_events=[],
+        ),
+        evocation=dict(
+            attempts=0,
+            succeeded=0,
         ),
         started_mono=started,
     )
@@ -627,6 +633,12 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
     blink_tracker = BlinkTracker(cfg.action_bar.blink_cooldown_s)
+    icy_veins_tracker = IcyVeinsTracker(
+        cfg.action_bar.icy_veins_cooldown_s,
+        duration_s=cfg.action_bar.icy_veins_duration_s,
+    )
+    session_cooldowns = {'icy_veins': icy_veins_tracker}
+    evocation_tracker = EvocationTracker(cfg.action_bar.evocation_cooldown_s)
     blacklist = {}
 
     total_deadline = started + cfg.time_budget_s
@@ -972,6 +984,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             min_mana=cfg.target_policy.min_player_mana,
             use_consumables=cfg.use_consumables,
             auto_conjure=True,
+            evocation_tracker=evocation_tracker,
             action_bar=cfg.action_bar,
             timeout=min(120.0, max(1.0, total_deadline - runtime.clock())),
             lease_type=lease_type,
@@ -992,6 +1005,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             summary['arcane_intellect'] = prep['arcane_intellect']
             if prep['arcane_intellect'].get('succeeded'):
                 last_ai_mono = runtime.clock()
+        summary['evocation']['attempts'] = evocation_tracker.attempts
+        summary['evocation']['succeeded'] = evocation_tracker.successes
         state = prep['after']
     if state['dead']:
         summary['result'] = 'player_dead'
@@ -1241,6 +1256,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             multiple=runtime.multiple_attackers,
             nova_tracker=nova,
             blink_tracker=blink_tracker,
+            session_cooldowns=session_cooldowns,
             heading_fn=escape_heading_fn,
             in_bounds=escape_bounds_fn,
             action_bar=cfg.action_bar,
@@ -1349,6 +1365,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             facing_offsets=cfg.facing_offsets,
             budget_s=cfg.fight_budget_s,
             nova_tracker=nova,
+            session_cooldowns=session_cooldowns,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -1356,7 +1373,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         summary['fights'] += 1
         after = res.after
         fb_attempts = [c['result'] for c in res.casts if c.get('spell') == 'fire_blast']
-        fireball_started = sum(1 for c in res.casts if c.get('spell') not in ('fire_blast', 'frost_nova') and c.get('result') == 'started')
+        fireball_started = sum(1 for c in res.casts if c.get('spell') not in ('icy_veins', 'fire_blast', 'frost_nova') and c.get('result') == 'started')
         skill_stats = dict(getattr(res, 'skill_stats', None) or {})
         for sk_k, sk_v in skill_stats.items():
             if sk_k in summary['combat_skills'] and isinstance(sk_v, (int, float)):
@@ -1374,6 +1391,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             skill_stats=skill_stats,
             fireball_started=fireball_started,
             frostbolt_started=skill_stats.get('frostbolt_started', 0),
+            icy_veins_succeeded=skill_stats.get('icy_veins_succeeded', 0),
             fire_blast=fb_attempts,
             fire_blast_executes=skill_stats.get('fire_blast_executes', 0),
             fire_blast_event_spells=[
@@ -1506,9 +1524,12 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             min_hp_pct=cfg.target_policy.min_player_hp_pct,
             min_mana=cfg.target_policy.min_player_mana,
             use_consumables=cfg.use_consumables,
+            evocation_tracker=evocation_tracker,
             action_bar=cfg.action_bar,
             timeout=min(rest_timeout, max(1.0, deadline() - runtime.clock())),
         )
+        summary['evocation']['attempts'] = evocation_tracker.attempts
+        summary['evocation']['succeeded'] = evocation_tracker.successes
         if state['dead'] or state['combat'] or not runtime.running:
             continue
         if not in_field(state):

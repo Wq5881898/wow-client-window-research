@@ -46,6 +46,7 @@ from .constants import (
     VK_0,
     VK_OEM_MINUS,
     VK_OEM_PLUS,
+    parse_key_spec,
 )
 from .rotation import parse_skill_names
 from .navigation import (
@@ -660,27 +661,12 @@ def _digit_vk(digit):
 
 
 def _action_key_vk(raw, *, default=None):
-    """Map an action-bar hotkey spec ('1'..'9', '0', '-', '=', '11', '12', 'none') to a Windows VK."""
-    if raw is None:
-        return default
-    text = str(raw).strip().lower()
-    if text in ('none', 'off', 'disabled', ''):
-        return None
-    if text in ('-', 'minus', '11'):
-        return VK_OEM_MINUS
-    if text in ('=', 'plus', '12'):
-        return VK_OEM_PLUS
-    if text.isdigit():
-        val = int(text)
-        if 0 <= val <= 9:
-            return VK_0 + val
-        if val == 10:
-            return VK_0
-        if val == 11:
-            return VK_OEM_MINUS
-        if val == 12:
-            return VK_OEM_PLUS
-    raise SystemExit(f'unsupported action bar key spec: {raw!r}')
+    """Map an action-bar hotkey spec ('1'..'9', '0', '-', '=', 'F1'..'F12', 'Shift+F1', 'Ctrl+F1', 'none')
+    to an int VK, KeyChord, or None."""
+    try:
+        return parse_key_spec(raw, default=default)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def cmd_escape_drill(args):
@@ -858,6 +844,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
                        min_hp_pct=90, min_mana=260,
                        no_loot=False, auto_loot=False, no_consumables=False,
                        nova_key=None, fire_blast_key=None, blink_key=None,
+                       icy_veins_key=None, evocation_key=None,
                        combat_skills=None, escape_skills=None,
                        weave=False, chase_rng0=False, cautious_scan=False,
                        frost_rotation=False, fireball_rotation=False):
@@ -909,9 +896,11 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
     parsed_combat_skills = parse_skill_names(combat_skills)
     parsed_escape_skills = parse_skill_names(escape_skills)
     bar = ActionBarConfig(
-        frost_nova_key=_digit_vk(nova_key) if nova_key is not None else default_bar.frost_nova_key,
-        fire_blast_key=_digit_vk(fire_blast_key) if fire_blast_key is not None else default_bar.fire_blast_key,
+        frost_nova_key=_action_key_vk(nova_key, default=default_bar.frost_nova_key) if nova_key is not None else default_bar.frost_nova_key,
+        fire_blast_key=_action_key_vk(fire_blast_key, default=default_bar.fire_blast_key) if fire_blast_key is not None else default_bar.fire_blast_key,
         blink_key=_action_key_vk(blink_key, default=default_bar.blink_key),
+        icy_veins_key=_action_key_vk(icy_veins_key, default=default_bar.icy_veins_key),
+        evocation_key=_action_key_vk(evocation_key, default=default_bar.evocation_key),
         fire_blast_after_fireballs=2 if is_duskwood else default_bar.fire_blast_after_fireballs,
         fire_blast_execute_hp_pct=0.25,
         fire_blast_execute_hp_abs=125 if is_duskwood else 0,
@@ -923,7 +912,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7)))
     )
     max_lvl = max_level if max_level is not None else (
-        21 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
+        22 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
     )
     max_hp = max_target_hp if max_target_hp is not None else (
         550 if (is_duskwood or is_crescent or is_westfall_south) else (290 if is_westfall else 180)
@@ -997,6 +986,8 @@ def cmd_patrol(args):
         nova_key=args.nova_key,
         fire_blast_key=args.fire_blast_key,
         blink_key=getattr(args, 'blink_key', None),
+        icy_veins_key=getattr(args, 'icy_veins_key', None),
+        evocation_key=getattr(args, 'evocation_key', None),
         combat_skills=getattr(args, 'combat_skills', None),
         escape_skills=getattr(args, 'escape_skills', None),
         weave=args.weave,
@@ -1041,9 +1032,11 @@ def cmd_auto(args):
     parsed_combat_skills = parse_skill_names(getattr(args, 'combat_skills', None))
     parsed_escape_skills = parse_skill_names(getattr(args, 'escape_skills', None))
     bar = ActionBarConfig(
-        frost_nova_key=_digit_vk(args.nova_key) if args.nova_key is not None else default_bar.frost_nova_key,
-        fire_blast_key=_digit_vk(args.fire_blast_key) if args.fire_blast_key is not None else default_bar.fire_blast_key,
+        frost_nova_key=_action_key_vk(args.nova_key, default=default_bar.frost_nova_key) if args.nova_key is not None else default_bar.frost_nova_key,
+        fire_blast_key=_action_key_vk(args.fire_blast_key, default=default_bar.fire_blast_key) if args.fire_blast_key is not None else default_bar.fire_blast_key,
         blink_key=_action_key_vk(getattr(args, 'blink_key', None), default=default_bar.blink_key),
+        icy_veins_key=_action_key_vk(getattr(args, 'icy_veins_key', None), default=default_bar.icy_veins_key),
+        evocation_key=_action_key_vk(getattr(args, 'evocation_key', None), default=default_bar.evocation_key),
         prefer_frostbolt=True,
         combat_skills=parsed_combat_skills,
         escape_skills=parsed_escape_skills if parsed_escape_skills is not None else default_bar.escape_skills,
@@ -1068,6 +1061,8 @@ def cmd_auto(args):
             nova_key=args.nova_key,
             fire_blast_key=args.fire_blast_key,
             blink_key=getattr(args, 'blink_key', None),
+            icy_veins_key=getattr(args, 'icy_veins_key', None),
+            evocation_key=getattr(args, 'evocation_key', None),
             combat_skills=getattr(args, 'combat_skills', None),
             escape_skills=getattr(args, 'escape_skills', None),
             chase_rng0=getattr(args, 'chase_rng0', False),
@@ -1310,7 +1305,9 @@ def build_parser():
     p_pat.add_argument('--nova-key', type=int, default=None, help='Action bar digit (e.g. 7) bound to Frost Nova')
     p_pat.add_argument('--fire-blast-key', type=int, default=None, help='Action bar digit (e.g. 8) bound to Fire Blast')
     p_pat.add_argument('--blink-key', default=None, help='Action bar hotkey for Blink (default: - / slot 11; pass "none" to disable)')
-    p_pat.add_argument('--combat-skills', default=None, help='Comma-separated pluggable combat skill order (e.g. fire_blast,frostbolt or frost_nova,fire_blast,frostbolt)')
+    p_pat.add_argument('--icy-veins-key', default=None, help='Action bar hotkey for Icy Veins (default: = / slot 12; pass "none" to disable)')
+    p_pat.add_argument('--evocation-key', default=None, help='Action bar hotkey for Evocation (default: F1 / Bar 2 slot 1; pass "none" to disable)')
+    p_pat.add_argument('--combat-skills', default=None, help='Comma-separated pluggable combat skill order (e.g. icy_veins,fire_blast,frostbolt or frost_nova,fire_blast,frostbolt)')
     p_pat.add_argument('--escape-skills', default=None, help='Comma-separated pluggable escape skill order (default: frost_nova,blink; pass "none" to disable)')
     p_pat.add_argument('--weave', action='store_true', help='Enable moving S-weave micro-yaw Tab scanning without releasing W')
     p_pat.add_argument('--chase-rng0', action='store_true', help='Enable bounded in-field close-in on eligible rng=0 targets')
@@ -1346,7 +1343,9 @@ def build_parser():
     p_auto.add_argument('--nova-key', type=int, default=None)
     p_auto.add_argument('--fire-blast-key', type=int, default=None)
     p_auto.add_argument('--blink-key', default=None, help='Action bar hotkey for Blink (default: - / slot 11; pass "none" to disable)')
-    p_auto.add_argument('--combat-skills', default=None, help='Comma-separated pluggable combat skill order (e.g. fire_blast,frostbolt)')
+    p_auto.add_argument('--icy-veins-key', default=None, help='Action bar hotkey for Icy Veins (default: = / slot 12; pass "none" to disable)')
+    p_auto.add_argument('--evocation-key', default=None, help='Action bar hotkey for Evocation (default: F1 / Bar 2 slot 1; pass "none" to disable)')
+    p_auto.add_argument('--combat-skills', default=None, help='Comma-separated pluggable combat skill order (e.g. icy_veins,fire_blast,frostbolt)')
     p_auto.add_argument('--escape-skills', default=None, help='Comma-separated pluggable escape skill order (default: frost_nova,blink)')
     p_auto.add_argument('--chase-rng0', action='store_true', help='Enable bounded in-field close-in on eligible rng=0 targets during normal patrol legs')
     p_auto.add_argument('--cautious-scan', action='store_true', help='Pause periodically during non-combat patrol_leg to sweep left/right (~55 deg) with Tab sampling')

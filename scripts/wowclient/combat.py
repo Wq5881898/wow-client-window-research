@@ -41,6 +41,7 @@ from .constants import (
     REASON_NOT_READY,
     REASON_RANGE,
     SPELL_BLINK,
+    SPELL_ICY_VEINS,
     VK_A,
     VK_ESCAPE,
     VK_W,
@@ -463,6 +464,81 @@ def try_hotkey_blink(state, *, read, send, allowed, tracker=None,
     )
 
 
+def try_hotkey_icy_veins(state, *, read, send, can_cast,
+                         action_bar=None, key=None, spell_id=None,
+                         min_mana=None, min_level=None,
+                         tap_s=0.065, confirm_timeout=0.35,
+                         clock=time.monotonic, sleep=time.sleep,
+                         lease_type=TimedKey):
+    """Fire 0-GCD Icy Veins (spell 12472) via configured action-bar hotkey (`=` / Slot 12).
+
+    Confirms success via either:
+      1. `state['icy_veins']` buff bit 7 becoming True, OR
+      2. `UNIT_SPELLCAST_SUCCEEDED` for spell `12472` (or unmapped `0`).
+    Returns `(result, latest_state)`.
+    """
+    bar = action_bar or ActionBarConfig()
+    iv_vk = bar.icy_veins_key if key is None else key
+    iv_sp = bar.icy_veins_spell if spell_id is None else spell_id
+    mana_req = bar.icy_veins_min_mana if min_mana is None else min_mana
+    lvl_req = bar.icy_veins_min_level if min_level is None else min_level
+
+    before = state
+    if iv_vk is None:
+        return 'unbound', before
+    if before.get('icy_veins'):
+        return 'already_active', before
+    lvl = int(before.get('level') or 0)
+    if (not can_cast(before)
+            or before.get('power', 0) < mana_req
+            or (lvl_req > 0 and lvl > 0 and lvl < lvl_req)):
+        return 'gate_closed', before
+
+    before_serial = before.get('event_serial', 0)
+    with lease_type(lambda down: send(iv_vk, down), tap_s):
+        sleep(tap_s)
+
+    end = clock() + confirm_timeout
+    after = before
+    while clock() < end:
+        after = read()
+        if after.get('dead'):
+            return 'player_dead', after
+        if after.get('icy_veins'):
+            return 'succeeded', after
+        events = after.get('events', ())
+        new_events = [
+            e for e in events
+            if 0 < (e['serial'] - before_serial) % 65536 < 32768
+        ]
+        if any(
+            e['kind'] == EVENT_CAST_SUCCEEDED and e.get('spell', 0) in (0, iv_sp)
+            for e in new_events
+        ):
+            return 'succeeded', after
+        serial_advanced = 0 < (after.get('event_serial', 0) - before_serial) % 65536 < 32768
+        if (serial_advanced
+                and after.get('event_kind') == EVENT_CAST_SUCCEEDED
+                and after.get('event_spell', 0) in (0, iv_sp)):
+            return 'succeeded', after
+        ui_errs = [e['reason'] for e in new_events if e['kind'] == EVENT_UI_ERROR]
+        if REASON_NOT_READY in ui_errs:
+            return 'cooldown', after
+        if REASON_MANA in ui_errs:
+            return 'low_mana', after
+        if any(
+            e['kind'] == EVENT_CAST_FAILED and e.get('spell', 0) in (0, iv_sp)
+            for e in new_events
+        ):
+            return 'failed_event', after
+        if (not events
+                and after.get('cast_succeeded', 0) != before.get('cast_succeeded', 0)
+                and after.get('event_spell', 0) in (0, iv_sp)):
+            return 'succeeded', after
+        sleep(0.03)
+    return 'unconfirmed', after
+
+
 @dataclass
 class FightResult:
     outcome: str
@@ -483,14 +559,15 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                          facing_offsets=OPPOSITE_THEN_SIDES,
                          budget_s=24.0, error_grace_s=0.22,
                          rotation=None, nova_tracker=None,
+                         session_cooldowns=None,
                          clock=time.monotonic, sleep=time.sleep,
                          lease_type=TimedKey):
     """Single-GUID combat loop driven by pluggable `CombatRotation` skill modules.
 
     Preserves strict 30% retreat, bounded execute finish, facing correction, and
     in-flight overkill protection while delegating skill selection/execution to the
-    ordered pluggable `CombatRotation` pipeline (`fire_blast`, `frostbolt`, `fireball`,
-    optional `frost_nova`, or user-registered modules).
+    ordered pluggable `CombatRotation` pipeline (`icy_veins`, `fire_blast`, `frostbolt`,
+    `fireball`, optional `frost_nova`, or user-registered modules).
     """
     bar = action_bar or ActionBarConfig()
     rot = rotation or build_combat_rotation(bar)
@@ -502,11 +579,17 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     if require_attacker and (attacker_binding(state) != guid or multiple(state, guid)):
         return FightResult('attacker_gate_rejected', guid, 0, before, state, rotation_skills=rot.names())
 
+    cooldowns = session_cooldowns if session_cooldowns is not None else {}
+    for tr in cooldowns.values():
+        if hasattr(tr, 'range_retry_after_mono'):
+            tr.range_retry_after_mono = -1e9
+
     ctx = CombatContext(
         guid=guid,
         start_hp=state.get('health', 0),
         deadline=clock() + budget_s,
         last_target_hp=state['target_health'],
+        cooldowns=cooldowns,
     )
     combat_nova_tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
     outcome = 'completed'
@@ -612,6 +695,22 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 )
             )
 
+        def exec_icy_veins(cur_s, spec):
+            return try_hotkey_icy_veins(
+                cur_s,
+                read=read,
+                send=send,
+                can_cast=can_act,
+                action_bar=bar,
+                key=spec.key,
+                spell_id=spec.spell_id,
+                min_mana=spec.min_mana,
+                min_level=spec.min_level,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+
         def exec_fire_blast(cur_s, spec):
             fb_bar = ActionBarConfig(
                 **{
@@ -704,6 +803,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             running=running,
             multiple=multiple,
             can_act=can_act,
+            icy_veins=exec_icy_veins,
             fire_blast=exec_fire_blast,
             frost_nova=exec_frost_nova,
             primary_cast=exec_primary_cast,
@@ -1509,6 +1609,7 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
 def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   multiple, nova_tracker=None, blink_tracker=None,
                   combat_rotation=None, escape_pipeline=None,
+                  session_cooldowns=None,
                   heading_fn=None, in_bounds=None,
                   action_bar=None, facing_offsets=OPPOSITE_THEN_SIDES,
                   hover_guid=None, select_hovered=None, max_run_s=35.0,
@@ -1558,6 +1659,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             facing_offsets=facing_offsets,
             rotation=combat_rotation,
             nova_tracker=nova_tracker,
+            session_cooldowns=session_cooldowns,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,

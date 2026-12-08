@@ -8,14 +8,19 @@ from client_timed_key import TimedKey
 from .combat import ensure_arcane_intellect, ensure_frost_armor
 from .constants import (
     ActionBarConfig,
+    EVENT_CAST_START,
+    EVENT_CAST_SUCCEEDED,
+    EVENT_UI_ERROR,
     HASH_DUST_DEVIL,
     HASH_WILD_TURKEY,
     HASH_WORLD_FRAME,
+    REASON_NOT_READY,
     VK_TAB,
     ZERO_GUID,
 )
 from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
 from .navigation import is_in_water, xy
+from .rotation import EvocationTracker
 
 # Candidate loot screen points (1920x1080) strictly OUTSIDE the 7px telemetry strip
 # band (screen y~637..742 / raw UI y~240..315) so cursor hover never occludes telemetry.
@@ -276,6 +281,126 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
     return rec
 
 
+def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=None,
+                       deadline=None, trigger_mana_pct=None, channel_s=None,
+                       confirm_timeout=0.50, read_fn=None):
+    """Channel out-of-combat Evocation (spell 12051, 240s CD) when mana <= trigger_mana_pct.
+
+    Returns `(evocated_bool, reason, latest_state)`.
+    Interruptible on every tick by combat, death, or owner stop.
+    """
+    bar = action_bar or ActionBarConfig()
+    read = read_fn or runtime.read
+    if bar.evocation_key is None or not hasattr(runtime, 'tap_key'):
+        return False, 'unbound', state
+    if (not runtime.running or state.get('dead') or state.get('combat')
+            or state.get('speed', 0) or state.get('casting')
+            or state.get('drinking') or state.get('chat_open') or state.get('game_menu')):
+        return False, 'state_ineligible', state
+
+    known = state.get('known_spells') or ()
+    if bar.evocation_spell not in known:
+        return False, 'spell_not_known', state
+
+    lvl = int(state.get('level') or 0)
+    if bar.evocation_min_level > 0 and lvl > 0 and lvl < bar.evocation_min_level:
+        return False, 'level_too_low', state
+
+    max_mp = max(
+        int(state.get('max_power') or 0),
+        int(getattr(runtime, 'observed_max_power', 0) or 0),
+        int(state.get('power') or 0),
+    )
+    pct_gate = bar.evocation_trigger_mana_pct if trigger_mana_pct is None else float(trigger_mana_pct)
+    if max_mp <= 0 or (float(state.get('power', 0)) / float(max_mp)) > pct_gate:
+        return False, 'mana_above_threshold', state
+
+    tracker = evocation_tracker
+    now = runtime.clock()
+    if tracker is not None and not tracker.ready(
+        state,
+        now,
+        min_mana=0,
+        spell_id=bar.evocation_spell,
+        require_known=True,
+        min_level=bar.evocation_min_level,
+    ):
+        return False, 'cooldown', state
+
+    before_serial = state.get('event_serial', 0)
+    before_mp = int(state.get('power') or 0)
+    evo_started = runtime.clock()
+    runtime.tap_key(bar.evocation_key)
+
+    eff_channel_s = bar.evocation_channel_s if channel_s is None else float(channel_s)
+    end_limit = deadline if deadline is not None else (evo_started + eff_channel_s + 1.0)
+    confirm_end = min(end_limit, evo_started + confirm_timeout)
+    confirmed = False
+    saw_casting = False
+    reason = 'unconfirmed'
+    cur = state
+
+    while runtime.running and runtime.clock() < confirm_end:
+        cur = read()
+        if cur.get('dead') or cur.get('combat'):
+            if tracker is not None:
+                tracker.record_backoff(runtime.clock(), 5.0)
+            return False, 'interrupted', cur
+        if cur.get('casting'):
+            confirmed = True
+            saw_casting = True
+            break
+        events = cur.get('events', ())
+        new_events = [
+            e for e in events
+            if 0 < (e['serial'] - before_serial) % 65536 < 32768
+        ]
+        ui_errs = [e['reason'] for e in new_events if e['kind'] == EVENT_UI_ERROR]
+        if REASON_NOT_READY in ui_errs:
+            reason = 'cooldown'
+            if tracker is not None:
+                tracker.record_backoff(runtime.clock(), 20.0)
+            return False, reason, cur
+        if any(
+            e['kind'] in (EVENT_CAST_START, EVENT_CAST_SUCCEEDED)
+            and e.get('spell', 0) in (0, bar.evocation_spell)
+            for e in new_events
+        ):
+            confirmed = True
+            break
+        if int(cur.get('power') or 0) >= before_mp + 40:
+            confirmed = True
+            break
+        runtime.sleep(0.05)
+
+    if not confirmed:
+        if tracker is not None:
+            tracker.record_backoff(runtime.clock(), 15.0)
+        return False, reason, cur
+
+    if tracker is not None:
+        tracker.record_success(runtime.clock())
+
+    channel_end = min(end_limit, evo_started + eff_channel_s)
+    while runtime.running and runtime.clock() < channel_end:
+        cur = read()
+        if cur.get('dead') or cur.get('combat'):
+            return True, 'evocated_interrupted', cur
+        if cur.get('casting'):
+            saw_casting = True
+        elif saw_casting:
+            break
+        cur_max_mp = max(
+            int(cur.get('max_power') or 0),
+            int(getattr(runtime, 'observed_max_power', 0) or 0),
+            max_mp,
+        )
+        if cur_max_mp > 0 and int(cur.get('power') or 0) >= cur_max_mp:
+            break
+        runtime.sleep(0.10)
+    return True, 'evocated', cur
+
+
 def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                      target_mana_pct=80, eat_when_sitting_hp_pct=95,
                      use_consumables=True, auto_conjure=True,
@@ -283,6 +408,7 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                      buff_verify_s=1.2,
                      force_rest_to_target=False,
                      post_conjure_rest_budget_s=40.0,
+                     evocation_tracker=None,
                      action_bar=None, timeout=45.0, max_transient_recoveries=3):
     """Recover HP/MP via conjured water/food while staying immediately interruptible by combat or death.
 
@@ -365,6 +491,11 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
 
     runtime.phase('rest')
     deadline = runtime.clock() + timeout
+    evo_tracker = evocation_tracker
+    if evo_tracker is None:
+        evo_tracker = getattr(runtime, 'evocation_tracker', None)
+    if evo_tracker is None:
+        evo_tracker = EvocationTracker(bar.evocation_cooldown_s)
     ate = False
     drank = False
     drink_attempts = 0
@@ -405,6 +536,21 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
         if (use_consumables and hasattr(runtime, 'tap_key')
                 and not state['speed'] and not state['casting']
                 and not state.get('chat_open') and not state.get('game_menu')):
+            # --- Evocation (Bar 2 F1, 0 mana, 240s session CD): fast 8s channel when mana <= 35% ---
+            if need_mp and not drank and not state.get('drinking'):
+                evoked, _evo_reason, state = try_evocation_rest(
+                    runtime,
+                    state,
+                    action_bar=bar,
+                    evocation_tracker=evo_tracker,
+                    deadline=deadline,
+                    read_fn=_read_resilient,
+                )
+                if state['dead'] or state['combat']:
+                    return state
+                if evoked:
+                    continue
+
             # --- Water / Drinking ---
             if need_mp and bar.water_key is not None:
                 if (has_tel and auto_conjure and not state.get('has_water')
@@ -640,6 +786,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
                       conjure_min_mana=60, buff_min_mana=60,
                       target_water_bottles=40,
                       post_conjure_rest_budget_s=40.0,
+                      evocation_tracker=None,
                       action_bar=None, timeout=45.0,
                       allow_ui_open=False, in_water_fn=None,
                       lease_type=TimedKey):
@@ -853,6 +1000,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
                 conjure_min_mana=conjure_min_mana,
                 force_rest_to_target=conjured_batch,
                 post_conjure_rest_budget_s=fresh_post_conjure,
+                evocation_tracker=evocation_tracker,
                 action_bar=bar,
                 timeout=step4_budget,
             )
@@ -927,6 +1075,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
                     conjure_min_mana=conjure_min_mana,
                     force_rest_to_target=True,
                     post_conjure_rest_budget_s=fresh_post_conjure,
+                    evocation_tracker=evocation_tracker,
                     action_bar=bar,
                     timeout=fresh_post_conjure,
                 )

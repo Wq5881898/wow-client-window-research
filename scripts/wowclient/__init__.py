@@ -36,6 +36,7 @@ from .combat import (
     retreat_with_nova,
     try_hotkey_blink,
     try_hotkey_fire_blast,
+    try_hotkey_icy_veins,
     try_hotkey_nova,
     wilderness_actionable_attacker,
     wilderness_counterattack_target,
@@ -47,6 +48,9 @@ from .rotation import (
     CombatSkillModule,
     EscapePipeline,
     EscapeSkillModule,
+    EvocationTracker,
+    IcyVeinsCombatSkill,
+    IcyVeinsTracker,
     SkillCooldownTracker,
     SkillSpec,
     build_combat_rotation,
@@ -55,7 +59,13 @@ from .rotation import (
     register_combat_skill,
     register_escape_skill,
 )
-from .constants import ActionBarConfig
+from .constants import (
+    ActionBarConfig,
+    FORBIDDEN_CHORDS,
+    KeyChord,
+    is_forbidden_chord,
+    parse_key_spec,
+)
 from .cursor import (
     CursorResult,
     aim_and_click,
@@ -137,7 +147,13 @@ from .recovery import (
     selection_screen_matches,
     walk_route_guarded,
 )
-from .spellbook import bind_spells_to_bar, inspect_spellbook
+from .spellbook import (
+    ACTION_BUTTON_POINTS,
+    MULTI_BAR_BOTTOM_LEFT_POINTS,
+    action_bar_slot_target,
+    bind_spells_to_bar,
+    inspect_spellbook,
+)
 from .town import (
     BAG_BAR_BUTTON_NAMES,
     DEFAULT_PROTECTED_ITEM_IDS,
@@ -166,6 +182,7 @@ from .targeting import (
     probe_visual_target,
     red_name_probes,
     rest_until_ready,
+    try_evocation_rest,
 )
 from .telemetry import (
     TelemetryReader,

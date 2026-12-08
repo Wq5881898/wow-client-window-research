@@ -59,7 +59,7 @@ from .navigation import (
     walk_to_waypoint,
     xy,
 )
-from .rotation import BlinkTracker
+from .rotation import BlinkTracker, EvocationTracker, IcyVeinsTracker
 from .targeting import ensure_mage_ready, loot_corpse_by_guid, rest_until_ready
 from .telemetry import frames_advance, wait_advancing_frames
 
@@ -1017,6 +1017,10 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(bar.nova_cooldown_s)
     blink = BlinkTracker(bar.blink_cooldown_s)
+    session_cooldowns = {
+        'icy_veins': IcyVeinsTracker(bar.icy_veins_cooldown_s, duration_s=bar.icy_veins_duration_s),
+    }
+    evocation_tracker = EvocationTracker(bar.evocation_cooldown_s)
     out_of_combat_since = runtime.clock()
 
     def reset_ambush_if_peaceful(cur_state):
@@ -1071,6 +1075,8 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     running=lambda: runtime.running,
                     multiple=runtime.multiple_attackers,
                     nova_tracker=nova,
+                    blink_tracker=blink,
+                    session_cooldowns=session_cooldowns,
                     heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), goal)),
                     in_bounds=in_bounds,
                     action_bar=bar,
@@ -1092,6 +1098,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                         runtime,
                         min_hp_pct=85,
                         min_mana=220,
+                        evocation_tracker=evocation_tracker,
                         action_bar=bar,
                         timeout=min(25.0, max(1.0, deadline - runtime.clock())),
                     )
@@ -1331,7 +1338,7 @@ def _close_game_menu(runtime, *, active, strip_nudge, can_act=None):
 
 def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                         escape_heading_fn, escape_bounds_fn, origin,
-                        blink_tracker=None,
+                        blink_tracker=None, session_cooldowns=None,
                         max_rounds=3, budget_s=None, confirm_clear_frames=2,
                         attempt_offset=0, max_read_failures=3,
                         prev_escape_heading=None, max_turn_rad=math.pi / 2,
@@ -1435,6 +1442,8 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                     running=is_active,
                     multiple=runtime.multiple_attackers,
                     nova_tracker=nova_tracker,
+                    blink_tracker=blink_tracker,
+                    session_cooldowns=session_cooldowns,
                     heading_fn=round_heading_fn,
                     in_bounds=escape_bounds_fn,
                     action_bar=bar,
@@ -2193,6 +2202,9 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(bar.nova_cooldown_s)
     blink = BlinkTracker(bar.blink_cooldown_s)
+    session_cooldowns = {
+        'icy_veins': IcyVeinsTracker(bar.icy_veins_cooldown_s, duration_s=bar.icy_veins_duration_s),
+    }
     drain_deadline = runtime.clock() + combat_drain_budget_s
     attempt_cursor = 0
 
@@ -2210,6 +2222,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     ambush_state=ambush,
                     nova_tracker=nova,
                     blink_tracker=blink,
+                    session_cooldowns=session_cooldowns,
                     action_bar=bar,
                     escape_heading_fn=escape_heading_fn,
                     escape_bounds_fn=escape_bounds_fn,

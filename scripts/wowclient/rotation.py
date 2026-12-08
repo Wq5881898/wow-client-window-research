@@ -22,10 +22,12 @@ from .constants import (
     ActionBarConfig,
     REASON_NOT_READY,
     SPELL_BLINK,
+    SPELL_EVOCATION,
     SPELL_FIREBALL,
     SPELL_FIRE_BLAST,
     SPELL_FROSTBOLT,
     SPELL_FROST_NOVA,
+    SPELL_ICY_VEINS,
 )
 
 
@@ -40,11 +42,14 @@ class SkillSpec:
     enabled: bool = True
     priority: int = 100
     cooldown_s: float = 0.0
+    duration_s: float = 0.0
     gcd_s: float = 1.55
     min_mana: int = 25
     min_level: int = 0
     max_range_yd: float = 30.0
     min_primary_casts: int = 0
+    min_target_hp_pct: float = 0.0
+    min_target_hp_abs: int = 0
     execute_hp_pct: float = 0.0
     execute_hp_abs: int = 0
     execute_min_casts: int = 1
@@ -108,6 +113,31 @@ class BlinkTracker(SkillCooldownTracker):
         super().__init__(cooldown_s=cooldown_s)
 
 
+class IcyVeinsTracker(SkillCooldownTracker):
+    """Tracks Icy Veins (spell 12472, 180s CD, 20s haste window) across fights within a session."""
+
+    def __init__(self, cooldown_s=180.0, duration_s=20.0):
+        super().__init__(cooldown_s=cooldown_s)
+        self.duration_s = float(duration_s)
+        self.active_until_mono = -1e9
+
+    def record_success(self, now):
+        super().record_success(now)
+        self.active_until_mono = now + self.duration_s
+
+    def is_active(self, state, now):
+        if state and state.get('icy_veins'):
+            return True
+        return now < self.active_until_mono
+
+
+class EvocationTracker(SkillCooldownTracker):
+    """Tracks Evocation (spell 12051, 240s CD) across out-of-combat rests within a session."""
+
+    def __init__(self, cooldown_s=240.0):
+        super().__init__(cooldown_s=cooldown_s)
+
+
 def parse_skill_names(spec):
     """Parse a comma-separated skill string or iterable into canonical lowercase names.
 
@@ -143,6 +173,8 @@ class CombatContext:
     skill_counts: dict = field(default_factory=lambda: dict(
         frostbolt_started=0,
         fireball_started=0,
+        icy_veins_attempts=0,
+        icy_veins_succeeded=0,
         fire_blast_attempts=0,
         fire_blast_succeeded=0,
         fire_blast_executes=0,
@@ -157,15 +189,26 @@ class CombatContext:
     def primary_casts_started(self):
         return sum(
             1 for c in self.casts
-            if c.get('spell') not in ('fire_blast', 'frost_nova') and c.get('result') == 'started'
+            if c.get('spell') not in ('icy_veins', 'fire_blast', 'frost_nova') and c.get('result') == 'started'
         )
 
-    def tracker_for(self, name, cooldown_s):
+    def tracker_for(self, name, cooldown_s, *, tracker_cls=SkillCooldownTracker, **kwargs):
         tr = self.cooldowns.get(name)
         if tr is None:
-            tr = SkillCooldownTracker(cooldown_s=cooldown_s)
+            tr = tracker_cls(cooldown_s=cooldown_s, **kwargs)
             self.cooldowns[name] = tr
         return tr
+
+    def icy_veins_active(self, state, now):
+        if state and state.get('icy_veins'):
+            return True
+        tr = self.cooldowns.get('icy_veins')
+        if tr is not None:
+            is_act = getattr(tr, 'is_active', None)
+            if callable(is_act):
+                return bool(is_act(state, now))
+            return now < getattr(tr, 'active_until_mono', -1e9)
+        return False
 
 
 class CombatSkillModule:
@@ -187,6 +230,83 @@ class CombatSkillModule:
 
     def execute(self, state, ctx, executors):
         return 'fallthrough', state
+
+
+class IcyVeinsCombatSkill(CombatSkillModule):
+    """Instant 0-GCD +20% spell haste buff (spell 12472, 180s CD, 20s duration).
+
+    Triggers before the primary cast when target HP is high enough (`>= min_target_hp_pct`
+    and `>= min_target_hp_abs`) and mana/level/known-spell gates pass, then returns
+    `'fallthrough'` so the same `CombatRotation.step()` tick immediately casts Frostbolt.
+    """
+
+    def can_trigger(self, state, ctx, now):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return False
+        if state.get('icy_veins'):
+            return False
+        tr = ctx.tracker_for(
+            sp.name,
+            sp.cooldown_s,
+            tracker_cls=IcyVeinsTracker,
+            duration_s=sp.duration_s or 20.0,
+        )
+        if getattr(tr, 'is_active', None) and tr.is_active(state, now):
+            return False
+        if not tr.ready(
+            state,
+            now,
+            min_mana=sp.min_mana,
+            spell_id=sp.spell_id,
+            require_known=sp.require_known_spell,
+            min_level=sp.min_level,
+        ):
+            return False
+        t_hp = int(state.get('target_health') or 0)
+        t_max = int(state.get('target_max_health') or 0)
+        if t_hp <= 0:
+            return False
+        if sp.min_target_hp_abs > 0 and t_hp < int(sp.min_target_hp_abs):
+            return False
+        if sp.min_target_hp_pct > 0 and t_max > 0:
+            if (float(t_hp) / float(t_max)) < float(sp.min_target_hp_pct):
+                return False
+        return True
+
+    def execute(self, state, ctx, executors):
+        sp = self.spec
+        clock = executors['clock']
+        can_act = executors['can_act']
+        iv_exec = executors.get('icy_veins')
+        if iv_exec is None or not self.can_trigger(state, ctx, clock()) or not can_act(state):
+            return 'fallthrough', state
+
+        tr = ctx.tracker_for(
+            sp.name,
+            sp.cooldown_s,
+            tracker_cls=IcyVeinsTracker,
+            duration_s=sp.duration_s or 20.0,
+        )
+        iv_res, iv_state = iv_exec(state, sp)
+        ctx.skill_counts['icy_veins_attempts'] += 1
+        ctx.casts.append(dict(
+            spell='icy_veins',
+            result=iv_res,
+            event_spell=iv_state.get('event_spell', 0),
+            event_kind=iv_state.get('event_kind', 0),
+        ))
+        if iv_res == 'succeeded':
+            tr.record_success(clock())
+            ctx.skill_counts['icy_veins_succeeded'] += 1
+            return 'fallthrough', iv_state
+        if iv_res == 'player_dead':
+            return 'break:player_dead', iv_state
+        if iv_res == 'cooldown':
+            tr.record_backoff(clock(), max(15.0, sp.failed_backoff_s))
+            return 'fallthrough', iv_state
+        tr.record_backoff(clock(), sp.failed_backoff_s)
+        return 'fallthrough', iv_state
 
 
 class FireBlastCombatSkill(CombatSkillModule):
@@ -264,7 +384,9 @@ class FireBlastCombatSkill(CombatSkillModule):
             ctx.skill_counts['fire_blast_succeeded'] += 1
             if mode == 'execute':
                 ctx.skill_counts['fire_blast_executes'] += 1
-            gcd_until = fb_started + sp.gcd_s
+            iv_active = ctx.icy_veins_active(state, fb_started)
+            eff_gcd_s = min(sp.gcd_s, round(sp.gcd_s / 1.2, 2)) if iv_active else sp.gcd_s
+            gcd_until = fb_started + eff_gcd_s
             while clock() < gcd_until:
                 t = read()
                 state = t
@@ -400,7 +522,9 @@ class PrimaryCastSkill(CombatSkillModule):
             ctx.skill_counts[count_key] += 1
 
         cast_start = clock()
-        cast_until = cast_start + 3.2
+        iv_active = ctx.icy_veins_active(observed_state, cast_start)
+        cast_until = cast_start + (2.6 if iv_active else 3.2)
+        fallback_cast_s = 1.45 if iv_active else 1.8
         saw_casting = bool(observed_state.get('casting'))
         cur = observed_state
         hp_at_finish = cur.get('target_health', 0)
@@ -412,7 +536,7 @@ class PrimaryCastSkill(CombatSkillModule):
             if (t['dead'] or multiple(t, ctx.guid) or below_retreat_health(t)
                     or not running() or t['target_dead'] or t['target_guid'] != ctx.guid):
                 break
-            if not t['casting'] and (saw_casting or (clock() - cast_start) > 1.8):
+            if not t['casting'] and (saw_casting or (clock() - cast_start) > fallback_cast_s):
                 hp_at_finish = t.get('target_health', 0)
                 sleep(0.08)
                 cur = read()
@@ -446,6 +570,7 @@ class PrimaryCastSkill(CombatSkillModule):
 
 
 COMBAT_SKILL_REGISTRY = {
+    'icy_veins': IcyVeinsCombatSkill,
     'fire_blast': FireBlastCombatSkill,
     'frost_nova': FrostNovaCombatSkill,
     'frostbolt': PrimaryCastSkill,
@@ -500,6 +625,24 @@ class CombatRotation:
 
 def _default_combat_specs(bar):
     return {
+        'icy_veins': SkillSpec(
+            name='icy_veins',
+            kind='instant_self',
+            key=bar.icy_veins_key,
+            spell_id=bar.icy_veins_spell,
+            slot=12,
+            enabled=(bar.icy_veins_key is not None),
+            priority=5,
+            cooldown_s=bar.icy_veins_cooldown_s,
+            duration_s=bar.icy_veins_duration_s,
+            gcd_s=0.0,
+            min_mana=bar.icy_veins_min_mana,
+            min_level=bar.icy_veins_min_level,
+            min_target_hp_pct=bar.icy_veins_min_target_hp_pct,
+            min_target_hp_abs=bar.icy_veins_min_target_hp_abs,
+            require_known_spell=True,
+            failed_backoff_s=15.0,
+        ),
         'fire_blast': SkillSpec(
             name='fire_blast',
             kind='instant_target',
@@ -570,7 +713,7 @@ def build_combat_rotation(action_bar=None, *, skill_names=None, overrides=None):
     names = parse_skill_names(skill_names if skill_names is not None else bar.combat_skills)
     if names is None:
         if bar.prefer_frostbolt:
-            names = ('fire_blast', 'frostbolt', 'fireball')
+            names = ('icy_veins', 'fire_blast', 'frostbolt', 'fireball')
         else:
             names = ('fire_blast', 'fireball')
     modules = []

@@ -4,6 +4,7 @@ Single source of truth for virtual keys, action bar hotkeys, verified UI/world
 hashes, coordinate scale constants, and runtime defaults.
 """
 from dataclasses import dataclass
+from typing import Any
 
 # Windows virtual-key codes used with SendInput.
 VK_TAB = 0x09
@@ -31,13 +32,170 @@ VK_9 = 0x39
 VK_OEM_MINUS = 0xBD  # Main keyboard '-' (ActionButton11 default binding)
 VK_OEM_PLUS = 0xBB   # Main keyboard '=' (ActionButton12 default binding)
 
+VK_F1 = 0x70
+VK_F2 = 0x71
+VK_F3 = 0x72
+VK_F4 = 0x73
+VK_F5 = 0x74
+VK_F6 = 0x75
+VK_F7 = 0x76
+VK_F8 = 0x77
+VK_F9 = 0x78
+VK_F10 = 0x79
+VK_F11 = 0x7A
+VK_F12 = 0x7B
+
 VK_A = 0x41
 VK_D = 0x44
 VK_S = 0x53
 VK_W = 0x57
+VK_Z = 0x5A
 
 MOVEMENT_KEYS = (VK_W, VK_S, VK_A, VK_D, VK_LEFT, VK_RIGHT)
 MODIFIER_KEYS = (VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN)
+
+
+@dataclass(frozen=True)
+class KeyChord:
+    """Modifier + virtual-key chord for extended action bars (e.g. Shift+F1, Ctrl+F1).
+
+    `modifiers` is normalized to a sorted tuple of unique modifier VK codes
+    (e.g. `(VK_SHIFT,)`, `(VK_CONTROL,)`).
+    """
+    vk: int
+    modifiers: tuple = ()
+
+    def __post_init__(self):
+        norm = tuple(sorted({int(m) for m in (self.modifiers or ())}))
+        object.__setattr__(self, 'vk', int(self.vk))
+        object.__setattr__(self, 'modifiers', norm)
+
+
+# Dangerous OS / WoW chords that must NEVER be synthesized by the driver:
+#   Alt+F4 (close window), Alt+Tab (switch app), Alt+Space (window menu),
+#   Alt+Z (hide WoW UI), Ctrl+Esc (Windows Start Menu).
+FORBIDDEN_CHORDS = frozenset({
+    KeyChord(VK_F4, (VK_MENU,)),
+    KeyChord(VK_TAB, (VK_MENU,)),
+    KeyChord(VK_SPACE, (VK_MENU,)),
+    KeyChord(VK_Z, (VK_MENU,)),
+    KeyChord(VK_ESCAPE, (VK_CONTROL,)),
+})
+
+
+def is_forbidden_chord(key):
+    """Return True if `key` is a `KeyChord` matching (or superseding) any forbidden chord."""
+    if not isinstance(key, KeyChord):
+        return False
+    mods = set(key.modifiers)
+    for bad in FORBIDDEN_CHORDS:
+        if key.vk == bad.vk and set(bad.modifiers).issubset(mods):
+            return True
+    return False
+
+
+_MODIFIER_NAME_TO_VK = {
+    'shift': VK_SHIFT,
+    'ctrl': VK_CONTROL,
+    'control': VK_CONTROL,
+    'alt': VK_MENU,
+    'menu': VK_MENU,
+}
+
+_BASE_KEY_NAME_TO_VK = {
+    '0': VK_0,
+    '1': VK_1,
+    '2': VK_2,
+    '3': VK_3,
+    '4': VK_4,
+    '5': VK_5,
+    '6': VK_6,
+    '7': VK_7,
+    '8': VK_8,
+    '9': VK_9,
+    '10': VK_0,
+    '-': VK_OEM_MINUS,
+    'minus': VK_OEM_MINUS,
+    '11': VK_OEM_MINUS,
+    '=': VK_OEM_PLUS,
+    'plus': VK_OEM_PLUS,
+    '12': VK_OEM_PLUS,
+    'f1': VK_F1,
+    'f2': VK_F2,
+    'f3': VK_F3,
+    'f4': VK_F4,
+    'f5': VK_F5,
+    'f6': VK_F6,
+    'f7': VK_F7,
+    'f8': VK_F8,
+    'f9': VK_F9,
+    'f10': VK_F10,
+    'f11': VK_F11,
+    'f12': VK_F12,
+    'tab': VK_TAB,
+    'space': VK_SPACE,
+    'esc': VK_ESCAPE,
+    'escape': VK_ESCAPE,
+    'z': VK_Z,
+}
+
+
+def parse_key_spec(raw, *, default=None):
+    """Parse an action-bar key specification into an `int` VK, `KeyChord`, or `None`.
+
+    Supported forms (case-insensitive):
+      - `None` -> `default`
+      - `'none'`, `'off'`, `'disabled'`, `''` -> `None`
+      - Plain keys -> `int` VK: `'1'..'9'`, `'0'`, `'10'`, `'-'`/`'11'`, `'='`/`'12'`, `'F1'..'F12'`
+      - Chords -> `KeyChord`: `'Shift+F1'..'Shift+F12'`, `'Ctrl+F1'..'Ctrl+F12'`,
+        `'Shift+1'..'Shift+0'`, `'Ctrl+1'..'Ctrl+0'`, `'Shift+-'`, `'Shift+='`, etc.
+    Raises `ValueError` for unknown key names or any chord in `FORBIDDEN_CHORDS`.
+    """
+    if raw is None:
+        return default
+    if isinstance(raw, KeyChord):
+        if is_forbidden_chord(raw):
+            raise ValueError(f'forbidden key chord: {raw!r}')
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if 0 <= raw <= 9:
+            return VK_0 + raw
+        if raw == 10:
+            return VK_0
+        if raw == 11:
+            return VK_OEM_MINUS
+        if raw == 12:
+            return VK_OEM_PLUS
+        return raw
+
+    text = str(raw).strip()
+    low = text.lower()
+    if low in ('none', 'off', 'disabled', ''):
+        return None
+
+    parts = [p.strip().lower() for p in text.split('+') if p.strip()]
+    if not parts:
+        raise ValueError(f'unsupported key spec: {raw!r}')
+
+    if len(parts) == 1:
+        vk = _BASE_KEY_NAME_TO_VK.get(parts[0])
+        if vk is None:
+            raise ValueError(f'unsupported key spec: {raw!r}')
+        return vk
+
+    mods = []
+    for mod_token in parts[:-1]:
+        mod_vk = _MODIFIER_NAME_TO_VK.get(mod_token)
+        if mod_vk is None:
+            raise ValueError(f'unsupported modifier {mod_token!r} in key spec: {raw!r}')
+        mods.append(mod_vk)
+    base_vk = _BASE_KEY_NAME_TO_VK.get(parts[-1])
+    if base_vk is None:
+        raise ValueError(f'unsupported base key {parts[-1]!r} in key spec: {raw!r}')
+    chord = KeyChord(base_vk, tuple(mods))
+    if is_forbidden_chord(chord):
+        raise ValueError(f'forbidden key chord: {raw!r}')
+    return chord
 
 # mouse_event flags.
 MOUSEEVENTF_MOVE = 0x0001
@@ -66,6 +224,8 @@ SPELL_BLINK = 1953        # Instant 20-yard forward teleport (15s cooldown, Lv20
 SPELL_FIRE_BLAST = 2136   # Instant 20-yard nuke (8s cooldown).
 SPELL_CONJURE_WATER = 5504
 SPELL_CONJURE_FOOD = 587
+SPELL_EVOCATION = 12051   # Channeled 8s mana restore (60% max mana, 240s CD, Lv20 Mage).
+SPELL_ICY_VEINS = 12472   # Instant 0-GCD +20% spell haste for 20s (180s CD, Lv20 Frost Mage).
 
 # Probe event kinds.
 EVENT_CAST_START = 1
@@ -132,28 +292,37 @@ SCREEN_MENU_RETURN_BUTTON = (960, 650)     # GameMenuButtonContinue
 class ActionBarConfig:
     """Mapping of logical abilities to normal external action bar hotkeys.
 
-    Defaults match Probehuman's live-verified action bar layout:
-      1 = Fireball (133), 2 = Frost Armor (168), 3 = Frostbolt (116),
-      4 = Arcane Intellect (1459), 5 = Conjure Water (5504), 6 = Conjure Food (587),
-      7 = Frost Nova (122, 20 mana, 25s CD), 8 = Fire Blast (2136, 46 mana, 8s CD),
-      9 = Conjured Water item (drink), 0 = Conjured Food item (eat),
-      - (Slot 11) = Blink (1953, ~70 mana, 15s CD).
+    Defaults match Probehuman's live-verified Bar 1 + Bar 2 (`MultiBarBottomLeft`) layout:
+      Bar 1 (main combat & consumables):
+        3 = Frostbolt (116), 7 = Frost Nova (122, 20 mana, 25s CD),
+        8 = Fire Blast (2136, 46 mana, 8s CD),
+        9 = Conjured Water item (drink, slot 9 stock telemetry),
+        0 = Conjured Food item (eat, slot 10 stock telemetry),
+        - (Slot 11) = Blink (1953, ~70 mana, 15s CD),
+        = (Slot 12) = Icy Veins (12472, 0-GCD +20% haste 20s, 180s CD).
+      Bar 2 (`MultiBarBottomLeft`, slots 61..72, bound to F1..F12):
+        F1 (Slot 61) = Evocation (12051, 8s channeled mana restore, 240s CD),
+        F2 (Slot 62) = Frost Armor (168),
+        F3 (Slot 63) = Arcane Intellect (1459),
+        F4 (Slot 64) = Conjure Water (5504),
+        F5 (Slot 65) = Conjure Food (587),
+        F6 (Slot 66) = Fireball (133).
     """
-    fireball_key: int = VK_1
+    fireball_key: Any = VK_F6
     fireball_spell: int = SPELL_FIREBALL
-    frost_armor_key: int = VK_2
+    frost_armor_key: Any = VK_F2
     frost_armor_spell: int = SPELL_FROST_ARMOR
-    frostbolt_key: int = VK_3
+    frostbolt_key: Any = VK_3
     frostbolt_spell: int = SPELL_FROSTBOLT
-    arcane_intellect_key: int = VK_4
+    arcane_intellect_key: Any = VK_F3
     arcane_intellect_spell: int = SPELL_ARCANE_INTELLECT
-    conjure_water_key: int = VK_5
+    conjure_water_key: Any = VK_F4
     conjure_water_spell: int = SPELL_CONJURE_WATER
-    conjure_food_key: int = VK_6
+    conjure_food_key: Any = VK_F5
     conjure_food_spell: int = SPELL_CONJURE_FOOD
-    frost_nova_key: int = VK_7
+    frost_nova_key: Any = VK_7
     frost_nova_spell: int = SPELL_FROST_NOVA
-    fire_blast_key: int = VK_8
+    fire_blast_key: Any = VK_8
     fire_blast_spell: int = SPELL_FIRE_BLAST
     fire_blast_cooldown_s: float = 8.5
     fire_blast_min_mana: int = 46
@@ -162,14 +331,28 @@ class ActionBarConfig:
     fire_blast_execute_hp_abs: int = 0
     fire_blast_execute_min_casts: int = 2
     prefer_frostbolt: bool = False
-    water_key: int = VK_9
-    food_key: int = VK_0
-    blink_key: int = VK_OEM_MINUS
+    water_key: Any = VK_9
+    food_key: Any = VK_0
+    blink_key: Any = VK_OEM_MINUS
     blink_spell: int = SPELL_BLINK
     blink_cooldown_s: float = 15.5
     blink_min_mana: int = 70
     blink_min_level: int = 20
-    target_macro_key: int = None
+    icy_veins_key: Any = VK_OEM_PLUS
+    icy_veins_spell: int = SPELL_ICY_VEINS
+    icy_veins_cooldown_s: float = 180.0
+    icy_veins_duration_s: float = 20.0
+    icy_veins_min_mana: int = 150
+    icy_veins_min_target_hp_pct: float = 0.50
+    icy_veins_min_target_hp_abs: int = 180
+    icy_veins_min_level: int = 20
+    evocation_key: Any = VK_F1
+    evocation_spell: int = SPELL_EVOCATION
+    evocation_cooldown_s: float = 240.0
+    evocation_min_level: int = 20
+    evocation_trigger_mana_pct: float = 0.35
+    evocation_channel_s: float = 8.5
+    target_macro_key: Any = None
     nova_cooldown_s: float = 25.0
     nova_min_mana: int = 20
     combat_skills: tuple = None

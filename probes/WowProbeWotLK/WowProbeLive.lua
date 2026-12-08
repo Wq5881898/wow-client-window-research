@@ -56,6 +56,9 @@ local function spell_id(name)
   s = GetSpellInfo(6143); if s and name == s then return 6143 end  -- Frost Ward
   s = GetSpellInfo(5504); if s and name == s then return 5504 end  -- Conjure Water
   s = GetSpellInfo(587);  if s and name == s then return 587 end   -- Conjure Food
+  s = GetSpellInfo(1953); if s and name == s then return 1953 end  -- Blink
+  s = GetSpellInfo(12472); if s and name == s then return 12472 end -- Icy Veins
+  s = GetSpellInfo(12051); if s and name == s then return 12051 end -- Evocation
   return 0
 end
 
@@ -92,6 +95,13 @@ local function has_food_buff()
   return 0
 end
 
+-- Check active Icy Veins (12472) buff on player.
+local function has_icy_veins()
+  local iv = GetSpellInfo(12472)
+  if iv and UnitBuff("player", iv) then return 1 end
+  return 0
+end
+
 -- Check whether bound water (action slot 9) / food (action slot 10) has remaining charges.
 local function has_action_stock(slot)
   if not GetActionCount then return 0 end
@@ -101,13 +111,14 @@ local function has_action_stock(slot)
 end
 
 -- Bitmask packed into the existing 1-byte buff slot (protocol v19 compatible):
---   bit 0 (1):  Frost Armor / Ice Armor
---   bit 1 (2):  Arcane Intellect / Arcane Brilliance
---   bit 2 (4):  Drinking aura active (Drink, 430)
---   bit 3 (8):  Eating aura active (Food, 433)
---   bit 4 (16): Water stack > 0 on action slot 9
---   bit 5 (32): Food stack > 0 on action slot 10
---   bit 6 (64): Consumables telemetry capability bit (1 = bits 2..5 valid)
+--   bit 0 (1):   Frost Armor / Ice Armor
+--   bit 1 (2):   Arcane Intellect / Arcane Brilliance
+--   bit 2 (4):   Drinking aura active (Drink, 430)
+--   bit 3 (8):   Eating aura active (Food, 433)
+--   bit 4 (16):  Water stack > 0 on action slot 9
+--   bit 5 (32):  Food stack > 0 on action slot 10
+--   bit 6 (64):  Consumables telemetry capability bit (1 = bits 2..5 valid)
+--   bit 7 (128): Icy Veins aura active (12472)
 local function buff_bits()
   return has_frost_armor()
     + has_arcane_intellect() * 2
@@ -116,6 +127,7 @@ local function buff_bits()
     + has_action_stock(9) * 16
     + has_action_stock(10) * 32
     + 64
+    + has_icy_veins() * 128
 end
 
 -- Map localized UI error text to a stable code; unknown text keeps 0.
@@ -326,14 +338,17 @@ end)
 -- Each bit is set idempotently (boolean dedup) so multiple ranks of the same
 -- spell (e.g. Fireball 133/143/145 or Frost Armor 168/7300) never overflow.
 local KNOWN_SPELLS = {
-  [116]  = 0,  -- Frostbolt
-  [120]  = 1,  -- Cone of Cold
-  [122]  = 2,  -- Frost Nova
-  [133]  = 3,  -- Fireball
-  [168]  = 4,  -- Frost Armor
-  [2136] = 5,  -- Fire Blast
-  [1459] = 6,  -- Arcane Intellect
-  [6143] = 7,  -- Frost Ward
+  [116]   = 0,  -- Frostbolt
+  [120]   = 1,  -- Cone of Cold
+  [122]   = 2,  -- Frost Nova
+  [133]   = 3,  -- Fireball
+  [168]   = 4,  -- Frost Armor
+  [2136]  = 5,  -- Fire Blast
+  [1459]  = 6,  -- Arcane Intellect
+  [6143]  = 7,  -- Frost Ward
+  [1953]  = 8,  -- Blink
+  [12472] = 9,  -- Icy Veins
+  [12051] = 10, -- Evocation
 }
 
 local function corpse_popup(focus)
@@ -365,7 +380,7 @@ local function update()
   if range == nil then
     range = spell and IsSpellInRange(spell, "target")
   end
-  local casting = UnitCastingInfo("player")
+  local casting = UnitCastingInfo("player") or (UnitChannelInfo and UnitChannelInfo("player"))
   local learned = 0
   local spell_bits = 0
   -- The classification of the target tells the driver whether it is an

@@ -48,6 +48,56 @@ ACTION_BUTTON_POINTS = {
     12: (932, 1044),
 }
 
+# Bottom-Left auxiliary action bar (`MultiBarBottomLeftButton1..12`, global slots 61..72)
+# screen centers at 1920x1080 (uiScale ~0.91); always verified by mouse_focus_hash.
+MULTI_BAR_BOTTOM_LEFT_POINTS = {
+    1: (338, 976),
+    2: (392, 976),
+    3: (446, 976),
+    4: (500, 976),
+    5: (554, 976),
+    6: (608, 976),
+    7: (662, 976),
+    8: (716, 976),
+    9: (770, 976),
+    10: (824, 976),
+    11: (878, 976),
+    12: (932, 976),
+}
+
+ACTION_BUTTON_HASHES = {
+    i: name_hash(f'ActionButton{i}') for i in range(1, 13)
+}
+MULTI_BAR_BOTTOM_LEFT_HASHES = {
+    i: name_hash(f'MultiBarBottomLeftButton{i}') for i in range(1, 13)
+}
+
+
+def action_bar_slot_target(slot, *, bar=None):
+    """Resolve an action bar slot to `(frame_name, frame_hash, default_screen_xy)`.
+
+    Supports:
+      - Bar 1 (`bar=1` or `1 <= slot <= 12`): `ActionButton1..12`
+      - Bar 2 (`bar=2` or `61 <= slot <= 72`): `MultiBarBottomLeftButton1..12`
+    """
+    slot = int(slot)
+    if bar == 2 or (bar is None and 61 <= slot <= 72):
+        btn_idx = (slot - 60) if slot >= 61 else slot
+        if not (1 <= btn_idx <= 12):
+            raise ValueError(f'Bar 2 button index out of range: slot={slot}')
+        return (
+            f'MultiBarBottomLeftButton{btn_idx}',
+            MULTI_BAR_BOTTOM_LEFT_HASHES[btn_idx],
+            MULTI_BAR_BOTTOM_LEFT_POINTS[btn_idx],
+        )
+    if bar in (None, 1) and 1 <= slot <= 12:
+        return (
+            f'ActionButton{slot}',
+            ACTION_BUTTON_HASHES[slot],
+            ACTION_BUTTON_POINTS[slot],
+        )
+    raise ValueError(f'Unsupported action bar slot={slot} bar={bar}')
+
 
 def _defend_if_ambushed(runtime, state, ambush, nova, action_bar):
     if not state.get('combat') or state.get('dead'):
@@ -199,9 +249,11 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
             tab = int(item['tab'])
             spell_btn = int(item['spell_button'])
             slot = int(item['slot'])
+            bar_num = item.get('bar')
+            dst_name, dst_hash, default_slot_xy = action_bar_slot_target(slot, bar=bar_num)
             tab_xy = tuple(item.get('tab_xy') or SPELLBOOK_TAB_POINTS[tab])
             spell_xy = tuple(item.get('spell_xy') or SPELL_BUTTON_POINTS[spell_btn])
-            slot_xy = tuple(item.get('slot_xy') or ACTION_BUTTON_POINTS[slot])
+            slot_xy = tuple(item.get('slot_xy') or default_slot_xy)
 
             tab_hash = name_hash(f'SpellBookSkillLineTab{tab}')
             tab_res = aim_and_click(
@@ -226,7 +278,6 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
             runtime.sleep(0.18)
 
             src_hash = name_hash(f'SpellButton{spell_btn}')
-            dst_hash = name_hash(f'ActionButton{slot}')
             drag_res = drag_ui_to_ui(
                 screen_to_raw_ui(*spell_xy),
                 screen_to_raw_ui(*slot_xy),
@@ -244,6 +295,7 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
             )
             rec['bindings'].append(dict(
                 item=item,
+                dst_frame=dst_name,
                 ok=drag_res.ok,
                 stage='drag',
                 reason=drag_res.reason,

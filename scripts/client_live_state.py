@@ -68,7 +68,7 @@ V14_OFFSETS, V14_TOTAL = offsets(V14_LAYOUT)
 
 # Canonical 3.3.5a Mage spells reported in the 16-bit spell_bits field
 # (synchronized with KNOWN_SPELLS in probes/WowProbeWotLK/WowProbeLive.lua).
-SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143)
+SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051)
 SPELL_BITS = {
     116: 'Frostbolt',
     120: 'Cone of Cold',
@@ -78,6 +78,9 @@ SPELL_BITS = {
     2136: 'Fire Blast',
     1459: 'Arcane Intellect',
     6143: 'Frost Ward',
+    1953: 'Blink',
+    12472: 'Icy Veins',
+    12051: 'Evocation',
 }
 
 # The classification of the target as reported by the client.
@@ -226,7 +229,8 @@ def _base_state(data, table):
                   eating=bool(data[table['frost_armor'][0]] & 8),
                   has_water=bool(data[table['frost_armor'][0]] & 16),
                   has_food=bool(data[table['frost_armor'][0]] & 32),
-                  consumables_telemetry=bool(data[table['frost_armor'][0]] & 64))
+                  consumables_telemetry=bool(data[table['frost_armor'][0]] & 64),
+                  icy_veins=bool(data[table['frost_armor'][0]] & 128))
     queue_base, queue_size = table['event_queue']
     events = []
     for index in range(queue_size // 10):
