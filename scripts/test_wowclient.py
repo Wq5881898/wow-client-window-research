@@ -10468,6 +10468,108 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
         self.assertGreaterEqual(sim['ambush_calls'], 1)
         self.assertTrue(any(r.get('arrived') for r in out['river_returns']))
 
+    def test_duskwood_peaceful_river_return_resets_ambush_budget_for_next_fight(self):
+        from unittest import mock
+        import wowclient.patrol as pat_mod
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, HASH_SUBZONE_THE_HUSHED_BANK
+        from wowclient.patrol import (
+            DUSKWOOD_NW_BOX,
+            DUSKWOOD_NW_EXCLUSIONS,
+            DUSKWOOD_NW_LOOP,
+            DUSKWOOD_NW_POLYGON,
+            PatrolConfig,
+            run_patrol,
+        )
+
+        sim = dict(x=0.112, y=0.370, combat=True, phase=0, steps=0)
+        seq = [0]
+        now = [100.0]
+        seen_ambush_flags = []
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.latest = None
+                self.last_gain = None
+                self.report = {}
+                self.observed_max_power = 2000
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def phase(self, _p):
+                pass
+            def persist(self, force=False):
+                pass
+            def clear_attackers(self):
+                pass
+            def multiple_attackers(self, _s, _g):
+                return False
+            def send_key(self, _vk, _down):
+                pass
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.1
+                sim['steps'] += 1
+                if sim['phase'] >= 2 and sim['steps'] > 14:
+                    self.running = False
+                st = make_state(
+                    seq=seq[0], pos_x=sim['x'], pos_y=sim['y'],
+                    zone_hash=HASH_ZONE_DUSKWOOD, subzone_hash=HASH_SUBZONE_THE_HUSHED_BANK,
+                    combat=sim['combat'], health=937, max_health=937, power=1981, max_power=2000,
+                    level=20, xp=15593, xp_max=20800,
+                    frost_armor=True, arcane_intellect=True, has_water=True, has_food=True,
+                    consumables_telemetry=True,
+                )
+                self.latest = st
+                return st
+            def wait_ready(self):
+                return self.read()
+
+        rt = _FakeRT()
+
+        def fake_ambush(_st, _origin, **kw):
+            amb = kw['ambush_state']
+            seen_ambush_flags.append((amb.fight_used, amb.retreat_used))
+            if sim['phase'] == 0:
+                sim['phase'] = 1
+                amb.fight_used = True
+                amb.retreat_used = True
+                sim['x'] = 0.040
+                sim['combat'] = False
+                return dict(decision='retreat', actions=['retreat'], state=rt.read(), xp_gain=0)
+            sim['phase'] = 2
+            sim['combat'] = False
+            return dict(decision='counterattack_win', actions=['fight'], state=rt.read(), xp_gain=120)
+
+        def fake_swim(_rt, _st, **_kw):
+            now[0] += 20.0  # Peaceful 20s swim back across West River
+            sim['x'] = 0.112
+            sim['combat'] = False
+            after = rt.read()
+            # Fresh mob aggros immediately after returning to east bank!
+            sim['combat'] = True
+            return dict(
+                needed=True, arrived=True, reason='arrived_east_dry_land',
+                start_zone=HASH_ZONE_DUSKWOOD, start_pos=[0.040, 0.370],
+                end_zone=HASH_ZONE_DUSKWOOD, end_pos=[0.112, 0.370],
+                elapsed_s=20.0, jumps=0, after=after,
+            )
+
+        cfg = PatrolConfig(
+            waypoints=DUSKWOOD_NW_LOOP, bounds_box=DUSKWOOD_NW_BOX,
+            bounds_polygon=DUSKWOOD_NW_POLYGON, bounds_exclusions=DUSKWOOD_NW_EXCLUSIONS,
+            zone_hash=HASH_ZONE_DUSKWOOD, allowed_subzones=None,
+            time_budget_s=60.0, return_to_field_radius=0.095,
+        )
+        with mock.patch.object(pat_mod, 'handle_ambush', side_effect=fake_ambush), \
+             mock.patch.object(pat_mod, 'swim_to_duskwood_east_bank', side_effect=fake_swim):
+            out = run_patrol(rt, cfg, lease_type=InstantLease)
+
+        self.assertNotEqual(out['result'], 'combat_pause')
+        self.assertEqual(len(seen_ambush_flags), 2)
+        self.assertEqual(seen_ambush_flags[1], (False, False))
+
 
 class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
     def test_probe_v19_free_bits_blink_icy_veins_evocation_and_buff_bit7(self):

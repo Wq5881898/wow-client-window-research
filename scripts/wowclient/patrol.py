@@ -785,6 +785,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         )
         summary['river_returns'].append(entry)
         summary['incidents'].append(dict(kind='river_return_east_bank', **entry))
+        if not rr['after'].get('combat') and not rr['after'].get('dead'):
+            reset_ambush_if_peaceful(rr['after'])
         runtime.persist(force=True)
         return rr['after']
 
@@ -849,6 +851,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             runtime.phase('patrol_hazard_cooldown')
             while runtime.running and runtime.clock() < wait_until:
                 cur_state = read_patrol_resilient('patrol_hazard_cooldown')
+                if not cur_state['dead'] and not cur_state['combat']:
+                    reset_ambush_if_peaceful(cur_state)
                 if cur_state['dead'] or cur_state['combat'] or in_field(cur_state):
                     no_gain_deadline += max(0.0, runtime.clock() - safety_started)
                     return (in_field(cur_state) or cur_state['combat']), cur_state
@@ -1530,6 +1534,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         )
         summary['evocation']['attempts'] = evocation_tracker.attempts
         summary['evocation']['succeeded'] = evocation_tracker.successes
+        if not state['dead'] and not state['combat']:
+            reset_ambush_if_peaceful(state)
         if state['dead'] or state['combat'] or not runtime.running:
             continue
         if not in_field(state):
