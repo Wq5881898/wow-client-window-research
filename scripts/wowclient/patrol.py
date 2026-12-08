@@ -1451,6 +1451,13 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             summary['result'] = 'player_dead'
             return finalize_metrics(state)
         if state['combat']:
+            if (out_of_combat_since is not None
+                    and (runtime.clock() - out_of_combat_since) >= 1.5):
+                ambush.fight_used = False
+                ambush.retreat_used = False
+                ambush.recheck_until = None
+                ambush.recheck_token = None
+                ambush.recheck_player = None
             out_of_combat_since = None
             state = handle_combat(state, 'patrol_between_legs')
             if state['dead'] or state['combat'] or not runtime.running:

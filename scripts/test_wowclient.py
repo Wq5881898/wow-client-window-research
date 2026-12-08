@@ -10543,17 +10543,22 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
             return dict(decision='counterattack_win', actions=['fight'], state=rt.read(), xp_gain=120)
 
         def fake_swim(_rt, _st, **_kw):
-            now[0] += 20.0  # Peaceful 20s swim back across West River
-            sim['x'] = 0.112
+            now[0] += 19.0  # Peaceful 19s swim back across West River, then fresh mob aggros!
+            sim['x'] = 0.092 if sim['phase'] == 1 else 0.112
+            if sim['phase'] == 1:
+                sim['combat'] = True
+                return dict(
+                    needed=True, arrived=False, reason='combat_interrupted',
+                    start_zone=HASH_ZONE_DUSKWOOD, start_pos=[0.040, 0.370],
+                    end_zone=HASH_ZONE_DUSKWOOD, end_pos=[0.092, 0.370],
+                    elapsed_s=19.0, jumps=0, after=rt.read(),
+                )
             sim['combat'] = False
-            after = rt.read()
-            # Fresh mob aggros immediately after returning to east bank!
-            sim['combat'] = True
             return dict(
                 needed=True, arrived=True, reason='arrived_east_dry_land',
-                start_zone=HASH_ZONE_DUSKWOOD, start_pos=[0.040, 0.370],
+                start_zone=HASH_ZONE_DUSKWOOD, start_pos=[0.092, 0.370],
                 end_zone=HASH_ZONE_DUSKWOOD, end_pos=[0.112, 0.370],
-                elapsed_s=20.0, jumps=0, after=after,
+                elapsed_s=2.0, jumps=0, after=rt.read(),
             )
 
         cfg = PatrolConfig(
