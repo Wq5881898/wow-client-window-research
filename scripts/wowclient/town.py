@@ -55,6 +55,12 @@ UIPARENT_TRAINER_FILTER_UNAVAIL_ALT = (260, 218)
 UIPARENT_TRAINER_SKILL_1 = (132, 211)
 UIPARENT_TRAINER_SKILL_2 = (132, 228)
 UIPARENT_TRAINER_SKILL_3 = (132, 244)
+DEFAULT_TRAINER_SKILL_2_CANDIDATES = (
+    UIPARENT_TRAINER_SKILL_2,
+    (132, 220),
+    (132, 214),
+    (132, 232),
+)
 UIPARENT_TRAINER_TRAIN_BTN = (226, 532)
 UIPARENT_TRAINER_CLOSE = (340, 127)
 
@@ -480,15 +486,20 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
         if need_select:
             if school_switches >= max_school_switches:
                 break
-            sel = click_named_button(runtime, UIPARENT_TRAINER_SKILL_2, 'ClassTrainerSkill2', budget=3.5)
+            sel = None
+            for sk_xy in DEFAULT_TRAINER_SKILL_2_CANDIDATES:
+                sel = click_named_button(runtime, sk_xy, 'ClassTrainerSkill2', budget=2.5)
+                if sel['ok']:
+                    break
             school_switches += 1
-            if not sel['ok']:
+            if not sel or not sel['ok']:
                 step += 1
                 cur_money = _read_advancing(runtime).get('money', 0)
                 trained.append(dict(
                     step=step,
                     select_ok=False,
                     select_button='ClassTrainerSkill2',
+                    select_observed_hash=sel.get('observed_hash') if sel else None,
                     reselected=True,
                     button_ok=False,
                     button_reason='skill2_not_focused',
@@ -536,6 +547,25 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
         need_select = True
 
     return trained, spells_trained, school_switches
+
+
+def _trainer_frame_has_red_unavailable(img):
+    """Return True if a captured 1920x1080 ClassTrainerFrame still shows red unavailable rows.
+
+    Returns None if `img` is unavailable (e.g. offline mocks), letting the caller
+    fall back to the standard filter toggle.
+    """
+    if img is None:
+        return None
+    try:
+        w, h = img.size
+        if w < 400 or h < 460:
+            return None
+        crop = img.crop((40, 200, 380, 460)).convert('RGB')
+        red_px = sum(1 for r, g, b in crop.getdata() if r > 150 and g < 80 and b < 80)
+        return red_px >= 250
+    except Exception:
+        return None
 
 
 def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
@@ -586,19 +616,26 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
 
     # Hide unavailable (red) trainer services via the standard Filter dropdown so all
     # available spells across every school (Arcane / Fire / Frost) rise under Skill1..N.
+    # Because WoW persists the filter toggle within a client session, skip toggling if
+    # the live frame confirms red unavailable rows are already hidden.
     runtime.phase('town_filter_trainer')
-    filt_open = click_named_button(runtime, UIPARENT_TRAINER_FILTER_ARROW, 'ClassTrainerFrameFilterDropDownButton', budget=4.0)
-    filt_unavail = None
-    if filt_open['ok']:
-        runtime.sleep(0.25)
-        for u_xy in (UIPARENT_TRAINER_FILTER_UNAVAIL, UIPARENT_TRAINER_FILTER_UNAVAIL_ALT, (260, 242)):
-            cand = click_named_button(runtime, u_xy, 'DropDownList1Button2', budget=3.0)
-            filt_unavail = cand
-            if cand['ok']:
-                break
-        runtime.sleep(0.35)
-        runtime.io.capture(runtime.telemetry.capture, 'trainer_filtered.png')
-    rec['filter'] = dict(open=filt_open, hide_unavailable=filt_unavail)
+    pre_filter_img = runtime.telemetry.capture()
+    has_red_unavail = _trainer_frame_has_red_unavailable(pre_filter_img)
+    if has_red_unavail is False:
+        rec['filter'] = dict(skipped='unavailable_already_hidden', open=None, hide_unavailable=None)
+    else:
+        filt_open = click_named_button(runtime, UIPARENT_TRAINER_FILTER_ARROW, 'ClassTrainerFrameFilterDropDownButton', budget=4.0)
+        filt_unavail = None
+        if filt_open['ok']:
+            runtime.sleep(0.25)
+            for u_xy in (UIPARENT_TRAINER_FILTER_UNAVAIL, UIPARENT_TRAINER_FILTER_UNAVAIL_ALT, (260, 242)):
+                cand = click_named_button(runtime, u_xy, 'DropDownList1Button2', budget=3.0)
+                filt_unavail = cand
+                if cand['ok']:
+                    break
+            runtime.sleep(0.35)
+            runtime.io.capture(runtime.telemetry.capture, 'trainer_filtered.png')
+        rec['filter'] = dict(open=filt_open, hide_unavailable=filt_unavail)
 
     # Train all available spells school-by-school without ever clicking header Skill1.
     runtime.phase('town_train_spells')
