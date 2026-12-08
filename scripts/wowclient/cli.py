@@ -967,7 +967,7 @@ def cmd_bind_spells(args):
 def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
                        stop_at_level=None, bag_full_limit=0,
                        min_level=None, max_level=None, max_target_hp=None,
-                       min_hp_pct=90, min_mana=260,
+                       min_hp_pct=80, min_mana=260,
                        no_loot=False, auto_loot=False, no_consumables=False,
                        nova_key=None, fire_blast_key=None, blink_key=None,
                        icy_veins_key=None, evocation_key=None,
@@ -1029,8 +1029,9 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         evocation_key=_action_key_vk(evocation_key, default=default_bar.evocation_key),
         fire_blast_after_fireballs=3 if is_duskwood else default_bar.fire_blast_after_fireballs,
         fire_blast_execute_hp_pct=0.25,
-        fire_blast_execute_hp_abs=125 if is_duskwood else 0,
-        fire_blast_execute_min_casts=1 if is_duskwood else default_bar.fire_blast_execute_min_casts,
+        fire_blast_execute_hp_abs=155 if is_duskwood else 0,
+        fire_blast_execute_min_casts=3 if is_duskwood else default_bar.fire_blast_execute_min_casts,
+        fire_blast_weave_close_casts=4 if is_duskwood else default_bar.fire_blast_weave_close_casts,
         prefer_frostbolt=(not fireball_rotation) if (is_crescent or is_westfall_south or is_duskwood or frost_rotation) else False,
         combat_skills=parsed_combat_skills,
         escape_skills=parsed_escape_skills if parsed_escape_skills is not None else default_bar.escape_skills,
@@ -1039,10 +1040,10 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7)))
     )
     max_lvl = max_level if max_level is not None else (
-        22 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
+        23 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
     )
     max_hp = max_target_hp if max_target_hp is not None else (
-        550 if (is_duskwood or is_crescent or is_westfall_south) else (290 if is_westfall else 180)
+        620 if is_duskwood else (550 if (is_crescent or is_westfall_south) else (290 if is_westfall else 180))
     )
     if is_duskwood:
         excluded_hashes = frozenset({HASH_WILD_TURKEY, HASH_STITCHES, HASH_MORLADIM, HASH_LUPOS, HASH_MORBENT_FEL})
@@ -1077,6 +1078,10 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         time_budget_s=budget,
         no_gain_limit_s=no_gain_limit,
         arrival_radius=0.0028 if is_duskwood else (0.0024 if (is_crescent or is_westfall_south) else PatrolConfig.arrival_radius),
+        cruise_heading_tolerance=0.34 if is_duskwood else PatrolConfig.cruise_heading_tolerance,
+        tab_interval_s=0.42 if is_duskwood else PatrolConfig.tab_interval_s,
+        critter_tab_interval_s=0.22 if is_duskwood else PatrolConfig.critter_tab_interval_s,
+        cautious_scan_interval_s=20.0 if is_duskwood else PatrolConfig.cautious_scan_interval_s,
         enable_loot=not no_loot,
         loot_budget_s=2.4 if is_duskwood else PatrolConfig.loot_budget_s,
         auto_loot=auto_loot,
@@ -1438,7 +1443,7 @@ def build_parser():
     p_pat.add_argument('--min-level', type=int, default=None, help='Minimum ordinary target level (profile default: 7 Eastvale / 9 Westfall)')
     p_pat.add_argument('--max-level', type=int, default=None, help='Maximum ordinary target level (profile default: 10 Eastvale / 13 Westfall)')
     p_pat.add_argument('--max-target-hp', type=int, default=None, help='Maximum ordinary target max_health (profile default: 180 Eastvale / 290 Westfall)')
-    p_pat.add_argument('--min-hp-pct', type=int, default=90)
+    p_pat.add_argument('--min-hp-pct', type=int, default=80)
     p_pat.add_argument('--min-mana', type=int, default=260)
     p_pat.add_argument('--no-loot', action='store_true')
     p_pat.add_argument('--auto-loot', action='store_true')
@@ -1477,7 +1482,7 @@ def build_parser():
     p_auto.add_argument('--min-level', type=int, default=None)
     p_auto.add_argument('--max-level', type=int, default=None)
     p_auto.add_argument('--max-target-hp', type=int, default=None)
-    p_auto.add_argument('--min-hp-pct', type=int, default=90)
+    p_auto.add_argument('--min-hp-pct', type=int, default=80)
     p_auto.add_argument('--min-mana', type=int, default=260)
     p_auto.add_argument('--no-loot', action='store_true')
     p_auto.add_argument('--auto-loot', action='store_true')

@@ -330,6 +330,7 @@ class ActionBarConfig:
     fire_blast_execute_hp_pct: float = 0.25
     fire_blast_execute_hp_abs: int = 0
     fire_blast_execute_min_casts: int = 2
+    fire_blast_weave_close_casts: int = 0
     prefer_frostbolt: bool = False
     water_key: Any = VK_9
     food_key: Any = VK_0

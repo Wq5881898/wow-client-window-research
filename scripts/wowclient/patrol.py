@@ -350,18 +350,14 @@ DUSKWOOD_NW_POLYGON = (
     (0.0950, 0.3150),  # V11: East clearance passing Sven's Camp (0.078,0.340)
 )
 DUSKWOOD_NW_LOOP = (
-    (0.1240, 0.3520),  # P0:  South-mid Hushed Bank east turnaround (prunes barren SW tail y>0.36)
-    (0.1260, 0.3180),  # P1:  North-mid Hushed Bank east lane (west of Forlorn Rowe & cemetery)
-    (0.1420, 0.2890),  # P2:  Inner elbow turning east
-    (0.1740, 0.2860),  # P3:  North of Forlorn Rowe safe bench
-    (0.2050, 0.2850),  # P4:  Central-south Darkened Bank (high-yield wolf/spider core, former c7)
-    (0.2240, 0.2850),  # P5:  East turnaround south (high-yield core, former c8; west of multi-add cluster)
-    (0.2240, 0.2770),  # P6:  East turnaround north (strictly south of Lupos buffer y<=0.273)
-    (0.1980, 0.2770),  # P7:  North-central Darkened Bank south-flank (strictly south of Lupos y<=0.273)
-    (0.1650, 0.2740),  # P8:  North-west Darkened Bank ridge (high-yield core, former c11; y>0.273)
-    (0.1280, 0.2740),  # P9:  NW Hushed Bank north transition (strictly south of y<=0.273 & river)
-    (0.1080, 0.2920),  # P10: West Hushed Bank north (high-yield core, former c13; east of river)
-    (0.1060, 0.3350),  # P11: West Hushed Bank mid (high-yield core, former c14; east of Sven's Camp)
+    (0.1220, 0.3260),  # P0:  Hushed Bank south-mid turnaround (prunes 0-kill y>0.33 & river-hugging x<0.114)
+    (0.1280, 0.2960),  # P1:  Hushed Bank inner elbow north (clears V6 & Forlorn Rowe)
+    (0.1680, 0.2860),  # P2:  North of Forlorn Rowe safe bench
+    (0.2120, 0.2850),  # P3:  Central-east Darkened Bank core turnaround (top wolf/spider cluster; trims 0-kill east edge)
+    (0.1960, 0.2760),  # P4:  North-central Darkened Bank south-flank (strictly south of Lupos buffer y<=0.273)
+    (0.1620, 0.2745),  # P5:  North-west Darkened Bank ridge (high-yield core; y>0.273)
+    (0.1280, 0.2745),  # P6:  NW Hushed Bank north core (high-yield core; strictly south of y<=0.273 & river)
+    (0.1140, 0.2960),  # P7:  West Hushed Bank north core (pulled inland from river x=0.106..0.108 -> 0.114)
 )
 
 
@@ -823,7 +819,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         )
         xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
         effective_return_radius = (
-            max(cfg.return_to_field_radius, 0.095)
+            max(cfg.return_to_field_radius, 0.130)
             if safe_start_corridor and cfg.return_to_field_radius > 0
             else cfg.return_to_field_radius
         )
@@ -925,7 +921,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         )
         xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
         effective_return_radius = (
-            max(cfg.return_to_field_radius, 0.095)
+            max(cfg.return_to_field_radius, 0.130)
             if safe_start_corridor and cfg.return_to_field_radius > 0
             else cfg.return_to_field_radius
         )

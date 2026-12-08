@@ -568,7 +568,7 @@ _HIGH_THREAT_NAME_HASHES = (
 
 
 def _can_multi_attacker_harvest(state, guid, ctx, bar):
-    """True when player is healthy (>=70% HP) and primary target is non-elite, <=Lv+1, and low HP (<=30% or execute)."""
+    """True when player is healthy (>=65% HP) and primary target is non-elite, <=Lv+1, and in execute/harvest range."""
     if ctx.multi_harvest_used:
         return False
     if state.get('dead') or state.get('chat_open') or state.get('game_menu') or state.get('speed'):
@@ -577,7 +577,7 @@ def _can_multi_attacker_harvest(state, guid, ctx, bar):
         return False
     max_hp = int(state.get('max_health') or 0)
     hp = int(state.get('health') or 0)
-    if max_hp <= 0 or hp * 100 < max_hp * 70:
+    if max_hp <= 0 or hp * 100 < max_hp * 65:
         return False
     if state.get('power', 0) < 25:
         return False
@@ -598,10 +598,19 @@ def _can_multi_attacker_harvest(state, guid, ctx, bar):
     t_max = int(state.get('target_max_health') or 0)
     if t_hp <= 0:
         return False
+    dist = state.get('target_distance', 0) or 0
+    fb_in_range = not (0 < dist < 1000.0 and dist > 20.0)
     low_pct = t_max > 0 and t_hp * 10 <= t_max * 3
     low_abs = bar.fire_blast_execute_hp_abs > 0 and t_hp <= int(bar.fire_blast_execute_hp_abs)
     low_one_hit = ctx.observed_hit > 0 and t_hp <= int(ctx.observed_hit)
-    return bool(low_pct or low_abs or low_one_hit)
+    deep_fb_harvest = (
+        ctx.primary_casts_started() >= 4
+        and bar.fire_blast_key is not None
+        and fb_in_range
+        and t_hp <= max(155, int(bar.fire_blast_execute_hp_abs))
+        and (t_max <= 0 or t_hp * 100 <= t_max * 40)
+    )
+    return bool(low_pct or low_abs or low_one_hit or deep_fb_harvest)
 
 
 def engage_single_target(state, guid, *, read, send, running, multiple,
@@ -682,7 +691,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         and not t['dead']
                         and not below_retreat_health(t)
                         and mhp > 0
-                        and int(t.get('health') or 0) * 100 >= mhp * 70
+                        and int(t.get('health') or 0) * 100 >= mhp * 65
                     )
 
                 def _can_harvest_cast(t):
@@ -713,7 +722,10 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         None,
                     )
                     fb_tr = ctx.tracker_for('fire_blast', bar.fire_blast_cooldown_s)
+                    fb_dist = state.get('target_distance', 0) or 0
+                    fb_in_range = not (0 < fb_dist < 1000.0 and fb_dist > 20.0)
                     if (bar.fire_blast_key is not None
+                            and fb_in_range
                             and _can_harvest_cast(state)
                             and state.get('power', 0) >= bar.fire_blast_min_mana
                             and fb_tr.ready(state, clock(), min_mana=bar.fire_blast_min_mana, spell_id=bar.fire_blast_spell, require_known=False)):

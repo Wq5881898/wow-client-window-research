@@ -53,6 +53,7 @@ class SkillSpec:
     execute_hp_pct: float = 0.0
     execute_hp_abs: int = 0
     execute_min_casts: int = 1
+    weave_close_casts: int = 0
     require_melee: bool = False
     require_aligned_heading: bool = False
     max_heading_err_rad: float = 0.26
@@ -168,6 +169,7 @@ class CombatContext:
     turns_used: int = 0
     not_ready_retries: int = 0
     multi_harvest_used: bool = False
+    last_fb_oor_primary_casts: int = -999
     casts: list = field(default_factory=list)
     facing_turns: list = field(default_factory=list)
     cooldowns: dict = field(default_factory=dict)
@@ -342,16 +344,32 @@ class FireBlastCombatSkill(CombatSkillModule):
         primary_n = ctx.primary_casts_started()
         t_hp = int(state.get('target_health') or 0)
         t_max = int(state.get('target_max_health') or 0)
-        engaged = primary_n >= sp.execute_min_casts or (sp.execute_min_casts <= 0 and state.get('combat'))
+        took_hit = state.get('health', 0) < ctx.start_hp
+        known_close = 0 < dist < 1000.0 and dist <= sp.max_range_yd
+        engaged = (
+            primary_n >= sp.execute_min_casts
+            or took_hit
+            or known_close
+            or (sp.execute_min_casts <= 0 and state.get('combat'))
+        )
         if engaged and t_hp > 0:
             hp_pct = (float(t_hp) / float(t_max)) if t_max > 0 else 1.0
             low_pct = sp.execute_hp_pct > 0 and t_max > 0 and hp_pct <= sp.execute_hp_pct
-            low_abs = sp.execute_hp_abs > 0 and t_hp <= int(sp.execute_hp_abs) and hp_pct <= 0.35
+            low_abs = sp.execute_hp_abs > 0 and t_hp <= int(sp.execute_hp_abs) and hp_pct <= 0.40
             low_one_hit = ctx.observed_hit > 0 and t_hp <= int(ctx.observed_hit) and hp_pct <= 0.30
             if low_pct or low_abs or low_one_hit:
                 return 'execute'
 
         if primary_n >= max(0, int(sp.min_primary_casts)):
+            # Suppress mid-fight weave probes while a chilled 30yd pull hasn't closed to <=20yd yet:
+            # fire immediately once target has closed (took_hit / known_close), or after weave_close_casts.
+            if not took_hit and not known_close:
+                if sp.weave_close_casts > 0 and primary_n < int(sp.weave_close_casts):
+                    return None
+                if sp.min_primary_casts >= 3 and ctx.icy_veins_active(state, now) and primary_n < int(sp.min_primary_casts) + 1:
+                    return None
+                if ctx.last_fb_oor_primary_casts >= 0 and primary_n < ctx.last_fb_oor_primary_casts + 2:
+                    return None
             return 'weave'
         return None
 
@@ -404,6 +422,7 @@ class FireBlastCombatSkill(CombatSkillModule):
             return 'continue', state
         if fb_res == 'out_of_range':
             ctx.skill_counts['fire_blast_out_of_range'] += 1
+            ctx.last_fb_oor_primary_casts = ctx.primary_casts_started()
             tr.record_range_backoff(clock(), sp.range_retry_s)
             return 'fallthrough', state
         if fb_res == 'facing':
@@ -546,32 +565,38 @@ class PrimaryCastSkill(CombatSkillModule):
                 break
             if not t['casting'] and (saw_casting or (clock() - cast_start) > fallback_cast_s):
                 hp_at_finish = t.get('target_health', 0)
-                sleep(0.08)
-                cur = read()
                 # Smart projectile-in-flight overkill settle:
-                # If the mob's remaining HP is within one bolt (~1.15x observed_hit), wait
-                # briefly (<= 0.35s) for the in-flight bolt to land so we don't fire a wasted
-                # Fire Blast (`target_gone`) or start an unnecessary extra bolt (`cast_identity`).
-                if (ctx.observed_hit > 0
-                        and cur.get('combat')
-                        and not cur.get('dead')
-                        and not cur.get('target_dead')
-                        and cur.get('target_guid') == ctx.guid
-                        and 0 < cur.get('target_health', 0) <= int(ctx.observed_hit * 1.15)
-                        and cur.get('target_health', 0) == hp_at_finish):
-                    ctx.skill_counts['overkill_waits'] += 1
-                    flight_until = min(ctx.finish_deadline or ctx.deadline, clock() + 0.35)
-                    while running() and clock() < flight_until:
-                        sleep(0.04)
-                        cur = read()
-                        if (cur['dead'] or multiple(cur, ctx.guid) or below_retreat_health(cur)
-                                or cur['target_dead'] or cur['target_guid'] != ctx.guid
-                                or not cur['combat']):
-                            if cur['target_dead'] or cur['target_guid'] != ctx.guid or not cur['combat']:
-                                ctx.skill_counts['overkill_kills_saved'] += 1
-                            break
-                        if cur.get('target_health', 0) < hp_at_finish:
-                            break
+                # Only pause briefly when remaining target HP is within ~1 Frostbolt hit
+                # (<= min(115, 1.10 * observed_hit)) so crit/FireBlast-inflated observed_hit
+                # never triggers futile waits on high-HP targets; chain-cast with zero pause otherwise.
+                overkill_limit = min(115, int(ctx.observed_hit * 1.10)) if ctx.observed_hit > 0 else 0
+                if (overkill_limit > 0
+                        and t.get('combat')
+                        and not t.get('dead')
+                        and not t.get('target_dead')
+                        and t.get('target_guid') == ctx.guid
+                        and 0 < hp_at_finish <= overkill_limit):
+                    sleep(0.08)
+                    cur = read()
+                    if (cur.get('combat')
+                            and not cur.get('dead')
+                            and not cur.get('target_dead')
+                            and cur.get('target_guid') == ctx.guid
+                            and 0 < cur.get('target_health', 0) <= overkill_limit
+                            and cur.get('target_health', 0) == hp_at_finish):
+                        ctx.skill_counts['overkill_waits'] += 1
+                        flight_until = min(ctx.finish_deadline or ctx.deadline, clock() + 0.35)
+                        while running() and clock() < flight_until:
+                            sleep(0.04)
+                            cur = read()
+                            if (cur['dead'] or multiple(cur, ctx.guid) or below_retreat_health(cur)
+                                    or cur['target_dead'] or cur['target_guid'] != ctx.guid
+                                    or not cur['combat']):
+                                if cur['target_dead'] or cur['target_guid'] != ctx.guid or not cur['combat']:
+                                    ctx.skill_counts['overkill_kills_saved'] += 1
+                                break
+                            if cur.get('target_health', 0) < hp_at_finish:
+                                break
                 break
             sleep(0.04)
         return 'continue', cur
@@ -667,6 +692,7 @@ def _default_combat_specs(bar):
             execute_hp_pct=bar.fire_blast_execute_hp_pct,
             execute_hp_abs=bar.fire_blast_execute_hp_abs,
             execute_min_casts=bar.fire_blast_execute_min_casts,
+            weave_close_casts=bar.fire_blast_weave_close_casts,
             require_known_spell=False,
             range_retry_s=4.5,
             failed_backoff_s=2.0,

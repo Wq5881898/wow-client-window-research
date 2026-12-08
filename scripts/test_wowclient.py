@@ -9939,7 +9939,7 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
             fire_blast_after_fireballs=2,
             fire_blast_execute_hp_pct=0.25,
             fire_blast_execute_hp_abs=125,
-            fire_blast_cooldown_s=8.5,
+            fire_blast_cooldown_s=8.0,
             combat_skills=('fire_blast', 'frostbolt'),
         )
         res = engage_single_target(
@@ -11543,7 +11543,7 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
         )
         self.assertFalse(cfg_nl.enable_loot)
         self.assertTrue(cfg_nl.enable_cautious_scan)
-        self.assertEqual(cfg_nl.cautious_scan_interval_s, 13.0)
+        self.assertEqual(cfg_nl.cautious_scan_interval_s, 20.0)
 
         # Lazy cautious_scan must NOT trigger during a 10s empty patrol (<13.0s),
         # and MUST trigger once continuous empty patrol reaches >=13.0s.
@@ -12177,6 +12177,296 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
         self.assertEqual(walk_args.route, 'goldshire-innkeeper')
         walk_out = parser.parse_args(['walk', '--route', 'innkeeper-road'])
         self.assertEqual(walk_out.route, 'innkeeper-road')
+
+
+class Top123EfficiencyOptimizationTests(unittest.TestCase):
+    def test_top1_rest_hp_only_skips_water_and_exits_at_82pct(self):
+        from wowclient.constants import VK_0, VK_9, VK_F1, VK_F4
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        tapped = []
+        hp = [750]  # 75% < 80% triggers rest
+        mp = [1300]  # 65% of 2000 (>= 55% AND >= 260 min_mana -> MUST NOT drink!)
+        eating = [False]
+
+        class _HpOnlyRT:
+            running = True
+            observed_max_power = 2000
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if eating[0]:
+                    hp[0] = min(1000, hp[0] + 40)
+
+            def phase(self, _name):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_0:
+                    eating[0] = True
+
+            def read(self):
+                return make_state(
+                    health=hp[0],
+                    max_health=1000,
+                    power=mp[0],
+                    max_power=2000,
+                    consumables_telemetry=True,
+                    has_water=True,
+                    has_food=True,
+                    drinking=False,
+                    eating=eating[0],
+                )
+
+        after = rest_until_ready(_HpOnlyRT())
+        self.assertIn(VK_0, tapped)
+        self.assertNotIn(VK_9, tapped)
+        self.assertNotIn(VK_F1, tapped)
+        self.assertNotIn(VK_F4, tapped)
+        # Stops right after reaching >= 82% HP without waiting to drink to 80% mana (1600)
+        self.assertGreaterEqual(after['health'], 820)
+        self.assertLess(after['health'], 900)
+        self.assertEqual(after['power'], 1300)
+
+    def test_top1_rest_low_mana_under_45pct_still_drinks_to_80pct(self):
+        from wowclient.constants import VK_0, VK_9
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        tapped = []
+        hp = [740]  # 74% < 80% triggers rest
+        mp = [800]  # 40% of 2000 (< 45% mp_trigger_pct -> MUST drink to 80% = 1600!)
+        eating = [False]
+        drinking = [False]
+
+        class _LowMpRT:
+            running = True
+            observed_max_power = 2000
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if eating[0]:
+                    hp[0] = min(1000, hp[0] + 50)
+                if drinking[0]:
+                    mp[0] = min(2000, mp[0] + 150)
+
+            def phase(self, _name):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_0:
+                    eating[0] = True
+                elif vk == VK_9:
+                    drinking[0] = True
+
+            def read(self):
+                return make_state(
+                    health=hp[0],
+                    max_health=1000,
+                    power=mp[0],
+                    max_power=2000,
+                    consumables_telemetry=True,
+                    has_water=True,
+                    has_food=True,
+                    drinking=drinking[0],
+                    eating=eating[0],
+                )
+
+        after = rest_until_ready(_LowMpRT())
+        self.assertIn(VK_9, tapped)
+        self.assertIn(VK_0, tapped)
+        self.assertGreaterEqual(after['power'], 1600)
+        self.assertGreaterEqual(after['health'], 800)
+
+    def test_top1_default_min_hp_80_and_conjure_water_batch_20_bottles(self):
+        from wowclient.cli import _build_patrol_spec, build_parser
+        from wowclient.targeting import conjure_water_batch
+
+        pat_args = build_parser().parse_args(['patrol', '--profile', 'duskwood-nw'])
+        auto_args = build_parser().parse_args(['auto', '--profile', 'duskwood-nw'])
+        self.assertEqual(pat_args.min_hp_pct, 80)
+        self.assertEqual(auto_args.min_hp_pct, 80)
+        cfg, _, _, _ = _build_patrol_spec('duskwood-nw')
+        self.assertEqual(cfg.target_policy.min_player_hp_pct, 80)
+
+        # At Lv22 (6 bottles/cast), default conjure_water_batch (target_bottles=20) casts 4 times (24 bottles).
+        now = [0.0]
+        seq = [1]
+        bar = ActionBarConfig()
+        sim = {'power': 1800, 'has_water': False, 'casting_ticks': 0}
+
+        class _Lv22WaterRT:
+            running = True
+            observed_max_power = 1800
+
+            @staticmethod
+            def clock():
+                return now[0]
+
+            @staticmethod
+            def sleep(dt):
+                now[0] += dt
+
+            @staticmethod
+            def tap_key(vk):
+                if vk == bar.conjure_water_key:
+                    sim['power'] = max(0, sim['power'] - 180)
+                    sim['has_water'] = True
+                    sim['casting_ticks'] = 1
+
+            @staticmethod
+            def read(allow_ui_open=True):
+                seq[0] += 1
+                casting = sim['casting_ticks'] > 0
+                if casting:
+                    sim['casting_ticks'] -= 1
+                return make_state(
+                    seq=seq[0], level=22, health=967, max_health=967,
+                    power=sim['power'], has_water=sim['has_water'],
+                    casting=casting, consumables_telemetry=True,
+                )
+
+        rt = _Lv22WaterRT()
+        _st, casts, bottles = conjure_water_batch(rt, rt.read(), action_bar=bar, deadline=60.0)
+        self.assertEqual(casts, 4)
+        self.assertEqual(bottles, 24)
+
+    def test_top2_fire_blast_range_suppression_first_two_casts_and_melee_execute(self):
+        from wowclient.cli import _build_patrol_spec
+        from wowclient.rotation import CombatContext, build_combat_rotation
+
+        _cfg, _, _, bar = _build_patrol_spec('duskwood-nw', budget=1200.0)
+        self.assertEqual(bar.fire_blast_execute_hp_abs, 155)
+        self.assertEqual(bar.fire_blast_execute_min_casts, 3)
+        self.assertEqual(bar.fire_blast_weave_close_casts, 4)
+
+        rot = build_combat_rotation(bar)
+        fb = rot.get('fire_blast')
+        ctx = CombatContext(guid='0xWOLF', start_hp=967, deadline=30.0)
+
+        # After 2 Frostbolts (mob still closing from 30yd, player undamaged): suppressed even at 150 HP!
+        ctx.casts = [dict(spell='frostbolt', result='started')] * 2
+        st_far_low = make_state(level=22, health=967, max_health=967, power=1500, combat=True,
+                                target_health=150, target_max_health=500, target_distance=6552.6)
+        self.assertIsNone(fb.trigger_mode(st_far_low, ctx, 5.0))
+
+        # If player took melee hit (closed to melee), execute fires immediately even at 2 casts!
+        st_melee_low = make_state(level=22, health=920, max_health=967, power=1500, combat=True,
+                                  target_health=150, target_max_health=500, target_distance=6552.6)
+        self.assertEqual(fb.trigger_mode(st_melee_low, ctx, 5.0), 'execute')
+
+        # After 3 Frostbolts: undamaged + target still 240 HP (>155) -> weave suppressed until close or 4th cast!
+        ctx.casts = [dict(spell='frostbolt', result='started')] * 3
+        st_far_mid = make_state(level=22, health=967, max_health=967, power=1500, combat=True,
+                                target_health=240, target_max_health=500, target_distance=6552.6)
+        self.assertIsNone(fb.trigger_mode(st_far_mid, ctx, 7.0))
+
+        # After 3 Frostbolts: target <= 155 HP -> execute fires!
+        self.assertEqual(fb.trigger_mode(st_far_low, ctx, 7.0), 'execute')
+
+        # After 4 Frostbolts: weave fires even if player took 0 damage!
+        ctx.casts = [dict(spell='frostbolt', result='started')] * 4
+        self.assertEqual(fb.trigger_mode(st_far_mid, ctx, 9.5), 'weave')
+
+    def test_top2_multi_harvest_65pct_hp_and_155hp_execute_threshold(self):
+        from wowclient.combat import _can_multi_attacker_harvest
+        from wowclient.constants import ActionBarConfig, VK_8
+        from wowclient.rotation import CombatContext
+
+        bar = ActionBarConfig(prefer_frostbolt=True, fire_blast_key=VK_8, fire_blast_execute_hp_abs=155)
+        ctx = CombatContext(guid='0xGHOUL', start_hp=967, deadline=30.0)
+        ctx.casts = [dict(spell='frostbolt', result='started')] * 4
+
+        # 66% HP + 4 Frostbolts + target at 150/500 HP -> harvest allowed!
+        st_ok = make_state(level=22, health=640, max_health=967, power=900, combat=True,
+                           target_guid='0xGHOUL', target_exists=True, target_attackable=True,
+                           target_dead=False, target_class=1, target_level=22,
+                           target_health=150, target_max_health=500, spell_range=1)
+        self.assertTrue(_can_multi_attacker_harvest(st_ok, '0xGHOUL', ctx, bar))
+
+        # 60% HP (< 65%) -> strictly blocked!
+        st_low_hp = dict(st_ok, health=580)
+        self.assertFalse(_can_multi_attacker_harvest(st_low_hp, '0xGHOUL', ctx, bar))
+
+    def test_top2_smart_overkill_wait_skips_high_hp_after_inflated_observed_hit(self):
+        from wowclient.constants import ActionBarConfig
+        from wowclient.rotation import CombatContext, build_combat_rotation
+
+        def _run_primary_step(target_hp, observed_hit):
+            now = [0.0]
+            casting = [False]
+            t_hp = [target_hp]
+            ctx = CombatContext(guid='0xWOLF', start_hp=967, deadline=30.0, observed_hit=observed_hit, last_target_hp=target_hp)
+            rot = build_combat_rotation(ActionBarConfig(prefer_frostbolt=True, combat_skills=('frostbolt',)))
+            fb_mod = rot.get('frostbolt')
+
+            def read():
+                now[0] += 0.05
+                # Cast finishes after 0.25s; HP stays unchanged to simulate in-flight projectile.
+                c_flag = casting[0] and now[0] < 0.25
+                return make_state(
+                    level=22, health=967, max_health=967, power=1500, combat=True,
+                    casting=c_flag, target_guid='0xWOLF', target_exists=True,
+                    target_attackable=True, target_dead=False, target_health=t_hp[0],
+                    target_max_health=532, spell_range=1,
+                )
+
+            def cast_exec(_st, _sp, _ctx):
+                casting[0] = True
+                st = read()
+                return 'started', [dict(spell='frostbolt', result='started')], [], st
+
+            executors = dict(
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                read=read,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                can_act=lambda _s: True,
+                primary_cast=cast_exec,
+                facing_correct=lambda st, _sp: ('ok', st),
+            )
+            fb_mod.execute(read(), ctx, executors)
+            return ctx.skill_counts['overkill_waits'], now[0]
+
+        # Even if observed_hit=220 (crit/FB combo), target at 180 HP (>115) skips overkill_wait with zero pause!
+        waits_hi, elapsed_hi = _run_primary_step(target_hp=180, observed_hit=220)
+        self.assertEqual(waits_hi, 0)
+
+        # Target at 105 HP (<=115) waits for in-flight bolt!
+        waits_lo, elapsed_lo = _run_primary_step(target_hp=105, observed_hit=220)
+        self.assertEqual(waits_lo, 1)
+        self.assertGreater(elapsed_lo, elapsed_hi + 0.25)
+
+    def test_top3_duskwood_pruned_8_waypoint_loop_and_fast_patrol_tuning(self):
+        from wowclient.cli import _build_patrol_spec
+        from wowclient.patrol import DUSKWOOD_NW_LOOP
+        from wowclient.targeting import effective_max_target_level
+
+        self.assertEqual(len(DUSKWOOD_NW_LOOP), 8)
+        for pt in DUSKWOOD_NW_LOOP:
+            self.assertGreaterEqual(pt[0], 0.114, pt)
+            self.assertLessEqual(pt[0], 0.215, pt)
+            self.assertGreater(pt[1], 0.273, pt)
+            self.assertLessEqual(pt[1], 0.330, pt)
+
+        cfg, _, _, _ = _build_patrol_spec('duskwood-nw', budget=1200.0, cautious_scan=True, chase_rng0=True, no_loot=True)
+        self.assertAlmostEqual(cfg.cruise_heading_tolerance, 0.34, places=3)
+        self.assertAlmostEqual(cfg.tab_interval_s, 0.42, places=3)
+        self.assertAlmostEqual(cfg.critter_tab_interval_s, 0.22, places=3)
+        self.assertAlmostEqual(cfg.cautious_scan_interval_s, 20.0, places=3)
+        self.assertEqual(cfg.target_policy.max_level, 23)
+        self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 22), 23)
+        self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 20), 21)
 
 
 if __name__ == '__main__':

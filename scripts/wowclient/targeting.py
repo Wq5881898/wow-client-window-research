@@ -408,8 +408,10 @@ def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=Non
     return True, 'evocated', cur
 
 
-def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
+def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
                      target_mana_pct=80, eat_when_sitting_hp_pct=95,
+                     hp_only_target_pct=82, mp_trigger_pct=45,
+                     hp_only_min_mp_pct=55,
                      use_consumables=True, auto_conjure=True,
                      conjure_min_mana=60, conjure_verify_s=2.6,
                      buff_verify_s=1.2,
@@ -419,11 +421,15 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                      action_bar=None, timeout=45.0, max_transient_recoveries=3):
     """Recover HP/MP via conjured water/food while staying immediately interruptible by combat or death.
 
-    - Triggers rest when HP < `min_hp_pct` (default 90%) OR mana < `min_mana`.
-    - Once resting, drinks all the way to `max(min_mana, target_mana_pct% of max_power)`
-      (default 80% of max mana) so the mage never interrupts drinking at low mana.
+    - Triggers rest when HP < `min_hp_pct` (default 80%) OR mana < `min_mana`.
+    - Trigger-reason routing (decoupled HP-only vs MP rest):
+      * Only requires drinking to `max(min_mana, target_mana_pct% of max_power)` (default 80%)
+        when `force_rest_to_target`, `power < min_mana`, OR entry mana < `mp_trigger_pct` (45%).
+      * When entered solely for low HP while `power >= min_mana` and `power >= hp_only_min_mp_pct`
+        (55%), recovers HP to `max(min_hp_pct, hp_only_target_pct)` (default 82%) and exits
+        immediately without forcing a water/drinking cycle.
     - Whenever sitting down to drink, also eats simultaneously if HP < `eat_when_sitting_hp_pct`
-      (default 95%) so HP stays cleanly above 90%.
+      (default 95%) so HP stays cleanly topped up.
     - When `consumables_telemetry` is present (WowProbeLive bit 6), uses exact `has_water` /
       `has_food` stock bits and `drinking` / `eating` aura bits to conjure immediately when out
       of stock or retry when a tap fails — eliminating passive-regen false positives.
@@ -496,6 +502,18 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
     if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= init_mp_gate:
         return state
 
+    # Trigger-reason routing:
+    # Only enforce full drinking to `target_mana_pct` (80%) when mana triggered rest
+    # (`power < min_mana`, `power < mp_trigger_pct` [45%], or `force_rest_to_target`).
+    # When entered solely for low HP while mana >= hp_only_min_mp_pct (55%), recover HP
+    # to `max(min_hp_pct, hp_only_target_pct)` (82%) and exit immediately without drinking.
+    require_full_mana = bool(
+        force_rest_to_target
+        or state['power'] < min_mana
+        or (init_max_mp > 0 and state['power'] * 100 < mp_trigger_pct * init_max_mp)
+    )
+    hp_goal_pct = min_hp_pct if require_full_mana else max(min_hp_pct, hp_only_target_pct)
+
     runtime.phase('rest')
     deadline = runtime.clock() + timeout
     evo_tracker = evocation_tracker
@@ -530,11 +548,11 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
             )
         )
         max_mp = _effective_max_power(state)
-        if water_unavailable:
+        if water_unavailable or not require_full_mana:
             target_mp = min_mana
         else:
             target_mp = max(min_mana, int(target_mana_pct * max_mp / 100)) if (target_mana_pct and max_mp > 0) else min_mana
-        need_hp = state['health'] * 100 < min_hp_pct * state['max_health']
+        need_hp = state['max_health'] > 0 and state['health'] * 100 < hp_goal_pct * state['max_health']
         need_mp = state['power'] < target_mp
         if not need_hp and not need_mp:
             return state
@@ -569,7 +587,7 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                         runtime,
                         state,
                         action_bar=bar,
-                        target_bottles=40,
+                        target_bottles=20,
                         conjure_min_mana=conjure_min_mana,
                         deadline=deadline,
                     )
@@ -698,11 +716,11 @@ def estimated_water_per_cast(player_level):
     return 2
 
 
-def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=40,
+def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=20,
                         conjure_min_mana=60, deadline=None,
                         allow_ui_open=False, in_water_fn=None,
                         max_casts=22):
-    """Conjure a batch of water (default >= 2 full stacks = 40 bottles) out of combat.
+    """Conjure a batch of water (default >= 1 full stack = 20 bottles) out of combat.
 
     Drinks 1 conjured water mid-batch if mana drops below cast cost, and aborts
     immediately on combat, death, movement, water immersion, UI open, or stop.
@@ -787,11 +805,11 @@ def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=40,
     return state, casts_done, casts_done * per_cast
 
 
-def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
+def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
                       target_mana_pct=80, eat_when_sitting_hp_pct=95,
                       use_consumables=True, auto_conjure=True,
                       conjure_min_mana=60, buff_min_mana=60,
-                      target_water_bottles=40,
+                      target_water_bottles=20,
                       post_conjure_rest_budget_s=40.0,
                       evocation_tracker=None,
                       action_bar=None, timeout=45.0,
