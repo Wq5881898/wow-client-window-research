@@ -517,7 +517,7 @@ class PatrolConfig:
     critter_tab_interval_s: float = 0.30
     prefer_target_macro: bool = False
     enable_loot: bool = True
-    loot_budget_s: float = 3.0
+    loot_budget_s: float = 2.0
     auto_loot: bool = False
     use_consumables: bool = True
     facing_offsets: tuple = OPPOSITE_THEN_SIDES
@@ -541,8 +541,9 @@ class PatrolConfig:
     chase_rng0_budget_s: float = 2.0
     chase_rng0_cooldown_s: float = 12.0
     enable_cautious_scan: bool = False
-    cautious_scan_interval_s: float = 13.0
+    cautious_scan_interval_s: float = 5.0
     cautious_scan_angle_rad: float = 0.96
+    cautious_scan_alternating: bool = True
     cautious_scan_close_in_s: float = 2.2
     skip_arrival_settle: bool = False
     walk_y_rate: float = DEFAULT_WALK_Y_RATE
@@ -590,6 +591,9 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         conjure_min_mana=policy_cfg.rest.conjure_min_mana,
         buff_min_mana=policy_cfg.rest.buff_min_mana,
         post_conjure_rest_budget_s=policy_cfg.rest.post_conjure_rest_budget_s,
+        redrink_debounce_s=policy_cfg.rest.redrink_debounce_s,
+        max_drink_bottles=policy_cfg.rest.max_drink_bottles,
+        max_eat_items=policy_cfg.rest.max_eat_items,
     )
     started = runtime.clock()
     summary = dict(
@@ -620,8 +624,13 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         legs=[],
         weaves=0,
         cautious_scans=0,
+        cautious_scan_left=0,
+        cautious_scan_right=0,
         cautious_scan_hits=0,
         cautious_scan_close_ins=0,
+        loot_attempts=0,
+        loot_succeeded=0,
+        loot_rate=0.0,
         chase_rng0_starts=0,
         chase_rng0_hits=0,
         chase_rng0_timeouts=0,
@@ -677,7 +686,9 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         summary['elapsed_s'] = round(elapsed, 2)
         summary['xp_total_gain'] = total_xp
         summary['xp_per_hour'] = round(total_xp * 3600.0 / elapsed, 1)
-        summary['kills_with_xp'] = len(summary['gains'])
+        kills = len(summary['gains'])
+        summary['kills_with_xp'] = kills
+        summary['loot_rate'] = round(summary['loot_succeeded'] / kills, 4) if kills > 0 else 0.0
         summary['max_gap_between_kills_s'] = round(max(gaps), 2) if gaps else None
         if end_state is not None:
             summary['final'] = end_state
@@ -720,6 +731,32 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                      escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
     policy_cfg = policy_cfg or cfg.policy_config or BotPolicyConfig()
     eff_rest_cfg = eff_rest_cfg or policy_cfg.rest
+    eff_cautious_interval_s = (
+        cfg.cautious_scan_interval_s
+        if cfg.cautious_scan_interval_s != PatrolConfig.cautious_scan_interval_s
+        else policy_cfg.patrol.cautious_scan_interval_s
+    )
+    eff_cautious_angle_rad = (
+        cfg.cautious_scan_angle_rad
+        if cfg.cautious_scan_angle_rad != PatrolConfig.cautious_scan_angle_rad
+        else policy_cfg.patrol.cautious_scan_angle_rad
+    )
+    eff_cautious_alternating = (
+        cfg.cautious_scan_alternating
+        if cfg.cautious_scan_alternating != PatrolConfig.cautious_scan_alternating
+        else policy_cfg.patrol.cautious_scan_alternating
+    )
+    eff_cautious_close_in_s = (
+        cfg.cautious_scan_close_in_s
+        if cfg.cautious_scan_close_in_s != PatrolConfig.cautious_scan_close_in_s
+        else policy_cfg.patrol.cautious_scan_close_in_s
+    )
+    eff_loot_budget_s = (
+        cfg.loot_budget_s
+        if cfg.loot_budget_s != PatrolConfig.loot_budget_s
+        else policy_cfg.patrol.loot_budget_s
+    )
+    next_cautious_side = 'left'
     if cfg.zone_hash == HASH_ZONE_DUSKWOOD:
         if escape_bounds_fn is eastvale_safe_escape_bounds:
             escape_bounds_fn = duskwood_nw_escape_bounds
@@ -1168,8 +1205,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     ts['other_hostile_samples'].append(sample)
 
     def run_cautious_scan(cur_state):
-        """Non-combat patrol_leg pause-and-sweep: left (+angle) Tab, right (-angle) Tab, then recenter."""
-        nonlocal last_cautious_activity_mono, last_scan_mono, last_scan_token
+        """Non-combat patrol_leg pause-and-sweep: alternating single-side (+angle left / -angle right)
+        Tab scan (or both sides when `cautious_scan_alternating=False`), stopping immediately on hit
+        and recentering cleanly on miss."""
+        nonlocal last_cautious_activity_mono, last_scan_mono, last_scan_token, next_cautious_side
         if cur_state.get('speed', 0) > 0:
             stop_end = min(deadline(), runtime.clock() + 0.45)
             while runtime.running and cur_state.get('speed', 0) > 0 and not cur_state['combat'] and not cur_state['dead'] and runtime.clock() < stop_end:
@@ -1180,7 +1219,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             return cur_state, None
 
         orig_heading = cur_state['facing']
-        angle = abs(cfg.cautious_scan_angle_rad)
+        angle = abs(eff_cautious_angle_rad)
         summary['cautious_scans'] += 1
         last_cautious_activity_mono = runtime.clock()
 
@@ -1254,12 +1293,12 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             # If Tab selected an eligible flank mob just outside 30yd (spell_range == 0),
             # close in briefly along the scanned heading while staying strictly inside `in_field`
             # instead of turning away and walking right past it!
-            if (cfg.cautious_scan_close_in_s > 0
+            if (eff_cautious_close_in_s > 0
                     and cur.get('spell_range') == 0
                     and is_eligible_target(cur, cfg.target_policy, blacklist=blacklist, now=now_s, require_in_range=False)
                     and scan_allowed(cur)):
                 target_guid = cur.get('target_guid')
-                close_s = min(cfg.cautious_scan_close_in_s, max(0.25, deadline() - runtime.clock()))
+                close_s = min(eff_cautious_close_in_s, max(0.25, deadline() - runtime.clock()))
                 summary['cautious_scan_close_ins'] += 1
                 in_range_hit = None
                 with lease_type(lambda down: runtime.send_key(VK_W, down), close_s) as close_lease:
@@ -1285,27 +1324,32 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         return cur, cur
             return cur, None
 
-        # 1) Turn left (+angle CCW in WoW) and Tab sample
-        cur_state, hit = _sweep_side((orig_heading + angle) % math.tau, cur_state)
-        if hit is not None:
-            summary['cautious_scan_hits'] += 1
-            last_cautious_activity_mono = runtime.clock()
-            return cur_state, hit
-        if not scan_allowed(cur_state):
-            last_cautious_activity_mono = runtime.clock()
-            return cur_state, None
+        if eff_cautious_alternating:
+            # Alternating single-side sweep: left (+angle CCW) on one trigger, right (-angle CW)
+            # on the next trigger; stops immediately to engage on hit, otherwise recenters fast.
+            side = next_cautious_side
+            next_cautious_side = 'right' if side == 'left' else 'left'
+            sides_to_sweep = (side,)
+        else:
+            sides_to_sweep = ('left', 'right')
 
-        # 2) Turn right (-angle CW from original heading) and Tab sample
-        cur_state, hit = _sweep_side((orig_heading - angle) % math.tau, cur_state)
-        if hit is not None:
-            summary['cautious_scan_hits'] += 1
-            last_cautious_activity_mono = runtime.clock()
-            return cur_state, hit
-        if not scan_allowed(cur_state):
-            last_cautious_activity_mono = runtime.clock()
-            return cur_state, None
+        for side in sides_to_sweep:
+            if side == 'left':
+                summary['cautious_scan_left'] += 1
+                goal_facing = (orig_heading + angle) % math.tau
+            else:
+                summary['cautious_scan_right'] += 1
+                goal_facing = (orig_heading - angle) % math.tau
+            cur_state, hit = _sweep_side(goal_facing, cur_state)
+            if hit is not None:
+                summary['cautious_scan_hits'] += 1
+                last_cautious_activity_mono = runtime.clock()
+                return cur_state, hit
+            if not scan_allowed(cur_state):
+                last_cautious_activity_mono = runtime.clock()
+                return cur_state, None
 
-        # 3) No eligible target found; recenter to original heading
+        # No eligible target found; recenter to original heading
         if abs(angle_error(orig_heading, cur_state['facing'])) > cfg.cruise_heading_tolerance:
             try:
                 turn_to(
@@ -1328,14 +1372,18 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
 
     def safe_loot_after_kill(guid, cur_after):
         """Loot corpse while isolating transient cursor strip-occlusion errors from patrol crash."""
+        summary['loot_attempts'] += 1
         try:
-            loot_rec = loot_corpse_by_guid(runtime, guid, auto_loot=cfg.auto_loot, budget=cfg.loot_budget_s)
+            loot_rec = loot_corpse_by_guid(runtime, guid, auto_loot=cfg.auto_loot, budget=eff_loot_budget_s)
+            loot_status = loot_rec.get('result')
+            if loot_status == 'success_receipt':
+                summary['loot_succeeded'] += 1
             if runtime.telemetry.display_check()['ready']:
                 # Park cursor well above the y=664..672 v19 telemetry strip so a melee mob
                 # switching the cursor to the larger crossed-swords attack icon cannot occlude it.
                 runtime.move_mouse_rel(0, -180, require_fresh=False)
                 runtime.sleep(0.03)
-            return loot_rec.get('result'), runtime.read()
+            return loot_status, runtime.read()
         except RuntimeError as exc:
             summary['incidents'].append(dict(
                 kind='loot_capture_recovered',
@@ -1354,6 +1402,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         before_xp = cur_state.get('xp', 0)
         before_lvl = cur_state.get('level', 0)
         before_max = cur_state.get('xp_max', 0)
+        allow_ambush_two_mob = bool(
+            policy_cfg.combat.enable_two_mob_kite
+            and not kite_mode
+            and not force_retreat
+        )
         out = handle_ambush(
             cur_state,
             source,
@@ -1374,7 +1427,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             cleared_trail=cleared_trail,
             force_retreat=force_retreat,
             kite_mode=kite_mode,
-            enable_two_mob_kite=False,
+            enable_two_mob_kite=allow_ambush_two_mob,
             combat_config=policy_cfg.combat,
             retreat_config=policy_cfg.retreat,
             clock=runtime.clock,
@@ -1431,12 +1484,81 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             now = runtime.clock()
             quiet_since = now
             no_gain_deadline = now + cfg.no_gain_limit_s
-            guid = after.get('attacker_guid') or cur_state.get('attacker_guid') or ZERO_GUID
+            guid = (
+                getattr(ambush_fight, 'guid', None)
+                or after.get('attacker_guid')
+                or cur_state.get('attacker_guid')
+                or ZERO_GUID
+            )
             entry = dict(guid=guid, xp=xp_gain, outcome='ambush_' + str(out.get('decision')), at_mono=now)
             summary['gains'].append(entry)
             runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=guid)
             if cfg.enable_loot and guid != ZERO_GUID and not after['combat'] and not after['dead'] and runtime.running:
                 entry['loot'], after = safe_loot_after_kill(guid, after)
+        if (not kite_mode
+                and not force_retreat
+                and after['combat']
+                and not after['dead']
+                and runtime.running
+                and ambush_fight is not None
+                and getattr(ambush_fight, 'outcome', None) in ('two_mob_primary_killed', 'multi_harvest_kill')):
+            killed_guid = (
+                getattr(ambush_fight, 'guid', None)
+                or cur_state.get('target_guid')
+                or cur_state.get('attacker_guid')
+            )
+            if killed_guid and killed_guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
+                runtime.remove_attacker(killed_guid)
+            rem_count = (
+                runtime.attacker_count(after, None)
+                if hasattr(runtime, 'attacker_count')
+                else 1
+            )
+            dec2 = decide_second_mob_action(
+                after,
+                remaining_attackers=rem_count,
+                combat_config=policy_cfg.combat,
+                nova_tracker=nova,
+                blink_tracker=blink_tracker,
+                action_bar=cfg.action_bar,
+                now=runtime.clock(),
+            )
+            if dec2['decision'] == 'kite_kill_second':
+                summary['incidents'].append(dict(
+                    kind='two_mob_second_decision',
+                    decision='kite_kill_second',
+                    source=source,
+                    reason=dec2['reason'],
+                    hp=dec2['hp'],
+                    max_health=dec2['max_health'],
+                    hp_pct=dec2['hp_pct'],
+                    power=dec2['power'],
+                    remaining_attackers=dec2['remaining_attackers'],
+                    nova_ready=dec2['nova_ready'],
+                    blink_ready=dec2['blink_ready'],
+                    target_in_execute=dec2['target_in_execute'],
+                    at_elapsed_s=round(runtime.clock() - started, 2),
+                ))
+                ambush.fight_used = False
+                ambush.retreat_used = False
+                return handle_combat(after, 'patrol_ambush_second_add_kite', kite_mode=True, force_retreat=False)
+            summary['incidents'].append(dict(
+                kind='two_mob_second_decision',
+                decision='safe_retreat_after_primary',
+                source=source,
+                reason=dec2['reason'],
+                hp=dec2['hp'],
+                max_health=dec2['max_health'],
+                hp_pct=dec2['hp_pct'],
+                power=dec2['power'],
+                remaining_attackers=dec2['remaining_attackers'],
+                nova_ready=dec2['nova_ready'],
+                blink_ready=dec2['blink_ready'],
+                target_in_execute=dec2['target_in_execute'],
+                at_elapsed_s=round(runtime.clock() - started, 2),
+            ))
+            ambush.retreat_used = False
+            return handle_combat(after, 'patrol_ambush_after_primary_retreat', force_retreat=True)
         if not after['combat'] and not after['dead']:
             ambush.observe_clear(after)
             if xp_gain > 0:
@@ -1891,7 +2013,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
 
                 if (cfg.enable_cautious_scan
                         and chase_rng0_guid is None
-                        and (now - last_cautious_activity_mono) >= cfg.cautious_scan_interval_s
+                        and (now - last_cautious_activity_mono) >= eff_cautious_interval_s
                         and player_ready_to_pull(t, cfg.target_policy, max_power=effective_max_power(runtime, t), rest_config=eff_rest_cfg)):
                     cautious_scan_due = True
                     break
@@ -1991,7 +2113,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 and in_field(state)
                 and runtime.clock() < deadline()
                 and player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state), rest_config=eff_rest_cfg)
-                and (cautious_scan_due or (runtime.clock() - last_cautious_activity_mono) >= cfg.cautious_scan_interval_s)):
+                and (cautious_scan_due or (runtime.clock() - last_cautious_activity_mono) >= eff_cautious_interval_s)):
             state, scan_hit = run_cautious_scan(state)
             if scan_hit is not None:
                 found_candidate = scan_hit

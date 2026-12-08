@@ -113,10 +113,10 @@ BAG_BAR_BUTTON_NAMES = (
 # guarantees they can never be sold even if client item metadata is anomalous.
 DEFAULT_PROTECTED_ITEM_IDS = frozenset({
     6948,   # Hearthstone
-    # Conjured Water (all ranks)
-    5350, 2288, 2136, 3772, 8077, 8078, 8079, 30703, 43518, 43523,
-    # Conjured Food (all ranks)
-    5349, 1113, 1114, 1487, 8075, 8076, 22895, 34062,
+    # Conjured Water (all ranks Lv1-Lv80)
+    5350, 2288, 2136, 3772, 8077, 8078, 8079, 30703, 22018, 34062, 43518, 43523,
+    # Conjured Food (all ranks Lv1-Lv80)
+    5349, 1113, 1114, 1487, 8075, 8076, 22895, 22019, 34062, 43518, 43523,
 })
 
 # Bitmask flags encoded by the read-only Lua bag scanner.
@@ -670,8 +670,26 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
         runtime.sleep(0.25)
 
     final_state = _read_advancing(runtime)
-    rec['final'] = final_state
     total_spent = sum(t['spent'] for t in rec['trained'] if t['spent'] > 0)
+    # After training new mage spells (e.g. Conjure Food R3 / Conjure Water R4+), sync
+    # Bar 1 Slot 9 (water) / Slot 10 (food) if either stock bit reports missing.
+    if (total_spent > 0
+            and not final_state.get('dead')
+            and not final_state.get('combat')
+            and final_state.get('consumables_telemetry')
+            and (not final_state.get('has_water') or not final_state.get('has_food'))):
+        from .spellbook import sync_conjured_consumables_to_bar
+        sync_rec = sync_conjured_consumables_to_bar(
+            runtime,
+            final_state,
+            sync_water=not final_state.get('has_water'),
+            sync_food=not final_state.get('has_food'),
+        )
+        rec['consumables_bar_sync'] = {k: v for k, v in sync_rec.items() if k != 'after'}
+        if sync_rec.get('after') is not None:
+            final_state = sync_rec['after']
+
+    rec['final'] = final_state
     rec['total_spent'] = total_spent
     rec['result'] = 'trained' if total_spent > 0 else 'no_purchase_delta'
     return rec

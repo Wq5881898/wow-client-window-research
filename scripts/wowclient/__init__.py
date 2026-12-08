@@ -15,6 +15,7 @@ from . import auto, combat, config, constants, cursor, detour, navigation, owner
 from .config import (
     BotPolicyConfig,
     CombatKiteConfig,
+    PatrolPolicyConfig,
     RestPolicyConfig,
     RetreatPolicyConfig,
     VALID_REST_SYNC_MODES,
@@ -166,10 +167,16 @@ from .recovery import (
 )
 from .spellbook import (
     ACTION_BUTTON_POINTS,
+    CONJURED_FOOD_ACTION_SLOT,
+    CONJURED_FOOD_ITEM_IDS,
+    CONJURED_WATER_ACTION_SLOT,
+    CONJURED_WATER_ITEM_IDS,
     MULTI_BAR_BOTTOM_LEFT_POINTS,
     action_bar_slot_target,
     bind_spells_to_bar,
+    build_sync_consumable_slot_command,
     inspect_spellbook,
+    sync_conjured_consumables_to_bar,
 )
 from .town import (
     BAG_BAR_BUTTON_NAMES,
@@ -223,6 +230,10 @@ from .telemetry import (
 __all__ = [
     'ActionBarConfig',
     'BAG_BAR_BUTTON_NAMES',
+    'CONJURED_FOOD_ACTION_SLOT',
+    'CONJURED_FOOD_ITEM_IDS',
+    'CONJURED_WATER_ACTION_SLOT',
+    'CONJURED_WATER_ITEM_IDS',
     'ClientRuntime',
     'ControlServer',
     'CursorResult',
@@ -257,6 +268,7 @@ __all__ = [
     'OPPOSITE_THEN_SIDES',
     'OwnerIO',
     'PatrolConfig',
+    'PatrolPolicyConfig',
     'QUARTERMASTER_LEWIS_SCAN_POINTS',
     'QUARTER_THEN_OPPOSITE',
     'ReadOnlyLuaMerchantScanner',
@@ -281,6 +293,7 @@ __all__ = [
     'bind_hearthstone_at_innkeeper',
     'bind_spells_to_bar',
     'boundary_retrace',
+    'build_sync_consumable_slot_command',
     'cast_instant_hotkey',
     'cast_spell_guarded',
     'certify_quiet_survival',
@@ -345,6 +358,7 @@ __all__ = [
     'send_chat_command',
     'session_desktop_state',
     'spellbook',
+    'sync_conjured_consumables_to_bar',
     'targeting',
     'telemetry',
     'town',

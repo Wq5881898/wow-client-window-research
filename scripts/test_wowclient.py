@@ -8643,7 +8643,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         from wowclient.patrol import PatrolConfig
 
         self.assertFalse(PatrolConfig().enable_cautious_scan)
-        self.assertEqual(PatrolConfig().cautious_scan_interval_s, 13.0)
+        self.assertEqual(PatrolConfig().cautious_scan_interval_s, 5.0)
+        self.assertTrue(PatrolConfig().cautious_scan_alternating)
         self.assertAlmostEqual(PatrolConfig().cautious_scan_angle_rad, 0.96)
 
         p_default = build_parser().parse_args(['patrol', '--profile', 'westfall-south'])
@@ -9878,7 +9879,7 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
         self.assertTrue(cfg.enable_cautious_scan)
         self.assertEqual(bar.blink_key, VK_OEM_MINUS)
         self.assertEqual(bar.fire_blast_after_fireballs, 3)
-        self.assertEqual(cfg.loot_budget_s, 2.4)
+        self.assertEqual(cfg.loot_budget_s, 2.0)
         self.assertEqual(bar.combat_skills, ('fire_blast', 'frostbolt'))
         self.assertEqual(bar.escape_skills, ('frost_nova', 'blink'))
 
@@ -11460,7 +11461,7 @@ class DuskwoodTimeWasteOptimizationTests(unittest.TestCase):
             self.assertTrue(in_field(make_state(map_id=0, zone_hash=16437, pos_x=pt[0], pos_y=pt[1])), pt)
         cfg, _eh, _eb, bar = _build_patrol_spec('duskwood-nw', budget=1500.0)
         self.assertEqual(bar.fire_blast_after_fireballs, 3)
-        self.assertEqual(cfg.loot_budget_s, 2.4)
+        self.assertEqual(cfg.loot_budget_s, 2.0)
         self.assertEqual(ActionBarConfig().evocation_trigger_mana_pct, 0.58)
         self.assertEqual(_default_combat_specs(bar)['fire_blast'].range_retry_s, 4.5)
 
@@ -11543,10 +11544,11 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
         )
         self.assertFalse(cfg_nl.enable_loot)
         self.assertTrue(cfg_nl.enable_cautious_scan)
-        self.assertEqual(cfg_nl.cautious_scan_interval_s, 20.0)
+        self.assertEqual(cfg_nl.cautious_scan_interval_s, 5.0)
+        self.assertTrue(cfg_nl.cautious_scan_alternating)
 
-        # Lazy cautious_scan must NOT trigger during a 10s empty patrol (<13.0s),
-        # and MUST trigger once continuous empty patrol reaches >=13.0s.
+        # Alternating cautious_scan must NOT trigger before 5.0s,
+        # and MUST trigger once continuous empty patrol reaches >=5.0s.
         def _run_empty_patrol(budget_s):
             now = [0.0]
             seq = [1]
@@ -11651,9 +11653,9 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
                     )
                     return run_patrol(rt, cfg, lease_type=_Lease)
 
-        short_rec = _run_empty_patrol(9.5)
+        short_rec = _run_empty_patrol(3.5)
         self.assertEqual(short_rec['cautious_scans'], 0, short_rec)
-        long_rec = _run_empty_patrol(16.0)
+        long_rec = _run_empty_patrol(7.5)
         self.assertGreaterEqual(long_rec['cautious_scans'], 1, long_rec)
 
     def test_p1_duskwood_core_loop_pruned_inside_polygon_and_south_of_lupos(self):
@@ -12473,7 +12475,7 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
         self.assertAlmostEqual(cfg.cruise_heading_tolerance, 0.34, places=3)
         self.assertAlmostEqual(cfg.tab_interval_s, 0.42, places=3)
         self.assertAlmostEqual(cfg.critter_tab_interval_s, 0.22, places=3)
-        self.assertAlmostEqual(cfg.cautious_scan_interval_s, 20.0, places=3)
+        self.assertAlmostEqual(cfg.cautious_scan_interval_s, 5.0, places=3)
         self.assertEqual(cfg.target_policy.max_level, 23)
         self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 22), 23)
         self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 20), 21)
@@ -14363,6 +14365,923 @@ class PolicyConfigAndSecondMobExecuteTests(unittest.TestCase):
         self.assertEqual(rec['frame_read_stats']['combat_frame_read_retries'], 1)
         self.assertEqual(rec['frame_read_stats']['combat_frame_read_recoveries'], 1)
         self.assertEqual(rec['frame_read_stats']['combat_frame_read_failures'], 0)
+
+
+class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
+    """Comprehensive unit tests for the 5 Lv23 targeted improvements."""
+
+    # --- 1. Auto re-drink 2nd bottle / auto re-eat 2nd food ---
+    def test_rest_auto_redrinks_second_bottle_after_first_finishes_with_debounce(self):
+        from wowclient.config import RestPolicyConfig
+        from wowclient.constants import ActionBarConfig, VK_9
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        seq = [1]
+        taps = []
+        water_bottles_left = [2]
+        drink_end_at = [None]
+        mp = [200]
+
+        class _RestRT:
+            running = True
+            observed_max_power = 2000
+            latest = None
+
+            def phase(self, _p):
+                pass
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if drink_end_at[0] is not None and now[0] < drink_end_at[0]:
+                    mp[0] = min(2000, mp[0] + 18)
+
+            def tap_key(self, vk, **_kw):
+                taps.append((round(now[0], 2), vk))
+                if vk == VK_9 and water_bottles_left[0] > 0:
+                    water_bottles_left[0] -= 1
+                    drink_end_at[0] = now[0] + 5.0
+
+            def read(self):
+                seq[0] += 1
+                drinking = drink_end_at[0] is not None and now[0] < drink_end_at[0]
+                if not drinking and drink_end_at[0] is not None and now[0] >= drink_end_at[0]:
+                    drink_end_at[0] = None
+                st = make_state(
+                    seq=seq[0],
+                    level=23,
+                    health=982,
+                    max_health=982,
+                    power=mp[0],
+                    consumables_telemetry=True,
+                    has_water=water_bottles_left[0] > 0,
+                    has_food=True,
+                    drinking=drinking,
+                    eating=False,
+                )
+                self.latest = st
+                return st
+
+        rt = _RestRT()
+        bar = ActionBarConfig(evocation_key=None)
+        rc = RestPolicyConfig(
+            min_hp_pct=85,
+            min_mana=260,
+            min_mana_pct=70,
+            target_mana_pct=60,  # 1200 MP goal; 1st bottle reaches ~700, 2nd bottle reaches ~1200
+            redrink_debounce_s=1.5,
+            max_drink_bottles=4,
+        )
+        after = rest_until_ready(rt, rest_config=rc, action_bar=bar, auto_conjure=False, timeout=30.0)
+        water_taps = [t for t, vk in taps if vk == VK_9]
+        self.assertEqual(len(water_taps), 2, f'expected 2 bottle taps, got {taps}')
+        # Second bottle must wait for ~1.5s debounce after 1st bottle finished at t=5.0s
+        self.assertGreaterEqual(water_taps[1] - 5.0, 1.45, f'debounce too short: {water_taps}')
+        self.assertGreaterEqual(after['power'], 1200)
+
+        # Verify zero empty-taps when has_water=False after bottle finishes
+        now[0] = 0.0
+        taps.clear()
+        water_bottles_left[0] = 1
+        drink_end_at[0] = None
+        mp[0] = 200
+        rt2 = _RestRT()
+        rest_until_ready(rt2, rest_config=rc, action_bar=bar, auto_conjure=False, timeout=12.0)
+        water_taps_no_stock = [t for t, vk in taps if vk == VK_9]
+        self.assertEqual(len(water_taps_no_stock), 1, f'must not empty-tap Slot 9 when has_water=False: {taps}')
+
+    def test_rest_auto_reeats_second_food_when_need_hp_still_unmet(self):
+        from wowclient.config import RestPolicyConfig
+        from wowclient.constants import ActionBarConfig, VK_0
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        seq = [1]
+        taps = []
+        food_left = [2]
+        eat_end_at = [None]
+        hp = [200]
+
+        class _EatRT:
+            running = True
+            observed_max_power = 2000
+            latest = None
+
+            def phase(self, _p):
+                pass
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if eat_end_at[0] is not None and now[0] < eat_end_at[0]:
+                    hp[0] = min(1000, hp[0] + 15)
+
+            def tap_key(self, vk, **_kw):
+                taps.append((round(now[0], 2), vk))
+                if vk == VK_0 and food_left[0] > 0:
+                    food_left[0] -= 1
+                    eat_end_at[0] = now[0] + 4.0
+
+            def read(self):
+                seq[0] += 1
+                eating = eat_end_at[0] is not None and now[0] < eat_end_at[0]
+                if not eating and eat_end_at[0] is not None and now[0] >= eat_end_at[0]:
+                    eat_end_at[0] = None
+                st = make_state(
+                    seq=seq[0],
+                    level=23,
+                    health=hp[0],
+                    max_health=1000,
+                    power=1900,
+                    consumables_telemetry=True,
+                    has_water=True,
+                    has_food=food_left[0] > 0,
+                    drinking=False,
+                    eating=eating,
+                )
+                self.latest = st
+                return st
+
+        rt = _EatRT()
+        rc = RestPolicyConfig(min_hp_pct=85, target_hp_pct=87, redrink_debounce_s=1.5, max_eat_items=4)
+        after = rest_until_ready(rt, rest_config=rc, action_bar=ActionBarConfig(evocation_key=None), auto_conjure=False, timeout=25.0)
+        food_taps = [t for t, vk in taps if vk == VK_0]
+        self.assertEqual(len(food_taps), 2, f'expected 2 food taps, got {taps}')
+        self.assertGreaterEqual(food_taps[1] - 4.0, 1.45, f'eat debounce too short: {food_taps}')
+        self.assertGreaterEqual(after['health'], 870)
+
+    # --- 2. Highest-rank conjured water/food action bar auto-sync ---
+    def test_conjured_consumables_rank_tables_and_sync_command_format(self):
+        import re
+        from probe_wotlk_static_check import FORBIDDEN
+        from wowclient.spellbook import (
+            CONJURED_FOOD_ACTION_SLOT,
+            CONJURED_FOOD_ITEM_IDS,
+            CONJURED_WATER_ACTION_SLOT,
+            CONJURED_WATER_ITEM_IDS,
+            build_sync_consumable_slot_command,
+        )
+
+        # Verify Lv1-Lv80 descending tables contain key ranks (including Lv22 Rye 1114, Pumpernickel 1487, Mineral 8077, Sparkling 8078)
+        self.assertEqual(CONJURED_WATER_ACTION_SLOT, 9)
+        self.assertEqual(CONJURED_FOOD_ACTION_SLOT, 10)
+        for wid in (43523, 43518, 34062, 22018, 30703, 8079, 8078, 8077, 3772, 2136, 2288, 5350):
+            self.assertIn(wid, CONJURED_WATER_ITEM_IDS)
+        for fid in (43523, 43518, 34062, 22019, 22895, 8076, 8075, 1487, 1114, 1113, 5349):
+            self.assertIn(fid, CONJURED_FOOD_ITEM_IDS)
+        # Higher rank precedes lower rank
+        self.assertLess(CONJURED_FOOD_ITEM_IDS.index(1487), CONJURED_FOOD_ITEM_IDS.index(1114))
+        self.assertLess(CONJURED_FOOD_ITEM_IDS.index(1114), CONJURED_FOOD_ITEM_IDS.index(1113))
+        self.assertLess(CONJURED_WATER_ITEM_IDS.index(8078), CONJURED_WATER_ITEM_IDS.index(8077))
+        self.assertLess(CONJURED_WATER_ITEM_IDS.index(8077), CONJURED_WATER_ITEM_IDS.index(3772))
+
+        cmd_w = build_sync_consumable_slot_command('water')
+        cmd_f = build_sync_consumable_slot_command('food')
+        self.assertLessEqual(len(cmd_w), 240)
+        self.assertLessEqual(len(cmd_f), 240)
+        self.assertIn('PlaceAction(9)', cmd_w)
+        self.assertIn('PlaceAction(10)', cmd_f)
+        self.assertIn('InCombatLockdown()', cmd_w)
+        self.assertIn('ClearCursor()', cmd_f)
+        for pat in FORBIDDEN:
+            self.assertIsNone(re.search(pat, cmd_w), f'forbidden API {pat} in {cmd_w}')
+            self.assertIsNone(re.search(pat, cmd_f), f'forbidden API {pat} in {cmd_f}')
+
+    def test_sync_conjured_consumables_to_bar_and_hooks_after_conjure(self):
+        from unittest.mock import patch
+        from wowclient.constants import ActionBarConfig, VK_F4, VK_F5
+        from wowclient.spellbook import sync_conjured_consumables_to_bar
+        from wowclient.targeting import conjure_water_batch, ensure_mage_ready
+
+        now = [0.0]
+        seq = [1]
+        sent_cmds = []
+        has_water = [False]
+        has_food = [False]
+        tapped = []
+
+        class _SyncRT:
+            running = True
+            observed_max_power = 2000
+            latest = None
+
+            def phase(self, _p):
+                pass
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+
+            def tap_key(self, vk, **_kw):
+                tapped.append(vk)
+
+            def send_key(self, vk, down):
+                pass
+
+            def type_text(self, text, **_kw):
+                pass
+
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                st = make_state(
+                    seq=seq[0],
+                    level=23,
+                    health=982,
+                    max_health=982,
+                    power=1800,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    consumables_telemetry=True,
+                    has_water=has_water[0],
+                    has_food=has_food[0],
+                )
+                self.latest = st
+                return st
+
+        def fake_chat_sender(rt, cmd, wait_after_s=0.35):
+            sent_cmds.append(cmd)
+            if 'PlaceAction(9)' in cmd:
+                has_water[0] = True
+            if 'PlaceAction(10)' in cmd:
+                has_food[0] = True
+            return dict(ok=True, reason='sent', state=rt.read())
+
+        rt = _SyncRT()
+        # Case A: Slot 9 ok (has_water=True), Slot 0 stale (has_food=False, e.g. Lv22 Conjured Rye 1114)
+        has_water[0] = True
+        has_food[0] = False
+        rec = sync_conjured_consumables_to_bar(rt, rt.read(), chat_sender=fake_chat_sender)
+        self.assertTrue(rec['ok'])
+        self.assertFalse(rec['synced_water'])
+        self.assertTrue(rec['synced_food'])
+        self.assertEqual(len(sent_cmds), 1)
+        self.assertIn('PlaceAction(10)', sent_cmds[0])
+
+        # Case B: conjure_water_batch syncs Slot 9 automatically when first cast leaves has_water=False
+        sent_cmds.clear()
+        tapped.clear()
+        has_water[0] = False
+        has_food[0] = True
+        with patch('wowclient.town.send_chat_command', side_effect=fake_chat_sender):
+            after_w, casts_done, _bottles = conjure_water_batch(
+                rt, rt.read(), action_bar=ActionBarConfig(), target_bottles=10,
+            )
+        self.assertTrue(after_w['has_water'])
+        self.assertGreaterEqual(casts_done, 1)
+        self.assertTrue(any('PlaceAction(9)' in c for c in sent_cmds))
+        self.assertIn(VK_F4, tapped)
+
+        # Case C: ensure_mage_ready syncs Slot 10 automatically after Conjure Food leaves has_food=False
+        sent_cmds.clear()
+        tapped.clear()
+        has_water[0] = True
+        has_food[0] = False
+        with patch('wowclient.town.send_chat_command', side_effect=fake_chat_sender):
+            prep = ensure_mage_ready(rt, rt.read(), action_bar=ActionBarConfig(evocation_key=None))
+        self.assertTrue(prep['conjured_food'])
+        self.assertTrue(prep.get('synced_food_bar'))
+        self.assertTrue(prep['after']['has_food'])
+        self.assertTrue(any('PlaceAction(10)' in c for c in sent_cmds))
+        self.assertIn(VK_F5, tapped)
+
+    # --- 3. Ambush 2-mob kite dual-kill ---
+    def test_acquire_wilderness_attacker_allows_2mob_when_kite_enabled_and_retreats_on_3plus(self):
+        from wowclient.combat import acquire_wilderness_attacker
+        from wowclient.config import CombatKiteConfig
+
+        g1 = '0xF130000235001111'
+        st = make_state(
+            seq=10,
+            game_ms=50000,
+            level=23,
+            health=900,
+            max_health=982,
+            power=1500,
+            combat=True,
+            target_guid=g1,
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_class=1,
+            target_level=22,
+            target_health=500,
+            target_max_health=500,
+            target_attacking_player=True,
+            attacker_guid=g1,
+            attacker_at=49900,
+            attacker_serial=1,
+            spell_range=1,
+            spell_learned=True,
+        )
+        now = [0.0]
+
+        # 2 attackers + enable_two_mob_kite=True -> binds Mob #1 cleanly!
+        _s, bound_2, reason_2 = acquire_wilderness_attacker(
+            st,
+            read=lambda: dict(st, sequence=st['sequence'] + 1, game_ms=st['game_ms'] + 50),
+            send=lambda *_: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            attacker_count=lambda _s, _g: 2,
+            enable_two_mob_kite=True,
+            combat_config=CombatKiteConfig(max_adds_to_fight=2, enable_two_mob_kite=True),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(bound_2, g1)
+        self.assertEqual(reason_2, 'attacker_bound')
+
+        # 3 attackers + enable_two_mob_kite=True -> immediate retreat!
+        _s, bound_3, reason_3 = acquire_wilderness_attacker(
+            st,
+            read=lambda: st,
+            send=lambda *_: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            attacker_count=lambda _s, _g: 3,
+            enable_two_mob_kite=True,
+            combat_config=CombatKiteConfig(max_adds_to_fight=2, enable_two_mob_kite=True),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound_3)
+        self.assertEqual(reason_3, 'multiple_attackers')
+
+        # 2 attackers + enable_two_mob_kite=False -> legacy immediate multiple_attackers
+        _s, bound_off, reason_off = acquire_wilderness_attacker(
+            st,
+            read=lambda: st,
+            send=lambda *_: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            attacker_count=lambda _s, _g: 2,
+            enable_two_mob_kite=False,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound_off)
+        self.assertEqual(reason_off, 'multiple_attackers')
+
+    def test_patrol_ambush_two_mob_primary_killed_chains_into_second_mob_kite_dual_kill(self):
+        from unittest.mock import patch
+        from wowclient.combat import FightResult
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.patrol import DUSKWOOD_NORTH_LOOP, DUSKWOOD_NORTH_POLYGON, PatrolConfig, run_patrol
+
+        now = [0.0]
+        seq = [1]
+        g1 = '0xF130000235002001'
+        g2 = '0xF130000235002002'
+        combat_flag = [True]
+        xp = [1220]
+        ambush_calls = []
+        active_attackers = {g1, g2}
+        img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+        def cur_frame():
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=100000 + seq[0] * 50,
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=DUSKWOOD_NORTH_LOOP[0][0],
+                pos_y=DUSKWOOD_NORTH_LOOP[0][1],
+                level=23,
+                xp=xp[0],
+                xp_max=25500,
+                health=920,
+                max_health=982,
+                power=1600,
+                combat=combat_flag[0],
+                frost_armor=True,
+                arcane_intellect=True,
+                consumables_telemetry=True,
+                has_water=True,
+                has_food=True,
+            )
+
+        def fake_handle_ambush(state, origin, **kwargs):
+            ambush_calls.append(dict(
+                origin=origin,
+                kite_mode=kwargs.get('kite_mode'),
+                enable_two_mob_kite=kwargs.get('enable_two_mob_kite'),
+                force_retreat=kwargs.get('force_retreat'),
+            ))
+            if len(ambush_calls) == 1:
+                # Mob #1 killed via 2-mob Nova+Blink kite; Mob #2 still in combat!
+                xp[0] += 126
+                after1 = cur_frame()
+                fight1 = FightResult(
+                    guid=g1,
+                    outcome='two_mob_primary_killed',
+                    before=state,
+                    after=after1,
+                    xp_gain=126,
+                )
+                return dict(state=after1, actions=['fight'], decision='attacker_bound', origin=origin, fight=fight1)
+            # Second call: kite_mode=True kills Mob #2 cleanly!
+            xp[0] += 126
+            combat_flag[0] = False
+            active_attackers.discard(g2)
+            after2 = cur_frame()
+            fight2 = FightResult(
+                guid=g2,
+                outcome='out_of_combat',
+                before=state,
+                after=after2,
+                xp_gain=126,
+            )
+            return dict(state=after2, actions=['fight'], decision='attacker_bound', origin=origin, fight=fight2)
+
+        class _Backend:
+            def send_key(self, *_a):
+                pass
+            def move_mouse_rel(self, *_a):
+                pass
+            def mouse_button(self, *_a):
+                pass
+            def modifier_held(self):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=lambda _im: cur_frame(),
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='ambush_2mob_dual_kill',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_Backend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                rt.attacker_count = lambda _s, _g=None: len(active_attackers)
+                rt.remove_attacker = lambda g: active_attackers.discard(g)
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=DUSKWOOD_NORTH_LOOP,
+                    bounds_polygon=DUSKWOOD_NORTH_POLYGON,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    allowed_subzones=None,
+                    time_budget_s=1.0,
+                    enable_loot=False,
+                    policy_config=BotPolicyConfig(combat=CombatKiteConfig(enable_two_mob_kite=True)),
+                )
+                with patch('wowclient.patrol.handle_ambush', side_effect=fake_handle_ambush):
+                    summary = run_patrol(rt, cfg, lease_type=InstantLease)
+
+        self.assertEqual(len(ambush_calls), 2, ambush_calls)
+        self.assertTrue(ambush_calls[0]['enable_two_mob_kite'])
+        self.assertFalse(ambush_calls[0]['kite_mode'])
+        self.assertEqual(ambush_calls[1]['origin'], 'patrol_ambush_second_add_kite')
+        self.assertTrue(ambush_calls[1]['kite_mode'])
+        self.assertFalse(ambush_calls[1]['enable_two_mob_kite'])
+        self.assertEqual(summary['kills_with_xp'], 2)
+        self.assertEqual(summary['xp_total_gain'], 252)
+        decisions = [i for i in summary['incidents'] if i.get('kind') == 'two_mob_second_decision']
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0]['decision'], 'kite_kill_second')
+
+    # --- 4. Alternating single-side 5s cautious scan + BotPolicyConfig.patrol ---
+    def test_policy_config_patrol_cautious_scan_5s_and_cli_overrides(self):
+        from wowclient.cli import _build_patrol_spec, _resolve_policy_config_from_args, build_parser
+        from wowclient.config import BotPolicyConfig, PatrolPolicyConfig
+
+        base = BotPolicyConfig()
+        self.assertEqual(base.patrol.cautious_scan_interval_s, 5.0)
+        self.assertTrue(base.patrol.cautious_scan_alternating)
+        self.assertEqual(base.patrol.loot_budget_s, 2.0)
+        self.assertEqual(base.rest.redrink_debounce_s, 1.5)
+        self.assertEqual(base.rest.max_drink_bottles, 4)
+
+        roundtrip = BotPolicyConfig.from_json(base.to_json())
+        self.assertEqual(roundtrip.patrol, PatrolPolicyConfig())
+
+        args = build_parser().parse_args([
+            'patrol', '--profile', 'duskwood-north', '--cautious-scan',
+            '--cautious-scan-interval', '6.5', '--cautious-scan-both-sides', '--loot-budget', '1.8',
+        ])
+        resolved = _resolve_policy_config_from_args(args)
+        self.assertAlmostEqual(resolved.patrol.cautious_scan_interval_s, 6.5)
+        self.assertFalse(resolved.patrol.cautious_scan_alternating)
+        self.assertAlmostEqual(resolved.patrol.loot_budget_s, 1.8)
+        cfg, _, _, _ = _build_patrol_spec('duskwood-north', policy_config=resolved, cautious_scan=True)
+        self.assertAlmostEqual(cfg.cautious_scan_interval_s, 6.5)
+        self.assertFalse(cfg.cautious_scan_alternating)
+        self.assertAlmostEqual(cfg.loot_budget_s, 1.8)
+
+    def test_patrol_cautious_scan_alternates_left_then_right_single_side(self):
+        from unittest.mock import patch
+        from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_W
+        from wowclient.navigation import heading_to
+        from wowclient.patrol import PatrolConfig, WESTFALL_FIGURE8_LOOP, WESTFALL_HOTSPOT_POLYGON, run_patrol
+
+        now = [0.0]
+        seq = [1]
+        pos = [0.5540, 0.4280]
+        facing = [heading_to((0.5540, 0.4280), WESTFALL_FIGURE8_LOOP[1])]
+        w_held = [False]
+        turn_goals = []
+        img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+        class _Lease:
+            def __init__(self, fn, duration):
+                self.fn = fn
+                self.duration = duration
+                self.end = now[0] + duration
+                self.expired = type('_E', (), {'wait': lambda _s, dt: self._wait(dt), 'is_set': lambda _s: now[0] >= self.end})()
+
+            def _wait(self, dt):
+                now[0] += dt
+                if w_held[0]:
+                    pos[0] -= math.sin(facing[0]) * 0.00010
+                    pos[1] -= math.cos(facing[0]) * 0.00010
+                return now[0] >= self.end
+
+            def __enter__(self):
+                self.fn(True)
+                return self
+
+            def __exit__(self, *_a):
+                self.fn(False)
+
+        class _Backend:
+            def send_key(self, vk, down):
+                if vk == VK_W:
+                    w_held[0] = down
+                elif vk == VK_LEFT and down:
+                    facing[0] = (facing[0] + 0.15) % math.tau
+                elif vk == VK_RIGHT and down:
+                    facing[0] = (facing[0] - 0.15) % math.tau
+            def move_mouse_rel(self, *_a):
+                pass
+            def mouse_button(self, *_a):
+                pass
+            def modifier_held(self):
+                return False
+
+        def fake_turn_to(goal, st, **_kw):
+            turn_goals.append((round(st['facing'], 2), round(goal % math.tau, 2)))
+            facing[0] = goal % math.tau
+            now[0] += 0.15
+            return dict(st, facing=facing[0])
+
+        def decode_fake(_im):
+            seq[0] += 1
+            now[0] += 0.03
+            return make_state(
+                seq=seq[0],
+                game_ms=100000 + seq[0] * 30,
+                map_id=0,
+                zone_hash=HASH_ZONE_WESTFALL,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=facing[0],
+                speed=7.0 if w_held[0] else 0.0,
+                level=18,
+                health=700,
+                max_health=700,
+                power=1200,
+                frost_armor=True,
+                arcane_intellect=True,
+                consumables_telemetry=True,
+                has_water=True,
+                has_food=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='alt_cautious_scan',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_Backend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=WESTFALL_FIGURE8_LOOP,
+                    bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    allowed_subzones=None,
+                    time_budget_s=13.5,
+                    cruise_heading_tolerance=0.25,
+                    enable_cautious_scan=True,
+                    cautious_scan_interval_s=5.0,
+                    cautious_scan_alternating=True,
+                    skip_arrival_settle=True,
+                )
+                with patch('wowclient.patrol.turn_to', side_effect=fake_turn_to):
+                    summary = run_patrol(rt, cfg, lease_type=_Lease)
+
+        self.assertGreaterEqual(summary['cautious_scans'], 2, summary)
+        self.assertEqual(summary['cautious_scan_left'], 1, summary)
+        self.assertEqual(summary['cautious_scan_right'], 1, summary)
+
+    # --- 5. Low-budget <=2.0s loot optimization + persistent loot_attempts / loot_succeeded / loot_rate ---
+    def test_loot_corpse_low_budget_reuses_gain_catches_flank_corpse_under_2s(self):
+        from wowclient.targeting import DEFAULT_LOOT_SCREEN_POINTS, loot_corpse_by_guid
+
+        # Verify all default loot points stay strictly outside telemetry strip (y=637..742)
+        for sx, sy in DEFAULT_LOOT_SCREEN_POINTS:
+            self.assertFalse(637 <= sy <= 742, f'loot point {(sx, sy)} overlaps telemetry strip')
+
+        # Test catching a slightly-right near-melee flank corpse (point #2: (1025, 598)) within <=2.0s
+        for flank_pt in (DEFAULT_LOOT_SCREEN_POINTS[1], DEFAULT_LOOT_SCREEN_POINTS[2]):
+            corpse_guid = '0xF130000235009999'
+            world = FakeCursorWorld(start_xy=(650, 380), target_xy=screen_to_raw_ui(*flank_pt), gain=(1.6, -1.6))
+            bag_items = [26]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class _Backend:
+                def send_key(self, *_a):
+                    pass
+                def move_mouse_rel(self, dx, dy):
+                    world.move_rel(dx, dy)
+                def mouse_button(self, btn, down):
+                    if btn == 'right' and not down:
+                        bag_items[0] += 1
+                def modifier_held(self):
+                    return False
+
+            def decode_fake(_im):
+                st = world.read()
+                tx, ty = screen_to_raw_ui(*flank_pt)
+                hovered = abs(world.x - tx) <= 20 and abs(world.y - ty) <= 20
+                st.update(
+                    bag_items=bag_items[0],
+                    mouseover_guid=corpse_guid if hovered else ZERO_GUID,
+                    mouseover_exists=hovered,
+                    mouseover_dead=hovered,
+                )
+                return st
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tel = TelemetryReader(
+                    capture=lambda: img,
+                    display_check=lambda: dict(ready=True),
+                    decode_fn=decode_fake,
+                    clock=lambda: world.now,
+                )
+                with ClientRuntime(
+                    run_name='flank_loot_test',
+                    run_dir=Path(tmp) / 'run',
+                    telemetry=tel,
+                    input_backend=_Backend(),
+                    clock=lambda: world.now,
+                    sleep=lambda dt: setattr(world, 'now', world.now + dt),
+                ) as rt:
+                    with self.assertRaises(RuntimeError):
+                        rt.read()
+                    rt.read()
+                    rec = loot_corpse_by_guid(rt, corpse_guid, auto_loot=True, budget=2.0)
+            self.assertEqual(rec['result'], 'success_receipt', rec)
+            self.assertEqual(rec['bag_delta'], 1)
+            self.assertLessEqual(rec['elapsed_s'], 2.05, rec)
+            self.assertGreaterEqual(rec['points_tried'], 2)
+
+        # Complete miss must also stay strictly <= 2.0s while sweeping multiple points
+        miss_world = FakeCursorWorld(start_xy=(650, 380), target_xy=(0, 0), gain=(1.6, -1.6))
+        img = Image.new('RGB', (16, 16), (10, 10, 10))
+        class _MissBackend:
+            def send_key(self, *_a):
+                pass
+            def move_mouse_rel(self, dx, dy):
+                miss_world.move_rel(dx, dy)
+            def mouse_button(self, *_a):
+                pass
+            def modifier_held(self):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=lambda _im: miss_world.read(),
+                clock=lambda: miss_world.now,
+            )
+            with ClientRuntime(
+                run_name='miss_loot_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_MissBackend(),
+                clock=lambda: miss_world.now,
+                sleep=lambda dt: setattr(miss_world, 'now', miss_world.now + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                miss_rec = loot_corpse_by_guid(rt, '0xF130000235008888', auto_loot=True, budget=2.0)
+        self.assertLessEqual(miss_rec['elapsed_s'], 2.05, miss_rec)
+        self.assertGreaterEqual(miss_rec['points_tried'], 3, miss_rec)
+
+    def test_patrol_summary_tracks_loot_attempts_succeeded_and_loot_rate(self):
+        from unittest.mock import patch
+        from wowclient.combat import FightResult
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.patrol import DUSKWOOD_NORTH_LOOP, DUSKWOOD_NORTH_POLYGON, PatrolConfig, run_patrol
+
+        now = [0.0]
+        seq = [1]
+        kills = [0]
+        xp = [1220]
+        guids = ('0xF130000235003001', '0xF130000235003002')
+        loot_outcomes = iter(['success_receipt', 'corpse_not_found'])
+        img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+        def cur_frame():
+            seq[0] += 1
+            now[0] += 0.05
+            has_tgt = kills[0] < 2
+            cur_g = guids[kills[0]] if has_tgt else ZERO_GUID
+            return make_state(
+                seq=seq[0],
+                game_ms=100000 + seq[0] * 50,
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=DUSKWOOD_NORTH_LOOP[0][0],
+                pos_y=DUSKWOOD_NORTH_LOOP[0][1],
+                level=23,
+                xp=xp[0],
+                xp_max=25500,
+                health=982,
+                max_health=982,
+                power=1800,
+                target_guid=cur_g,
+                target_exists=has_tgt,
+                target_attackable=has_tgt,
+                target_dead=False,
+                target_class=1 if has_tgt else 0,
+                target_level=22 if has_tgt else 0,
+                target_health=500 if has_tgt else 0,
+                target_max_health=500 if has_tgt else 0,
+                spell_range=1 if has_tgt else 2,
+                frost_armor=True,
+                arcane_intellect=True,
+                consumables_telemetry=True,
+                has_water=True,
+                has_food=True,
+            )
+
+        def fake_engage(state, guid, **_kw):
+            kills[0] += 1
+            xp[0] += 126
+            after = cur_frame()
+            return FightResult(guid=guid, outcome='out_of_combat', xp_gain=126, before=state, after=after)
+
+        def fake_loot(_rt, guid, **_kw):
+            return dict(guid=guid, result=next(loot_outcomes), clicked=True)
+
+        class _Backend:
+            def send_key(self, *_a):
+                pass
+            def move_mouse_rel(self, *_a):
+                pass
+            def mouse_button(self, *_a):
+                pass
+            def modifier_held(self):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=lambda _im: cur_frame(),
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='loot_rate_summary_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_Backend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=DUSKWOOD_NORTH_LOOP,
+                    bounds_polygon=DUSKWOOD_NORTH_POLYGON,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    allowed_subzones=None,
+                    time_budget_s=1.2,
+                    enable_loot=True,
+                    loot_budget_s=2.0,
+                    target_policy=TargetPolicy(min_level=19, max_level=24, max_health=900),
+                )
+                with patch('wowclient.patrol.engage_single_target', side_effect=fake_engage), \
+                     patch('wowclient.patrol.loot_corpse_by_guid', side_effect=fake_loot):
+                    summary = run_patrol(rt, cfg, lease_type=InstantLease)
+
+        self.assertEqual(summary['kills_with_xp'], 2)
+        self.assertEqual(summary['loot_attempts'], 2)
+        self.assertEqual(summary['loot_succeeded'], 1)
+        self.assertAlmostEqual(summary['loot_rate'], 0.5, places=4)
+
+    def test_handle_ambush_defers_retreat_on_two_mob_primary_killed_for_second_mob_decision(self):
+        from unittest.mock import patch
+        from client_ambush_response import AmbushResponse
+        from wowclient.combat import FightResult, handle_ambush
+        from wowclient.config import CombatKiteConfig
+
+        g1 = '0xF130000235004001'
+        now = [0.0]
+        seq = [10]
+        retreat_called = [False]
+
+        def cur(combat=True, target_guid=g1):
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=100000 + seq[0] * 50,
+                level=23,
+                health=880,
+                max_health=982,
+                power=1400,
+                combat=combat,
+                target_guid=target_guid,
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_class=1,
+                target_level=22,
+                target_health=500,
+                target_max_health=500,
+                target_attacking_player=True,
+                attacker_guid=target_guid,
+                attacker_at=100000 + seq[0] * 50,
+                attacker_serial=1,
+                spell_range=1,
+                spell_learned=True,
+            )
+
+        start = cur(combat=True)
+        ambush = AmbushResponse(clock=lambda: now[0])
+
+        def fake_engage(st, guid, **_kw):
+            after = cur(combat=True, target_guid=ZERO_GUID)
+            return FightResult(
+                outcome='two_mob_primary_killed',
+                guid=guid,
+                xp_gain=126,
+                before=st,
+                after=after,
+            )
+
+        def fake_retreat(st, **_kw):
+            retreat_called[0] = True
+            return dict(after=st)
+
+        with patch('wowclient.combat.engage_single_target', side_effect=fake_engage), \
+             patch('wowclient.combat.retreat_with_nova', side_effect=fake_retreat):
+            out = handle_ambush(
+                start,
+                'patrol_between_legs',
+                ambush_state=ambush,
+                read=lambda: cur(combat=True),
+                send=lambda *_: None,
+                running=lambda: True,
+                multiple=lambda _s, _g: True,
+                attacker_count=lambda _s, _g: 2,
+                enable_two_mob_kite=True,
+                kite_mode=False,
+                combat_config=CombatKiteConfig(max_adds_to_fight=2, enable_two_mob_kite=True),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+        self.assertFalse(retreat_called[0], 'handle_ambush must defer retreat so patrol can decide Mob #2')
+        self.assertEqual(out['actions'], ['fight'])
+        self.assertEqual(out['fight'].outcome, 'two_mob_primary_killed')
+        self.assertFalse(ambush.retreat_used)
 
 
 if __name__ == '__main__':

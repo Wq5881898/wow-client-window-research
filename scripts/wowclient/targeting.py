@@ -25,17 +25,19 @@ from .rotation import EvocationTracker
 
 # Candidate loot screen points (1920x1080) strictly OUTSIDE the 7px telemetry strip
 # band (screen y~637..742 / raw UI y~240..315) so cursor hover never occludes telemetry.
+# Ordered as a compact near-melee alternating right/left fan to catch corpses that die
+# slightly left or right of center within the strict <=2.0s per-corpse budget.
 DEFAULT_LOOT_SCREEN_POINTS = (
-    (960, 615),
-    (1020, 610),
-    (960, 565),
-    (900, 610),
+    (960, 608),
+    (1025, 598),
+    (895, 598),
+    (960, 560),
+    (1045, 560),
+    (875, 560),
+    (1105, 578),
+    (815, 578),
     (960, 520),
-    (1025, 575),
-    (895, 575),
     (960, 755),
-    (850, 558),
-    (1070, 558),
 )
 
 
@@ -233,11 +235,18 @@ def probe_visual_target(runtime, image, *, expected_name_hash=None,
 
 
 def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_POINTS,
-                        auto_loot=False, budget=8.0):
-    """Locate a dead corpse matching exact `guid` via unified relative cursor servo and right-click."""
+                        auto_loot=False, budget=2.0):
+    """Locate a dead corpse matching exact `guid` via unified relative cursor servo and right-click.
+
+    Carries calibrated `(gain_x, gain_y)` across candidate points so a near-melee left/center/right
+    fan can be swept rapidly while strictly capping total search + receipt time within `budget`
+    (default `<= 2.0s` per corpse).
+    """
     runtime.phase('loot')
     started = runtime.clock()
-    deadline = started + budget
+    deadline = started + max(0.2, float(budget))
+    receipt_reserve = 0.55 if budget >= 1.2 else max(0.20, float(budget) * 0.35)
+    search_deadline = started + max(0.35, float(budget) - receipt_reserve)
     before = runtime.read()
     rec = dict(
         guid=guid,
@@ -245,6 +254,7 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
         baseline_bag=before['bag_items'],
         result='corpse_not_found',
         clicked=False,
+        points_tried=0,
     )
 
     def can_loot(s):
@@ -261,6 +271,7 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
 
     if not can_loot(before):
         rec['result'] = 'gate_closed'
+        rec['elapsed_s'] = round(runtime.clock() - started, 3)
         return rec
 
     def is_corpse_hover(s):
@@ -270,27 +281,50 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
             and bool(s.get('mouseover_dead'))
         )
 
+    learned_gain = None
+    multi_point = len(candidate_points) > 1
     for pt in candidate_points:
-        remaining = deadline - runtime.clock()
+        remaining = search_deadline - runtime.clock()
         if remaining <= 0 or not runtime.running:
             rec['result'] = 'budget_exhausted'
             break
+        rec['points_tried'] += 1
+        if learned_gain is None:
+            per_pt_budget = min(1.0, remaining) if multi_point else remaining
+            per_pt_steps = 16
+        else:
+            per_pt_budget = min(0.32, remaining)
+            per_pt_steps = 6
+        target_raw = screen_to_raw_ui(*pt)
+        tx, ty = target_raw
         res = aim_ui_point(
-            screen_to_raw_ui(*pt),
+            target_raw,
             read=runtime.read,
             move_rel=runtime.move_mouse_rel,
             active=lambda: can_loot(runtime.latest or before),
-            focus_check=is_corpse_hover,
+            focus_check=lambda s, _tx=tx, _ty=ty: (
+                is_corpse_hover(s)
+                or (abs(s.get('ui_cursor_x', -9999) - _tx) <= 20.0
+                    and abs(s.get('ui_cursor_y', -9999) - _ty) <= 20.0)
+            ),
             strip_nudge=lambda dx, dy: runtime.move_mouse_rel(dx, dy, require_fresh=False),
-            tolerance=18.0,
-            max_steps=16,
-            budget=min(1.4, remaining),
+            initial_gain=learned_gain,
+            tolerance=20.0,
+            max_steps=per_pt_steps,
+            budget=per_pt_budget,
             clock=runtime.clock,
             sleep=runtime.sleep,
         )
+        if res.trace:
+            for entry in reversed(res.trace):
+                g = entry.get('gain')
+                if g and len(g) == 2 and (g[0] != 1.0 or g[1] != -1.0):
+                    learned_gain = (float(g[0]), float(g[1]))
+                    break
         state = res.state
         if not can_loot(state):
             rec['result'] = 'aborted_gate'
+            rec['elapsed_s'] = round(runtime.clock() - started, 3)
             return rec
         if not is_corpse_hover(state):
             continue
@@ -299,13 +333,13 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
         runtime.click_mouse('right', shift=not auto_loot, hold_s=0.05)
         rec['clicked'] = True
 
-        # Wait briefly for loot window, money, or bag delta (fast 0.75s exit on empty corpse;
-        # extend up to 1.2s if `loot_shown` opens so real drops are never truncated).
+        # Wait briefly for loot window, money, or bag delta, strictly bounded by `deadline`
+        # so per-corpse looting never exceeds `budget` (<= 2.0s default).
         base_receipt_s = 0.75
         max_receipt_s = 1.2
         receipt_started = runtime.clock()
-        receipt_end = min(deadline + max_receipt_s, receipt_started + base_receipt_s)
-        receipt_max_end = min(deadline + max_receipt_s, receipt_started + max_receipt_s)
+        receipt_end = min(deadline, receipt_started + base_receipt_s)
+        receipt_max_end = min(deadline, receipt_started + max_receipt_s)
         after = state
         while runtime.running and runtime.clock() < receipt_end:
             runtime.sleep(0.08)
@@ -328,9 +362,11 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
             rec['result'] = 'success_receipt'
         else:
             rec['result'] = 'clicked_no_slot_or_money_delta'
+        rec['elapsed_s'] = round(runtime.clock() - started, 3)
         rec['after'] = after
         return rec
 
+    rec['elapsed_s'] = round(runtime.clock() - started, 3)
     rec['after'] = runtime.latest
     return rec
 
@@ -504,6 +540,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                      use_consumables=True, auto_conjure=True,
                      conjure_min_mana=None, conjure_verify_s=2.6,
                      buff_verify_s=1.2,
+                     redrink_debounce_s=None,
+                     max_drink_bottles=None,
+                     max_eat_items=None,
                      force_rest_to_target=False,
                      post_conjure_rest_budget_s=None,
                      evocation_tracker=None,
@@ -551,6 +590,15 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
     post_conjure_rest_budget_s = (
         rc.post_conjure_rest_budget_s if post_conjure_rest_budget_s is None else float(post_conjure_rest_budget_s)
     )
+    eff_redrink_debounce_s = (
+        rc.redrink_debounce_s if redrink_debounce_s is None else float(redrink_debounce_s)
+    )
+    eff_max_drink_bottles = (
+        rc.max_drink_bottles if max_drink_bottles is None else int(max_drink_bottles)
+    )
+    eff_max_eat_items = (
+        rc.max_eat_items if max_eat_items is None else int(max_eat_items)
+    )
     bar = action_bar or ActionBarConfig()
     recoveries = 0
 
@@ -582,7 +630,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                 recoveries += 1
                 return runtime.wait_ready(timeout=5.0)
 
-    def _conjure_and_wait(key):
+    def _conjure_and_wait(key, *, kind=None):
         runtime.tap_key(key)
         cast_end = min(deadline, runtime.clock() + 3.4)
         saw_cast = False
@@ -596,6 +644,18 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
             elif saw_cast:
                 break
             runtime.sleep(0.10)
+        if kind in ('water', 'food') and st.get('consumables_telemetry'):
+            tel_field = 'has_water' if kind == 'water' else 'has_food'
+            if not st.get(tel_field) and not st.get('dead') and not st.get('combat'):
+                from .spellbook import sync_conjured_consumables_to_bar
+                sync_rec = sync_conjured_consumables_to_bar(
+                    runtime,
+                    st,
+                    sync_water=(kind == 'water'),
+                    sync_food=(kind == 'food'),
+                )
+                if sync_rec.get('after') is not None:
+                    st = sync_rec['after']
         return st
 
     def _effective_max_power(st):
@@ -681,6 +741,16 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
     drank = False
     drink_attempts = 0
     eat_attempts = 0
+    drink_tap_retries = 0
+    eat_tap_retries = 0
+    drink_cycles = 0
+    eat_cycles = 0
+    was_drinking = bool(state.get('drinking'))
+    was_eating = bool(state.get('eating'))
+    saw_drinking_this_cycle = was_drinking
+    saw_eating_this_cycle = was_eating
+    drink_finished_at = None
+    eat_finished_at = None
     eat_tapped_at = None
     drink_tapped_at = None
     eat_baseline_hp = None
@@ -693,6 +763,32 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
         if state['dead'] or state['combat']:
             return state
         has_tel = bool(state.get('consumables_telemetry'))
+        now_loop = runtime.clock()
+        if has_tel:
+            cur_drinking = bool(state.get('drinking'))
+            if cur_drinking:
+                saw_drinking_this_cycle = True
+                drink_finished_at = None
+                was_drinking = True
+            else:
+                if was_drinking:
+                    was_drinking = False
+                    drink_finished_at = now_loop
+                    if drank or saw_drinking_this_cycle:
+                        drink_cycles += 1
+                    saw_drinking_this_cycle = False
+            cur_eating = bool(state.get('eating'))
+            if cur_eating:
+                saw_eating_this_cycle = True
+                eat_finished_at = None
+                was_eating = True
+            else:
+                if was_eating:
+                    was_eating = False
+                    eat_finished_at = now_loop
+                    if ate or saw_eating_this_cycle:
+                        eat_cycles += 1
+                    saw_eating_this_cycle = False
         water_unavailable = (
             has_tel
             and not state.get('has_water')
@@ -769,6 +865,16 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
 
             # --- Water / Drinking ---
             if (need_mp or need_conjure_water) and bar.water_key is not None:
+                # If a bottle just finished (`drinking` True -> False) while mana is still below
+                # target, wait a brief debounce (`eff_redrink_debounce_s`) and immediately re-drink
+                # the next bottle (bounded by `eff_max_drink_bottles` and `has_water` stock).
+                if has_tel and drink_finished_at is not None and not state.get('drinking'):
+                    if (now - drink_finished_at) >= eff_redrink_debounce_s:
+                        drink_finished_at = None
+                        if state.get('has_water') and drink_cycles < eff_max_drink_bottles:
+                            drank = False
+                            drink_tapped_at = None
+                            drink_tap_retries = 0
                 if (has_tel and auto_conjure and not state.get('has_water')
                         and not state.get('drinking') and not conjured_water
                         and bar.conjure_water_key is not None
@@ -791,28 +897,38 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         deadline = max(deadline, runtime.clock() + fresh_rest)
                     drank = False
                     drink_tapped_at = None
+                    drink_tap_retries = 0
+                    drink_finished_at = None
                     continue
-                if not drank and (not has_tel or state.get('has_water')):
+                if (not drank
+                        and (not has_tel or state.get('has_water'))
+                        and drink_cycles < eff_max_drink_bottles
+                        and drink_finished_at is None):
                     runtime.tap_key(bar.water_key)
                     drank = True
                     drink_attempts += 1
+                    drink_tap_retries += 1
                     drink_tapped_at = now
                     drink_baseline_mp = state['power']
+                    saw_drinking_this_cycle = False
                 elif has_tel:
                     if (drink_tapped_at is not None
+                            and drink_finished_at is None
+                            and not saw_drinking_this_cycle
                             and (now - drink_tapped_at) >= buff_verify_s
                             and not state.get('drinking')):
                         if (auto_conjure and not state.get('has_water') and not conjured_water
                                 and bar.conjure_water_key is not None
                                 and state['power'] >= water_min_mp):
                             conjured_water = True
-                            state = _conjure_and_wait(bar.conjure_water_key)
+                            state = _conjure_and_wait(bar.conjure_water_key, kind='water')
                             if state['dead'] or state['combat']:
                                 return state
                             drank = False
                             drink_tapped_at = None
+                            drink_tap_retries = 0
                             continue
-                        if state.get('has_water') and drink_attempts < 2:
+                        if state.get('has_water') and drink_tap_retries < 2:
                             drank = False
                             drink_tapped_at = None
                             continue
@@ -823,11 +939,12 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         and bar.conjure_water_key is not None
                         and state['power'] >= water_min_mp):
                     conjured_water = True
-                    state = _conjure_and_wait(bar.conjure_water_key)
+                    state = _conjure_and_wait(bar.conjure_water_key, kind='water')
                     if state['dead'] or state['combat']:
                         return state
                     drank = False
                     drink_tapped_at = None
+                    drink_tap_retries = 0
                     continue
 
             # --- Food / Eating (also eat simultaneously when sitting to drink if HP < eat_when_sitting_hp_pct) ---
@@ -836,38 +953,57 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                 and state['health'] * 100 < eat_when_sitting_hp_pct * state['max_health']
             )
             if want_food and bar.food_key is not None:
+                # If a food item just finished (`eating` True -> False) while `need_hp` is still
+                # unmet, wait a brief debounce and immediately eat the next item (when `has_food`).
+                if has_tel and eat_finished_at is not None and not state.get('eating'):
+                    if (now - eat_finished_at) >= eff_redrink_debounce_s:
+                        eat_finished_at = None
+                        if need_hp and state.get('has_food') and eat_cycles < eff_max_eat_items:
+                            ate = False
+                            eat_tapped_at = None
+                            eat_tap_retries = 0
                 if (has_tel and auto_conjure and not state.get('has_food')
                         and not state.get('eating') and not conjured_food
                         and bar.conjure_food_key is not None
                         and state['power'] >= conjure_min_mana):
                     conjured_food = True
-                    state = _conjure_and_wait(bar.conjure_food_key)
+                    state = _conjure_and_wait(bar.conjure_food_key, kind='food')
                     if state['dead'] or state['combat']:
                         return state
                     ate = False
                     eat_tapped_at = None
+                    eat_tap_retries = 0
+                    eat_finished_at = None
                     continue
-                if not ate and (not has_tel or state.get('has_food')):
+                if (not ate
+                        and (not has_tel or state.get('has_food'))
+                        and eat_cycles < eff_max_eat_items
+                        and eat_finished_at is None):
                     runtime.tap_key(bar.food_key)
                     ate = True
                     eat_attempts += 1
+                    eat_tap_retries += 1
                     eat_tapped_at = now
                     eat_baseline_hp = state['health']
+                    saw_eating_this_cycle = False
                 elif has_tel:
                     if (eat_tapped_at is not None
+                            and eat_finished_at is None
+                            and not saw_eating_this_cycle
                             and (now - eat_tapped_at) >= buff_verify_s
                             and not state.get('eating')):
                         if (auto_conjure and not state.get('has_food') and not conjured_food
                                 and bar.conjure_food_key is not None
                                 and state['power'] >= conjure_min_mana):
                             conjured_food = True
-                            state = _conjure_and_wait(bar.conjure_food_key)
+                            state = _conjure_and_wait(bar.conjure_food_key, kind='food')
                             if state['dead'] or state['combat']:
                                 return state
                             ate = False
                             eat_tapped_at = None
+                            eat_tap_retries = 0
                             continue
-                        if state.get('has_food') and eat_attempts < 2:
+                        if state.get('has_food') and eat_tap_retries < 2:
                             ate = False
                             eat_tapped_at = None
                             continue
@@ -878,11 +1014,12 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         and bar.conjure_food_key is not None
                         and state['power'] >= conjure_min_mana):
                     conjured_food = True
-                    state = _conjure_and_wait(bar.conjure_food_key)
+                    state = _conjure_and_wait(bar.conjure_food_key, kind='food')
                     if state['dead'] or state['combat']:
                         return state
                     ate = False
                     eat_tapped_at = None
+                    eat_tap_retries = 0
                     continue
         runtime.sleep(0.15)
     return _read_resilient()
@@ -985,9 +1122,24 @@ def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=20,
             elif saw_cast or (first_cast and state.get('has_water')):
                 break
             runtime.sleep(0.10)
-        # If the first cast did not produce water (e.g. bags full / spell failed / OOM), stop immediately.
+        # If the first cast did not light up Slot 9 (`has_water`), a newer Conjure Water rank
+        # may have created a higher-tier water item ID than what Slot 9 is bound to: sync Slot 9
+        # to the highest-rank conjured water in bags before giving up on batch conjuring.
         if first_cast and state.get('consumables_telemetry') and not state.get('has_water'):
-            break
+            if not state.get('dead') and not state.get('combat'):
+                from .spellbook import sync_conjured_consumables_to_bar
+                sync_rec = sync_conjured_consumables_to_bar(
+                    runtime,
+                    state,
+                    sync_water=True,
+                    sync_food=False,
+                )
+                if sync_rec.get('after') is not None:
+                    state = sync_rec['after']
+                if state.get('dead') or state.get('combat'):
+                    return state, casts_done, casts_done * per_cast
+            if not state.get('has_water'):
+                break
         casts_done += 1
         if casts_done < needed_casts:
             runtime.sleep(0.12)
@@ -1165,6 +1317,18 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
                 and runtime.clock() < deadline):
             rec['conjured_food'] = True
             cur = _conjure_supply(bar.conjure_food_key, 'has_food')
+            if (cur.get('consumables_telemetry') and not cur.get('has_food')
+                    and not cur.get('dead') and not cur.get('combat')):
+                from .spellbook import sync_conjured_consumables_to_bar
+                sync_rec = sync_conjured_consumables_to_bar(
+                    runtime,
+                    cur,
+                    sync_water=False,
+                    sync_food=True,
+                )
+                rec['synced_food_bar'] = bool(sync_rec.get('synced_food'))
+                if sync_rec.get('after') is not None:
+                    cur = sync_rec['after']
         return cur
 
     # 1. Frost Armor

@@ -72,6 +72,179 @@ MULTI_BAR_BOTTOM_LEFT_HASHES = {
     i: name_hash(f'MultiBarBottomLeftButton{i}') for i in range(1, 13)
 }
 
+# Mage conjured water & food item IDs across Lv1-Lv80 in descending rank order
+# (verified against WotLK 3.3.5a / AzerothCore item_template).
+# Dual-restore Mana refreshments (Strudel / Pie / Biscuit) sit at the top of both tables.
+CONJURED_WATER_ITEM_IDS = (
+    43523,  # Conjured Mana Strudel (Lv80)
+    43518,  # Conjured Mana Pie (Lv74)
+    34062,  # Conjured Mana Biscuit (Lv65)
+    22018,  # Conjured Glacier Water (Lv65)
+    30703,  # Conjured Mountain Spring Water (Lv60)
+    8079,   # Conjured Crystal Water (Lv55)
+    8078,   # Conjured Sparkling Water (Lv45)
+    8077,   # Conjured Mineral Water (Lv35)
+    3772,   # Conjured Spring Water (Lv25)
+    2136,   # Conjured Purified Water (Lv15)
+    2288,   # Conjured Fresh Water (Lv5)
+    5350,   # Conjured Water (Lv1)
+)
+CONJURED_FOOD_ITEM_IDS = (
+    43523,  # Conjured Mana Strudel (Lv80)
+    43518,  # Conjured Mana Pie (Lv74)
+    34062,  # Conjured Mana Biscuit (Lv65)
+    22019,  # Conjured Croissant (Lv65)
+    22895,  # Conjured Cinnamon Roll (Lv55)
+    8076,   # Conjured Sweet Roll (Lv45)
+    8075,   # Conjured Sourdough (Lv35)
+    1487,   # Conjured Pumpernickel (Lv25)
+    1114,   # Conjured Rye (Lv15 / Conjure Food R3)
+    1113,   # Conjured Bread (Lv5 / Conjure Food R2)
+    5349,   # Conjured Muffin (Lv1 / Conjure Food R1)
+)
+# Action bar slots matching WowProbeLive.lua GetActionCount(9) / GetActionCount(10):
+#   Slot 9  -> ActionButton9  (key '9', DB button=8) -> Conjured Water
+#   Slot 10 -> ActionButton10 (key '0', DB button=9) -> Conjured Food
+CONJURED_WATER_ACTION_SLOT = 9
+CONJURED_FOOD_ACTION_SLOT = 10
+
+
+def build_sync_consumable_slot_command(kind, *, slot=None, item_ids=None):
+    """Build a bounded (<=240 char) out-of-combat `/run` command that binds the highest-rank
+    conjured water or food currently in bags onto the designated Bar 1 action slot.
+
+    Only touches the requested slot (Slot 9 water / Slot 10 food) and clears cursor
+    immediately (`ClearCursor()`, never destroys items).
+    """
+    kind_norm = str(kind or '').strip().lower()
+    if kind_norm == 'water':
+        eff_slot = CONJURED_WATER_ACTION_SLOT if slot is None else int(slot)
+        eff_ids = CONJURED_WATER_ITEM_IDS if item_ids is None else tuple(int(i) for i in item_ids)
+    elif kind_norm == 'food':
+        eff_slot = CONJURED_FOOD_ACTION_SLOT if slot is None else int(slot)
+        eff_ids = CONJURED_FOOD_ITEM_IDS if item_ids is None else tuple(int(i) for i in item_ids)
+    else:
+        raise ValueError(f'kind must be "water" or "food", got {kind!r}')
+    if not (1 <= eff_slot <= 12):
+        raise ValueError(f'action slot must be in 1..12, got {eff_slot}')
+    id_csv = ','.join(str(i) for i in eff_ids)
+    cmd = (
+        f'/run if not InCombatLockdown()then '
+        f'for _,i in ipairs({{{id_csv}}})do '
+        f'if GetItemCount(i)>0 then PickupItem(i)PlaceAction({eff_slot})ClearCursor()break end end end'
+    )
+    if len(cmd) > 250:
+        raise ValueError(f'sync command exceeds 250-char WoW chat limit ({len(cmd)} chars)')
+    return cmd
+
+
+def sync_conjured_consumables_to_bar(runtime, state=None, *, sync_water=True, sync_food=True,
+                                     force=False,
+                                     water_slot=CONJURED_WATER_ACTION_SLOT,
+                                     food_slot=CONJURED_FOOD_ACTION_SLOT,
+                                     water_item_ids=CONJURED_WATER_ITEM_IDS,
+                                     food_item_ids=CONJURED_FOOD_ITEM_IDS,
+                                     verify_timeout_s=1.5,
+                                     chat_sender=None):
+    """Auto-sync highest-rank conjured water (Slot 9 / key `9`) and/or food (Slot 10 / key `0`)
+    when a newly learned rank leaves the action bar bound to an older item ID (`has_water=False`
+    or `has_food=False`).
+
+    Never touches Bar 1 slots 1..8, 11..12 or Bar 2 (slots 61..72). Aborts immediately if
+    combat starts, player dies, or runtime lacks chat-input capability.
+    """
+    from .town import send_chat_command
+
+    def _read():
+        try:
+            return runtime.read(allow_ui_open=True)
+        except TypeError:
+            return runtime.read()
+
+    cur = state if state is not None else _read()
+    rec = dict(
+        ok=True,
+        reason='already_synced',
+        synced_water=False,
+        synced_food=False,
+        water_result='skipped',
+        food_result='skipped',
+        commands=[],
+        after=cur,
+    )
+    if not getattr(runtime, 'running', True):
+        rec.update(ok=False, reason='stopped')
+        return rec
+    if cur.get('dead') or cur.get('combat'):
+        rec.update(ok=False, reason='dead_or_combat')
+        return rec
+    if cur.get('speed', 0) > 0 or cur.get('casting') or cur.get('game_menu'):
+        rec.update(ok=False, reason='busy_or_ui_open')
+        return rec
+
+    has_tel = bool(cur.get('consumables_telemetry'))
+    need_water = bool(sync_water and (force or (has_tel and not cur.get('has_water'))))
+    need_food = bool(sync_food and (force or (has_tel and not cur.get('has_food'))))
+    if not need_water and not need_food:
+        return rec
+
+    sender = chat_sender
+    if sender is None:
+        if not (hasattr(runtime, 'type_text') and hasattr(runtime, 'tap_key')):
+            rec.update(ok=False, reason='runtime_no_chat_input')
+            return rec
+        sender = send_chat_command
+
+    def _sync_one(kind, slot, item_ids, tel_field):
+        nonlocal cur
+        cmd = build_sync_consumable_slot_command(kind, slot=slot, item_ids=item_ids)
+        rec['commands'].append(cmd)
+        chat_res = sender(runtime, cmd, wait_after_s=0.35)
+        if isinstance(chat_res, dict) and chat_res.get('state') is not None:
+            cur = chat_res['state']
+        if not (isinstance(chat_res, dict) and chat_res.get('ok')):
+            reason = (chat_res.get('reason') if isinstance(chat_res, dict) else 'chat_failed') or 'chat_failed'
+            return False, f'chat_{reason}'
+        if cur.get('dead') or cur.get('combat'):
+            return False, 'combat_or_dead'
+        if not cur.get('consumables_telemetry'):
+            return True, 'sent_no_telemetry'
+        if cur.get(tel_field):
+            return True, 'synced'
+        deadline = runtime.clock() + max(0.2, float(verify_timeout_s))
+        while getattr(runtime, 'running', True) and runtime.clock() < deadline:
+            runtime.sleep(0.08)
+            cur = _read()
+            if cur.get('dead') or cur.get('combat'):
+                return False, 'combat_or_dead'
+            if cur.get(tel_field):
+                return True, 'synced'
+        return False, 'still_missing'
+
+    if need_water:
+        ok_w, res_w = _sync_one('water', water_slot, water_item_ids, 'has_water')
+        rec['synced_water'] = ok_w
+        rec['water_result'] = res_w
+        rec['after'] = cur
+        if cur.get('dead') or cur.get('combat') or not getattr(runtime, 'running', True):
+            rec.update(ok=False, reason='interrupted_after_water')
+            return rec
+
+    if need_food:
+        ok_f, res_f = _sync_one('food', food_slot, food_item_ids, 'has_food')
+        rec['synced_food'] = ok_f
+        rec['food_result'] = res_f
+        rec['after'] = cur
+        if cur.get('dead') or cur.get('combat') or not getattr(runtime, 'running', True):
+            rec.update(ok=False, reason='interrupted_after_food')
+            return rec
+
+    any_synced = rec['synced_water'] or rec['synced_food']
+    all_wanted = (not need_water or rec['synced_water']) and (not need_food or rec['synced_food'])
+    rec['ok'] = all_wanted
+    rec['reason'] = 'synced' if all_wanted else ('partial_sync' if any_synced else 'no_matching_item_in_bags')
+    return rec
+
 
 def action_bar_slot_target(slot, *, bar=None):
     """Resolve an action bar slot to `(frame_name, frame_hash, default_screen_xy)`.

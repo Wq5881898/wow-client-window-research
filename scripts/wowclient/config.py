@@ -65,6 +65,9 @@ class RestPolicyConfig:
     conjure_min_mana: int = 60
     buff_min_mana: int = 60
     post_conjure_rest_budget_s: float = 40.0
+    redrink_debounce_s: float = 1.5
+    max_drink_bottles: int = 4
+    max_eat_items: int = 4
 
     def __post_init__(self):
         self.min_hp_pct = _clamp_int(self.min_hp_pct, 1, 100, 'min_hp_pct')
@@ -86,6 +89,11 @@ class RestPolicyConfig:
         self.post_conjure_rest_budget_s = _clamp_float(
             self.post_conjure_rest_budget_s, 1.0, 600.0, 'post_conjure_rest_budget_s'
         )
+        self.redrink_debounce_s = _clamp_float(
+            self.redrink_debounce_s, 0.0, 10.0, 'redrink_debounce_s'
+        )
+        self.max_drink_bottles = _clamp_int(self.max_drink_bottles, 1, 10, 'max_drink_bottles')
+        self.max_eat_items = _clamp_int(self.max_eat_items, 1, 10, 'max_eat_items')
 
     def to_dict(self):
         return asdict(self)
@@ -194,17 +202,51 @@ class RetreatPolicyConfig:
 
 
 @dataclass
+class PatrolPolicyConfig:
+    """Patrol flank-scanning and corpse-looting budget thresholds."""
+    cautious_scan_interval_s: float = 5.0
+    cautious_scan_angle_rad: float = 0.96
+    cautious_scan_alternating: bool = True
+    cautious_scan_close_in_s: float = 2.2
+    loot_budget_s: float = 2.0
+
+    def __post_init__(self):
+        self.cautious_scan_interval_s = _clamp_float(
+            self.cautious_scan_interval_s, 0.0, 120.0, 'cautious_scan_interval_s'
+        )
+        self.cautious_scan_angle_rad = _clamp_float(
+            self.cautious_scan_angle_rad, 0.1, math.pi, 'cautious_scan_angle_rad'
+        )
+        self.cautious_scan_alternating = bool(self.cautious_scan_alternating)
+        self.cautious_scan_close_in_s = _clamp_float(
+            self.cautious_scan_close_in_s, 0.0, 10.0, 'cautious_scan_close_in_s'
+        )
+        self.loot_budget_s = _clamp_float(
+            self.loot_budget_s, 0.5, 15.0, 'loot_budget_s'
+        )
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**_filter_known(cls, data))
+
+
+@dataclass
 class BotPolicyConfig:
-    """Top-level serializable policy bundle for rest, combat/kiting, and retreat."""
+    """Top-level serializable policy bundle for rest, combat/kiting, retreat, and patrol."""
     rest: RestPolicyConfig = field(default_factory=RestPolicyConfig)
     combat: CombatKiteConfig = field(default_factory=CombatKiteConfig)
     retreat: RetreatPolicyConfig = field(default_factory=RetreatPolicyConfig)
+    patrol: PatrolPolicyConfig = field(default_factory=PatrolPolicyConfig)
 
     def to_dict(self):
         return {
             'rest': self.rest.to_dict(),
             'combat': self.combat.to_dict(),
             'retreat': self.retreat.to_dict(),
+            'patrol': self.patrol.to_dict(),
         }
 
     def to_json(self, *, indent=2):
@@ -216,7 +258,7 @@ class BotPolicyConfig:
             return cls()
         if not isinstance(data, dict):
             raise ValueError(f'BotPolicyConfig expects a dict, got {type(data).__name__}')
-        # Support both nested {'rest': ..., 'combat': ..., 'retreat': ...} and flat overrides.
+        # Support both nested {'rest': ..., 'combat': ..., 'retreat': ..., 'patrol': ...} and flat overrides.
         rest_raw = dict(_filter_known(RestPolicyConfig, data))
         if isinstance(data.get('rest'), dict):
             rest_raw.update(data['rest'])
@@ -226,10 +268,14 @@ class BotPolicyConfig:
         retreat_raw = dict(_filter_known(RetreatPolicyConfig, data))
         if isinstance(data.get('retreat'), dict):
             retreat_raw.update(data['retreat'])
+        patrol_raw = dict(_filter_known(PatrolPolicyConfig, data))
+        if isinstance(data.get('patrol'), dict):
+            patrol_raw.update(data['patrol'])
         return cls(
             rest=RestPolicyConfig.from_dict(rest_raw),
             combat=CombatKiteConfig.from_dict(combat_raw),
             retreat=RetreatPolicyConfig.from_dict(retreat_raw),
+            patrol=PatrolPolicyConfig.from_dict(patrol_raw),
         )
 
     @classmethod
@@ -246,9 +292,10 @@ class BotPolicyConfig:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(self.to_json(indent=2) + '\n', encoding='utf-8')
 
-    def with_overrides(self, *, rest=None, combat=None, retreat=None):
+    def with_overrides(self, *, rest=None, combat=None, retreat=None, patrol=None):
         """Return a copy with non-None nested overrides applied."""
         new_rest = replace(self.rest, **_filter_known(RestPolicyConfig, rest)) if rest else replace(self.rest)
         new_combat = replace(self.combat, **_filter_known(CombatKiteConfig, combat)) if combat else replace(self.combat)
         new_retreat = replace(self.retreat, **_filter_known(RetreatPolicyConfig, retreat)) if retreat else replace(self.retreat)
-        return BotPolicyConfig(rest=new_rest, combat=new_combat, retreat=new_retreat)
+        new_patrol = replace(self.patrol, **_filter_known(PatrolPolicyConfig, patrol)) if patrol else replace(self.patrol)
+        return BotPolicyConfig(rest=new_rest, combat=new_combat, retreat=new_retreat, patrol=new_patrol)

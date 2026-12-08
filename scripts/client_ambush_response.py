@@ -117,7 +117,7 @@ class AmbushResponse:
                     self.fight_used = self.retreat_used = False
                     self.recheck_until = self.recheck_token = self.recheck_player = None
 
-    def respond(self, state, *, acquire, fight, retreat, running, recheck):
+    def respond(self, state, *, acquire, fight, retreat, running, recheck, defer_retreat=None):
         self._quiet = None
         result = {'state': state, 'actions': []}
         if not running() or not state['combat'] or state['dead'] or state['chat_open'] or state['game_menu']:
@@ -154,6 +154,8 @@ class AmbushResponse:
                 return result
         if (not self.retreat_used and running() and state['combat'] and not state['dead']
                 and not state['chat_open'] and not state['game_menu']):
+            if defer_retreat is not None and defer_retreat(state):
+                return result
             self.retreat_used = True
             result['actions'].append('retreat')
             after = result['state'] = retreat(state)

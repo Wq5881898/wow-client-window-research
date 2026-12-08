@@ -2545,6 +2545,9 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                                 hover_guid=None, select_hovered=None,
                                 budget=1.8, rear_turn=True,
                                 retreat_low_hp_pct=30,
+                                attacker_count=None,
+                                enable_two_mob_kite=False,
+                                combat_config=None,
                                 clock=time.monotonic, sleep=time.sleep,
                                 lease_type=TimedKey):
     """Bind a wilderness ambusher for counterattack-first defense, including rear/flank ambushers.
@@ -2552,9 +2555,12 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
     Scans the front cone first, then (when `rear_turn=True`) turns to rear (180 deg) and
     left/right flanks (+90 / -90 deg) with fast empty-cone skipping so a single ordinary
     charging or flanking mob is reliably bound and killed instead of triggering a false
-    full-HP `binding_timeout` retreat. Multi-attacker, elite/overlevel, and low-HP
-    threats still abort immediately on the very first frame.
+    full-HP `binding_timeout` retreat. When `enable_two_mob_kite=True` and `attacker_count`
+    reports `<= combat_config.max_adds_to_fight` (default 2), binds the primary ambusher so
+    `engage_single_target` can execute Frost Nova + safe-trail Blink kiting; `>= 3` attackers,
+    elite/overlevel, and low-HP threats still abort immediately on the very first frame.
     """
+    c_cfg = combat_config or CombatKiteConfig()
     deadline = clock() + budget
     bound_grace_deadline = None
     previous = None
@@ -2604,7 +2610,14 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
             )
             known = bound or (incoming if recent else None)
             if known and multiple(state, known):
-                return state, None, 'multiple_attackers'
+                allow_two_mob_bind = bool(
+                    enable_two_mob_kite
+                    and c_cfg.enable_two_mob_kite
+                    and attacker_count is not None
+                    and attacker_count(state, known) <= c_cfg.max_adds_to_fight
+                )
+                if not allow_two_mob_bind:
+                    return state, None, 'multiple_attackers'
             if bound:
                 if not wilderness_counterattack_target(state, require_in_range=False):
                     return state, None, 'attacker_not_eligible'
@@ -2726,6 +2739,9 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             budget=3.6,
             rear_turn=True,
             retreat_low_hp_pct=eff_acq_hp_pct,
+            attacker_count=attacker_count,
+            enable_two_mob_kite=enable_two_mob_kite,
+            combat_config=c_cfg,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -2812,6 +2828,12 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
         retreat=retreat_fn,
         running=running,
         recheck=lambda s: wilderness_actionable_attacker(s, multiple, retreat_low_hp_pct=eff_acq_hp_pct),
+        defer_retreat=lambda _s: bool(
+            enable_two_mob_kite
+            and not kite_mode
+            and last_fight[0] is not None
+            and getattr(last_fight[0], 'outcome', None) in ('two_mob_primary_killed', 'multi_harvest_kill')
+        ),
     )
     out['origin'] = origin
     if last_fight[0] is not None:

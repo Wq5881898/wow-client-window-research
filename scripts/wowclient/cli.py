@@ -1029,7 +1029,20 @@ def _resolve_policy_config_from_args(args):
     if getattr(args, 'retreat_low_hp_pct', None) is not None:
         retreat_ov['retreat_low_hp_pct'] = args.retreat_low_hp_pct
 
-    return base.with_overrides(rest=rest_ov or None, combat=combat_ov or None, retreat=retreat_ov or None)
+    patrol_ov = {}
+    if getattr(args, 'cautious_scan_interval', None) is not None:
+        patrol_ov['cautious_scan_interval_s'] = args.cautious_scan_interval
+    if getattr(args, 'cautious_scan_both_sides', False):
+        patrol_ov['cautious_scan_alternating'] = False
+    if getattr(args, 'loot_budget', None) is not None:
+        patrol_ov['loot_budget_s'] = args.loot_budget
+
+    return base.with_overrides(
+        rest=rest_ov or None,
+        combat=combat_ov or None,
+        retreat=retreat_ov or None,
+        patrol=patrol_ov or None,
+    )
 
 
 def _add_policy_args(subparser):
@@ -1037,7 +1050,7 @@ def _add_policy_args(subparser):
     subparser.add_argument(
         '--policy-config',
         default=None,
-        help='Path to JSON BotPolicyConfig file (rest/combat/retreat thresholds); CLI flags override file values',
+        help='Path to JSON BotPolicyConfig file (rest/combat/retreat/patrol thresholds); CLI flags override file values',
     )
     subparser.add_argument(
         '--rest-sync-mode',
@@ -1056,6 +1069,9 @@ def _add_policy_args(subparser):
     subparser.add_argument('--retreat-low-hp-pct', type=int, default=None, help='Low-HP emergency retreat threshold %% (default: 30)')
     subparser.add_argument('--no-kite-nova', action='store_true', help='Disable Frost Nova during 2-mob / second-mob kiting')
     subparser.add_argument('--no-kite-blink', action='store_true', help='Disable Blink during 2-mob / second-mob kiting')
+    subparser.add_argument('--cautious-scan-interval', type=float, default=None, help='Seconds between cautious flank scans (default: 5.0)')
+    subparser.add_argument('--cautious-scan-both-sides', action='store_true', help='Sweep both left and right per cautious scan instead of alternating single-side')
+    subparser.add_argument('--loot-budget', type=float, default=None, help='Hard per-corpse loot time cap in seconds (default: 2.0)')
 
 
 def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
@@ -1203,9 +1219,12 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         cruise_heading_tolerance=0.34 if is_duskwood else PatrolConfig.cruise_heading_tolerance,
         tab_interval_s=0.42 if is_duskwood else PatrolConfig.tab_interval_s,
         critter_tab_interval_s=0.22 if is_duskwood else PatrolConfig.critter_tab_interval_s,
-        cautious_scan_interval_s=20.0 if is_duskwood else PatrolConfig.cautious_scan_interval_s,
+        cautious_scan_interval_s=eff_policy.patrol.cautious_scan_interval_s,
+        cautious_scan_angle_rad=eff_policy.patrol.cautious_scan_angle_rad,
+        cautious_scan_alternating=eff_policy.patrol.cautious_scan_alternating,
+        cautious_scan_close_in_s=eff_policy.patrol.cautious_scan_close_in_s,
         enable_loot=not no_loot,
-        loot_budget_s=2.4 if is_duskwood else PatrolConfig.loot_budget_s,
+        loot_budget_s=eff_policy.patrol.loot_budget_s,
         auto_loot=auto_loot,
         use_consumables=(not no_consumables),
         target_policy=policy,
