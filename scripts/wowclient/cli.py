@@ -22,6 +22,10 @@ from .auto import (
     run_auto_leveling,
     select_auto_profile,
 )
+from .config import (
+    BotPolicyConfig,
+    VALID_REST_SYNC_MODES,
+)
 from .constants import (
     ActionBarConfig,
     DEFAULT_OWNER_PORT,
@@ -970,10 +974,95 @@ def cmd_bind_spells(args):
         return 0 if rec and rec['result'] == 'bound' else 1
 
 
+class _TrackExplicitAction(argparse.Action):
+    """Store value and record dest in `namespace._explicit_cli_flags` when passed on CLI."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        flags = getattr(namespace, '_explicit_cli_flags', None)
+        if flags is None:
+            flags = set()
+            setattr(namespace, '_explicit_cli_flags', flags)
+        flags.add(self.dest)
+
+
+def _resolve_policy_config_from_args(args):
+    """Load `BotPolicyConfig` from `--policy-config` (if given) and apply explicit CLI overrides."""
+    policy_path = getattr(args, 'policy_config', None)
+    base = BotPolicyConfig.load_from_file(policy_path) if policy_path else BotPolicyConfig()
+    explicit = getattr(args, '_explicit_cli_flags', set()) or set()
+
+    rest_ov = {}
+    if (not policy_path or 'min_hp_pct' in explicit) and getattr(args, 'min_hp_pct', None) is not None:
+        rest_ov['min_hp_pct'] = args.min_hp_pct
+    if (not policy_path or 'min_mana' in explicit) and getattr(args, 'min_mana', None) is not None:
+        rest_ov['min_mana'] = args.min_mana
+    if (not policy_path or 'min_mana_pct' in explicit) and getattr(args, 'min_mana_pct', None) is not None:
+        rest_ov['min_mana_pct'] = args.min_mana_pct
+    for arg_name, field_name in (
+        ('target_hp_pct', 'target_hp_pct'),
+        ('target_mana_pct', 'target_mana_pct'),
+        ('rest_sync_mode', 'rest_sync_mode'),
+        ('any_floor_pct', 'any_floor_pct'),
+    ):
+        val = getattr(args, arg_name, None)
+        if val is not None:
+            rest_ov[field_name] = val
+
+    combat_ov = {}
+    for arg_name, field_name in (
+        ('max_adds_to_fight', 'max_adds_to_fight'),
+        ('second_mob_min_hp_pct', 'second_mob_engage_min_hp_pct'),
+        ('second_mob_min_mana', 'second_mob_engage_min_mana'),
+        ('second_mob_execute_hp_pct', 'second_mob_execute_target_hp_pct'),
+        ('second_mob_execute_player_min_hp_pct', 'second_mob_execute_player_min_hp_pct'),
+    ):
+        val = getattr(args, arg_name, None)
+        if val is not None:
+            combat_ov[field_name] = val
+    if getattr(args, 'no_kite_nova', False):
+        combat_ov['kite_nova_enabled'] = False
+    if getattr(args, 'no_kite_blink', False):
+        combat_ov['kite_blink_enabled'] = False
+
+    retreat_ov = {}
+    if getattr(args, 'retreat_low_hp_pct', None) is not None:
+        retreat_ov['retreat_low_hp_pct'] = args.retreat_low_hp_pct
+
+    return base.with_overrides(rest=rest_ov or None, combat=combat_ov or None, retreat=retreat_ov or None)
+
+
+def _add_policy_args(subparser):
+    """Attach unified `--policy-config` and threshold override CLI arguments to a subparser."""
+    subparser.add_argument(
+        '--policy-config',
+        default=None,
+        help='Path to JSON BotPolicyConfig file (rest/combat/retreat thresholds); CLI flags override file values',
+    )
+    subparser.add_argument(
+        '--rest-sync-mode',
+        choices=VALID_REST_SYNC_MODES,
+        default=None,
+        help='Rest synchronization mode: decoupled (default), sync_both, or any_floor',
+    )
+    subparser.add_argument('--target-hp-pct', type=int, default=None, help='Rest target HP%% (default: 87)')
+    subparser.add_argument('--target-mana-pct', type=int, default=None, help='Rest target MP%% (default: 80)')
+    subparser.add_argument('--any-floor-pct', type=int, default=None, help='Floor %% for rest-sync-mode=any_floor (default: 85)')
+    subparser.add_argument('--max-adds-to-fight', type=int, default=None, help='Max total engaged mobs to kite-fight before retreating (default: 2)')
+    subparser.add_argument('--second-mob-min-hp-pct', type=int, default=None, help='Player HP%% threshold to directly engage Mob #2 after Mob #1 dies (default: 60)')
+    subparser.add_argument('--second-mob-min-mana', type=int, default=None, help='Player mana floor to directly engage Mob #2 (default: 100)')
+    subparser.add_argument('--second-mob-execute-hp-pct', type=int, default=None, help='Mob #2 HP%% execute commit threshold (default: 35)')
+    subparser.add_argument('--second-mob-execute-player-min-hp-pct', type=int, default=None, help='Minimum player HP%% to commit finishing Mob #2 in execute range (default: 30)')
+    subparser.add_argument('--retreat-low-hp-pct', type=int, default=None, help='Low-HP emergency retreat threshold %% (default: 30)')
+    subparser.add_argument('--no-kite-nova', action='store_true', help='Disable Frost Nova during 2-mob / second-mob kiting')
+    subparser.add_argument('--no-kite-blink', action='store_true', help='Disable Blink during 2-mob / second-mob kiting')
+
+
 def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
                        stop_at_level=None, bag_full_limit=0,
                        min_level=None, max_level=None, max_target_hp=None,
-                       min_hp_pct=85, min_mana=260, min_mana_pct=70,
+                       min_hp_pct=None, min_mana=None, min_mana_pct=None,
+                       policy_config=None,
                        no_loot=False, auto_loot=False, no_consumables=False,
                        nova_key=None, fire_blast_key=None, blink_key=None,
                        icy_veins_key=None, evocation_key=None,
@@ -1075,14 +1164,31 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         excluded_hashes = frozenset({HASH_WILD_TURKEY})
     else:
         excluded_hashes = TargetPolicy().excluded_name_hashes
+    if isinstance(policy_config, (str, Path)):
+        base_policy = BotPolicyConfig.load_from_file(policy_config)
+    elif isinstance(policy_config, BotPolicyConfig):
+        base_policy = policy_config
+    else:
+        base_policy = BotPolicyConfig()
+    rest_overrides = {}
+    if min_hp_pct is not None:
+        rest_overrides['min_hp_pct'] = int(min_hp_pct)
+    if min_mana is not None:
+        rest_overrides['min_mana'] = int(min_mana)
+    if min_mana_pct is not None:
+        rest_overrides['min_mana_pct'] = int(min_mana_pct)
+    eff_policy = base_policy.with_overrides(rest=rest_overrides or None)
     policy = TargetPolicy(
         min_level=min_lvl,
         max_level=max_lvl,
         max_health=max_hp,
         excluded_name_hashes=excluded_hashes,
-        min_player_hp_pct=min_hp_pct,
-        min_player_mana=min_mana,
-        min_player_mana_pct=min_mana_pct,
+        min_player_hp_pct=eff_policy.rest.min_hp_pct,
+        min_player_mana=eff_policy.rest.min_mana,
+        min_player_mana_pct=eff_policy.rest.min_mana_pct,
+        rest_sync_mode=eff_policy.rest.rest_sync_mode,
+        any_floor_pct=eff_policy.rest.any_floor_pct,
+        any_floor_min_hp_pct=eff_policy.rest.any_floor_min_hp_pct,
     )
     cfg = PatrolConfig(
         waypoints=wps,
@@ -1104,6 +1210,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         use_consumables=(not no_consumables),
         target_policy=policy,
         action_bar=bar,
+        policy_config=eff_policy,
         stop_at_level=stop_at_level,
         bag_full_limit=bag_full_limit,
         return_to_field_radius=0.095 if (is_crescent or is_westfall_south or is_duskwood) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
@@ -1118,6 +1225,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
 
 
 def cmd_patrol(args):
+    policy_cfg = _resolve_policy_config_from_args(args)
     cfg, esc_heading, esc_bounds, bar = _build_patrol_spec(
         args.profile,
         budget=args.budget,
@@ -1127,9 +1235,7 @@ def cmd_patrol(args):
         min_level=args.min_level,
         max_level=args.max_level,
         max_target_hp=args.max_target_hp,
-        min_hp_pct=args.min_hp_pct,
-        min_mana=args.min_mana,
-        min_mana_pct=getattr(args, 'min_mana_pct', 70),
+        policy_config=policy_cfg,
         no_loot=args.no_loot,
         auto_loot=args.auto_loot,
         no_consumables=args.no_consumables,
@@ -1193,6 +1299,8 @@ def cmd_auto(args):
     )
     last_esc = [westfall_south_escape_heading, westfall_south_escape_bounds]
 
+    policy_cfg = _resolve_policy_config_from_args(args)
+
     def build_patrol_fn(profile, slice_s, _state):
         cfg, eh, eb, _bar = _build_patrol_spec(
             profile,
@@ -1203,8 +1311,7 @@ def cmd_auto(args):
             min_level=args.min_level,
             max_level=args.max_level,
             max_target_hp=args.max_target_hp,
-            min_hp_pct=args.min_hp_pct,
-            min_mana=args.min_mana,
+            policy_config=policy_cfg,
             no_loot=args.no_loot,
             auto_loot=args.auto_loot,
             no_consumables=args.no_consumables,
@@ -1461,9 +1568,10 @@ def build_parser():
     p_pat.add_argument('--min-level', type=int, default=None, help='Minimum ordinary target level (profile default: 7 Eastvale / 9 Westfall)')
     p_pat.add_argument('--max-level', type=int, default=None, help='Maximum ordinary target level (profile default: 10 Eastvale / 13 Westfall)')
     p_pat.add_argument('--max-target-hp', type=int, default=None, help='Maximum ordinary target max_health (profile default: 180 Eastvale / 290 Westfall)')
-    p_pat.add_argument('--min-hp-pct', type=int, default=85)
-    p_pat.add_argument('--min-mana', type=int, default=260)
-    p_pat.add_argument('--min-mana-pct', type=int, default=70)
+    p_pat.add_argument('--min-hp-pct', type=int, default=85, action=_TrackExplicitAction)
+    p_pat.add_argument('--min-mana', type=int, default=260, action=_TrackExplicitAction)
+    p_pat.add_argument('--min-mana-pct', type=int, default=70, action=_TrackExplicitAction)
+    _add_policy_args(p_pat)
     p_pat.add_argument('--no-loot', action='store_true')
     p_pat.add_argument('--auto-loot', action='store_true')
     p_pat.add_argument('--consumables', action='store_true', default=True, help='Use conjured water/food (default: enabled)')
@@ -1501,9 +1609,10 @@ def build_parser():
     p_auto.add_argument('--min-level', type=int, default=None)
     p_auto.add_argument('--max-level', type=int, default=None)
     p_auto.add_argument('--max-target-hp', type=int, default=None)
-    p_auto.add_argument('--min-hp-pct', type=int, default=85)
-    p_auto.add_argument('--min-mana', type=int, default=260)
-    p_auto.add_argument('--min-mana-pct', type=int, default=70)
+    p_auto.add_argument('--min-hp-pct', type=int, default=85, action=_TrackExplicitAction)
+    p_auto.add_argument('--min-mana', type=int, default=260, action=_TrackExplicitAction)
+    p_auto.add_argument('--min-mana-pct', type=int, default=70, action=_TrackExplicitAction)
+    _add_policy_args(p_auto)
     p_auto.add_argument('--no-loot', action='store_true')
     p_auto.add_argument('--auto-loot', action='store_true')
     p_auto.add_argument('--no-consumables', action='store_true')

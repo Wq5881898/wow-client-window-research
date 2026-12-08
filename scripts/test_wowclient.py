@@ -13257,14 +13257,24 @@ class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
         self.assertEqual(res2.skill_stats['frost_nova_succeeded'], 1)
         self.assertEqual(res2.xp_gain, 140)
 
-        # Part B: Verify `run_patrol` post-primary routing:
-        #   - HP > 60% (720/1000) & MP >= 100 -> kite_mode=True, force_retreat=False
-        #   - HP <= 60% (600/1000) OR OOM (50 MP) -> force_retreat=True
-        for label, hp_after, mp_after, expect_force_retreat, expect_kite_mode in (
-            ('hp_72pct_ok_mp', 720, 900, False, True),
-            ('hp_exact_60pct', 600, 900, True, False),
-            ('hp_45pct', 450, 900, True, False),
-            ('hp_80pct_oom', 800, 50, True, False),
+        # Part B: Verify `run_patrol` post-primary routing with configurable policy:
+        #   - HP >= 60% & MP >= 100 -> kite_mode=True, force_retreat=False
+        #   - HP >= 40% with Nova/Blink ready -> kite_mode=True, force_retreat=False
+        #   - HP < 60% with NO kite tools (and Mob #2 not in execute) OR OOM -> force_retreat=True
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig
+        no_kite_policy = BotPolicyConfig(
+            combat=CombatKiteConfig(
+                second_mob_engage_min_hp_pct=60,
+                kite_nova_enabled=False,
+                kite_blink_enabled=False,
+            )
+        )
+        for label, hp_after, mp_after, pol_cfg, expect_force_retreat, expect_kite_mode in (
+            ('hp_72pct_ok_mp', 720, 900, BotPolicyConfig(), False, True),
+            ('hp_exact_60pct_engages', 600, 900, no_kite_policy, False, True),
+            ('hp_45pct_with_kite_tools_engages', 450, 900, BotPolicyConfig(), False, True),
+            ('hp_45pct_without_kite_tools_retreats', 450, 900, no_kite_policy, True, False),
+            ('hp_80pct_oom_retreats', 800, 50, BotPolicyConfig(), True, False),
         ):
             p_now = [0.0]
             p_seq = [1]
@@ -13380,6 +13390,7 @@ class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
                 time_budget_s=10.0,
                 enable_loot=False,
                 target_policy=TargetPolicy(min_level=19, max_level=23, max_health=620, min_player_hp_pct=85, min_player_mana_pct=70),
+                policy_config=pol_cfg,
             )
             with patch('wowclient.patrol.engage_single_target', side_effect=fake_engage), \
                  patch('wowclient.patrol.handle_ambush', side_effect=fake_ambush):
@@ -13606,6 +13617,432 @@ class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
         self.assertAlmostEqual(_duskwood_east_bank_return_heading(st_elwynn), math.pi, places=4)
         st_westfall = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.665, pos_y=0.350)
         self.assertAlmostEqual(_duskwood_east_bank_return_heading(st_westfall), 1.5 * math.pi, places=4)
+
+
+class PolicyConfigAndSecondMobExecuteTests(unittest.TestCase):
+    """Tests for JSON-serializable BotPolicyConfig, rest_sync_mode, and second-mob kite/execute commit."""
+
+    def test_policy_config_json_serialization_and_cli_overrides(self):
+        import tempfile
+        from pathlib import Path
+        from wowclient.cli import _build_patrol_spec, _resolve_policy_config_from_args, build_parser
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig, RestPolicyConfig, RetreatPolicyConfig
+
+        cfg_orig = BotPolicyConfig(
+            rest=RestPolicyConfig(
+                min_hp_pct=82,
+                min_mana=300,
+                min_mana_pct=65,
+                target_hp_pct=90,
+                target_mana_pct=85,
+                rest_sync_mode='sync_both',
+                any_floor_pct=80,
+            ),
+            combat=CombatKiteConfig(
+                max_adds_to_fight=2,
+                second_mob_engage_min_hp_pct=40,
+                second_mob_engage_min_mana=120,
+                second_mob_execute_target_hp_pct=38,
+                second_mob_execute_player_min_hp_pct=28,
+                kite_nova_enabled=True,
+                kite_blink_enabled=False,
+            ),
+            retreat=RetreatPolicyConfig(
+                retreat_low_hp_pct=32,
+                avoid_forward_facing=True,
+                prefer_cleared_trail=True,
+            ),
+        )
+        as_dict = cfg_orig.to_dict()
+        reloaded = BotPolicyConfig.from_dict(as_dict)
+        self.assertEqual(reloaded.to_dict(), as_dict)
+
+        with self.assertRaises(ValueError):
+            RestPolicyConfig(rest_sync_mode='invalid_mode')
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'policy.json'
+            cfg_orig.save_to_file(p)
+            from_file = BotPolicyConfig.load_from_file(p)
+            self.assertEqual(from_file.to_dict(), as_dict)
+
+            parser = build_parser()
+            # 1) --policy-config alone must NOT be clobbered by argparse defaults (85/260/70).
+            args_file_only = parser.parse_args(['patrol', '--profile', 'duskwood-north', '--policy-config', str(p)])
+            resolved_file = _resolve_policy_config_from_args(args_file_only)
+            self.assertEqual(resolved_file.rest.min_hp_pct, 82)
+            self.assertEqual(resolved_file.rest.min_mana, 300)
+            self.assertEqual(resolved_file.rest.min_mana_pct, 65)
+            self.assertEqual(resolved_file.rest.rest_sync_mode, 'sync_both')
+            self.assertEqual(resolved_file.combat.second_mob_engage_min_hp_pct, 40)
+            self.assertFalse(resolved_file.combat.kite_blink_enabled)
+            self.assertEqual(resolved_file.retreat.retreat_low_hp_pct, 32)
+
+            # 2) Explicit CLI flags cleanly override values loaded from --policy-config.
+            args_override = parser.parse_args([
+                'patrol', '--profile', 'duskwood-north', '--policy-config', str(p),
+                '--min-hp-pct', '88', '--rest-sync-mode', 'any_floor', '--any-floor-pct', '86',
+                '--second-mob-min-hp-pct', '50', '--retreat-low-hp-pct', '25', '--no-kite-nova',
+            ])
+            resolved_ov = _resolve_policy_config_from_args(args_override)
+            self.assertEqual(resolved_ov.rest.min_hp_pct, 88)
+            self.assertEqual(resolved_ov.rest.min_mana_pct, 65)  # preserved from file
+            self.assertEqual(resolved_ov.rest.rest_sync_mode, 'any_floor')
+            self.assertEqual(resolved_ov.rest.any_floor_pct, 86)
+            self.assertEqual(resolved_ov.combat.second_mob_engage_min_hp_pct, 50)
+            self.assertFalse(resolved_ov.combat.kite_nova_enabled)
+            self.assertEqual(resolved_ov.retreat.retreat_low_hp_pct, 25)
+
+            pat_cfg, _, _, _ = _build_patrol_spec('duskwood-north', policy_config=resolved_ov)
+            self.assertEqual(pat_cfg.target_policy.min_player_hp_pct, 88)
+            self.assertEqual(pat_cfg.target_policy.rest_sync_mode, 'any_floor')
+            self.assertEqual(pat_cfg.policy_config.combat.second_mob_engage_min_hp_pct, 50)
+
+    def test_rest_sync_modes_decoupled_sync_both_and_any_floor(self):
+        from wowclient.config import RestPolicyConfig
+        from wowclient.constants import ActionBarConfig
+        from wowclient.targeting import TargetPolicy, player_ready_to_pull, rest_until_ready
+
+        bar = ActionBarConfig()
+
+        def _make_rest_rt(init_hp, init_mp, *, max_hp=1000, max_mp=2000):
+            now = [0.0]
+            hp = [init_hp]
+            mp = [init_mp]
+            taps = []
+            eating = [False]
+            drinking = [False]
+
+            class _RT:
+                running = True
+                observed_max_power = max_mp
+
+                def clock(self):
+                    return now[0]
+
+                def sleep(self, dt):
+                    now[0] += dt
+                    if eating[0]:
+                        hp[0] = min(max_hp, hp[0] + 60)
+                    if drinking[0]:
+                        mp[0] = min(max_mp, mp[0] + 100)
+
+                def phase(self, _name):
+                    pass
+
+                def tap_key(self, vk):
+                    taps.append(vk)
+                    if vk == bar.food_key:
+                        eating[0] = True
+                    if vk == bar.water_key:
+                        drinking[0] = True
+
+                def read(self):
+                    return make_state(
+                        level=22,
+                        health=hp[0],
+                        max_health=max_hp,
+                        power=mp[0],
+                        max_power=max_mp,
+                        consumables_telemetry=True,
+                        has_water=True,
+                        has_food=True,
+                        eating=eating[0],
+                        drinking=drinking[0],
+                    )
+
+            return _RT(), taps
+
+        # 1) decoupled: HP=70% (<85%), MP=75% (>=70%) -> eats to target_hp_pct (87%), MUST NOT drink!
+        rt_dec, taps_dec = _make_rest_rt(700, 1500)
+        rc_dec = RestPolicyConfig(min_hp_pct=85, min_mana_pct=70, target_hp_pct=87, target_mana_pct=80, rest_sync_mode='decoupled')
+        st_dec = rest_until_ready(rt_dec, rest_config=rc_dec, action_bar=bar, timeout=30.0)
+        self.assertGreaterEqual(st_dec['health'], 870)
+        self.assertIn(bar.food_key, taps_dec)
+        self.assertNotIn(bar.water_key, taps_dec)
+
+        # 2) sync_both: HP=70% (<85%), MP=75% (below target_mana_pct=80%) -> eats AND drinks until HP>=87% AND MP>=80%!
+        rt_sync, taps_sync = _make_rest_rt(700, 1500)
+        rc_sync = RestPolicyConfig(min_hp_pct=85, min_mana_pct=70, target_hp_pct=87, target_mana_pct=80, rest_sync_mode='sync_both')
+        st_sync = rest_until_ready(rt_sync, rest_config=rc_sync, action_bar=bar, timeout=30.0)
+        self.assertGreaterEqual(st_sync['health'], 870)
+        self.assertGreaterEqual(st_sync['power'], 1600)
+        self.assertIn(bar.food_key, taps_sync)
+        self.assertIn(bar.water_key, taps_sync)
+
+        # 3) any_floor (any_floor_pct=85):
+        rc_any = RestPolicyConfig(min_hp_pct=85, min_mana_pct=70, rest_sync_mode='any_floor', any_floor_pct=85)
+        tp_any = TargetPolicy(min_player_hp_pct=85, min_player_mana_pct=70, rest_sync_mode='any_floor', any_floor_pct=85)
+        # 3a) HP=90% (>=85%), MP=60% (1200 >= 260) -> ready immediately without resting!
+        st_hi_hp = make_state(level=22, health=900, max_health=1000, power=1200, max_power=2000)
+        self.assertTrue(player_ready_to_pull(st_hi_hp, tp_any, max_power=2000, rest_config=rc_any))
+        rt_any_ok, taps_any_ok = _make_rest_rt(900, 1200)
+        rest_until_ready(rt_any_ok, rest_config=rc_any, action_bar=bar, timeout=20.0)
+        self.assertEqual(taps_any_ok, [])
+        # 3b) HP=60% (>=40% safety floor), MP=90% (>=85%) -> ready immediately!
+        st_hi_mp = make_state(level=22, health=600, max_health=1000, power=1800, max_power=2000)
+        self.assertTrue(player_ready_to_pull(st_hi_mp, tp_any, max_power=2000, rest_config=rc_any))
+        # 3c) HP=25% (<40% safety floor), MP=95% -> NOT ready (never pulls near death)!
+        st_crit_hp = make_state(level=22, health=250, max_health=1000, power=1900, max_power=2000)
+        self.assertFalse(player_ready_to_pull(st_crit_hp, tp_any, max_power=2000, rest_config=rc_any))
+        # 3d) HP=70%, MP=65% (both < 85%) -> NOT ready; rests until at least one crosses 85%!
+        st_both_low = make_state(level=22, health=700, max_health=1000, power=1300, max_power=2000)
+        self.assertFalse(player_ready_to_pull(st_both_low, tp_any, max_power=2000, rest_config=rc_any))
+        rt_any_rest, taps_any_rest = _make_rest_rt(700, 1300)
+        st_after_any = rest_until_ready(rt_any_rest, rest_config=rc_any, action_bar=bar, timeout=20.0)
+        self.assertTrue(st_after_any['health'] >= 850 or st_after_any['power'] >= 1700)
+        self.assertGreater(len(taps_any_rest), 0)
+
+    def test_custom_second_mob_engage_min_hp_pct_40_and_decision_rules(self):
+        from wowclient.combat import NovaTracker, decide_second_mob_action
+        from wowclient.config import CombatKiteConfig
+        from wowclient.rotation import BlinkTracker
+
+        now = 100.0
+        # Trackers on cooldown to isolate HP/execute rules cleanly.
+        nova_cd = NovaTracker(25.0)
+        nova_cd.last_cast_mono = now - 5.0
+        blink_cd = BlinkTracker(15.5)
+        blink_cd.last_cast_mono = now - 3.0
+        blink_ready = BlinkTracker(15.5)
+
+        # 1) Custom second_mob_engage_min_hp_pct=40 engages at 40% HP even without kite CDs!
+        cfg_40 = CombatKiteConfig(second_mob_engage_min_hp_pct=40, second_mob_engage_min_mana=100)
+        st_40 = make_state(level=22, health=400, max_health=1000, power=200, combat=True)
+        d_40 = decide_second_mob_action(st_40, remaining_attackers=1, combat_config=cfg_40, nova_tracker=nova_cd, blink_tracker=blink_cd, now=now)
+        self.assertEqual(d_40['decision'], 'kite_kill_second')
+        self.assertEqual(d_40['reason'], 'hp_and_mana_ready')
+
+        # 2) Default 60% threshold, HP=42%, Nova on CD, Blink READY -> engages via kite_tool_ready!
+        cfg_def = CombatKiteConfig()
+        st_42 = make_state(level=22, health=420, max_health=1000, power=200, combat=True, known_spells=[116, 122, 133, 1953])
+        d_blink = decide_second_mob_action(st_42, remaining_attackers=1, combat_config=cfg_def, nova_tracker=nova_cd, blink_tracker=blink_ready, now=now)
+        self.assertEqual(d_blink['decision'], 'kite_kill_second')
+        self.assertEqual(d_blink['reason'], 'kite_tool_ready')
+        self.assertTrue(d_blink['blink_ready'])
+
+        # 3) HP=34%, BOTH Nova & Blink on CD, Mob #2 at 30% HP (<= 35% execute) -> commits via target_in_execute_range!
+        st_exec = make_state(
+            level=22, health=340, max_health=1000, power=120, combat=True,
+            target_guid='0xMOB2', target_exists=True, target_attackable=True, target_dead=False,
+            target_health=150, target_max_health=500,
+        )
+        d_exec = decide_second_mob_action(st_exec, remaining_attackers=1, combat_config=cfg_def, nova_tracker=nova_cd, blink_tracker=blink_cd, now=now)
+        self.assertEqual(d_exec['decision'], 'kite_kill_second')
+        self.assertEqual(d_exec['reason'], 'target_in_execute_range')
+
+        # 4) HP=34%, no kite CDs, Mob #2 still at 85% HP -> safe_retreat!
+        st_hi_mob = dict(st_exec, target_health=425)
+        d_ret = decide_second_mob_action(st_hi_mob, remaining_attackers=1, combat_config=cfg_def, nova_tracker=nova_cd, blink_tracker=blink_cd, now=now)
+        self.assertEqual(d_ret['decision'], 'safe_retreat')
+
+        # 5) 2 remaining adds (3+ mobs total) even at 90% HP -> safe_retreat!
+        st_90 = make_state(level=22, health=900, max_health=1000, power=900, combat=True)
+        d_3m = decide_second_mob_action(st_90, remaining_attackers=2, combat_config=cfg_def, nova_tracker=nova_cd, blink_tracker=blink_ready, now=now)
+        self.assertEqual(d_3m['decision'], 'safe_retreat')
+        self.assertEqual(d_3m['reason'], 'too_many_remaining_adds')
+
+    def test_second_mob_40pct_hp_vs_30pct_mob_commits_blink_kite_execute_kill(self):
+        """Player drops to 40% HP (< custom retreat_low_hp_pct=45%) while Mob #2 is at 30% HP:
+        MUST NOT abandon Mob #2; turns along cleared trail + Blink-kites (Nova on CD) + finishes Mob #2!"""
+        from unittest.mock import patch
+        from wowclient.combat import NovaTracker, engage_single_target
+        from wowclient.config import CombatKiteConfig, RetreatPolicyConfig
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_START,
+            EVENT_CAST_SUCCEEDED,
+            HASH_ZONE_DUSKWOOD,
+            SPELL_BLINK,
+            SPELL_FIRE_BLAST,
+            SPELL_FROSTBOLT,
+            VK_1,
+            VK_8,
+            VK_OEM_MINUS,
+        )
+        from wowclient.navigation import ClearedTrail, duskwood_north_escape_bounds
+        from wowclient.rotation import BlinkTracker
+
+        now = [100.0]
+        seq = [1]
+        serial = [10]
+        events = []
+        pos = [0.290, 0.274]
+        facing = [1.5 * math.pi]
+        # Start at 40% HP (400/1000) while retreat_low_hp_pct=45% and Mob #2 is at 30% HP (150/500)!
+        player_hp = [400]
+        mob2_hp = [150]
+        mob2_dead = [False]
+        xp = [13523]
+        blink_done = [False]
+        trail = ClearedTrail()
+        trail.record(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.255, pos_y=0.274), force=True)
+
+        nova_on_cd = NovaTracker(25.0)
+        nova_on_cd.last_cast_mono = now[0] - 5.0  # Frost Nova on CD from 2-mob opener
+        blink_ready = BlinkTracker(15.5)         # Blink IS ready!
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            fire_blast_after_fireballs=0,
+            fire_blast_execute_hp_pct=0.35,
+            fire_blast_execute_hp_abs=155,
+            fire_blast_key=VK_8,
+            blink_key=VK_OEM_MINUS,
+        )
+        c_cfg = CombatKiteConfig(
+            second_mob_engage_min_hp_pct=60,
+            second_mob_execute_target_hp_pct=35,
+            second_mob_execute_player_min_hp_pct=30,
+            kite_nova_enabled=True,
+            kite_blink_enabled=True,
+        )
+        r_cfg = RetreatPolicyConfig(retreat_low_hp_pct=45)
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                xp=xp[0],
+                health=player_hp[0],
+                max_health=1000,
+                power=700,
+                max_power=1800,
+                combat=(not mob2_dead[0]),
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=facing[0],
+                target_guid='0xMOB2',
+                target_exists=True,
+                target_attackable=(not mob2_dead[0]),
+                target_dead=mob2_dead[0],
+                target_class=1,
+                target_level=21,
+                target_health=mob2_hp[0],
+                target_max_health=500,
+                target_attacking_player=(not mob2_dead[0]),
+                attacker_guid='0xMOB2',
+                attacker_serial=1,
+                attacker_at=int(now[0] * 1000),
+                spell_range=1,
+                known_spells=[SPELL_FROSTBOLT, 122, 133, 168, SPELL_BLINK, SPELL_FIRE_BLAST],
+                event_serial=serial[0],
+                events=list(events[-6:]),
+            )
+
+        def send(vk, down):
+            if not down:
+                return
+            if vk == VK_OEM_MINUS:
+                blink_done[0] = True
+                serial[0] += 1
+                pos[0] -= 0.015  # Blink 20yd west along cleared trail
+                events.append(dict(serial=serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_BLINK, reason=0, at=int(now[0] * 1000)))
+            elif vk == VK_8:
+                serial[0] += 1
+                events.append(dict(serial=serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, reason=0, at=int(now[0] * 1000)))
+                mob2_hp[0] = 0
+                mob2_dead[0] = True
+                xp[0] += 140
+            elif vk == VK_1:
+                serial[0] += 1
+                events.append(dict(serial=serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, reason=0, at=int(now[0] * 1000)))
+                mob2_hp[0] = max(0, mob2_hp[0] - 95)
+                if mob2_hp[0] == 0:
+                    mob2_dead[0] = True
+                    xp[0] += 140
+
+        def fake_turn(goal, st, **_kw):
+            facing[0] = goal % math.tau
+            return dict(st, facing=facing[0]), [dict(goal=goal)]
+
+        # Drop HP slightly on the first read (400 -> 390) to trigger melee-threat Blink kite.
+        first_call = [True]
+
+        def read_with_hit():
+            st = read()
+            if first_call[0]:
+                first_call[0] = False
+            elif not blink_done[0] and player_hp[0] == 400:
+                player_hp[0] = 385  # 38.5% HP (< 45% retreat_low_hp_pct, >= 30% execute floor)
+                st['health'] = 385
+            return st
+
+        with patch('wowclient.combat.turn_and_confirm', side_effect=fake_turn):
+            res = engage_single_target(
+                read_with_hit(),
+                '0xMOB2',
+                read=read_with_hit,
+                send=send,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                action_bar=bar,
+                nova_tracker=nova_on_cd,
+                blink_tracker=blink_ready,
+                cleared_trail=trail,
+                in_bounds=duskwood_north_escape_bounds,
+                kite_mode=True,
+                combat_config=c_cfg,
+                retreat_config=r_cfg,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+
+        self.assertNotEqual(res.outcome, 'low_health_or_budget')
+        self.assertEqual(res.xp_gain, 140)
+        self.assertFalse(res.after['combat'])
+        self.assertEqual(res.skill_stats['second_mob_blink_kites'], 1)
+        self.assertEqual(res.skill_stats['kite_blink_succeeded'], 1)
+        self.assertGreaterEqual(res.skill_stats['second_mob_execute_commits'], 1)
+
+    def test_second_mob_unwinnable_or_third_mob_triggers_safe_retreat(self):
+        """Low HP (<30%) vs high-HP Mob #2, OOM, or 3rd mob arriving must still trigger safe retreat."""
+        from wowclient.combat import engage_single_target
+        from wowclient.config import CombatKiteConfig, RetreatPolicyConfig
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+
+        c_cfg = CombatKiteConfig()
+        r_cfg = RetreatPolicyConfig(retreat_low_hp_pct=30)
+
+        # Case A: Player at 26% HP (<30%) while Mob #2 is still at 80% HP -> low_health_or_budget
+        st_low = make_state(
+            map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, level=22,
+            health=260, max_health=1000, power=500, combat=True,
+            target_guid='0xMOB2', target_exists=True, target_attackable=True, target_dead=False,
+            target_class=1, target_level=21, target_health=400, target_max_health=500,
+            target_attacking_player=True, attacker_guid='0xMOB2', attacker_serial=1, attacker_at=1000,
+            spell_range=1,
+        )
+        res_low = engage_single_target(
+            st_low, '0xMOB2', read=lambda: st_low, send=lambda *_: None, running=lambda: True,
+            multiple=lambda *_: False, kite_mode=True, combat_config=c_cfg, retreat_config=r_cfg,
+            clock=lambda: 10.0, sleep=lambda _: None, lease_type=InstantLease,
+        )
+        self.assertEqual(res_low.outcome, 'low_health_or_budget')
+
+        # Case B: Player at 50% HP but OOM (15 mana < 25) -> low_mana
+        st_oom = dict(st_low, health=500, power=15)
+        res_oom = engage_single_target(
+            st_oom, '0xMOB2', read=lambda: st_oom, send=lambda *_: None, running=lambda: True,
+            multiple=lambda *_: False, kite_mode=True, combat_config=c_cfg, retreat_config=r_cfg,
+            clock=lambda: 10.0, sleep=lambda _: None, lease_type=InstantLease,
+        )
+        self.assertEqual(res_oom.outcome, 'low_mana')
+
+        # Case C: 3rd mob arrives while fighting Mob #2 -> multiple_attackers_3plus
+        st_3m = dict(st_low, health=700, power=700)
+        res_3m = engage_single_target(
+            st_3m, '0xMOB2', read=lambda: st_3m, send=lambda *_: None, running=lambda: True,
+            multiple=lambda *_: True, attacker_count=lambda *_: 3,
+            kite_mode=True, combat_config=c_cfg, retreat_config=r_cfg,
+            clock=lambda: 10.0, sleep=lambda _: None, lease_type=InstantLease,
+        )
+        self.assertEqual(res_3m.outcome, 'multiple_attackers_3plus')
 
 
 if __name__ == '__main__':

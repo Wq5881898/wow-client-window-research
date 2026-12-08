@@ -1,0 +1,254 @@
+"""Serializable bot policy configuration for rest, combat/kiting, and retreat behavior.
+
+Designed so all runtime thresholds can be loaded from a JSON configuration file
+(`--policy-config <path.json>`), overridden from CLI flags, or edited by a future GUI
+without scattering hardcoded numeric constants across targeting/combat/patrol/navigation.
+"""
+from dataclasses import asdict, dataclass, field, fields, replace
+import json
+import math
+from pathlib import Path
+
+VALID_REST_SYNC_MODES = ('decoupled', 'sync_both', 'any_floor')
+
+
+def _clamp_int(val, lo, hi, name):
+    try:
+        iv = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{name} must be an integer, got {val!r}') from exc
+    if iv < lo or iv > hi:
+        raise ValueError(f'{name} must be in [{lo}, {hi}], got {iv}')
+    return iv
+
+
+def _clamp_float(val, lo, hi, name):
+    try:
+        fv = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{name} must be a float, got {val!r}') from exc
+    if fv < lo or fv > hi:
+        raise ValueError(f'{name} must be in [{lo}, {hi}], got {fv}')
+    return fv
+
+
+def _filter_known(cls, data):
+    if not data:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f'{cls.__name__} expects a dict, got {type(data).__name__}')
+    valid_names = {f.name for f in fields(cls)}
+    return {k: v for k, v in data.items() if k in valid_names and v is not None}
+
+
+def is_below_retreat_health(state, retreat_low_hp_pct=30):
+    """True when player health is strictly below `retreat_low_hp_pct`% (or max_health <= 0)."""
+    maximum = int(state.get('max_health') or 0)
+    pct = int(retreat_low_hp_pct)
+    return maximum <= 0 or int(state.get('health') or 0) * 100 < maximum * pct
+
+
+@dataclass
+class RestPolicyConfig:
+    """Pull readiness & out-of-combat rest/recovery thresholds."""
+    min_hp_pct: int = 85
+    min_mana: int = 260
+    min_mana_pct: int = 70
+    target_hp_pct: int = 87
+    target_mana_pct: int = 80
+    rest_sync_mode: str = 'decoupled'
+    any_floor_pct: int = 85
+    any_floor_min_hp_pct: int = 40
+    eat_when_sitting_hp_pct: int = 95
+    hp_only_min_mp_pct: int = 70
+    mp_trigger_pct: int = 70
+    conjure_min_mana: int = 60
+    buff_min_mana: int = 60
+    post_conjure_rest_budget_s: float = 40.0
+
+    def __post_init__(self):
+        self.min_hp_pct = _clamp_int(self.min_hp_pct, 1, 100, 'min_hp_pct')
+        self.min_mana = _clamp_int(self.min_mana, 0, 100000, 'min_mana')
+        self.min_mana_pct = _clamp_int(self.min_mana_pct, 0, 100, 'min_mana_pct')
+        self.target_hp_pct = _clamp_int(self.target_hp_pct, 1, 100, 'target_hp_pct')
+        self.target_mana_pct = _clamp_int(self.target_mana_pct, 0, 100, 'target_mana_pct')
+        if self.rest_sync_mode not in VALID_REST_SYNC_MODES:
+            raise ValueError(
+                f'rest_sync_mode must be one of {VALID_REST_SYNC_MODES}, got {self.rest_sync_mode!r}'
+            )
+        self.any_floor_pct = _clamp_int(self.any_floor_pct, 1, 100, 'any_floor_pct')
+        self.any_floor_min_hp_pct = _clamp_int(self.any_floor_min_hp_pct, 1, 100, 'any_floor_min_hp_pct')
+        self.eat_when_sitting_hp_pct = _clamp_int(self.eat_when_sitting_hp_pct, 1, 100, 'eat_when_sitting_hp_pct')
+        self.hp_only_min_mp_pct = _clamp_int(self.hp_only_min_mp_pct, 0, 100, 'hp_only_min_mp_pct')
+        self.mp_trigger_pct = _clamp_int(self.mp_trigger_pct, 0, 100, 'mp_trigger_pct')
+        self.conjure_min_mana = _clamp_int(self.conjure_min_mana, 0, 100000, 'conjure_min_mana')
+        self.buff_min_mana = _clamp_int(self.buff_min_mana, 0, 100000, 'buff_min_mana')
+        self.post_conjure_rest_budget_s = _clamp_float(
+            self.post_conjure_rest_budget_s, 1.0, 600.0, 'post_conjure_rest_budget_s'
+        )
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**_filter_known(cls, data))
+
+
+@dataclass
+class CombatKiteConfig:
+    """ADD handling, 2-mob Nova+Blink kiting, and second-mob execute thresholds."""
+    max_adds_to_fight: int = 2
+    second_mob_engage_min_hp_pct: int = 60
+    second_mob_engage_min_mana: int = 100
+    second_mob_kite_skill_min_hp_pct: int = 40
+    second_mob_execute_target_hp_pct: int = 35
+    second_mob_execute_player_min_hp_pct: int = 30
+    second_mob_execute_min_mana: int = 45
+    kite_nova_enabled: bool = True
+    kite_blink_enabled: bool = True
+    enable_two_mob_kite: bool = True
+    kite_run_s: float = 0.55
+    kite_fallback_run_s: float = 1.35
+    two_mob_burst_extend_s: float = 12.0
+    min_cast_mana: int = 25
+
+    def __post_init__(self):
+        self.max_adds_to_fight = _clamp_int(self.max_adds_to_fight, 1, 5, 'max_adds_to_fight')
+        self.second_mob_engage_min_hp_pct = _clamp_int(
+            self.second_mob_engage_min_hp_pct, 1, 100, 'second_mob_engage_min_hp_pct'
+        )
+        self.second_mob_engage_min_mana = _clamp_int(
+            self.second_mob_engage_min_mana, 0, 100000, 'second_mob_engage_min_mana'
+        )
+        self.second_mob_kite_skill_min_hp_pct = _clamp_int(
+            self.second_mob_kite_skill_min_hp_pct, 1, 100, 'second_mob_kite_skill_min_hp_pct'
+        )
+        self.second_mob_execute_target_hp_pct = _clamp_int(
+            self.second_mob_execute_target_hp_pct, 1, 100, 'second_mob_execute_target_hp_pct'
+        )
+        self.second_mob_execute_player_min_hp_pct = _clamp_int(
+            self.second_mob_execute_player_min_hp_pct, 1, 100, 'second_mob_execute_player_min_hp_pct'
+        )
+        self.second_mob_execute_min_mana = _clamp_int(
+            self.second_mob_execute_min_mana, 0, 100000, 'second_mob_execute_min_mana'
+        )
+        self.kite_nova_enabled = bool(self.kite_nova_enabled)
+        self.kite_blink_enabled = bool(self.kite_blink_enabled)
+        self.enable_two_mob_kite = bool(self.enable_two_mob_kite)
+        self.kite_run_s = _clamp_float(self.kite_run_s, 0.0, 5.0, 'kite_run_s')
+        self.kite_fallback_run_s = _clamp_float(self.kite_fallback_run_s, 0.0, 5.0, 'kite_fallback_run_s')
+        self.two_mob_burst_extend_s = _clamp_float(
+            self.two_mob_burst_extend_s, 0.0, 60.0, 'two_mob_burst_extend_s'
+        )
+        self.min_cast_mana = _clamp_int(self.min_cast_mana, 0, 10000, 'min_cast_mana')
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**_filter_known(cls, data))
+
+
+@dataclass
+class RetreatPolicyConfig:
+    """Emergency retreat thresholds and safe direction selection parameters."""
+    retreat_low_hp_pct: int = 30
+    avoid_forward_facing: bool = True
+    prefer_cleared_trail: bool = True
+    prefer_river_jump_max_dist: float = 0.0320
+    river_escape_max_dist: float = 0.0550
+    trail_min_dist: float = 0.0060
+    trail_max_dist: float = 0.0900
+    min_away_rad: float = 1.05
+    max_turn_rad: float = math.pi / 2
+    max_run_s: float = 35.0
+    allow_nova: bool = True
+    allow_blink: bool = True
+
+    def __post_init__(self):
+        self.retreat_low_hp_pct = _clamp_int(self.retreat_low_hp_pct, 1, 99, 'retreat_low_hp_pct')
+        self.avoid_forward_facing = bool(self.avoid_forward_facing)
+        self.prefer_cleared_trail = bool(self.prefer_cleared_trail)
+        self.prefer_river_jump_max_dist = _clamp_float(
+            self.prefer_river_jump_max_dist, 0.0, 0.5, 'prefer_river_jump_max_dist'
+        )
+        self.river_escape_max_dist = _clamp_float(
+            self.river_escape_max_dist, 0.0, 0.5, 'river_escape_max_dist'
+        )
+        self.trail_min_dist = _clamp_float(self.trail_min_dist, 0.0, 0.5, 'trail_min_dist')
+        self.trail_max_dist = _clamp_float(self.trail_max_dist, 0.001, 1.0, 'trail_max_dist')
+        self.min_away_rad = _clamp_float(self.min_away_rad, 0.0, math.pi, 'min_away_rad')
+        self.max_turn_rad = _clamp_float(self.max_turn_rad, 0.1, math.pi, 'max_turn_rad')
+        self.max_run_s = _clamp_float(self.max_run_s, 1.0, 120.0, 'max_run_s')
+        self.allow_nova = bool(self.allow_nova)
+        self.allow_blink = bool(self.allow_blink)
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**_filter_known(cls, data))
+
+
+@dataclass
+class BotPolicyConfig:
+    """Top-level serializable policy bundle for rest, combat/kiting, and retreat."""
+    rest: RestPolicyConfig = field(default_factory=RestPolicyConfig)
+    combat: CombatKiteConfig = field(default_factory=CombatKiteConfig)
+    retreat: RetreatPolicyConfig = field(default_factory=RetreatPolicyConfig)
+
+    def to_dict(self):
+        return {
+            'rest': self.rest.to_dict(),
+            'combat': self.combat.to_dict(),
+            'retreat': self.retreat.to_dict(),
+        }
+
+    def to_json(self, *, indent=2):
+        return json.dumps(self.to_dict(), indent=indent, ensure_ascii=False)
+
+    @classmethod
+    def from_dict(cls, data):
+        if not data:
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError(f'BotPolicyConfig expects a dict, got {type(data).__name__}')
+        # Support both nested {'rest': ..., 'combat': ..., 'retreat': ...} and flat overrides.
+        rest_raw = dict(_filter_known(RestPolicyConfig, data))
+        if isinstance(data.get('rest'), dict):
+            rest_raw.update(data['rest'])
+        combat_raw = dict(_filter_known(CombatKiteConfig, data))
+        if isinstance(data.get('combat'), dict):
+            combat_raw.update(data['combat'])
+        retreat_raw = dict(_filter_known(RetreatPolicyConfig, data))
+        if isinstance(data.get('retreat'), dict):
+            retreat_raw.update(data['retreat'])
+        return cls(
+            rest=RestPolicyConfig.from_dict(rest_raw),
+            combat=CombatKiteConfig.from_dict(combat_raw),
+            retreat=RetreatPolicyConfig.from_dict(retreat_raw),
+        )
+
+    @classmethod
+    def from_json(cls, text):
+        return cls.from_dict(json.loads(text))
+
+    @classmethod
+    def load_from_file(cls, path):
+        p = Path(path)
+        return cls.from_json(p.read_text(encoding='utf-8'))
+
+    def save_to_file(self, path):
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(self.to_json(indent=2) + '\n', encoding='utf-8')
+
+    def with_overrides(self, *, rest=None, combat=None, retreat=None):
+        """Return a copy with non-None nested overrides applied."""
+        new_rest = replace(self.rest, **_filter_known(RestPolicyConfig, rest)) if rest else replace(self.rest)
+        new_combat = replace(self.combat, **_filter_known(CombatKiteConfig, combat)) if combat else replace(self.combat)
+        new_retreat = replace(self.retreat, **_filter_known(RetreatPolicyConfig, retreat)) if retreat else replace(self.retreat)
+        return BotPolicyConfig(rest=new_rest, combat=new_combat, retreat=new_retreat)

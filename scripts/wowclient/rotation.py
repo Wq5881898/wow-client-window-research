@@ -195,6 +195,8 @@ class CombatContext:
         two_mob_kite_succeeded=0,
         two_mob_primary_kills=0,
         second_mob_kites=0,
+        second_mob_blink_kites=0,
+        second_mob_execute_commits=0,
         kite_blink_attempts=0,
         kite_blink_succeeded=0,
     ))

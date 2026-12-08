@@ -17,12 +17,14 @@ from .combat import (
     NovaTracker,
     OPPOSITE_THEN_SIDES,
     cast_spell_guarded,
+    decide_second_mob_action,
     engage_single_target,
     ensure_arcane_intellect,
     ensure_frost_armor,
     handle_ambush,
     retreat_with_nova,
 )
+from .config import BotPolicyConfig, RestPolicyConfig
 from .constants import (
     ActionBarConfig,
     DEFAULT_WALK_Y_RATE,
@@ -521,6 +523,7 @@ class PatrolConfig:
     facing_offsets: tuple = OPPOSITE_THEN_SIDES
     target_policy: TargetPolicy = field(default_factory=TargetPolicy)
     action_bar: ActionBarConfig = field(default_factory=ActionBarConfig)
+    policy_config: BotPolicyConfig = field(default_factory=BotPolicyConfig)
     blacklist_ttl_s: float = 25.0
     return_to_field_radius: float = 0.055
     armor_refresh_s: float = 1440.0
@@ -550,9 +553,48 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
     """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
     cfg = config or PatrolConfig()
+    policy_cfg = cfg.policy_config or BotPolicyConfig()
+    default_tp = TargetPolicy()
+    eff_rest_cfg = RestPolicyConfig(
+        min_hp_pct=(
+            cfg.target_policy.min_player_hp_pct
+            if cfg.target_policy.min_player_hp_pct != default_tp.min_player_hp_pct
+            else policy_cfg.rest.min_hp_pct
+        ),
+        min_mana=(
+            cfg.target_policy.min_player_mana
+            if cfg.target_policy.min_player_mana != default_tp.min_player_mana
+            else policy_cfg.rest.min_mana
+        ),
+        min_mana_pct=(
+            cfg.target_policy.min_player_mana_pct
+            if cfg.target_policy.min_player_mana_pct != default_tp.min_player_mana_pct
+            else policy_cfg.rest.min_mana_pct
+        ),
+        target_hp_pct=policy_cfg.rest.target_hp_pct,
+        target_mana_pct=policy_cfg.rest.target_mana_pct,
+        rest_sync_mode=(
+            cfg.target_policy.rest_sync_mode
+            if cfg.target_policy.rest_sync_mode != default_tp.rest_sync_mode
+            else policy_cfg.rest.rest_sync_mode
+        ),
+        any_floor_pct=(
+            cfg.target_policy.any_floor_pct
+            if cfg.target_policy.any_floor_pct != default_tp.any_floor_pct
+            else policy_cfg.rest.any_floor_pct
+        ),
+        any_floor_min_hp_pct=policy_cfg.rest.any_floor_min_hp_pct,
+        eat_when_sitting_hp_pct=policy_cfg.rest.eat_when_sitting_hp_pct,
+        hp_only_min_mp_pct=policy_cfg.rest.hp_only_min_mp_pct,
+        mp_trigger_pct=policy_cfg.rest.mp_trigger_pct,
+        conjure_min_mana=policy_cfg.rest.conjure_min_mana,
+        buff_min_mana=policy_cfg.rest.buff_min_mana,
+        post_conjure_rest_budget_s=policy_cfg.rest.post_conjure_rest_budget_s,
+    )
     started = runtime.clock()
     summary = dict(
         result='running',
+        policy_config=policy_cfg.to_dict(),
         gains=[],
         fight_log=[],
         incidents=[],
@@ -604,6 +646,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             two_mob_kite_succeeded=0,
             two_mob_primary_kills=0,
             second_mob_kites=0,
+            second_mob_blink_kites=0,
+            second_mob_execute_commits=0,
             kite_blink_attempts=0,
             kite_blink_succeeded=0,
         ),
@@ -643,6 +687,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             summary=summary,
             started=started,
             finalize_metrics=finalize_metrics,
+            policy_cfg=policy_cfg,
+            eff_rest_cfg=eff_rest_cfg,
             escape_heading_fn=escape_heading_fn,
             escape_bounds_fn=escape_bounds_fn,
             lease_type=lease_type,
@@ -666,8 +712,11 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
 
 
 def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
+                     policy_cfg=None, eff_rest_cfg=None,
                      escape_heading_fn=eastvale_safe_escape_heading,
                      escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
+    policy_cfg = policy_cfg or cfg.policy_config or BotPolicyConfig()
+    eff_rest_cfg = eff_rest_cfg or policy_cfg.rest
     if cfg.zone_hash == HASH_ZONE_DUSKWOOD:
         if escape_bounds_fn is eastvale_safe_escape_bounds:
             escape_bounds_fn = duskwood_nw_escape_bounds
@@ -1037,9 +1086,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         prep = ensure_mage_ready(
             runtime,
             state,
-            min_hp_pct=cfg.target_policy.min_player_hp_pct,
-            min_mana=cfg.target_policy.min_player_mana,
-            min_mana_pct=cfg.target_policy.min_player_mana_pct,
+            rest_config=eff_rest_cfg,
             use_consumables=cfg.use_consumables,
             auto_conjure=True,
             evocation_tracker=evocation_tracker,
@@ -1325,6 +1372,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             force_retreat=force_retreat,
             kite_mode=kite_mode,
             enable_two_mob_kite=False,
+            combat_config=policy_cfg.combat,
+            retreat_config=policy_cfg.retreat,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -1450,7 +1499,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             blink_tracker=blink_tracker,
             cleared_trail=cleared_trail,
             in_bounds=escape_bounds_fn,
-            enable_two_mob_kite=True,
+            enable_two_mob_kite=policy_cfg.combat.enable_two_mob_kite,
+            combat_config=policy_cfg.combat,
+            retreat_config=policy_cfg.retreat,
             session_cooldowns=session_cooldowns,
             clock=runtime.clock,
             sleep=runtime.sleep,
@@ -1533,17 +1584,28 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     if hasattr(runtime, 'attacker_count')
                     else 1
                 )
-                max_hp_after = int(after.get('max_health') or 0)
-                hp_over_60 = max_hp_after > 0 and int(after.get('health') or 0) * 100 > 60 * max_hp_after
-                mana_ok_second = int(after.get('power') or 0) >= 100
-                if rem_count <= 1 and hp_over_60 and mana_ok_second:
+                dec2 = decide_second_mob_action(
+                    after,
+                    remaining_attackers=rem_count,
+                    combat_config=policy_cfg.combat,
+                    nova_tracker=nova,
+                    blink_tracker=blink_tracker,
+                    action_bar=cfg.action_bar,
+                    now=runtime.clock(),
+                )
+                if dec2['decision'] == 'kite_kill_second':
                     summary['incidents'].append(dict(
                         kind='two_mob_second_decision',
                         decision='kite_kill_second',
-                        hp=after.get('health'),
-                        max_health=max_hp_after,
-                        power=after.get('power'),
-                        remaining_attackers=rem_count,
+                        reason=dec2['reason'],
+                        hp=dec2['hp'],
+                        max_health=dec2['max_health'],
+                        hp_pct=dec2['hp_pct'],
+                        power=dec2['power'],
+                        remaining_attackers=dec2['remaining_attackers'],
+                        nova_ready=dec2['nova_ready'],
+                        blink_ready=dec2['blink_ready'],
+                        target_in_execute=dec2['target_in_execute'],
                         at_elapsed_s=round(runtime.clock() - started, 2),
                     ))
                     after = handle_combat(after, 'patrol_second_add_kite', kite_mode=True, force_retreat=False)
@@ -1551,10 +1613,15 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     summary['incidents'].append(dict(
                         kind='two_mob_second_decision',
                         decision='safe_retreat_after_primary',
-                        hp=after.get('health'),
-                        max_health=max_hp_after,
-                        power=after.get('power'),
-                        remaining_attackers=rem_count,
+                        reason=dec2['reason'],
+                        hp=dec2['hp'],
+                        max_health=dec2['max_health'],
+                        hp_pct=dec2['hp_pct'],
+                        power=dec2['power'],
+                        remaining_attackers=dec2['remaining_attackers'],
+                        nova_ready=dec2['nova_ready'],
+                        blink_ready=dec2['blink_ready'],
+                        target_in_execute=dec2['target_in_execute'],
                         at_elapsed_s=round(runtime.clock() - started, 2),
                     ))
                     after = handle_combat(after, 'patrol_after_primary_retreat', force_retreat=True)
@@ -1660,9 +1727,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         rest_timeout = 95.0 if (cfg.use_consumables and not state.get('has_water') and state.get('consumables_telemetry')) else 45.0
         state = rest_until_ready(
             runtime,
-            min_hp_pct=cfg.target_policy.min_player_hp_pct,
-            min_mana=cfg.target_policy.min_player_mana,
-            min_mana_pct=cfg.target_policy.min_player_mana_pct,
+            rest_config=eff_rest_cfg,
             use_consumables=cfg.use_consumables,
             evocation_tracker=evocation_tracker,
             action_bar=cfg.action_bar,
@@ -1686,7 +1751,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 summary['result'] = 'outside_patrol_bounds'
                 return finalize_metrics(state)
 
-        if player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state)) and is_eligible_target(
+        if player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state), rest_config=eff_rest_cfg) and is_eligible_target(
             state, cfg.target_policy, blacklist=blacklist, now=runtime.clock()
         ):
             state = do_engage_and_loot(state)
@@ -1821,7 +1886,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 if (cfg.enable_cautious_scan
                         and chase_rng0_guid is None
                         and (now - last_cautious_activity_mono) >= cfg.cautious_scan_interval_s
-                        and player_ready_to_pull(t, cfg.target_policy)):
+                        and player_ready_to_pull(t, cfg.target_policy, max_power=effective_max_power(runtime, t), rest_config=eff_rest_cfg)):
                     cautious_scan_due = True
                     break
 
@@ -1919,7 +1984,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 and not state['dead']
                 and in_field(state)
                 and runtime.clock() < deadline()
-                and player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state))
+                and player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state), rest_config=eff_rest_cfg)
                 and (cautious_scan_due or (runtime.clock() - last_cautious_activity_mono) >= cfg.cautious_scan_interval_s)):
             state, scan_hit = run_cautious_scan(state)
             if scan_hit is not None:
@@ -1938,7 +2003,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         if state['combat'] or state['dead']:
             continue
         cleared_trail.record(state, in_bounds=escape_bounds_fn)
-        if found_candidate is not None and player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state)) and is_eligible_target(
+        if found_candidate is not None and player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state), rest_config=eff_rest_cfg) and is_eligible_target(
             state, cfg.target_policy, blacklist=blacklist, now=runtime.clock()
         ):
             state = do_engage_and_loot(state)
@@ -2067,7 +2132,7 @@ def drill_nova_escape(runtime, config=None, *, escape_goal=(0.690, 0.704),
     runtime.phase('escape_drill_search')
 
     while runtime.running and runtime.clock() < deadline and not state['dead'] and not state['combat']:
-        if player_ready_to_pull(state, cfg.target_policy) and is_eligible_target(state, cfg.target_policy):
+        if player_ready_to_pull(state, cfg.target_policy, max_power=effective_max_power(runtime, state), rest_config=eff_rest_cfg) and is_eligible_target(state, cfg.target_policy):
             guid = state['target_guid']
             runtime.phase('escape_drill_pull')
             observed_holder = [state]

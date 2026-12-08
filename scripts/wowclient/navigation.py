@@ -14,6 +14,7 @@ from client_four_directions import wrap as wrap_angle
 from client_frame_guard import FrameGuard
 from client_timed_key import TimedKey
 
+from .config import RetreatPolicyConfig
 from .constants import (
     DEFAULT_GHOST_Y_RATE,
     DEFAULT_WALK_Y_RATE,
@@ -1352,8 +1353,8 @@ def nearest_river_escape(state, *, in_bounds=None, max_dist=0.0580,
 
 def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
                                  fallback_heading_fn=None, attempt=0,
-                                 prev_heading=None, avoid_forward_facing=True,
-                                 max_turn=math.pi / 2):
+                                 prev_heading=None, avoid_forward_facing=None,
+                                 max_turn=None, retreat_config=None):
     """Choose safe retreat direction strictly between Option A (cleared trail) and Option B (perpendicular river jump).
 
     Never runs forward into mobs along `state['facing']` (when `avoid_forward_facing=True` and a
@@ -1361,28 +1362,33 @@ def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
     All candidates are validated against `in_bounds` hard-danger redlines (Raven Hill, Black Widows,
     Forlorn Rowe, Lupos, Sven's Camp, Twilight Grove).
     """
+    rc = retreat_config or RetreatPolicyConfig()
+    eff_avoid_fwd = rc.avoid_forward_facing if avoid_forward_facing is None else bool(avoid_forward_facing)
+    eff_max_turn = rc.max_turn_rad if max_turn is None else float(max_turn)
     facing = float(state.get('facing', 0.0) or 0.0) % math.tau
     xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
-    avoid_f = facing if (avoid_forward_facing and prev_heading is None) else None
+    avoid_f = facing if (eff_avoid_fwd and prev_heading is None) else None
 
-    trail_obj = cleared_trail if hasattr(cleared_trail, 'backtrack_candidate') else None
+    trail_obj = cleared_trail if (rc.prefer_cleared_trail and hasattr(cleared_trail, 'backtrack_candidate')) else None
     opt_a = None
     if trail_obj is not None:
         opt_a = trail_obj.backtrack_candidate(
             state,
             in_bounds=in_bounds,
+            min_dist=rc.trail_min_dist,
+            max_dist=rc.trail_max_dist,
             avoid_facing=avoid_f,
-            min_away_rad=1.05,
+            min_away_rad=rc.min_away_rad,
         )
 
-    opt_b = nearest_river_escape(state, in_bounds=in_bounds, max_dist=0.0550)
+    opt_b = nearest_river_escape(state, in_bounds=in_bounds, max_dist=rc.river_escape_max_dist)
     if opt_b is not None and avoid_f is not None:
         opt_b = dict(opt_b, away_rad=abs(angle_error(opt_b['heading'], avoid_f)))
     elif opt_b is not None:
         opt_b = dict(opt_b, away_rad=math.pi)
 
     def _finalize(heading, mode, reason, *, anchor=None, river_bank=None, dist=None):
-        h = clamp_escape_heading(heading % math.tau, prev_heading, max_turn=max_turn)
+        h = clamp_escape_heading(heading % math.tau, prev_heading, max_turn=eff_max_turn)
         return dict(
             heading=h % math.tau,
             mode=mode,
@@ -1403,8 +1409,8 @@ def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
                 anchor=opt_a['anchor'],
                 dist=opt_a['dist'],
             )
-        # Close to riverbank (<= 0.032 ~ 45yd) and river is closer/comparable: jump straight into river!
-        river_preferred = (opt_b['dist'] <= 0.0320 and opt_b['dist'] <= opt_a['dist'] * 1.20)
+        # Close to riverbank (<= prefer_river_jump_max_dist ~ 45yd) and river is closer/comparable: jump straight into river!
+        river_preferred = (opt_b['dist'] <= rc.prefer_river_jump_max_dist and opt_b['dist'] <= opt_a['dist'] * 1.20)
         if river_preferred:
             if attempt % 2 == 0:
                 return _finalize(
@@ -1482,7 +1488,7 @@ def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
     if fb_h is None:
         fb_h = (facing + math.pi) % math.tau
 
-    if avoid_f is not None and abs(angle_error(fb_h % math.tau, avoid_f)) < 1.05:
+    if avoid_f is not None and abs(angle_error(fb_h % math.tau, avoid_f)) < rc.min_away_rad:
         # Fallback pointed straight ahead into the mob! Turn explicitly to the safest rear/flank
         # direction that clears all hard-danger redlines.
         opp = (avoid_f + math.pi) % math.tau
@@ -1698,7 +1704,8 @@ def _duskwood_north_inland_fallback(state, *, attempt=0, prev_heading=None):
 
 
 def duskwood_north_escape_heading(state, *, attempt=0, prev_heading=None,
-                                  cleared_trail=None, avoid_forward_facing=False):
+                                  cleared_trail=None, avoid_forward_facing=False,
+                                  retreat_config=None):
     """Safe retreat heading for Duskwood North: strictly Option A (cleared trail) or Option B (perpendicular river jump).
 
     Never runs parallel along the riverbank into unknown territory and strictly respects all
@@ -1712,6 +1719,7 @@ def duskwood_north_escape_heading(state, *, attempt=0, prev_heading=None,
         attempt=attempt,
         prev_heading=prev_heading,
         avoid_forward_facing=avoid_forward_facing,
+        retreat_config=retreat_config,
     )
     return dec['heading']
 
@@ -1811,7 +1819,8 @@ def _duskwood_nw_inland_fallback(state, *, attempt=0, prev_heading=None):
 
 
 def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None,
-                               cleared_trail=None, avoid_forward_facing=False):
+                               cleared_trail=None, avoid_forward_facing=False,
+                               retreat_config=None):
     """Emergency escape heading for Duskwood NW: strictly Option A (cleared trail) or Option B (perpendicular river jump).
 
     Never runs parallel along the west/north riverbank into unknown mobs; jumps perpendicularly
@@ -1826,6 +1835,7 @@ def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None,
         attempt=attempt,
         prev_heading=prev_heading,
         avoid_forward_facing=avoid_forward_facing,
+        retreat_config=retreat_config,
     )
     return dec['heading']
 

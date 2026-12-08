@@ -11,7 +11,15 @@ Layered modules (no `exec()` patching, fully injectable for offline tests):
   - `targeting`  : TargetPolicy, is_eligible_target, red_name_probes, loot_corpse_by_guid, rest_until_ready.
   - `patrol`     : PatrolConfig, run_patrol.
 """
-from . import auto, combat, constants, cursor, detour, navigation, owner, patrol, recovery, rotation, spellbook, targeting, telemetry, town, unstuck
+from . import auto, combat, config, constants, cursor, detour, navigation, owner, patrol, recovery, rotation, spellbook, targeting, telemetry, town, unstuck
+from .config import (
+    BotPolicyConfig,
+    CombatKiteConfig,
+    RestPolicyConfig,
+    RetreatPolicyConfig,
+    VALID_REST_SYNC_MODES,
+    is_below_retreat_health,
+)
 from .auto import (
     AutoConfig,
     extract_life_threatening_events,
@@ -29,10 +37,12 @@ from .combat import (
     acquire_wilderness_attacker,
     cast_instant_hotkey,
     cast_spell_guarded,
+    decide_second_mob_action,
     engage_single_target,
     ensure_arcane_intellect,
     ensure_frost_armor,
     handle_ambush,
+    is_second_mob_in_execute,
     retreat_with_nova,
     try_hotkey_blink,
     try_hotkey_fire_blast,
