@@ -763,7 +763,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 or not needs_duskwood_east_bank_return(cur_state)):
             return cur_state
         t0 = runtime.clock()
-        budget = min(28.0, max(2.0, total_deadline - t0))
+        budget = min(45.0, max(2.0, total_deadline - t0))
         rr = swim_to_duskwood_east_bank(
             runtime,
             cur_state,
@@ -968,7 +968,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         if state['dead']:
             summary['result'] = 'player_dead'
             return finalize_metrics(state)
-    if not _can_enter_field(state):
+    if not state['combat'] and not _can_enter_field(state):
         summary['result'] = 'outside_patrol_bounds'
         return finalize_metrics(state)
 
@@ -1314,11 +1314,6 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             ambush.observe_clear(after)
             if hasattr(runtime, 'clear_attackers'):
                 runtime.clear_attackers()
-            # If Duskwood west-river escape left us in the West River (x < 0.095) or across
-            # in Westfall (zone_hash != 16437), swim due East back onto Duskwood east dry land
-            # BEFORE resting or resuming patrol!
-            if cfg.zone_hash == HASH_ZONE_DUSKWOOD and needs_duskwood_east_bank_return(after):
-                after = ensure_duskwood_east_bank(after, 'post_escape')
             # Record high-threat hazard escape (e.g. roaming Dust Devil, skull mob, or any
             # overleveled mob > player_level + 1) so `ensure_in_field` cools down and skips
             # waypoints near hazard_pos.
@@ -1459,6 +1454,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 return finalize_metrics(state)
             continue
         reset_ambush_if_peaceful(state)
+
+        if cfg.zone_hash == HASH_ZONE_DUSKWOOD and needs_duskwood_east_bank_return(state):
+            state = ensure_duskwood_east_bank(state, 'post_escape')
+            if state['dead'] or state['combat'] or not runtime.running:
+                continue
 
         if check_level_milestone(state):
             summary['result'] = 'target_level_reached'
