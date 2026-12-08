@@ -11920,6 +11920,264 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
         self.assertEqual(len(rec['level_up_milestones']), 1)
         self.assertIn('patrol_fight', rec['phase_seconds'])
 
+    def test_innkeeper_registry_profiles_and_registration(self):
+        from wowclient.town import (
+            INNKEEPER_PROFILES,
+            InnkeeperSpec,
+            get_innkeeper_profile,
+            list_innkeeper_profiles,
+            register_innkeeper_profile,
+        )
+
+        gs = get_innkeeper_profile('goldshire')
+        self.assertEqual(gs.key, 'goldshire')
+        self.assertEqual(gs.npc_name, 'Innkeeper Farley')
+        self.assertEqual(gs.inn_name, "Lion's Pride Inn")
+        self.assertEqual(gs.zone, 'elwynn')
+        self.assertTrue(gs.outdoor_approach)
+        self.assertTrue(gs.indoor_approach)
+        self.assertTrue(gs.walk_out)
+        self.assertIn('goldshire', list_innkeeper_profiles())
+        # Case-insensitive lookup.
+        self.assertIs(get_innkeeper_profile('Goldshire'), gs)
+
+        # Registering a new innkeeper profile dynamically works cleanly without altering core code.
+        custom = InnkeeperSpec(
+            key='darkshire_test',
+            npc_name='Innkeeper Trelayne',
+            inn_name='Scarlet Raven Tavern',
+            zone='duskwood',
+            stand_xy=(0.738, 0.442),
+            face_heading=1.57,
+        )
+        try:
+            register_innkeeper_profile(custom)
+            self.assertIs(get_innkeeper_profile('darkshire_test'), custom)
+            self.assertIn('darkshire_test', list_innkeeper_profiles())
+        finally:
+            INNKEEPER_PROFILES.pop('darkshire_test', None)
+
+        with self.assertRaises(KeyError):
+            get_innkeeper_profile('nonexistent_inn')
+        with self.assertRaises(ValueError):
+            register_innkeeper_profile('not_a_spec')
+
+    def test_innkeeper_uiparent_center_scaling_and_goldshire_route_continuity(self):
+        from wowclient.constants import UI_BASE_HEIGHT, UI_BASE_WIDTH_16_9
+        from wowclient.navigation import (
+            GOLDSHIRE_INN_DOOR_TO_FARLEY,
+            GOLDSHIRE_INN_FARLEY_TO_ROAD,
+            GOLDSHIRE_ROAD_TO_INN_DOOR,
+            GOLDSHIRE_ROAD_TO_INN_FARLEY,
+        )
+        from wowclient.town import INNKEEPER_FARLEY_SCAN_POINTS, _uiparent_center_to_raw_ui
+
+        # Scaling check across ui_height=768 (uiScale=1.0) vs ui_height=1080 (uiScale=0.711).
+        rx1, ry1 = _uiparent_center_to_raw_ui(-67, 212, {'ui_height': 768})
+        self.assertAlmostEqual(rx1, UI_BASE_WIDTH_16_9 / 2.0 - 67.0, places=1)
+        self.assertAlmostEqual(ry1, UI_BASE_HEIGHT - 212.0, places=1)
+
+        rx2, ry2 = _uiparent_center_to_raw_ui(-67, 212, {'ui_height': 1080})
+        scale2 = 768.0 / 1080.0
+        self.assertAlmostEqual(rx2, UI_BASE_WIDTH_16_9 / 2.0 - 67.0 * scale2, places=1)
+        self.assertAlmostEqual(ry2, UI_BASE_HEIGHT - 212.0 * scale2, places=1)
+        self.assertGreater(rx2, rx1)  # Smaller uiScale pulls Accept button closer to center.
+
+        # All Farley scan points strictly stay above the y=664..672 telemetry strip.
+        for _sx, sy in INNKEEPER_FARLEY_SCAN_POINTS:
+            self.assertLessEqual(sy, 600)
+
+        # Goldshire route continuity: road -> door -> Farley -> road.
+        self.assertEqual(GOLDSHIRE_ROAD_TO_INN_FARLEY, GOLDSHIRE_ROAD_TO_INN_DOOR + GOLDSHIRE_INN_DOOR_TO_FARLEY)
+        self.assertEqual(GOLDSHIRE_INN_FARLEY_TO_ROAD[-1], (0.430, 0.650))
+
+    def test_bind_hearthstone_at_innkeeper_happy_path_and_audit(self):
+        import wowclient.town as town_mod
+
+        sim = {'clicks': [], 'chats': [], 'seq': 1, 'popup_open': False}
+
+        class _FakeIO:
+            def capture(self, *_args, **_kwargs):
+                pass
+
+        class _FakeTel:
+            def capture(self):
+                return None
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.io = _FakeIO()
+                self.telemetry = _FakeTel()
+                self.latest = make_state(seq=1, ui_height=1080)
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return float(sim['seq']) * 0.1
+
+            def sleep(self, _dt):
+                pass
+
+            def read(self, allow_ui_open=True):
+                sim['seq'] += 1
+                focus = HASH_STATIC_POPUP_BUTTON1 if sim['popup_open'] else 0
+                self.latest = make_state(seq=sim['seq'], ui_height=1080, mouse_focus_hash=focus)
+                return self.latest
+
+        def fake_interact(runtime, npc_name, **kwargs):
+            return dict(ok=True, reason='interacted', npc_name=npc_name, state=runtime.read())
+
+        def fake_chat(runtime, text, **kwargs):
+            sim['chats'].append(text)
+            return dict(ok=True, reason='sent', state=runtime.read())
+
+        def fake_click(runtime, target_xy, button_name, **kwargs):
+            sim['clicks'].append(button_name)
+            st = runtime.read()
+            base = dict(
+                button_name=button_name,
+                expected_hash=name_hash(button_name),
+                observed_hash=name_hash(button_name),
+                cursor=[0, 0],
+                target_raw=list(target_xy),
+                steps=1,
+                state=st,
+            )
+            if button_name == 'GossipTitleButton1':
+                sim['popup_open'] = True
+                return dict(base, ok=True, reason='clicked', clicked=True)
+            if button_name == 'StaticPopup1Button1':
+                sim['popup_open'] = False
+                return dict(base, ok=True, reason='clicked', clicked=True)
+            if button_name == 'GossipFrameCloseButton':
+                return dict(base, ok=False, reason='timeout', clicked=False, observed_hash=0)
+            return dict(base, ok=False, reason='unexpected', clicked=False)
+
+        orig_interact = town_mod.interact_with_target_npc
+        orig_chat = town_mod.send_chat_command
+        orig_click = town_mod.click_named_button
+        town_mod.interact_with_target_npc = fake_interact
+        town_mod.send_chat_command = fake_chat
+        town_mod.click_named_button = fake_click
+        try:
+            rec = town_mod.bind_hearthstone_at_innkeeper(_FakeRT(), inn='goldshire', audit_bind_location=True)
+        finally:
+            town_mod.interact_with_target_npc = orig_interact
+            town_mod.send_chat_command = orig_chat
+            town_mod.click_named_button = orig_click
+
+        self.assertEqual(rec['result'], 'bound')
+        self.assertEqual(rec['inn_key'], 'goldshire')
+        self.assertEqual(rec['npc_name'], 'Innkeeper Farley')
+        self.assertTrue(rec['popup']['ok'])
+        self.assertTrue(rec['popup_dismissed'])
+        self.assertEqual(sim['clicks'], ['GossipTitleButton1', 'StaticPopup1Button1', 'GossipFrameCloseButton'])
+        self.assertEqual(sim['chats'], ['/run print("BIND",GetBindLocation())'])
+
+    def test_bind_hearthstone_gossip_fallback_and_popup_cancel_guard(self):
+        import wowclient.town as town_mod
+
+        class _FakeIO:
+            def capture(self, *_args, **_kwargs):
+                pass
+
+        class _FakeTel:
+            def capture(self):
+                return None
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.io = _FakeIO()
+                self.telemetry = _FakeTel()
+                self.seq = 1
+                self.latest = make_state(seq=1, ui_height=768)
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return float(self.seq) * 0.1
+
+            def sleep(self, _dt):
+                pass
+
+            def read(self, allow_ui_open=True):
+                self.seq += 1
+                self.latest = make_state(seq=self.seq, ui_height=768)
+                return self.latest
+
+        orig_interact = town_mod.interact_with_target_npc
+        orig_click = town_mod.click_named_button
+        try:
+            # Case A: GossipTitleButton1 hidden -> falls back cleanly to GossipTitleButton2,
+            # but StaticPopup1Button1 never receives focus (only Cancel button visible) -> refuses to click Cancel.
+            clicks_a = []
+            cancel_hash = name_hash('StaticPopup1Button2')
+
+            def fake_click_a(runtime, target_xy, button_name, **kwargs):
+                clicks_a.append(button_name)
+                st = runtime.read()
+                base = dict(
+                    button_name=button_name,
+                    expected_hash=name_hash(button_name),
+                    observed_hash=0,
+                    cursor=[0, 0],
+                    target_raw=list(target_xy),
+                    steps=1,
+                    state=st,
+                )
+                if button_name == 'GossipTitleButton2':
+                    return dict(base, ok=True, reason='clicked', clicked=True, observed_hash=name_hash(button_name))
+                if button_name == 'StaticPopup1Button1':
+                    return dict(base, ok=False, reason='timeout', clicked=False, observed_hash=cancel_hash)
+                if button_name == 'GossipFrameCloseButton':
+                    return dict(base, ok=True, reason='clicked', clicked=True, observed_hash=name_hash(button_name))
+                return dict(base, ok=False, reason='timeout', clicked=False)
+
+            town_mod.interact_with_target_npc = lambda rt, npc, **kw: dict(ok=True, reason='interacted', npc_name=npc, state=rt.read())
+            town_mod.click_named_button = fake_click_a
+            rec_a = town_mod.bind_hearthstone_at_innkeeper(
+                _FakeRT(),
+                inn='goldshire',
+                popup_candidates=(('uiparent_center', (-67, 212)), ('uiparent_center', (-67, 224))),
+            )
+            self.assertEqual(rec_a['result'], 'popup_not_focused')
+            self.assertEqual(rec_a['gossip']['button_name'], 'GossipTitleButton2')
+            self.assertEqual(len(rec_a['popup_attempts']), 2)
+            self.assertTrue(all(a['observed_hash'] == cancel_hash and not a['ok'] for a in rec_a['popup_attempts']))
+            self.assertNotIn('StaticPopup1Button2', clicks_a)
+            self.assertTrue(rec_a['close']['ok'])
+
+            # Case B: NPC interact failure propagates cleanly without attempting gossip/popup clicks.
+            clicks_b = []
+            town_mod.interact_with_target_npc = lambda rt, npc, **kw: dict(ok=False, reason='npc_hover_not_found', state=rt.read())
+            town_mod.click_named_button = lambda *a, **kw: clicks_b.append(a)
+            rec_b = town_mod.bind_hearthstone_at_innkeeper(_FakeRT(), inn='goldshire')
+            self.assertEqual(rec_b['result'], 'interact_npc_hover_not_found')
+            self.assertEqual(clicks_b, [])
+        finally:
+            town_mod.interact_with_target_npc = orig_interact
+            town_mod.click_named_button = orig_click
+
+    def test_cli_bind_hearthstone_parser_and_walk_routes(self):
+        from wowclient.cli import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args(['bind-hearthstone', '--inn', 'goldshire', '--enter-first', '--audit'])
+        self.assertEqual(args.inn, 'goldshire')
+        self.assertTrue(args.enter_first)
+        self.assertTrue(args.audit)
+        self.assertFalse(args.skip_walk_in)
+        self.assertFalse(args.skip_walk_out)
+
+        walk_args = parser.parse_args(['walk', '--route', 'goldshire-innkeeper'])
+        self.assertEqual(walk_args.route, 'goldshire-innkeeper')
+        walk_out = parser.parse_args(['walk', '--route', 'innkeeper-road'])
+        self.assertEqual(walk_out.route, 'innkeeper-road')
+
 
 if __name__ == '__main__':
     unittest.main()

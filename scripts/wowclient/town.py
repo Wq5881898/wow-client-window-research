@@ -7,12 +7,19 @@ Strictly adheres to the read-only Lua + external keyboard/mouse input boundary:
   - Never presses `Esc` (closes frames via verified `*CloseButton` focus clicks).
   - Keeps all world scan points outside the 7px telemetry strip avoidance band.
 """
+from dataclasses import dataclass
+
 from client_live_state import name_hash
 from client_timed_key import TimedKey
 
-from .constants import VK_RETURN, ZERO_GUID
+from .constants import UI_BASE_HEIGHT, UI_BASE_WIDTH_16_9, VK_RETURN, ZERO_GUID
 from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui, uiparent_to_raw_ui
-from .navigation import turn_to
+from .navigation import (
+    GOLDSHIRE_INN_DOOR_TO_FARLEY,
+    GOLDSHIRE_INN_FARLEY_TO_ROAD,
+    GOLDSHIRE_ROAD_TO_INN_DOOR,
+    turn_to,
+)
 
 # Canonical top-left UIParent button coordinates (uiScale-invariant via `uiparent_to_raw_ui`),
 # measured directly from live 1920x1080 frames (`trainer_gossip.png`, `repair_scale.png`, `train_scale.png`).
@@ -630,6 +637,308 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
     total_spent = sum(t['spent'] for t in rec['trained'] if t['spent'] > 0)
     rec['total_spent'] = total_spent
     rec['result'] = 'trained' if total_spent > 0 else 'no_purchase_delta'
+    return rec
+
+
+# ---------------------------------------------------------------------------
+# General Innkeeper Hearthstone Binding Module (declarative registry + closed-loop UI)
+# ---------------------------------------------------------------------------
+
+# Innkeeper Farley stands behind Lion's Pride Inn bar counter at Elwynn (0.43771, 0.65779)
+# facing South; player approaches to (0.4376, 0.6593) facing North (~6.18 rad).
+# All scan points satisfy y <= 600 so cursor stays strictly above telemetry strip (y=664..672).
+INNKEEPER_FARLEY_SCAN_POINTS = (
+    (960, 480), (960, 420), (960, 520), (1020, 480),
+    (900, 480), (1020, 420), (900, 420), (1080, 480),
+    (840, 480), (960, 360), (960, 560), (1120, 500),
+    (800, 500), (1040, 540), (880, 540),
+)
+
+# Default ordered gossip probe candidates for "Make this inn your home."
+# Most Alliance/Horde innkeepers list bind as Option 1 (`GossipTitleButton1` at y~261)
+# when no quests precede it; candidates 2..4 cover quest/seasonal shifts cleanly.
+DEFAULT_INNKEEPER_GOSSIP_CANDIDATES = (
+    (UIPARENT_GOSSIP_BTN_1, 'GossipTitleButton1'),
+    ((UIPARENT_GOSSIP_BTN_1[0], UIPARENT_GOSSIP_BTN_1[1] - 4), 'GossipTitleButton1'),
+    (UIPARENT_GOSSIP_ROW_2, 'GossipTitleButton2'),
+    (UIPARENT_GOSSIP_BTN_2, 'GossipTitleButton3'),
+    (UIPARENT_GOSSIP_BTN_4, 'GossipTitleButton4'),
+)
+
+# Standard WoW 3.3.5a 2-button `StaticPopup1` ("Do you want to make <Inn> your new home?"):
+#   - `StaticPopup1` is anchored TOP at UIParent (center_x, -135).
+#   - `StaticPopup1Button1` ("Accept", 128x21) sits left of center (`dx ~ -67` UIParent px),
+#     at `ui_y ~ 195..238` depending on wrapped line count (1-3 lines).
+#   - Every click is strictly gated by `mouse_focus_hash == name_hash('StaticPopup1Button1')`
+#     so `StaticPopup1Button2` ("Cancel") can never be clicked.
+DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES = (
+    ('uiparent_center', (-67, 212)),
+    ('uiparent_center', (-67, 224)),
+    ('uiparent_center', (-67, 200)),
+    ('uiparent_center', (-67, 236)),
+    ('uiparent_center', (-67, 188)),
+    ('uiparent_center', (-55, 214)),
+    ('uiparent_center', (-80, 214)),
+    ('uiparent_center', (0, 214)),
+    ('screen', (870, 235)),
+    ('screen', (870, 255)),
+    ('screen', (890, 220)),
+)
+
+
+@dataclass(frozen=True)
+class InnkeeperSpec:
+    """Declarative specification for an innkeeper Hearthstone binding location."""
+    key: str
+    npc_name: str
+    inn_name: str
+    zone: str = 'elwynn'
+    stand_xy: tuple = ()
+    face_heading: float = None
+    scan_points: tuple = INNKEEPER_FARLEY_SCAN_POINTS
+    outdoor_approach: tuple = ()
+    indoor_approach: tuple = ()
+    walk_out: tuple = ()
+    gossip_candidates: tuple = DEFAULT_INNKEEPER_GOSSIP_CANDIDATES
+    gossip_option_patterns: tuple = ('make this inn your home', 'bind', 'hearthstone')
+    popup_candidates: tuple = DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES
+    escape_target_xy: tuple = (0.430, 0.650)
+
+
+INNKEEPER_PROFILES = {
+    'goldshire': InnkeeperSpec(
+        key='goldshire',
+        npc_name='Innkeeper Farley',
+        inn_name="Lion's Pride Inn",
+        zone='elwynn',
+        stand_xy=(0.4376, 0.6593),
+        face_heading=6.18,
+        scan_points=INNKEEPER_FARLEY_SCAN_POINTS,
+        outdoor_approach=GOLDSHIRE_ROAD_TO_INN_DOOR,
+        indoor_approach=GOLDSHIRE_INN_DOOR_TO_FARLEY,
+        walk_out=GOLDSHIRE_INN_FARLEY_TO_ROAD,
+        gossip_candidates=DEFAULT_INNKEEPER_GOSSIP_CANDIDATES,
+        gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
+        popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
+        escape_target_xy=(0.430, 0.650),
+    ),
+}
+
+
+def register_innkeeper_profile(spec):
+    """Register or override an `InnkeeperSpec` in `INNKEEPER_PROFILES`."""
+    if not isinstance(spec, InnkeeperSpec) or not spec.key:
+        raise ValueError('spec must be an InnkeeperSpec with a non-empty key')
+    INNKEEPER_PROFILES[spec.key.lower()] = spec
+    return spec
+
+
+def get_innkeeper_profile(key):
+    """Lookup a registered `InnkeeperSpec` by case-insensitive key."""
+    norm = str(key or '').strip().lower()
+    if norm not in INNKEEPER_PROFILES:
+        known = ', '.join(sorted(INNKEEPER_PROFILES))
+        raise KeyError(f'unknown innkeeper profile {key!r}; known: {known}')
+    return INNKEEPER_PROFILES[norm]
+
+
+def list_innkeeper_profiles():
+    """Return sorted registered innkeeper profile keys."""
+    return tuple(sorted(INNKEEPER_PROFILES))
+
+
+def _uiparent_center_to_raw_ui(dx_from_center, ui_y, state=None):
+    """Convert top-center UIParent offset `(dx_from_center, ui_y)` to WoW bottom-left raw UI coords.
+
+    Scales dynamically by live `state['ui_height']` so centered popups (`StaticPopup1`)
+    stay accurate across any `uiScale` on 16:9 displays.
+    """
+    ui_h = float((state or {}).get('ui_height') or UI_BASE_HEIGHT)
+    scale = UI_BASE_HEIGHT / ui_h
+    center_raw_x = UI_BASE_WIDTH_16_9 / 2.0
+    return (round(center_raw_x + float(dx_from_center) * scale, 2), round(UI_BASE_HEIGHT - float(ui_y) * scale, 2))
+
+
+def _resolve_popup_raw_xy(coord_space, xy_pt, state):
+    if coord_space == 'uiparent_center':
+        return _uiparent_center_to_raw_ui(xy_pt[0], xy_pt[1], state)
+    if coord_space == 'uiparent':
+        return uiparent_to_raw_ui(xy_pt[0], xy_pt[1], state)
+    if coord_space == 'screen':
+        return screen_to_raw_ui(xy_pt[0], xy_pt[1])
+    return (float(xy_pt[0]), float(xy_pt[1]))
+
+
+def _open_innkeeper_bind_gossip(runtime, *, gossip_candidates=None, budget=4.0):
+    """Locate and click the innkeeper bind-hearthstone gossip button."""
+    candidates = tuple(gossip_candidates) if gossip_candidates is not None else DEFAULT_INNKEEPER_GOSSIP_CANDIDATES
+    gossip_res = None
+    gossip_attempts = []
+    for xy_pt, bname in candidates:
+        cand = click_named_button(runtime, xy_pt, bname, budget=budget)
+        gossip_attempts.append(dict(
+            button_name=bname,
+            ok=cand['ok'],
+            reason=cand['reason'],
+            expected_hash=cand['expected_hash'],
+            observed_hash=cand.get('observed_hash'),
+            cursor=cand.get('cursor'),
+            target_raw=cand.get('target_raw'),
+        ))
+        if cand['ok']:
+            gossip_res = cand
+            break
+    return gossip_res, gossip_attempts
+
+
+def _click_static_popup_accept(runtime, *, popup_candidates=None, budget=3.5):
+    """Locate and click `StaticPopup1Button1` ('Accept') strictly gated by `mouse_focus_hash`."""
+    candidates = tuple(popup_candidates) if popup_candidates is not None else DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES
+    popup_res = None
+    popup_attempts = []
+    cur_state = _read_advancing(runtime)
+    for coord_space, xy_pt in candidates:
+        raw_xy = _resolve_popup_raw_xy(coord_space, xy_pt, cur_state)
+        cand = click_named_button(
+            runtime,
+            raw_xy,
+            'StaticPopup1Button1',
+            coord_space='raw',
+            budget=budget,
+            max_steps=34,
+            tolerance=4.0,
+        )
+        popup_attempts.append(dict(
+            coord_space=coord_space,
+            point=list(xy_pt),
+            ok=cand['ok'],
+            reason=cand['reason'],
+            expected_hash=cand['expected_hash'],
+            observed_hash=cand.get('observed_hash'),
+            cursor=cand.get('cursor'),
+            target_raw=cand.get('target_raw'),
+        ))
+        if cand.get('state'):
+            cur_state = cand['state']
+        if cand['ok']:
+            popup_res = cand
+            break
+    return popup_res, popup_attempts
+
+
+def bind_hearthstone_at_innkeeper(runtime, *, inn='goldshire', spec=None,
+                                  npc_name=None, face_heading=None,
+                                  scan_points=None, gossip_candidates=None,
+                                  popup_candidates=None,
+                                  close_after=True,
+                                  audit_bind_location=False,
+                                  gossip_budget=4.0,
+                                  popup_budget=3.5,
+                                  lease_type=TimedKey):
+    """Interact with an innkeeper, choose the bind option, confirm `StaticPopup1Button1`, and verify.
+
+    Supports declarative `InnkeeperSpec` profiles via `inn` (e.g. `'goldshire'`) or explicit
+    `spec` / keyword overrides. Never presses `Esc` and never clicks `StaticPopup1Button2`.
+    """
+    profile = spec
+    if profile is None and inn is not None:
+        profile = get_innkeeper_profile(inn)
+
+    eff_npc = npc_name or (profile.npc_name if profile else 'Innkeeper Farley')
+    eff_heading = face_heading if face_heading is not None else (profile.face_heading if profile else None)
+    eff_scan = tuple(scan_points) if scan_points is not None else (
+        profile.scan_points if profile else INNKEEPER_FARLEY_SCAN_POINTS
+    )
+    eff_gossip = tuple(gossip_candidates) if gossip_candidates is not None else (
+        profile.gossip_candidates if profile else DEFAULT_INNKEEPER_GOSSIP_CANDIDATES
+    )
+    eff_popup = tuple(popup_candidates) if popup_candidates is not None else (
+        profile.popup_candidates if profile else DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES
+    )
+
+    rec = dict(
+        result='init',
+        inn_key=profile.key if profile else None,
+        inn_name=profile.inn_name if profile else None,
+        npc_name=eff_npc,
+        interact=None,
+        gossip=None,
+        gossip_attempts=[],
+        popup=None,
+        popup_attempts=[],
+        popup_dismissed=False,
+        queries=[],
+        close=None,
+    )
+
+    inter = rec['interact'] = interact_with_target_npc(
+        runtime,
+        eff_npc,
+        face_heading=eff_heading,
+        scan_points=eff_scan,
+        lease_type=lease_type,
+    )
+    if not inter['ok']:
+        rec['result'] = 'interact_' + inter['reason']
+        rec['final'] = inter.get('state', runtime.latest)
+        return rec
+
+    runtime.io.capture(runtime.telemetry.capture, 'innkeeper_gossip.png')
+
+    runtime.phase('town_open_bind_gossip')
+    gossip_res, gossip_attempts = _open_innkeeper_bind_gossip(
+        runtime,
+        gossip_candidates=eff_gossip,
+        budget=gossip_budget,
+    )
+    rec['gossip_attempts'] = gossip_attempts
+    rec['gossip'] = gossip_res
+    if not gossip_res or not gossip_res['ok']:
+        rec['result'] = 'gossip_button_not_focused'
+        rec['final'] = _read_advancing(runtime)
+        return rec
+
+    runtime.sleep(0.45)
+    runtime.io.capture(runtime.telemetry.capture, 'innkeeper_popup.png')
+
+    runtime.phase('town_confirm_bind_popup')
+    popup_res, popup_attempts = _click_static_popup_accept(
+        runtime,
+        popup_candidates=eff_popup,
+        budget=popup_budget,
+    )
+    rec['popup_attempts'] = popup_attempts
+    rec['popup'] = popup_res
+    if not popup_res or not popup_res['ok']:
+        if close_after:
+            rec['close'] = click_named_button(runtime, UIPARENT_GOSSIP_CLOSE, 'GossipFrameCloseButton', budget=2.5)
+            runtime.sleep(0.20)
+        rec['result'] = 'popup_not_focused'
+        rec['final'] = _read_advancing(runtime)
+        return rec
+
+    runtime.sleep(0.45)
+    after_bind = _read_advancing(runtime)
+    rec['popup_dismissed'] = bool(after_bind.get('mouse_focus_hash') != name_hash('StaticPopup1Button1'))
+    runtime.io.capture(runtime.telemetry.capture, 'innkeeper_bound.png')
+
+    if audit_bind_location and not after_bind.get('dead') and not after_bind.get('combat'):
+        q_bind = send_chat_command(
+            runtime,
+            '/run print("BIND",GetBindLocation())',
+            wait_after_s=0.35,
+        )
+        rec['queries'].append(dict(kind='bind_location', ok=q_bind['ok']))
+        runtime.io.capture(runtime.telemetry.capture, 'innkeeper_bind_audit.png')
+
+    if close_after:
+        # WoW normally closes GossipFrame automatically upon confirming Hearthstone bind;
+        # attempt a short bounded close without failing the bind if already closed.
+        rec['close'] = click_named_button(runtime, UIPARENT_GOSSIP_CLOSE, 'GossipFrameCloseButton', budget=2.0)
+        runtime.sleep(0.20)
+
+    rec['final'] = _read_advancing(runtime)
+    rec['result'] = 'bound'
     return rec
 
 

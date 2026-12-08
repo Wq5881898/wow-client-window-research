@@ -1316,6 +1316,29 @@ GOLDSHIRE_INN_TRAINER_TO_ROAD = (
     (0.430, 0.650),
 )
 
+# Verified Lion's Pride Inn ground-floor indoor path from doorway to Innkeeper Farley
+# (world (-9462.66, 16.1915, 57.0459) -> Elwynn map (0.43771, 0.65779), facing South behind bar).
+GOLDSHIRE_INN_DOOR_TO_FARLEY = (
+    (0.4334, 0.66088),
+    (0.43346, 0.65968),
+    (0.4348, 0.6598),
+    (0.4363, 0.6595),
+    (0.4376, 0.6593),
+)
+
+GOLDSHIRE_ROAD_TO_INN_FARLEY = GOLDSHIRE_ROAD_TO_INN_DOOR + GOLDSHIRE_INN_DOOR_TO_FARLEY
+
+GOLDSHIRE_INN_FARLEY_TO_ROAD = (
+    (0.4363, 0.6595),
+    (0.4348, 0.6598),
+    (0.43346, 0.65968),
+    (0.4334, 0.66088),
+    (0.4320, 0.6606),
+    (0.4320, 0.6570),
+    (0.428, 0.657),
+    (0.430, 0.650),
+)
+
 # Verified outdoor vendor route (Tharynn Bouden at .4191, .6710).
 GOLDSHIRE_ROAD_TO_THARYNN = (
     (0.448, 0.635),

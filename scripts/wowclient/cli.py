@@ -55,6 +55,7 @@ from .navigation import (
     EASTVALE_TO_GOLDSHIRE_WAYPOINTS,
     GOLDSHIRE_BLACKSMITH_DOOR_IN,
     GOLDSHIRE_BLACKSMITH_TO_ROAD,
+    GOLDSHIRE_INN_FARLEY_TO_ROAD,
     GOLDSHIRE_INN_LANDING_TO_TRAINER,
     GOLDSHIRE_INN_STAIRS_UP,
     GOLDSHIRE_INN_TRAINER_TO_ROAD,
@@ -63,6 +64,7 @@ from .navigation import (
     GOLDSHIRE_ROAD_TO_BLACKSMITH,
     GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH,
     GOLDSHIRE_ROAD_TO_INN_DOOR,
+    GOLDSHIRE_ROAD_TO_INN_FARLEY,
     GOLDSHIRE_ROAD_TO_INN_TRAINER,
     GOLDSHIRE_ROAD_TO_THARYNN,
     GOLDSHIRE_THARYNN_TO_ROAD,
@@ -134,6 +136,9 @@ from .town import (
     QUARTERMASTER_LEWIS_SCAN_POINTS,
     THARYNN_SCAN_POINTS,
     WILLIAM_MACGREGOR_SCAN_POINTS,
+    bind_hearthstone_at_innkeeper,
+    get_innkeeper_profile,
+    list_innkeeper_profiles,
     repair_and_audit_at_merchant,
     train_at_mage_trainer,
     vendor_sell_junk,
@@ -384,10 +389,16 @@ def cmd_walk(args):
         'blacksmith-road': GOLDSHIRE_BLACKSMITH_TO_ROAD,
         'goldshire-trainer': GOLDSHIRE_ROAD_TO_INN_TRAINER,
         'trainer-road': GOLDSHIRE_INN_TRAINER_TO_ROAD,
+        'goldshire-innkeeper': GOLDSHIRE_ROAD_TO_INN_FARLEY,
+        'innkeeper-road': GOLDSHIRE_INN_FARLEY_TO_ROAD,
         'goldshire-tharynn': GOLDSHIRE_ROAD_TO_THARYNN,
         'tharynn-road': GOLDSHIRE_THARYNN_TO_ROAD,
     }
-    indoor_routes = {'goldshire-blacksmith', 'blacksmith-road', 'goldshire-trainer', 'trainer-road'}
+    indoor_routes = {
+        'goldshire-blacksmith', 'blacksmith-road',
+        'goldshire-trainer', 'trainer-road',
+        'goldshire-innkeeper', 'innkeeper-road',
+    }
     if args.waypoints:
         route_pts = tuple(
             tuple(float(v.strip()) for v in pair.split(','))
@@ -580,6 +591,121 @@ def cmd_town(args):
                 )
                 rt.report['town'] = rec
                 rt.io.capture(rt.telemetry.capture, 'town_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec['result'] == 'completed' else 1
+
+
+def cmd_bind_hearthstone(args):
+    profile = get_innkeeper_profile(args.inn)
+    zone_mode = profile.zone or 'elwynn'
+    bounds_fn = westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds
+    escape_xy = profile.escape_target_xy or (0.430, 0.650)
+    heading_fn = (
+        westfall_plains_escape_heading
+        if zone_mode == 'westfall'
+        else (lambda s: heading_to(xy(s), escape_xy))
+    )
+    with ClientRuntime.live(
+        run_prefix='bind_hearthstone_' + profile.key,
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(
+            inn=profile.key,
+            inn_name=profile.inn_name,
+            npc_name=args.npc or profile.npc_name,
+            result='init',
+            walk_in_outdoor=None,
+            walk_in=None,
+            service=None,
+            walk_out=None,
+        )
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            walk_in_ok = True
+            if not args.skip_walk_in and (profile.outdoor_approach or profile.indoor_approach):
+                cur = rt.wait_ready()
+                already_inside_goldshire_inn = (
+                    profile.key == 'goldshire'
+                    and 0.4325 <= cur['pos_x'] <= 0.4390
+                    and 0.6580 <= cur['pos_y'] <= 0.6625
+                )
+                if profile.outdoor_approach and not already_inside_goldshire_inn:
+                    rec['walk_in_outdoor'] = walk_route_guarded(
+                        rt,
+                        profile.outdoor_approach,
+                        cast_armor=False,
+                        arrival_radius=0.00050,
+                        max_step_s=0.55,
+                        detour_strafe=False,
+                        trim_start=True,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                    if rec['walk_in_outdoor']['result'] != 'completed':
+                        walk_in_ok = False
+                        rec['result'] = 'walk_in_outdoor_' + rec['walk_in_outdoor']['result']
+                if walk_in_ok and profile.indoor_approach:
+                    rec['walk_in'] = walk_route_guarded(
+                        rt,
+                        profile.indoor_approach,
+                        cast_armor=False,
+                        arrival_radius=0.00042,
+                        max_step_s=0.42,
+                        detour_strafe=False,
+                        trim_start=already_inside_goldshire_inn,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                    walk_in_ok = rec['walk_in']['result'] == 'completed'
+                    if not walk_in_ok:
+                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
+
+            if not walk_in_ok:
+                rt.io.capture(rt.telemetry.capture, 'bind_walk_in_stopped.png')
+                rt.report['bind_hearthstone'] = rec
+            else:
+                rec['service'] = bind_hearthstone_at_innkeeper(
+                    rt,
+                    spec=profile,
+                    npc_name=args.npc or None,
+                    face_heading=args.face_heading,
+                    close_after=not args.keep_open,
+                    audit_bind_location=args.audit,
+                )
+                service_ok = rec['service']['result'] == 'bound'
+                if not args.skip_walk_out and profile.walk_out:
+                    rec['walk_out'] = walk_route_guarded(
+                        rt,
+                        profile.walk_out,
+                        cast_armor=False,
+                        arrival_radius=0.00042,
+                        max_step_s=0.42,
+                        detour_strafe=False,
+                        trim_start=False,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                walk_out_ok = args.skip_walk_out or not profile.walk_out or (
+                    rec['walk_out'] and rec['walk_out']['result'] == 'completed'
+                )
+                rec['result'] = 'completed' if (service_ok and walk_out_ok) else (
+                    rec['service']['result'] if not service_ok else ('walk_out_' + rec['walk_out']['result'])
+                )
+                rt.report['bind_hearthstone'] = rec
+                rt.io.capture(rt.telemetry.capture, 'bind_hearthstone_final.png')
         finally:
             fin = _run_safe_finish(
                 rt,
@@ -1196,6 +1322,8 @@ def build_parser():
             'blacksmith-road',
             'goldshire-trainer',
             'trainer-road',
+            'goldshire-innkeeper',
+            'innkeeper-road',
             'goldshire-tharynn',
             'tharynn-road',
         ),
@@ -1216,6 +1344,18 @@ def build_parser():
     p_town.add_argument('--walk-timeout', type=float, default=120.0)
     p_town.add_argument('--max-trains', type=int, default=10)
     p_town.set_defaults(func=cmd_town)
+
+    p_bind = sub.add_parser('bind-hearthstone', help='Bind Hearthstone at a registered innkeeper profile')
+    p_bind.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_bind.add_argument('--inn', choices=list_innkeeper_profiles(), default='goldshire', help='Registered innkeeper profile key')
+    p_bind.add_argument('--npc', default='', help='Override innkeeper NPC exact name')
+    p_bind.add_argument('--face-heading', type=float, default=None, help='Override facing heading before NPC hover scan')
+    p_bind.add_argument('--skip-walk-in', action='store_true')
+    p_bind.add_argument('--skip-walk-out', action='store_true')
+    p_bind.add_argument('--keep-open', action='store_true', help='Do not attempt to close GossipFrame after binding')
+    p_bind.add_argument('--audit', action='store_true', help='Run read-only /run print("BIND",GetBindLocation()) audit after binding')
+    p_bind.add_argument('--walk-timeout', type=float, default=120.0)
+    p_bind.set_defaults(func=cmd_bind_hearthstone)
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
