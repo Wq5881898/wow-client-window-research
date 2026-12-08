@@ -34,6 +34,11 @@ from .constants import (
     EVENT_CAST_FAILED,
     EVENT_CAST_SUCCEEDED,
     EVENT_UI_ERROR,
+    HASH_DUST_DEVIL,
+    HASH_LUPOS,
+    HASH_MORBENT_FEL,
+    HASH_MORLADIM,
+    HASH_STITCHES,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_WESTFALL,
     REASON_FACING,
@@ -553,6 +558,52 @@ class FightResult:
     rotation_skills: list = field(default_factory=list)
 
 
+_HIGH_THREAT_NAME_HASHES = (
+    HASH_DUST_DEVIL,
+    HASH_STITCHES,
+    HASH_MORLADIM,
+    HASH_LUPOS,
+    HASH_MORBENT_FEL,
+)
+
+
+def _can_multi_attacker_harvest(state, guid, ctx, bar):
+    """True when player is healthy (>=70% HP) and primary target is non-elite, <=Lv+1, and low HP (<=30% or execute)."""
+    if ctx.multi_harvest_used:
+        return False
+    if state.get('dead') or state.get('chat_open') or state.get('game_menu') or state.get('speed'):
+        return False
+    if below_retreat_health(state):
+        return False
+    max_hp = int(state.get('max_health') or 0)
+    hp = int(state.get('health') or 0)
+    if max_hp <= 0 or hp * 100 < max_hp * 70:
+        return False
+    if state.get('power', 0) < 25:
+        return False
+    if (state.get('target_guid') != guid
+            or state.get('target_dead')
+            or not state.get('target_attackable')
+            or state.get('spell_range') != 1):
+        return False
+    if int(state.get('target_class') or 0) != 1:
+        return False
+    if state.get('target_name_hash') in _HIGH_THREAT_NAME_HASHES:
+        return False
+    p_lvl = int(state.get('level') or 0)
+    t_lvl = int(state.get('target_level') or 0)
+    if p_lvl > 0 and (t_lvl <= 0 or t_lvl > p_lvl + 1):
+        return False
+    t_hp = int(state.get('target_health') or 0)
+    t_max = int(state.get('target_max_health') or 0)
+    if t_hp <= 0:
+        return False
+    low_pct = t_max > 0 and t_hp * 10 <= t_max * 3
+    low_abs = bar.fire_blast_execute_hp_abs > 0 and t_hp <= int(bar.fire_blast_execute_hp_abs)
+    low_one_hit = ctx.observed_hit > 0 and t_hp <= int(ctx.observed_hit)
+    return bool(low_pct or low_abs or low_one_hit)
+
+
 def engage_single_target(state, guid, *, read, send, running, multiple,
                          action_bar=None, require_attacker=False,
                          compact_defense=False,
@@ -607,6 +658,144 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             outcome = 'out_of_combat'
             break
         if multiple(state, guid):
+            if _can_multi_attacker_harvest(state, guid, ctx, bar):
+                ctx.multi_harvest_used = True
+                ctx.skill_counts['multi_harvest_attempts'] += 1
+
+                def _harvest_xp_gained(t):
+                    return bool(
+                        t.get('level') != before.get('level')
+                        or t.get('xp', 0) > before.get('xp', 0)
+                    )
+
+                def _harvest_target_down(t):
+                    return bool(
+                        t.get('target_dead')
+                        or t.get('target_guid') != guid
+                        or _harvest_xp_gained(t)
+                    )
+
+                def _harvest_safe_hp(t):
+                    mhp = int(t.get('max_health') or 0)
+                    return (
+                        running()
+                        and not t['dead']
+                        and not below_retreat_health(t)
+                        and mhp > 0
+                        and int(t.get('health') or 0) * 100 >= mhp * 70
+                    )
+
+                def _can_harvest_cast(t):
+                    return (
+                        _harvest_safe_hp(t)
+                        and not t['speed']
+                        and not t['casting']
+                        and not t['chat_open']
+                        and not t['game_menu']
+                        and t['target_guid'] == guid
+                        and not t['target_dead']
+                        and t['target_attackable']
+                        and t['spell_range'] == 1
+                        and t['power'] >= 25
+                    )
+
+                # If a finishing cast is already in flight, wait briefly for it to land while HP >= 70%.
+                if state.get('casting'):
+                    cast_wait_end = min(ctx.deadline, clock() + 2.0)
+                    while clock() < cast_wait_end and _harvest_safe_hp(state) and state.get('casting') and not _harvest_target_down(state):
+                        sleep(0.04)
+                        state = read()
+
+                harvested = False
+                if not state.get('dead') and not _harvest_target_down(state):
+                    fb_spec = next(
+                        (m.spec for m in getattr(rot, 'modules', ()) if getattr(m, 'spec', None) and m.spec.name == 'fire_blast'),
+                        None,
+                    )
+                    fb_tr = ctx.tracker_for('fire_blast', bar.fire_blast_cooldown_s)
+                    if (bar.fire_blast_key is not None
+                            and _can_harvest_cast(state)
+                            and state.get('power', 0) >= bar.fire_blast_min_mana
+                            and fb_tr.ready(state, clock(), min_mana=bar.fire_blast_min_mana, spell_id=bar.fire_blast_spell, require_known=False)):
+                        fb_res, fb_state = try_hotkey_fire_blast(
+                            state,
+                            guid,
+                            read=read,
+                            send=send,
+                            can_cast=_can_harvest_cast,
+                            action_bar=bar,
+                            clock=clock,
+                            sleep=sleep,
+                            lease_type=lease_type,
+                        )
+                        state = fb_state
+                        ctx.skill_counts['fire_blast_attempts'] += 1
+                        ctx.casts.append(dict(
+                            spell='fire_blast',
+                            mode='multi_harvest',
+                            result=fb_res,
+                            event_spell=fb_state.get('event_spell', 0),
+                            event_kind=fb_state.get('event_kind', 0),
+                        ))
+                        if fb_res == 'succeeded':
+                            fb_tr.record_success(clock())
+                            ctx.skill_counts['fire_blast_succeeded'] += 1
+                            ctx.skill_counts['fire_blast_executes'] += 1
+                            harvested = True
+                            wait_end = clock() + 0.35
+                            while clock() < wait_end and _harvest_safe_hp(state) and not _harvest_target_down(state):
+                                sleep(0.04)
+                                state = read()
+                        elif fb_res == 'out_of_range':
+                            ctx.skill_counts['fire_blast_out_of_range'] += 1
+                            fb_tr.record_range_backoff(clock(), fb_spec.range_retry_s if fb_spec else 4.5)
+                        elif fb_res == 'target_gone':
+                            ctx.skill_counts['fire_blast_target_gone'] += 1
+                            harvested = True
+
+                    # Priority 2: Single bounded finishing bolt if Fire Blast did not land.
+                    if not harvested and not state.get('dead') and not _harvest_target_down(state) and _can_harvest_cast(state):
+                        p_key = bar.frostbolt_key if bar.prefer_frostbolt else bar.fireball_key
+                        p_spell = bar.frostbolt_spell if bar.prefer_frostbolt else bar.fireball_spell
+                        p_name = 'frostbolt' if bar.prefer_frostbolt else 'fireball'
+                        cast_res, cast_st = cast_spell_guarded(
+                            p_key,
+                            p_spell,
+                            guid,
+                            read=read,
+                            send=send,
+                            can_cast=_can_harvest_cast,
+                            deadline=min(ctx.deadline, clock() + 3.0),
+                            error_grace_s=error_grace_s,
+                            clock=clock,
+                            sleep=sleep,
+                            lease_type=lease_type,
+                        )
+                        state = cast_st
+                        ctx.casts.append(dict(spell=p_name, mode='multi_harvest', result=cast_res, state=cast_st))
+                        if cast_res == 'started':
+                            ctx.skill_counts[f'{p_name}_started'] = ctx.skill_counts.get(f'{p_name}_started', 0) + 1
+                            cast_end = min(ctx.deadline, clock() + 2.8)
+                            while clock() < cast_end and _harvest_safe_hp(state) and state.get('casting') and not _harvest_target_down(state):
+                                sleep(0.04)
+                                state = read()
+                            impact_end = min(ctx.deadline, clock() + 0.65)
+                            while clock() < impact_end and _harvest_safe_hp(state) and not _harvest_target_down(state):
+                                sleep(0.04)
+                                state = read()
+
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+                if _harvest_target_down(state):
+                    if not _harvest_xp_gained(state) and _harvest_safe_hp(state):
+                        xp_end = clock() + 0.20
+                        while clock() < xp_end and _harvest_safe_hp(state) and not _harvest_xp_gained(state):
+                            sleep(0.04)
+                            state = read()
+                    ctx.skill_counts['multi_harvest_kills'] += 1
+                    outcome = 'multi_harvest_kill'
+                    break
             outcome = defense_result = 'multiple_attackers'
             break
         if require_attacker and (not state['combat'] or attacker_binding(state) != guid):

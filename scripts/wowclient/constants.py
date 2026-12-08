@@ -350,7 +350,7 @@ class ActionBarConfig:
     evocation_spell: int = SPELL_EVOCATION
     evocation_cooldown_s: float = 240.0
     evocation_min_level: int = 20
-    evocation_trigger_mana_pct: float = 0.50
+    evocation_trigger_mana_pct: float = 0.58
     evocation_channel_s: float = 8.5
     target_macro_key: Any = None
     nova_cooldown_s: float = 25.0

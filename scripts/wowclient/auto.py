@@ -177,6 +177,13 @@ def run_auto_leveling(runtime, config, *, build_patrol_fn,
         deaths=0,
         total_xp_gain=0,
         total_kills=0,
+        laps=0,
+        evocation=dict(attempts=0, succeeded=0),
+        stall_detours=[],
+        combat_skills={},
+        escape_skills=dict(nova_casts=0, blink_attempts=0, blink_succeeded=0, blink_events=[]),
+        river_returns=[],
+        level_up_milestones=[],
         elapsed_s=0.0,
         xp_per_hour=0.0,
     )
@@ -193,6 +200,9 @@ def run_auto_leveling(runtime, config, *, build_patrol_fn,
         rec['result'] = result
         rec['elapsed_s'] = round(elapsed, 2)
         rec['xp_per_hour'] = round(rec['total_xp_gain'] * 3600.0 / elapsed, 1)
+        phase_secs = getattr(runtime, 'phase_seconds', None)
+        if isinstance(phase_secs, dict):
+            rec['phase_seconds'] = {k: round(float(v), 2) for k, v in phase_secs.items()}
         if state is not None:
             rec['final'] = state
         return rec
@@ -288,6 +298,20 @@ def run_auto_leveling(runtime, config, *, build_patrol_fn,
         )
         slice_xp = int(p_out.get('xp_total_gain') if p_out.get('xp_total_gain') is not None else (p_out.get('xp_gain') or 0))
         slice_kills = int(p_out.get('kills_with_xp') if p_out.get('kills_with_xp') is not None else (p_out.get('kills') or 0))
+        slice_laps = int(p_out.get('laps') or 0)
+        slice_evoc = dict(p_out.get('evocation') or dict(attempts=0, succeeded=0))
+        slice_incidents = list(p_out.get('incidents') or ())
+        slice_stall_detours = [inc for inc in slice_incidents if isinstance(inc, dict) and inc.get('kind') == 'stall_detour']
+        slice_combat_skills = dict(p_out.get('combat_skills') or {})
+        slice_escape_skills = dict(p_out.get('escape_skills') or {})
+        slice_river_returns = list(p_out.get('river_returns') or ())
+        slice_milestones = list(p_out.get('level_up_milestones') or ())
+        slice_fight_log = list(p_out.get('fight_log') or ())
+        kill_ttks = [
+            float(f['ttk_s']) for f in slice_fight_log
+            if isinstance(f, dict) and (f.get('xp') or 0) > 0 and f.get('ttk_s') is not None
+        ]
+        slice_ttk_avg = round(sum(kill_ttks) / len(kill_ttks), 2) if kill_ttks else None
         rec['slices'].append(dict(
             profile=active_profile,
             result=p_out.get('result'),
@@ -295,18 +319,41 @@ def run_auto_leveling(runtime, config, *, build_patrol_fn,
             xp_gain=slice_xp,
             kills=slice_kills,
             xp_per_hour=p_out.get('xp_per_hour', 0.0),
+            laps=slice_laps,
+            fights=p_out.get('fights', 0),
+            ambush_fights=p_out.get('ambush_fights', 0),
+            ttk_avg_s=slice_ttk_avg,
+            ttk_samples=len(kill_ttks),
+            evocation=slice_evoc,
+            stall_detours=slice_stall_detours,
+            incidents=slice_incidents,
+            level_up_milestones=slice_milestones,
             chase_rng0_starts=p_out.get('chase_rng0_starts', 0),
             chase_rng0_hits=p_out.get('chase_rng0_hits', 0),
             chase_rng0_timeouts=p_out.get('chase_rng0_timeouts', 0),
             cautious_scans=p_out.get('cautious_scans', 0),
             cautious_scan_hits=p_out.get('cautious_scan_hits', 0),
             cautious_scan_close_ins=p_out.get('cautious_scan_close_ins', 0),
-            combat_skills=p_out.get('combat_skills'),
-            escape_skills=p_out.get('escape_skills'),
-            river_returns=p_out.get('river_returns', []),
+            combat_skills=slice_combat_skills or p_out.get('combat_skills'),
+            escape_skills=slice_escape_skills or p_out.get('escape_skills'),
+            river_returns=slice_river_returns,
+            fight_log=slice_fight_log,
         ))
         rec['total_xp_gain'] += slice_xp
         rec['total_kills'] += slice_kills
+        rec['laps'] += slice_laps
+        rec['evocation']['attempts'] += int(slice_evoc.get('attempts') or 0)
+        rec['evocation']['succeeded'] += int(slice_evoc.get('succeeded') or 0)
+        rec['stall_detours'].extend(slice_stall_detours)
+        rec['river_returns'].extend(slice_river_returns)
+        rec['level_up_milestones'].extend(slice_milestones)
+        for sk_k, sk_v in slice_combat_skills.items():
+            if isinstance(sk_v, (int, float)):
+                rec['combat_skills'][sk_k] = rec['combat_skills'].get(sk_k, 0) + sk_v
+        rec['escape_skills']['nova_casts'] += int(slice_escape_skills.get('nova_casts') or 0)
+        rec['escape_skills']['blink_attempts'] += int(slice_escape_skills.get('blink_attempts') or 0)
+        rec['escape_skills']['blink_succeeded'] += int(slice_escape_skills.get('blink_succeeded') or 0)
+        rec['escape_skills']['blink_events'].extend(slice_escape_skills.get('blink_events') or ())
         rec['life_threatening_events'].extend(
             extract_life_threatening_events(
                 patrol_rec=p_out,

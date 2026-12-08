@@ -350,22 +350,18 @@ DUSKWOOD_NW_POLYGON = (
     (0.0950, 0.3150),  # V11: East clearance passing Sven's Camp (0.078,0.340)
 )
 DUSKWOOD_NW_LOOP = (
-    (0.1180, 0.4120),  # P0:  SW entry anchor (safe start west of cemetery)
-    (0.1260, 0.4050),  # P1:  SW-east spider/wolf flat (clears 0.136,0.410 & cemetery)
-    (0.1260, 0.3750),  # P2:  South-mid Hushed Bank east lane
-    (0.1250, 0.3450),  # P3:  Mid-east lane (west of Forlorn Rowe & cemetery)
-    (0.1260, 0.3150),  # P4:  North-mid Hushed Bank
-    (0.1400, 0.2880),  # P5:  Inner elbow turning east
-    (0.1720, 0.2850),  # P6:  North of Forlorn Rowe safe bench
-    (0.2050, 0.2850),  # P7:  Central-south Darkened Bank
-    (0.2240, 0.2850),  # P8:  East turnaround south (strictly west of 0.229..0.255 multi-add cluster)
-    (0.2240, 0.2770),  # P9:  East turnaround north (strictly south of Lupos buffer y<=0.273)
-    (0.1980, 0.2770),  # P10: North-central Darkened Bank south-flank bypass around Lupos west-roam
-    (0.1650, 0.2560),  # P11: North-west Darkened Bank ridge
-    (0.1220, 0.2600),  # P12: NW corner Hushed Bank north
-    (0.1060, 0.2880),  # P13: West Hushed Bank north (east of river)
-    (0.1040, 0.3350),  # P14: West Hushed Bank mid (east of Sven's Camp)
-    (0.1060, 0.3820),  # P15: West Hushed Bank south return to P0
+    (0.1240, 0.3520),  # P0:  South-mid Hushed Bank east turnaround (prunes barren SW tail y>0.36)
+    (0.1260, 0.3180),  # P1:  North-mid Hushed Bank east lane (west of Forlorn Rowe & cemetery)
+    (0.1420, 0.2890),  # P2:  Inner elbow turning east
+    (0.1740, 0.2860),  # P3:  North of Forlorn Rowe safe bench
+    (0.2050, 0.2850),  # P4:  Central-south Darkened Bank (high-yield wolf/spider core, former c7)
+    (0.2240, 0.2850),  # P5:  East turnaround south (high-yield core, former c8; west of multi-add cluster)
+    (0.2240, 0.2770),  # P6:  East turnaround north (strictly south of Lupos buffer y<=0.273)
+    (0.1980, 0.2770),  # P7:  North-central Darkened Bank south-flank (strictly south of Lupos y<=0.273)
+    (0.1650, 0.2740),  # P8:  North-west Darkened Bank ridge (high-yield core, former c11; y>0.273)
+    (0.1280, 0.2740),  # P9:  NW Hushed Bank north transition (strictly south of y<=0.273 & river)
+    (0.1080, 0.2920),  # P10: West Hushed Bank north (high-yield core, former c13; east of river)
+    (0.1060, 0.3350),  # P11: West Hushed Bank mid (high-yield core, former c14; east of Sven's Camp)
 )
 
 
@@ -496,7 +492,7 @@ class PatrolConfig:
     chase_rng0_budget_s: float = 2.0
     chase_rng0_cooldown_s: float = 12.0
     enable_cautious_scan: bool = False
-    cautious_scan_interval_s: float = 9.0
+    cautious_scan_interval_s: float = 13.0
     cautious_scan_angle_rad: float = 0.96
     cautious_scan_close_in_s: float = 2.2
     skip_arrival_settle: bool = False
@@ -556,6 +552,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             frost_nova_succeeded=0,
             overkill_waits=0,
             overkill_kills_saved=0,
+            multi_harvest_attempts=0,
+            multi_harvest_kills=0,
         ),
         escape_skills=dict(
             nova_casts=0,
@@ -1544,9 +1542,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
 
         if cfg.zone_hash == HASH_ZONE_DUSKWOOD and needs_duskwood_east_bank_return(state):
             state = ensure_duskwood_east_bank(state, 'pre_rest')
+            last_cautious_activity_mono = runtime.clock()
             if state['dead'] or state['combat'] or not runtime.running:
                 continue
 
+        rest_started_mono = runtime.clock()
         rest_timeout = 95.0 if (cfg.use_consumables and not state.get('has_water') and state.get('consumables_telemetry')) else 45.0
         state = rest_until_ready(
             runtime,
@@ -1559,12 +1559,15 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         )
         summary['evocation']['attempts'] = evocation_tracker.attempts
         summary['evocation']['succeeded'] = evocation_tracker.successes
+        if (runtime.clock() - rest_started_mono) >= 0.5:
+            last_cautious_activity_mono = runtime.clock()
         if not state['dead'] and not state['combat']:
             reset_ambush_if_peaceful(state)
         if state['dead'] or state['combat'] or not runtime.running:
             continue
         if not in_field(state):
             ok_in, state = ensure_in_field(state)
+            last_cautious_activity_mono = runtime.clock()
             if state['dead'] or state['combat'] or not runtime.running:
                 continue
             if not ok_in:
@@ -1696,6 +1699,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         chase_rng0_guid = t['target_guid']
                         chase_rng0_until = now + cfg.chase_rng0_budget_s
                         summary['chase_rng0_starts'] += 1
+                        last_cautious_activity_mono = now
 
                 dist_to_dest = world_dist(xy(t), dest, ELWYNN_XY_RATIO)
                 if dist_to_dest <= cfg.arrival_radius:

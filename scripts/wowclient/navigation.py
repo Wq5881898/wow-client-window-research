@@ -1159,6 +1159,31 @@ def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None):
             (0.1060, max(y, 0.2950)),  # West-southwest staying strictly south of river
         )
         h = heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
+    elif (0.100 <= x < 0.135
+            and 0.260 <= y <= 0.425
+            and not state.get('swimming')
+            and not state.get('in_water')):
+        # Near-river dry east bank (x < 0.135, still on dry ground): escape/Blink parallel
+        # south-SSW along the open Hushed Bank east shore first to avoid unnecessary river
+        # plunges & swim-back overhead; fall back to West River crossing on attempts 2-3 if blocked.
+        if 0.3180 <= y <= 0.3620:
+            # Clear Sven's Camp tents (0.0700..0.0960, 0.3250..0.3580) on east side first,
+            # then fall back to WSW river bypass strictly south of the tents.
+            east_bank_or_sven_fallback = (
+                math.pi - 0.14,  # Parallel south-SSW along dry east bank (east of Sven's Camp)
+                math.pi - 0.34,  # Slightly wider SSW along east bank
+                heading_to((x, y), (0.0600, max(y + 0.036, 0.3720)), xy_ratio=DUSKWOOD_XY_RATIO),
+                heading_to((x, y), (0.0650, max(y + 0.045, 0.3820)), xy_ratio=DUSKWOOD_XY_RATIO),
+            )
+            h = east_bank_or_sven_fallback[attempt % len(east_bank_or_sven_fallback)]
+        else:
+            east_bank_or_river_fallback = (
+                math.pi - 0.14,       # Parallel south-SSW along dry east bank (stays dry, vx<0, vy>0)
+                math.pi - 0.34,       # SSW along east bank (sidestep obstacles, stays dry)
+                math.pi / 2 + 0.35,   # WSW fallback toward West River if east bank blocked
+                math.pi / 2,          # Direct due West into West River fallback
+            )
+            h = east_bank_or_river_fallback[attempt % len(east_bank_or_river_fallback)]
     elif x <= 0.145 and y >= 0.285:
         # West arm: rush straight West into the West River and swim across to Westfall east shore!
         if 0.3180 <= y <= 0.3620:

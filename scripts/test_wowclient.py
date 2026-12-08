@@ -833,8 +833,9 @@ class CombatTests(unittest.TestCase):
             ev_serial[0] += 1
             if vk == VK_F6:
                 fireballs_cast[0] += 1
+                now[0] += 2.5
                 events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FIREBALL, at=seq[0] * 100, reason=0))
-                target_hp[0] = max(0, target_hp[0] - 55)
+                target_hp[0] = max(20, target_hp[0] - 40)
             elif vk == VK_8:
                 if fireballs_cast[0] < 2:
                     # Still >20 yards away after first Fireball -> out of range, do NOT burn 8.5s CD
@@ -8642,7 +8643,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         from wowclient.patrol import PatrolConfig
 
         self.assertFalse(PatrolConfig().enable_cautious_scan)
-        self.assertEqual(PatrolConfig().cautious_scan_interval_s, 9.0)
+        self.assertEqual(PatrolConfig().cautious_scan_interval_s, 13.0)
         self.assertAlmostEqual(PatrolConfig().cautious_scan_angle_rad, 0.96)
 
         p_default = build_parser().parse_args(['patrol', '--profile', 'westfall-south'])
@@ -10917,20 +10918,20 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
         self.assertNotIn(VK_F1, tapped)
         self.assertEqual(tapped, [VK_9])
 
-        # Rest 3 (250s later, off CD, mana=1150/2000 = 57.5% > 50% threshold): skips Evocation!
+        # Rest 3 (250s later, off CD, mana=1220/2000 = 61% > 58% threshold): skips Evocation!
         now[0] += 250.0
-        mp[0] = 1150
+        mp[0] = 1220
         drinking[0] = False
         tapped.clear()
-        after3 = rest_until_ready(rt, min_hp_pct=90, min_mana=1200, target_mana_pct=80, evocation_tracker=evo_tracker)
+        after3 = rest_until_ready(rt, min_hp_pct=90, min_mana=1300, target_mana_pct=80, evocation_tracker=evo_tracker)
         self.assertGreaterEqual(after3['power'], 1600)
         self.assertNotIn(VK_F1, tapped)
 
-        # Rest 4 (still off CD, mana=900/2000 = 45% <= 50% threshold): triggers Evocation!
-        mp[0] = 900
+        # Rest 4 (still off CD, mana=1100/2000 = 55% <= 58% threshold): triggers Evocation!
+        mp[0] = 1100
         drinking[0] = False
         tapped.clear()
-        after4 = rest_until_ready(rt, min_hp_pct=90, min_mana=1000, target_mana_pct=80, evocation_tracker=evo_tracker)
+        after4 = rest_until_ready(rt, min_hp_pct=90, min_mana=1200, target_mana_pct=80, evocation_tracker=evo_tracker)
         self.assertGreaterEqual(after4['power'], 1600)
         self.assertIn(VK_F1, tapped)
 
@@ -11156,8 +11157,8 @@ class DuskwoodEfficiencyFixTests(unittest.TestCase):
         self.assertEqual(res.skill_stats['fire_blast_out_of_range'], 1)
         self.assertEqual(res.skill_stats['fire_blast_succeeded'], 2)
         self.assertEqual(res.skill_stats['fire_blast_executes'], 1)
-        # First 4 keys: FBolt, FBolt, FBlast(OOR), FBolt(immediate fallthrough), FBlast(weave succeed)
-        self.assertEqual(keys[:5], [VK_3, VK_3, VK_8, VK_3, VK_8])
+        # First 6 keys: FBolt, FBolt, FBlast(OOR -> 4.5s backoff), FBolt, FBolt, FBlast(weave succeed)
+        self.assertEqual(keys[:6], [VK_3, VK_3, VK_8, VK_3, VK_3, VK_8])
         self.assertEqual(keys[-1], VK_8)
 
     def test_acquire_wilderness_attacker_binds_flank_ambusher_and_charging_mob_without_binding_timeout(self):
@@ -11460,8 +11461,8 @@ class DuskwoodTimeWasteOptimizationTests(unittest.TestCase):
         cfg, _eh, _eb, bar = _build_patrol_spec('duskwood-nw', budget=1500.0)
         self.assertEqual(bar.fire_blast_after_fireballs, 3)
         self.assertEqual(cfg.loot_budget_s, 2.4)
-        self.assertEqual(ActionBarConfig().evocation_trigger_mana_pct, 0.50)
-        self.assertEqual(_default_combat_specs(bar)['fire_blast'].range_retry_s, 2.0)
+        self.assertEqual(ActionBarConfig().evocation_trigger_mana_pct, 0.58)
+        self.assertEqual(_default_combat_specs(bar)['fire_blast'].range_retry_s, 4.5)
 
     def test_loot_corpse_fast_empty_receipt_and_loot_shown_extension(self):
         from wowclient.targeting import loot_corpse_by_guid
@@ -11517,6 +11518,407 @@ class DuskwoodTimeWasteOptimizationTests(unittest.TestCase):
         rec_drop, t_drop = _run_case(True)
         self.assertEqual(rec_drop['result'], 'success_receipt')
         self.assertEqual(rec_drop['bag_delta'], 1)
+
+
+class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
+    def test_p0_auto_no_loot_and_lazy_cautious_scan_13s(self):
+        from wowclient.cli import _build_patrol_spec, build_parser
+        from wowclient.constants import HASH_ZONE_WESTFALL, VK_LEFT, VK_RIGHT, VK_TAB, VK_W
+        from wowclient.navigation import heading_to
+        from wowclient.patrol import PatrolConfig, WESTFALL_FIGURE8_LOOP, WESTFALL_HOTSPOT_POLYGON, run_patrol
+
+        args = build_parser().parse_args([
+            'auto', '--profile', 'duskwood-nw', '--duration', '2100',
+            '--cautious-scan', '--chase-rng0', '--no-loot',
+        ])
+        self.assertTrue(args.no_loot)
+        self.assertTrue(args.cautious_scan)
+        self.assertTrue(args.chase_rng0)
+        cfg_nl, _, _, _ = _build_patrol_spec(
+            'duskwood-nw',
+            budget=1800.0,
+            no_loot=args.no_loot,
+            cautious_scan=args.cautious_scan,
+            chase_rng0=args.chase_rng0,
+        )
+        self.assertFalse(cfg_nl.enable_loot)
+        self.assertTrue(cfg_nl.enable_cautious_scan)
+        self.assertEqual(cfg_nl.cautious_scan_interval_s, 13.0)
+
+        # Lazy cautious_scan must NOT trigger during a 10s empty patrol (<13.0s),
+        # and MUST trigger once continuous empty patrol reaches >=13.0s.
+        def _run_empty_patrol(budget_s):
+            now = [0.0]
+            seq = [1]
+            pos = [0.5540, 0.4280]
+            facing = [heading_to((0.5540, 0.4280), WESTFALL_FIGURE8_LOOP[1])]
+            w_held = [False]
+            img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+            class _Lease:
+                def __init__(self, fn, duration):
+                    self.fn = fn
+                    self.end = now[0] + duration
+                    self.expired = self
+
+                def is_set(self):
+                    return now[0] >= self.end
+
+                def wait(self, _dt):
+                    return now[0] >= self.end
+
+                def __enter__(self):
+                    self.fn(True)
+                    return self
+
+                def __exit__(self, *_exc):
+                    self.fn(False)
+
+            class _Backend:
+                def send_key(self, vk, down):
+                    if vk == VK_W:
+                        w_held[0] = down
+                    elif vk == VK_LEFT and down:
+                        facing[0] = (facing[0] + 0.96) % math.tau
+                    elif vk == VK_RIGHT and down:
+                        facing[0] = (facing[0] - 0.96) % math.tau
+                    elif vk == VK_TAB and down:
+                        pass
+
+                def move_mouse_rel(self, _dx, _dy):
+                    pass
+
+                def mouse_button(self, _b, _d):
+                    pass
+
+                def modifier_held(self):
+                    return False
+
+            def decode(_im):
+                seq[0] += 1
+                now[0] += 0.25
+                if w_held[0]:
+                    dx = WESTFALL_FIGURE8_LOOP[1][0] - pos[0]
+                    dy = WESTFALL_FIGURE8_LOOP[1][1] - pos[1]
+                    d = math.hypot(dx, dy)
+                    if d > 0.004:
+                        pos[0] += (dx / d) * 0.00015
+                        pos[1] += (dy / d) * 0.00015
+                return make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=HASH_ZONE_WESTFALL,
+                    pos_x=pos[0],
+                    pos_y=pos[1],
+                    facing=facing[0],
+                    speed=7.0 if w_held[0] else 0.0,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    level=21,
+                    health=800,
+                    max_health=800,
+                    power=1200,
+                    max_power=1200,
+                )
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tel = TelemetryReader(
+                    capture=lambda: img,
+                    display_check=lambda: dict(ready=True),
+                    decode_fn=decode,
+                    clock=lambda: now[0],
+                )
+                with ClientRuntime(
+                    run_name='lazy_cautious_test',
+                    run_dir=Path(tmp) / 'run',
+                    telemetry=tel,
+                    input_backend=_Backend(),
+                    clock=lambda: now[0],
+                    sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                ) as rt:
+                    with self.assertRaises(RuntimeError):
+                        rt.read()
+                    rt.read()
+                    cfg = PatrolConfig(
+                        waypoints=WESTFALL_FIGURE8_LOOP,
+                        bounds_polygon=WESTFALL_HOTSPOT_POLYGON,
+                        zone_hash=HASH_ZONE_WESTFALL,
+                        allowed_subzones=None,
+                        time_budget_s=budget_s,
+                        cruise_heading_tolerance=0.25,
+                        enable_cautious_scan=True,
+                        skip_arrival_settle=True,
+                    )
+                    return run_patrol(rt, cfg, lease_type=_Lease)
+
+        short_rec = _run_empty_patrol(9.5)
+        self.assertEqual(short_rec['cautious_scans'], 0, short_rec)
+        long_rec = _run_empty_patrol(16.0)
+        self.assertGreaterEqual(long_rec['cautious_scans'], 1, long_rec)
+
+    def test_p1_duskwood_core_loop_pruned_inside_polygon_and_south_of_lupos(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.patrol import (
+            DUSKWOOD_NW_EXCLUSIONS,
+            DUSKWOOD_NW_LOOP,
+            DUSKWOOD_NW_POLYGON,
+            make_polygon_bounds,
+        )
+
+        self.assertLessEqual(len(DUSKWOOD_NW_LOOP), 12)
+        in_field = make_polygon_bounds(
+            DUSKWOOD_NW_POLYGON,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            allowed_subzones=None,
+            exclusion_boxes=DUSKWOOD_NW_EXCLUSIONS,
+        )
+        n = len(DUSKWOOD_NW_LOOP)
+        for i, pt in enumerate(DUSKWOOD_NW_LOOP):
+            # Strictly south of Lupos buffer (y <= 0.273) and trims barren SW tail (y > 0.36).
+            self.assertGreater(pt[1], 0.273, pt)
+            self.assertLessEqual(pt[1], 0.360, pt)
+            self.assertLessEqual(pt[0], 0.225, pt)
+            nxt = DUSKWOOD_NW_LOOP[(i + 1) % n]
+            for step in range(11):
+                t = step / 10.0
+                sx = pt[0] + (nxt[0] - pt[0]) * t
+                sy = pt[1] + (nxt[1] - pt[1]) * t
+                self.assertGreater(sy, 0.273, (i, sx, sy))
+                self.assertTrue(
+                    in_field(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=sx, pos_y=sy)),
+                    (i, sx, sy),
+                )
+
+    def test_p1_multi_attacker_harvest_high_hp_low_target_and_safety_guards(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FIRE_BLAST,
+            VK_8,
+        )
+
+        # Case A: Player HP=85% (>=70%), ordinary Lv21 target at 18% HP (90/500), multiple_attackers=True
+        # -> fires 1 instant Fire Blast, kills target for full XP, exits with outcome='multi_harvest_kill'!
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        target_hp = [90]
+        xp = [1000]
+        events = []
+        keys = []
+
+        def send_ok(vk, down):
+            if not down:
+                return
+            keys.append(vk)
+            if vk == VK_8:
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=int(now[0] * 1000), reason=0))
+                target_hp[0] = 0
+                xp[0] += 140
+
+        def read_ok():
+            seq[0] += 1
+            now[0] += 0.10
+            dead_t = target_hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                level=21,
+                health=850,
+                max_health=1000,
+                power=1200,
+                max_power=1800,
+                combat=True,
+                target_guid='0xWOLF_LOW',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_class=1,
+                target_level=21,
+                target_health=target_hp[0],
+                target_max_health=500,
+                target_attacking_player=not dead_t,
+                spell_range=1,
+                xp=xp[0],
+                event_serial=ev_serial[0],
+                events=events[-4:],
+            )
+
+        res_ok = engage_single_target(
+            read_ok(),
+            '0xWOLF_LOW',
+            read=read_ok,
+            send=send_ok,
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            action_bar=ActionBarConfig(prefer_frostbolt=True, fire_blast_key=VK_8, fire_blast_execute_hp_abs=125),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res_ok.outcome, 'multi_harvest_kill')
+        self.assertEqual(res_ok.xp_gain, 140)
+        self.assertEqual(res_ok.skill_stats['multi_harvest_attempts'], 1)
+        self.assertEqual(res_ok.skill_stats['multi_harvest_kills'], 1)
+        self.assertEqual(keys, [VK_8])
+
+        # Case B/C/D: Safety guards MUST block harvest and immediately return 'multiple_attackers':
+        #   - HP < 70% (600/1000) or < 30% (250/1000)
+        #   - Elite target (target_class=2)
+        #   - Overleveled target (target_level=23 vs player level=21)
+        for label, overrides in (
+            ('hp_60pct', dict(health=600, max_health=1000, target_class=1, target_level=21)),
+            ('hp_25pct', dict(health=250, max_health=1000, target_class=1, target_level=21)),
+            ('elite', dict(health=950, max_health=1000, target_class=2, target_level=21)),
+            ('overlevel', dict(health=950, max_health=1000, target_class=1, target_level=23)),
+        ):
+            t_keys = []
+            t_seq = [1]
+            def _read(ov=overrides, s_box=t_seq):
+                s_box[0] += 1
+                return make_state(
+                    seq=s_box[0],
+                    level=21,
+                    power=1200,
+                    max_power=1800,
+                    combat=True,
+                    target_guid='0xGUARD_MOB',
+                    target_exists=True,
+                    target_attackable=True,
+                    target_dead=False,
+                    target_health=80,
+                    target_max_health=500,
+                    target_attacking_player=True,
+                    spell_range=1,
+                    **ov,
+                )
+            r = engage_single_target(
+                _read(),
+                '0xGUARD_MOB',
+                read=_read,
+                send=lambda vk, down, k=t_keys: k.append(vk) if down else None,
+                running=lambda: True,
+                multiple=lambda _s, _g: True,
+                action_bar=ActionBarConfig(prefer_frostbolt=True, fire_blast_key=VK_8),
+                clock=lambda: 0.0,
+                sleep=lambda _dt: None,
+                lease_type=InstantLease,
+            )
+            self.assertEqual(r.outcome, 'multiple_attackers', label)
+            self.assertEqual(r.skill_stats['multi_harvest_attempts'], 0, label)
+            self.assertEqual(t_keys, [], label)
+
+    def test_p1_near_river_east_bank_parallel_escape_and_river_fallback(self):
+        from wowclient.constants import DUSKWOOD_XY_RATIO, HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import duskwood_nw_escape_heading, forward_vector
+
+        # Dry east bank near river (0.100 <= x < 0.135): attempts 0 & 1 escape parallel south-SSW
+        # staying dry on the east bank even after a 20yd Blink; attempts 2 & 3 fall back to West River.
+        for pt in ((0.112, 0.305), (0.108, 0.340), (0.120, 0.380)):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1], swimming=False, in_water=False)
+            h0 = duskwood_nw_escape_heading(st, attempt=0)
+            vx0, vy0 = forward_vector(h0, DUSKWOOD_XY_RATIO)
+            self.assertGreater(vy0, 0.90, (pt, vx0, vy0))
+            self.assertLess(vx0, 0.0, (pt, vx0, vy0))
+            # Simulated 20yd Blink (~0.014 map units) stays on dry east bank (x >= 0.100)!
+            blink_x = pt[0] + vx0 * 0.014
+            self.assertGreaterEqual(blink_x, 0.100, (pt, blink_x))
+
+            h3 = duskwood_nw_escape_heading(st, attempt=3)
+            vx3, vy3 = forward_vector(h3, DUSKWOOD_XY_RATIO)
+            self.assertLess(vx3, -0.45, (pt, vx3, vy3))
+            self.assertGreaterEqual(vy3, -1e-6, (pt, vx3, vy3))
+
+        # Already in water (x < 0.100 or swimming=True): keeps immediate West River crossing.
+        st_wet = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.094, pos_y=0.380, swimming=True)
+        h_wet = duskwood_nw_escape_heading(st_wet, attempt=0)
+        vx_w, _vy_w = forward_vector(h_wet, DUSKWOOD_XY_RATIO)
+        self.assertLess(vx_w, -0.55)
+
+    def test_p2_auto_cross_slice_aggregates_laps_evocation_and_stall_detours(self):
+        from wowclient.auto import AutoConfig, run_auto_leveling
+        from wowclient.patrol import PatrolConfig
+
+        now = [0.0]
+
+        class _AutoRT:
+            running = True
+            command = None
+            phase_seconds = {'patrol_leg': 120.5, 'patrol_fight': 480.2, 'rest': 45.0}
+
+            def clock(self):
+                return now[0]
+
+            def wait_ready(self):
+                return make_state(level=21, xp=15000, xp_max=22400, health=900, max_health=900, bag_items=40)
+
+            def read(self, allow_ui_open=False):
+                return self.wait_ready()
+
+        slice_outputs = [
+            dict(
+                result='time_budget_complete',
+                elapsed_s=300.0,
+                xp_total_gain=1200,
+                kills_with_xp=8,
+                xp_per_hour=14400.0,
+                laps=2,
+                fights=9,
+                ambush_fights=1,
+                evocation=dict(attempts=2, succeeded=2),
+                incidents=[dict(kind='stall_detour', corner=4, ok=True, at_elapsed_s=110.0)],
+                combat_skills=dict(fire_blast_attempts=10, fire_blast_succeeded=9, fire_blast_out_of_range=1),
+                escape_skills=dict(nova_casts=1, blink_attempts=1, blink_succeeded=1, blink_events=[dict(succeeded=True)]),
+                river_returns=[],
+                level_up_milestones=[],
+                fight_log=[dict(xp=150, ttk_s=12.0), dict(xp=150, ttk_s=14.0)],
+                final=make_state(level=21, xp=16200, xp_max=22400, health=900, max_health=900, bag_items=40),
+            ),
+            dict(
+                result='time_budget_complete',
+                elapsed_s=300.0,
+                xp_total_gain=1500,
+                kills_with_xp=10,
+                xp_per_hour=18000.0,
+                laps=3,
+                fights=10,
+                ambush_fights=0,
+                evocation=dict(attempts=1, succeeded=1),
+                incidents=[dict(kind='stall_detour', corner=7, ok=True, at_elapsed_s=210.0)],
+                combat_skills=dict(fire_blast_attempts=12, fire_blast_succeeded=11, fire_blast_out_of_range=1),
+                escape_skills=dict(nova_casts=0, blink_attempts=0, blink_succeeded=0, blink_events=[]),
+                river_returns=[],
+                level_up_milestones=[dict(level=22, elapsed_s=250.0)],
+                fight_log=[dict(xp=150, ttk_s=10.0)],
+                final=make_state(level=22, xp=500, xp_max=23900, health=950, max_health=950, bag_items=40),
+            ),
+        ]
+        idx = [0]
+
+        def fake_patrol(_rt, _cfg, **_kw):
+            out = slice_outputs[idx[0]]
+            idx[0] += 1
+            now[0] += 300.0
+            return out
+
+        rec = run_auto_leveling(
+            _AutoRT(),
+            AutoConfig(profile='duskwood-nw', total_budget_s=600.0, slice_budget_s=300.0),
+            build_patrol_fn=lambda _p, _s, _st: (PatrolConfig(), None, None),
+            patrol_fn=fake_patrol,
+        )
+        self.assertEqual(len(rec['slices']), 2)
+        self.assertEqual(rec['slices'][0]['laps'], 2)
+        self.assertEqual(rec['slices'][1]['laps'], 3)
+        self.assertEqual(rec['laps'], 5)
+        self.assertEqual(rec['evocation'], dict(attempts=3, succeeded=3))
+        self.assertEqual(len(rec['stall_detours']), 2)
+        self.assertEqual(rec['combat_skills']['fire_blast_succeeded'], 20)
+        self.assertEqual(rec['escape_skills']['blink_succeeded'], 1)
+        self.assertEqual(len(rec['level_up_milestones']), 1)
+        self.assertIn('patrol_fight', rec['phase_seconds'])
 
 
 if __name__ == '__main__':

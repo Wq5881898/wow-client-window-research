@@ -167,6 +167,7 @@ class CombatContext:
     last_target_hp: int = 0
     turns_used: int = 0
     not_ready_retries: int = 0
+    multi_harvest_used: bool = False
     casts: list = field(default_factory=list)
     facing_turns: list = field(default_factory=list)
     cooldowns: dict = field(default_factory=dict)
@@ -184,6 +185,8 @@ class CombatContext:
         frost_nova_succeeded=0,
         overkill_waits=0,
         overkill_kills_saved=0,
+        multi_harvest_attempts=0,
+        multi_harvest_kills=0,
     ))
 
     def primary_casts_started(self):
@@ -665,7 +668,7 @@ def _default_combat_specs(bar):
             execute_hp_abs=bar.fire_blast_execute_hp_abs,
             execute_min_casts=bar.fire_blast_execute_min_casts,
             require_known_spell=False,
-            range_retry_s=2.0,
+            range_retry_s=4.5,
             failed_backoff_s=2.0,
         ),
         'frost_nova': SkillSpec(
