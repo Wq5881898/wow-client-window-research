@@ -791,6 +791,32 @@ def needs_duskwood_east_bank_return(state, *, river_x=DUSKWOOD_WEST_RIVER_RETURN
     return False
 
 
+def _duskwood_east_bank_return_heading(state):
+    """Choose east-bank return heading that clears both Sven's Camp tents and the SW mob pack.
+
+    Escapes from the SW bank (`Duskwood y > 0.405` -> `Westfall y > 0.425`) previously swam due
+    East straight back into the dense SW riverbank mob pack (`y > 0.41`), triggering repeated
+    river-return combat loops. Angling ENE (`EAST_HEADING + delta`, decreasing y) steers the
+    crossing into the safe inner loop (`Duskwood y <= 0.39`, south of Sven's Camp `y <= 0.358`).
+    """
+    zone = state.get('zone_hash')
+    y = float(state.get('pos_y', 0.0) or 0.0)
+    if zone == HASH_ZONE_WESTFALL:
+        if y > 0.435:
+            return (EAST_HEADING + 0.52) % math.tau
+        if y > 0.415:
+            return (EAST_HEADING + 0.32) % math.tau
+        return EAST_HEADING
+    if zone == HASH_ZONE_DUSKWOOD:
+        if y > 0.405:
+            return (EAST_HEADING + 0.55) % math.tau
+        if y > 0.390:
+            return (EAST_HEADING + 0.35) % math.tau
+        if 0.322 <= y <= 0.360:
+            return (EAST_HEADING - 0.22) % math.tau
+    return EAST_HEADING
+
+
 def swim_to_duskwood_east_bank(runtime, state=None, *,
                                dry_x=DUSKWOOD_EAST_DRY_LAND_X,
                                river_x=DUSKWOOD_WEST_RIVER_RETURN_X,
@@ -871,12 +897,9 @@ def swim_to_duskwood_east_bank(runtime, state=None, *,
             reason = 'arrived_east_dry_land'
             break
 
-        # Bias slightly south-east around Sven's Camp tents (0.070..0.096, 0.325..0.358) if needed.
-        base_heading = EAST_HEADING
-        if (state.get('zone_hash') == HASH_ZONE_DUSKWOOD
-                and 0.322 <= state.get('pos_y', 0.0) <= 0.360
-                and offset_idx == 0):
-            base_heading = (EAST_HEADING - 0.22) % math.tau
+        # Steer clear of both Sven's Camp tents (y in 0.322..0.360) and the SW riverbank mob pack
+        # (Westfall y > 0.415 / Duskwood y > 0.390 -> ENE into safe inner loop y <= 0.39).
+        base_heading = _duskwood_east_bank_return_heading(state) if offset_idx == 0 else EAST_HEADING
         goal_heading = (base_heading + heading_offsets[offset_idx % len(heading_offsets)]) % math.tau
 
         if abs(angle_error(goal_heading, state.get('facing', 0.0))) > 0.16:

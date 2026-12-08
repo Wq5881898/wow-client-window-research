@@ -1512,22 +1512,34 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                                 budget=1.8, rear_turn=True,
                                 clock=time.monotonic, sleep=time.sleep,
                                 lease_type=TimedKey):
-    """Bind a wilderness ambusher for counterattack-first defense, including rear ambushers.
+    """Bind a wilderness ambusher for counterattack-first defense, including rear/flank ambushers.
 
-    Tries up to 3 front-cone Tab selections; if a single healthy ambush is still
-    unbound (commonly a melee mob attacking from behind outside WoW's front Tab cone),
-    turns 180 degrees once and re-Tabs so counterattack succeeds instead of fleeing.
+    Scans the front cone first, then (when `rear_turn=True`) turns to rear (180 deg) and
+    left/right flanks (+90 / -90 deg) with fast empty-cone skipping so a single ordinary
+    charging or flanking mob is reliably bound and killed instead of triggering a false
+    full-HP `binding_timeout` retreat. Multi-attacker, elite/overlevel, and <30% HP
+    threats still abort immediately on the very first frame.
     """
     deadline = clock() + budget
+    bound_grace_deadline = None
     previous = None
     next_select = 0.0
-    tabs = 0
-    max_tabs = 3
-    turned_rear = False
+    tabs_in_sector = 0
+    sector_max_tabs = 3
+    sector_idx = 0
+    start_facing = state.get('facing', 0.0)
+    turn_plan = (
+        (math.pi, 'attacker_bound_after_180'),
+        (math.pi / 2, 'attacker_bound_after_flank'),
+        (-math.pi / 2, 'attacker_bound_after_flank'),
+    )
+    bound_reason = 'attacker_bound'
+    last_tab_guid = None
+    tab_pending = False
     clicked = False
     player = state['player_guid']
 
-    while running() and clock() < deadline:
+    while running() and clock() < (bound_grace_deadline if bound_grace_deadline is not None else deadline):
         if state['player_guid'] != player:
             return state, None, 'identity_changed'
         token = state['sequence'], state['game_ms']
@@ -1556,28 +1568,41 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                 if not wilderness_counterattack_target(state, require_in_range=False):
                     return state, None, 'attacker_not_eligible'
                 if state.get('spell_range') == 1 and not state['speed'] and not state['casting']:
-                    reason = 'attacker_bound_after_180' if turned_rear else 'attacker_bound'
-                    return state, bound, reason
-                # Eligible single mob is temporarily at spell_range==0 (charging in):
-                # wait inside the remaining budget instead of immediately fleeing for 25s at full HP.
+                    return state, bound, bound_reason
+                # Eligible single mob is temporarily at spell_range==0 (charging in) or
+                # player momentum is settling: grant a bounded grace extension instead of
+                # falsely fleeing at high/full HP.
+                if bound_grace_deadline is None:
+                    bound_grace_deadline = max(deadline, min(deadline + 1.8, clock() + 1.8))
                 sleep(0.05)
-                if not running() or clock() >= deadline:
+                if not running() or clock() >= bound_grace_deadline:
                     break
                 state = read()
                 continue
+
+            if tab_pending and clock() >= next_select:
+                tab_pending = False
+                # If Tab failed to switch to any new target in this cone (still empty or
+                # stuck on the same dead/non-attacking unit), skip remaining redundant Tabs
+                # in this sector and turn to the next sector immediately.
+                if state.get('target_guid', ZERO) == last_tab_guid:
+                    tabs_in_sector = sector_max_tabs
 
             if not state['speed'] and not state['casting'] and clock() >= next_select:
                 hover = hover_guid(state) if hover_guid and not clicked else None
                 if hover and select_hovered and select_hovered(state):
                     clicked = True
                     next_select = clock() + 0.20
-                elif tabs < max_tabs:
+                elif tabs_in_sector < sector_max_tabs:
+                    last_tab_guid = state.get('target_guid', ZERO)
                     _tap(send, 0x09, sleep, lease_type)
-                    tabs += 1
-                    next_select = clock() + 0.18
-                elif rear_turn and not turned_rear and clock() + 0.55 < deadline:
-                    turned_rear = True
-                    goal = (state['facing'] + math.pi) % math.tau
+                    tabs_in_sector += 1
+                    tab_pending = True
+                    next_select = clock() + 0.16
+                elif rear_turn and sector_idx < len(turn_plan) and clock() + 0.40 < deadline:
+                    offset_rad, next_reason = turn_plan[sector_idx]
+                    sector_idx += 1
+                    goal = (start_facing + offset_rad) % math.tau
                     confirmed, _ = turn_and_confirm(
                         goal,
                         state,
@@ -1595,12 +1620,17 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                     )
                     if confirmed is not None:
                         state = confirmed
-                    max_tabs = tabs + 2
+                        bound_reason = next_reason
+                    tabs_in_sector = 0
+                    sector_max_tabs = 2
+                    tab_pending = False
+                    last_tab_guid = None
                     next_select = clock()
                     continue
 
         sleep(0.025)
-        if not running() or clock() >= deadline:
+        active_deadline = bound_grace_deadline if bound_grace_deadline is not None else deadline
+        if not running() or clock() >= active_deadline:
             break
         state = read()
     return state, None, 'binding_timeout' if running() else 'owner_interrupted'
@@ -1618,8 +1648,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
     """Unified counterattack-first wilderness ambush handler.
 
     Order of priority:
-      1. Bind single ordinary ambusher (front Tab + 180 deg rear check) and
-         counterattack FIRST with Fireball + Fire Blast (`engage_single_target`).
+      1. Bind single ordinary ambusher (front Tab + 180 deg rear + +-90 deg flank scan)
+         and counterattack FIRST with Frostbolt/Fireball + Fire Blast (`engage_single_target`).
       2. Fall back to hotkey Frost Nova (`7`) + single-turn W escape (`retreat_with_nova`)
          only on multi-add, <30% HP, high-level/elite mob, or unresolved fight.
     """
@@ -1638,12 +1668,14 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             multiple=multiple,
             hover_guid=hover_guid,
             select_hovered=select_hovered,
-            budget=2.2,
+            budget=3.6,
             rear_turn=True,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
         )
+
+    last_fight = [None]
 
     def fight_fn(s, guid):
         res = engage_single_target(
@@ -1664,6 +1696,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             sleep=sleep,
             lease_type=lease_type,
         )
+        last_fight[0] = res
         return res.after
 
     last_retreat = [None]
@@ -1700,6 +1733,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
         recheck=lambda s: wilderness_actionable_attacker(s, multiple),
     )
     out['origin'] = origin
+    if last_fight[0] is not None:
+        out['fight'] = last_fight[0]
     if last_retreat[0] is not None:
         out['retreat'] = last_retreat[0]
     return out

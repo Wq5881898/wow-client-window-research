@@ -329,9 +329,11 @@ class FireBlastCombatSkill(CombatSkillModule):
         tr = ctx.tracker_for(sp.name, sp.cooldown_s)
         if not tr.ready(state, now, min_mana=sp.min_mana, spell_id=sp.spell_id, require_known=False):
             return None
-        # If probe ever provides a valid finite yard distance > max_range_yd, skip immediately.
+        # WoW 3.3.5a probe lacks UnitDistance and encodes unknown distance as 0.0 or a
+        # uint16/10 sentinel (~6552.6 / 6553.5 yd). Only skip when a real finite yard
+        # distance (< 1000 yd) exceeds max_range_yd.
         dist = state.get('target_distance', 0) or 0
-        if 0 < dist < 60000 and dist > sp.max_range_yd:
+        if 0 < dist < 1000.0 and dist > sp.max_range_yd:
             return None
 
         primary_n = ctx.primary_casts_started()
@@ -400,6 +402,9 @@ class FireBlastCombatSkill(CombatSkillModule):
         if fb_res == 'out_of_range':
             ctx.skill_counts['fire_blast_out_of_range'] += 1
             tr.record_range_backoff(clock(), sp.range_retry_s)
+            return 'fallthrough', state
+        if fb_res == 'facing':
+            tr.record_range_backoff(clock(), 0.4)
             return 'fallthrough', state
         if fb_res == 'cooldown':
             tr.record_backoff(clock(), sp.failed_backoff_s)

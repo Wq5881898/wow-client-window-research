@@ -11025,5 +11025,333 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
             _action_key_vk('Alt+F4')
 
 
+class DuskwoodEfficiencyFixTests(unittest.TestCase):
+    def test_fire_blast_ignores_probe_unknown_sentinel_and_triggers_weave_oor_and_execute(self):
+        from wowclient.constants import (
+            EVENT_CAST_START,
+            EVENT_CAST_SUCCEEDED,
+            EVENT_UI_ERROR,
+            REASON_RANGE,
+            SPELL_FIRE_BLAST,
+            SPELL_FROSTBOLT,
+            VK_3,
+            VK_8,
+        )
+        from wowclient.rotation import CombatContext, FireBlastCombatSkill, SkillSpec
+
+        # 1. Unit check on trigger_mode(): 6552.6 / 6553.5 / 0.0 are unknown sentinels -> must trigger;
+        #    real finite 25.0 yd > 20.0 yd must still be skipped.
+        spec = SkillSpec(
+            name='fire_blast', kind='instant_target', key=VK_8, spell_id=SPELL_FIRE_BLAST,
+            slot=8, cooldown_s=8.5, min_mana=46, max_range_yd=20.0,
+            min_primary_casts=2, execute_hp_pct=0.25, execute_hp_abs=125, execute_min_casts=1,
+        )
+        skill = FireBlastCombatSkill(spec)
+        ctx = CombatContext(guid='0xMOB', start_hp=937, deadline=30.0)
+        ctx.casts.append(dict(spell='frostbolt', result='started'))
+        for dist in (0.0, 6552.6, 6553.5):
+            st_low = make_state(
+                combat=True, power=1200, target_health=110, target_max_health=532,
+                target_distance=dist,
+            )
+            self.assertEqual(skill.trigger_mode(st_low, ctx, 10.0), 'execute', f'dist={dist}')
+        st_far = make_state(
+            combat=True, power=1200, target_health=110, target_max_health=532,
+            target_distance=25.0,
+        )
+        self.assertIsNone(skill.trigger_mode(st_far, ctx, 10.0))
+
+        # 2. End-to-end engage_single_target with live probe target_distance=6552.6:
+        #    Frostbolt x2 -> Fire Blast OOR (falls through to Frostbolt #3) -> Fire Blast weave ->
+        #    Frostbolt #4/#5 -> low-HP Fire Blast execute!
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        hp = [532]
+        combat = [True]
+        fb_calls = [0]
+        events = []
+        keys = []
+
+        def send(vk, down):
+            if not down:
+                return
+            keys.append(vk)
+            ev_serial[0] += 1
+            if vk == VK_3:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                hp[0] = max(1, hp[0] - 82)
+            elif vk == VK_8:
+                fb_calls[0] += 1
+                if fb_calls[0] == 1:
+                    # First mid-fight attempt is >20yd -> UI range error; must backoff & fallthrough to Frostbolt.
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_UI_ERROR, spell=0, at=int(now[0] * 1000), reason=REASON_RANGE))
+                else:
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=int(now[0] * 1000), reason=0))
+                    hp[0] = max(0, hp[0] - 115)
+                    if hp[0] <= 0:
+                        combat[0] = False
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.15
+            dead_t = hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                level=20,
+                health=937,
+                max_health=937,
+                power=1500,
+                max_power=1800,
+                combat=combat[0] and not dead_t,
+                target_guid='0xDUSK_SPIDER_20',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_level=20,
+                target_health=hp[0],
+                target_max_health=532,
+                target_distance=6552.6 if not dead_t else 0.0,
+                target_attacking_player=combat[0] and not dead_t,
+                spell_range=1,
+                known_spells=[116, 122, 133, 168, 1459, 2136],
+                event_serial=ev_serial[0],
+                events=events[-4:],
+                xp=20615 if not dead_t else 20760,
+            )
+
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            fire_blast_after_fireballs=2,
+            fire_blast_execute_hp_pct=0.25,
+            fire_blast_execute_hp_abs=125,
+            fire_blast_execute_min_casts=1,
+            fire_blast_cooldown_s=8.5,
+            combat_skills=('fire_blast', 'frostbolt'),
+        )
+        res = engage_single_target(
+            read(),
+            '0xDUSK_SPIDER_20',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.xp_gain, 145)
+        self.assertEqual(res.skill_stats['fire_blast_attempts'], 3)
+        self.assertEqual(res.skill_stats['fire_blast_out_of_range'], 1)
+        self.assertEqual(res.skill_stats['fire_blast_succeeded'], 2)
+        self.assertEqual(res.skill_stats['fire_blast_executes'], 1)
+        # First 4 keys: FBolt, FBolt, FBlast(OOR), FBolt(immediate fallthrough), FBlast(weave succeed)
+        self.assertEqual(keys[:5], [VK_3, VK_3, VK_8, VK_3, VK_8])
+        self.assertEqual(keys[-1], VK_8)
+
+    def test_acquire_wilderness_attacker_binds_flank_ambusher_and_charging_mob_without_binding_timeout(self):
+        from wowclient.combat import acquire_wilderness_attacker
+        from wowclient.constants import VK_TAB
+
+        # Part A: Single ordinary ambusher on +90 deg flank (absent at 0 and 180 deg) binds cleanly.
+        now = [0.0]
+        seq = [1]
+        facing = [0.0]
+        target_guid = [ZERO_GUID]
+        turn_steps = [0]
+
+        def send(vk, down):
+            if vk in (0x25, 0x27) and not down:
+                turn_steps[0] += 1
+                if turn_steps[0] == 1:
+                    facing[0] = math.pi
+                else:
+                    facing[0] = math.pi / 2
+            elif vk == VK_TAB and down:
+                if abs(facing[0] - (math.pi / 2)) < 0.35:
+                    target_guid[0] = '0xFLANK_WOLF'
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.08
+            has_t = target_guid[0] != ZERO_GUID
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                level=20,
+                health=937,
+                max_health=937,
+                power=1600,
+                facing=facing[0],
+                combat=True,
+                target_guid=target_guid[0],
+                target_exists=has_t,
+                target_attackable=has_t,
+                target_dead=False,
+                target_class=1 if has_t else 0,
+                target_level=20 if has_t else 0,
+                target_health=494 if has_t else 0,
+                target_max_health=494 if has_t else 0,
+                target_attacking_player=has_t,
+                spell_range=1 if has_t else 2,
+            )
+
+        _st, bound, reason = acquire_wilderness_attacker(
+            read(),
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            budget=3.6,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(bound, '0xFLANK_WOLF')
+        self.assertEqual(reason, 'attacker_bound_after_flank')
+
+        # Part B: Bound charging mob at spell_range==0 gets bounded grace past base budget.
+        now2 = [0.0]
+        seq2 = [1]
+
+        def read_charging():
+            seq2[0] += 1
+            now2[0] += 0.25
+            in_rng = 1 if now2[0] >= 1.6 else 0
+            return make_state(
+                seq=seq2[0],
+                game_ms=int(now2[0] * 1000),
+                level=20,
+                health=937,
+                max_health=937,
+                power=1500,
+                combat=True,
+                target_guid='0xCHARGE_SPIDER',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_class=1,
+                target_level=21,
+                target_health=532,
+                target_max_health=532,
+                target_attacking_player=True,
+                spell_range=in_rng,
+            )
+
+        _st2, bound2, reason2 = acquire_wilderness_attacker(
+            read_charging(),
+            read=read_charging,
+            send=lambda _vk, _down: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            budget=1.0,
+            clock=lambda: now2[0],
+            sleep=lambda dt: now2.__setitem__(0, now2[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(bound2, '0xCHARGE_SPIDER')
+        self.assertEqual(reason2, 'attacker_bound')
+
+        # Part C: Multi-attacker still aborts immediately on frame 1 even with 3.6s budget.
+        st_multi = make_state(
+            seq=1, game_ms=1000, level=20, health=937, max_health=937, power=1500,
+            combat=True, attacker_guid='0xADD_1', attacker_serial=2, attacker_at=950,
+        )
+        _st3, bound3, reason3 = acquire_wilderness_attacker(
+            st_multi,
+            read=lambda: st_multi,
+            send=lambda _vk, _down: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            budget=3.6,
+            clock=lambda: 0.0,
+            sleep=lambda _dt: None,
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound3)
+        self.assertEqual(reason3, 'multiple_attackers')
+
+    def test_duskwood_east_bank_return_steers_ene_to_avoid_sw_mob_pack(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, HASH_ZONE_WESTFALL, VK_W
+        from wowclient.navigation import (
+            DUSKWOOD_XY_RATIO,
+            EAST_HEADING,
+            _duskwood_east_bank_return_heading,
+            forward_vector,
+            swim_to_duskwood_east_bank,
+        )
+
+        # 1. Heading checks: Westfall SW shore (y=0.464) & Duskwood SW river (y=0.420) steer ENE (dx>0, dy<0).
+        h_wf_sw = _duskwood_east_bank_return_heading(make_state(zone_hash=HASH_ZONE_WESTFALL, pos_x=0.656, pos_y=0.464))
+        dx, dy = forward_vector(h_wf_sw, xy_ratio=DUSKWOOD_XY_RATIO)
+        self.assertGreater(dx, 0.0)
+        self.assertLess(dy, -0.35)
+
+        h_dw_sw = _duskwood_east_bank_return_heading(make_state(zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.075, pos_y=0.418))
+        dx2, dy2 = forward_vector(h_dw_sw, xy_ratio=DUSKWOOD_XY_RATIO)
+        self.assertGreater(dx2, 0.0)
+        self.assertLess(dy2, -0.35)
+
+        # Safe inner band (y=0.375) goes due East; Sven's Camp (y=0.340) biases slightly SE.
+        self.assertAlmostEqual(
+            _duskwood_east_bank_return_heading(make_state(zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.075, pos_y=0.375)),
+            EAST_HEADING,
+            places=4,
+        )
+        h_sven = _duskwood_east_bank_return_heading(make_state(zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.075, pos_y=0.340))
+        self.assertGreater(forward_vector(h_sven, xy_ratio=DUSKWOOD_XY_RATIO)[1], 0.1)
+
+        # 2. End-to-end crossing from Westfall SW shore (0.656, 0.464) lands inside safe Duskwood inner loop y <= 0.39.
+        now = [0.0]
+        seq = [1]
+        sim = dict(zone=HASH_ZONE_WESTFALL, x=0.656, y=0.464, facing=math.pi / 2, speed=0.0, w_held=False)
+
+        class _SwSwimRT:
+            running = True
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def phase(self, _p):
+                pass
+            def send_key(self, vk, down):
+                if vk in (0x25, 0x27) and not down:
+                    sim['facing'] = _duskwood_east_bank_return_heading(
+                        make_state(zone_hash=sim['zone'], pos_x=sim['x'], pos_y=sim['y'])
+                    )
+                elif vk == VK_W:
+                    sim['w_held'] = bool(down)
+                    sim['speed'] = 4.7 if down else 0.0
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.2
+                if sim['w_held']:
+                    vx, vy = forward_vector(sim['facing'], xy_ratio=DUSKWOOD_XY_RATIO)
+                    sim['x'] += vx * 0.012
+                    sim['y'] += vy * 0.012
+                    if sim['zone'] == HASH_ZONE_WESTFALL and sim['x'] >= 0.690:
+                        sim['zone'] = HASH_ZONE_DUSKWOOD
+                        sim['x'] = 0.045
+                        sim['y'] = max(0.28, sim['y'] - 0.042)
+                return make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=sim['zone'],
+                    pos_x=sim['x'],
+                    pos_y=sim['y'],
+                    facing=sim['facing'],
+                    speed=sim['speed'],
+                )
+
+        rt = _SwSwimRT()
+        rr = swim_to_duskwood_east_bank(rt, rt.read(), budget_s=30.0, lease_type=InstantLease)
+        self.assertTrue(rr['arrived'])
+        self.assertEqual(rr['end_zone'], HASH_ZONE_DUSKWOOD)
+        self.assertGreaterEqual(rr['end_pos'][0], 0.100)
+        self.assertLessEqual(rr['end_pos'][1], 0.390)
+
+
 if __name__ == '__main__':
     unittest.main()

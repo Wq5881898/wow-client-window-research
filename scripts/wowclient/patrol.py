@@ -1270,6 +1270,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             lease_type=lease_type,
         )
         after = out['state']
+        ambush_fight = out.get('fight')
+        if ambush_fight is not None:
+            for sk_k, sk_v in (getattr(ambush_fight, 'skill_stats', None) or {}).items():
+                if sk_k in summary['combat_skills'] and isinstance(sk_v, (int, float)):
+                    summary['combat_skills'][sk_k] += sk_v
         ret_info = out.get('retreat') or {}
         blink_events = ret_info.get('blink_events') or []
         if (ret_info.get('nova') or {}).get('succeeded') or (ret_info.get('moving_nova') or {}).get('succeeded'):
