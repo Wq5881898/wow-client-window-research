@@ -47,8 +47,12 @@ from .constants import (
     ZERO_GUID,
 )
 from .navigation import (
+    _DUSKWOOD_NORTH_EXCLUSIONS,
     _DUSKWOOD_NW_EXCLUSIONS,
     _WESTFALL_SOUTH_EXCLUSIONS,
+    duskwood_north_escape_bounds,
+    duskwood_north_escape_heading,
+    duskwood_north_safe_start_corridor,
     duskwood_nw_escape_bounds,
     duskwood_nw_escape_heading,
     duskwood_nw_safe_start_corridor,
@@ -358,6 +362,50 @@ DUSKWOOD_NW_LOOP = (
     (0.1620, 0.2745),  # P5:  North-west Darkened Bank ridge (high-yield core; y>0.273)
     (0.1280, 0.2745),  # P6:  NW Hushed Bank north core (high-yield core; strictly south of y<=0.273 & river)
     (0.1140, 0.2960),  # P7:  West Hushed Bank north core (pulled inland from river x=0.106..0.108 -> 0.114)
+)
+
+# Expanded Duskwood North (The Hushed Bank + The Darkened Bank North-Central, 15 waypoints, ~1,694 yd).
+# DB-verified (acore_world): 53 reachable safe Lv18-22 wolves/spiders (including 21 Rabid Dire Wolf Lv20-21),
+# 0 three-mob clusters (<=25 yd), >=69.8 yd clearance from all Lv24+/Elite dangers (Forlorn Rowe, Raven Hill
+# Cemetery, Abercrombie shack, Black Widow Hatchlings y>=0.3235, Twilight Grove), and x>=0.114 west margin.
+# Lap cycle ~14-18 min (~3x the 5-min respawn timer) to break the 8-wp respawn wall completely.
+DUSKWOOD_NORTH_BOX = (0.0950, 0.4220, 0.1880, 0.4220)
+DUSKWOOD_NORTH_EXCLUSIONS = _DUSKWOOD_NORTH_EXCLUSIONS
+DUSKWOOD_NORTH_POLYGON = (
+    (0.0980, 0.2520),  # V0:  NW bank corner (south of northern river)
+    (0.1600, 0.2450),  # V1:  NW Darkened Bank ridge
+    (0.2600, 0.2450),  # V2:  Mid-north Darkened Bank (south of river)
+    (0.3150, 0.2200),  # V3:  North-central slope following river curve NE
+    (0.3650, 0.1900),  # V4:  NE-central north edge (strictly south of Elwynn bank y<=0.135)
+    (0.4220, 0.1880),  # V5:  Far-east north limit (strictly south of Elwynn bank y<=0.128)
+    (0.4220, 0.2480),  # V6:  Far-east south limit (strictly north of Twilight Grove wall)
+    (0.3820, 0.2850),  # V7:  SE-central limit (strictly north of Hatchlings y>=0.3235)
+    (0.3400, 0.3020),  # V8:  South of East-central Rabid bench (north of Hatchlings)
+    (0.2650, 0.2980),  # V9:  North of Abercrombie shack (0.281, 0.315)
+    (0.2200, 0.2980),  # V10: North of Raven Hill Cemetery margin
+    (0.1480, 0.2980),  # V11: Inner elbow notch (west/north of Forlorn Rowe)
+    (0.1330, 0.3450),  # V12: Mid-west east margin (west of Raven Hill Cemetery)
+    (0.1330, 0.4200),  # V13: SW-east margin
+    (0.1080, 0.4220),  # V14: SW corner
+    (0.0950, 0.3850),  # V15: West Hushed Bank
+    (0.0950, 0.3150),  # V16: East clearance passing Sven's Camp
+)
+DUSKWOOD_NORTH_LOOP = (
+    (0.1220, 0.3260),  # P0:  Hushed Bank south-mid turnaround (Rabid 0.110,0.323 / 0.116,0.336)
+    (0.1280, 0.2960),  # P1:  Hushed Bank inner elbow north (Rabid 0.132,0.305)
+    (0.1680, 0.2860),  # P2:  North of Forlorn Rowe safe bench (Rabid 0.161,0.297)
+    (0.2080, 0.2860),  # P3:  Darkened Bank west-central south (Rabid 0.203,0.290 / 0.215,0.305)
+    (0.2460, 0.2780),  # P4:  East crossing north of cemetery margin (>85yd N of Flesh Eaters)
+    (0.2860, 0.2740),  # P5:  North of Abercrombie's shack (0.281,0.315 -> 73yd clear)
+    (0.3320, 0.2800),  # P6:  East-central Rabid Wolf bench (Rabid 0.331,0.294 / 0.340,0.281; 78yd N of Hatchlings)
+    (0.3680, 0.2560),  # P7:  Mid-east Rabid Wolf slope (Rabid 0.351,0.260 / 0.376,0.257)
+    (0.4000, 0.2240),  # P8:  Far-east Rabid Wolf turnaround (Rabid 0.390,0.238 / 0.401,0.221)
+    (0.3720, 0.2080),  # P9:  NE river-bench return (Starving 0.377,0.192 / 0.390,0.196 / 0.358,0.209)
+    (0.3280, 0.2440),  # P10: North-central Darkened Bank ridge (Starving 0.324,0.226 / 0.336,0.245 / 0.316,0.244)
+    (0.2620, 0.2620),  # P11: Mid-north Darkened Bank return (Starving 0.254,0.260 / 0.273,0.264)
+    (0.1880, 0.2600),  # P12: NW north-flank Rabid Wolf strip (Rabid 0.189,0.253 / 0.205,0.254 / 0.163,0.272)
+    (0.1280, 0.2745),  # P13: NW Hushed Bank north core (Rabid 0.138,0.276 / 0.143,0.272)
+    (0.1140, 0.2960),  # P14: West Hushed Bank inland core (x>=0.114 safe inland buffer)
 )
 
 
@@ -815,7 +863,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
 
         safe_start_corridor = (
             cfg.zone_hash == HASH_ZONE_DUSKWOOD
-            and duskwood_nw_safe_start_corridor(cur_state)
+            and (duskwood_nw_safe_start_corridor(cur_state) or duskwood_north_safe_start_corridor(cur_state))
         )
         xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
         effective_return_radius = (
@@ -832,7 +880,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             escape_bounds_fn is None
             or escape_bounds_fn(cur_state)
             or _within_escape_overshoot(cur_state, escape_bounds_fn)
-            or (safe_start_corridor and escape_bounds_fn in (duskwood_nw_escape_bounds, eastvale_safe_escape_bounds))
+            or (safe_start_corridor and escape_bounds_fn in (duskwood_nw_escape_bounds, duskwood_north_escape_bounds, eastvale_safe_escape_bounds))
         )
 
         if (effective_return_radius <= 0
@@ -917,7 +965,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
 
         safe_start_corridor = (
             cfg.zone_hash == HASH_ZONE_DUSKWOOD
-            and duskwood_nw_safe_start_corridor(cur_state)
+            and (duskwood_nw_safe_start_corridor(cur_state) or duskwood_north_safe_start_corridor(cur_state))
         )
         xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
         effective_return_radius = (

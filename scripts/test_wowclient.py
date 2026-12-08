@@ -12373,9 +12373,16 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
         # After 3 Frostbolts: target <= 155 HP -> execute fires!
         self.assertEqual(fb.trigger_mode(st_far_low, ctx, 7.0), 'execute')
 
-        # After 4 Frostbolts: weave fires even if player took 0 damage!
+        # After 4 Frostbolts with unknown distance & undamaged player: Duskwood weave_require_close
+        # suppresses blind weave OOR probes, while melee hit or known <=20yd triggers weave immediately!
         ctx.casts = [dict(spell='frostbolt', result='started')] * 4
-        self.assertEqual(fb.trigger_mode(st_far_mid, ctx, 9.5), 'weave')
+        self.assertIsNone(fb.trigger_mode(st_far_mid, ctx, 9.5))
+        st_melee_mid = dict(st_far_mid, health=920)
+        self.assertEqual(fb.trigger_mode(st_melee_mid, ctx, 9.5), 'weave')
+        st_known_close_mid = dict(st_far_mid, target_distance=18.5)
+        self.assertEqual(fb.trigger_mode(st_known_close_mid, ctx, 9.5), 'weave')
+        # Execute (<=155 HP) still triggers even without taking a melee hit!
+        self.assertEqual(fb.trigger_mode(st_far_low, ctx, 9.5), 'execute')
 
     def test_top2_multi_harvest_65pct_hp_and_155hp_execute_threshold(self):
         from wowclient.combat import _can_multi_attacker_harvest
@@ -12467,6 +12474,122 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
         self.assertEqual(cfg.target_policy.max_level, 23)
         self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 22), 23)
         self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 20), 21)
+
+
+class DuskwoodExpandedNorthLoopTests(unittest.TestCase):
+    def test_duskwood_north_15_waypoint_geometry_exclusions_and_west_buffer(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import (
+            duskwood_north_escape_bounds,
+            duskwood_north_safe_start_corridor,
+        )
+        from wowclient.patrol import (
+            DUSKWOOD_NORTH_BOX,
+            DUSKWOOD_NORTH_EXCLUSIONS,
+            DUSKWOOD_NORTH_LOOP,
+            DUSKWOOD_NORTH_POLYGON,
+            make_polygon_bounds,
+        )
+
+        self.assertTrue(12 <= len(DUSKWOOD_NORTH_LOOP) <= 16, len(DUSKWOOD_NORTH_LOOP))
+        poly_bounds = make_polygon_bounds(
+            DUSKWOOD_NORTH_POLYGON,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            allowed_subzones=None,
+            exclusion_boxes=DUSKWOOD_NORTH_EXCLUSIONS,
+        )
+        bx0, bx1, by0, by1 = DUSKWOOD_NORTH_BOX
+        n = len(DUSKWOOD_NORTH_LOOP)
+        for i, pt in enumerate(DUSKWOOD_NORTH_LOOP):
+            # West edge buffer x >= 0.114 strictly preserved on every waypoint.
+            self.assertGreaterEqual(pt[0], 0.114, pt)
+            nxt = DUSKWOOD_NORTH_LOOP[(i + 1) % n]
+            for step in range(21):
+                t = step / 20.0
+                px = pt[0] + (nxt[0] - pt[0]) * t
+                py = pt[1] + (nxt[1] - pt[1]) * t
+                self.assertTrue(bx0 <= px <= bx1 and by0 <= py <= by1, (i, step, px, py))
+                st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=px, pos_y=py)
+                self.assertTrue(poly_bounds(st), (i, step, px, py))
+                self.assertTrue(duskwood_north_escape_bounds(st), (i, step, px, py))
+                for ex0, ex1, ey0, ey1 in DUSKWOOD_NORTH_EXCLUSIONS:
+                    self.assertFalse(ex0 <= px <= ex1 and ey0 <= py <= ey1, (i, step, px, py))
+
+        # Known start point (0.1287, 0.2756) must be valid inside bounds and start corridor.
+        st_cur = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.1287, pos_y=0.2756)
+        self.assertTrue(poly_bounds(st_cur))
+        self.assertTrue(duskwood_north_safe_start_corridor(st_cur))
+
+        # All major Lv24+/Elite danger spots must be strictly outside bounds & marked hard_danger.
+        danger_pts = (
+            (0.1690, 0.3340),  # Morbent Fel (Lv32 Elite)
+            (0.1755, 0.3593),  # Mor'Ladim (Lv30 Elite)
+            (0.2811, 0.3146),  # Abercrombie shack
+            (0.3086, 0.3250),  # Black Widow Hatchling (Lv24-25)
+            (0.3502, 0.3235),  # Black Widow Hatchling (Lv24-25)
+            (0.4539, 0.3956),  # Twilight Grove / Taerar
+            (0.0820, 0.3400),  # Sven's Camp
+        )
+        for dx, dy in danger_pts:
+            st_d = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=dx, pos_y=dy)
+            self.assertFalse(poly_bounds(st_d), (dx, dy))
+            self.assertFalse(duskwood_north_escape_bounds(st_d), (dx, dy))
+            self.assertTrue(duskwood_north_escape_bounds.hard_danger_fn(st_d), (dx, dy))
+
+    def test_duskwood_north_escape_heading_never_tilts_north_and_clears_dangers(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import duskwood_north_escape_heading, forward_vector
+        from wowclient.patrol import DUSKWOOD_NORTH_LOOP
+
+        for pt in DUSKWOOD_NORTH_LOOP:
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1])
+            prev_h = None
+            for attempt in range(4):
+                h = duskwood_north_escape_heading(st, attempt=attempt, prev_heading=prev_h)
+                _vx, vy = forward_vector(h)
+                # Escape headings must NEVER tilt north into Nazferiti River (vy >= -1e-6).
+                self.assertGreaterEqual(vy, -1e-6, (pt, attempt, h, vy))
+                prev_h = h
+
+    def test_duskwood_north_cli_profile_and_close_range_fire_blast_weave(self):
+        from wowclient.cli import _build_patrol_spec, build_parser
+        from wowclient.navigation import duskwood_north_escape_bounds, duskwood_north_escape_heading
+        from wowclient.patrol import DUSKWOOD_NORTH_LOOP
+        from wowclient.rotation import CombatContext, build_combat_rotation
+        from wowclient.targeting import effective_max_target_level
+
+        pat_args = build_parser().parse_args(['patrol', '--profile', 'duskwood-north'])
+        auto_args = build_parser().parse_args(['auto', '--profile', 'duskwood-north'])
+        self.assertEqual(pat_args.profile, 'duskwood-north')
+        self.assertEqual(auto_args.profile, 'duskwood-north')
+
+        cfg, esc_h, esc_b, bar = _build_patrol_spec('duskwood-north', budget=1500.0, cautious_scan=True, chase_rng0=True, no_loot=True)
+        self.assertEqual(cfg.waypoints, DUSKWOOD_NORTH_LOOP)
+        self.assertIs(esc_h, duskwood_north_escape_heading)
+        self.assertIs(esc_b, duskwood_north_escape_bounds)
+        self.assertEqual(cfg.target_policy.min_level, 19)
+        self.assertEqual(cfg.target_policy.max_level, 23)
+        self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 22), 23)
+        self.assertTrue(bar.fire_blast_weave_require_close)
+        self.assertEqual(bar.fire_blast_execute_hp_abs, 155)
+
+        rot = build_combat_rotation(bar)
+        fb = rot.get('fire_blast')
+        ctx = CombatContext(guid='0xWOLF', start_hp=967, deadline=30.0)
+        ctx.casts = [dict(spell='frostbolt', result='started')] * 5
+
+        # Undamaged + unknown distance + >155 HP: no blind weave OOR probe even after 5 Frostbolts!
+        st_blind = make_state(level=22, health=967, max_health=967, power=1500, combat=True,
+                              target_health=220, target_max_health=530, target_distance=6552.6)
+        self.assertIsNone(fb.trigger_mode(st_blind, ctx, 12.0))
+        # Known <=20yd -> weave triggers!
+        self.assertEqual(fb.trigger_mode(dict(st_blind, target_distance=19.0), ctx, 12.0), 'weave')
+        # Known >20yd -> suppressed!
+        self.assertIsNone(fb.trigger_mode(dict(st_blind, target_distance=24.0), ctx, 12.0))
+        # Took melee hit -> weave triggers!
+        self.assertEqual(fb.trigger_mode(dict(st_blind, health=900), ctx, 12.0), 'weave')
+        # <=155 HP execute -> triggers even if undamaged!
+        self.assertEqual(fb.trigger_mode(dict(st_blind, target_health=150), ctx, 12.0), 'execute')
 
 
 if __name__ == '__main__':

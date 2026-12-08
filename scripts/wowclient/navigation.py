@@ -745,6 +745,34 @@ _DUSKWOOD_NW_EXCLUSIONS = (
     (0.3050, 0.3600, 0.2350, 0.2850),  # Lupos (Lv23 Rare) east patrol buffer
 )
 
+# Expanded Duskwood North (The Hushed Bank + The Darkened Bank North-Central, x=0.095..0.422):
+# DB-verified Lv19-22 wolf/spider belt with >=69 yd clearance from all Lv24+ & Elite threats.
+_DUSKWOOD_NORTH_EXCLUSIONS = (
+    (0.0700, 0.0960, 0.3250, 0.3580),  # Sven's Camp tents, campfire & friendly NPCs
+    (0.1550, 0.2050, 0.3000, 0.3650),  # Forlorn Rowe hill & Morbent Fel (Lv32 Elite)
+    (0.1340, 0.2750, 0.3450, 0.4950),  # Raven Hill Cemetery & Mor'Ladim (Lv30 Elite) + skeletons
+    (0.2680, 0.2960, 0.3000, 0.3300),  # Abercrombie's shack & Eliza's tombstone
+    (0.2550, 0.4300, 0.3050, 0.5000),  # Black Widow Hatchling (Lv24-25, y>=0.3235) & Twilight Grove wall
+)
+
+_DUSKWOOD_NORTH_ESCAPE_POLYGON = (
+    (0.0920, 0.2520),  # V0:  NW bank corner (south of northern river)
+    (0.1600, 0.2450),  # V1:  NW Darkened Bank ridge
+    (0.2600, 0.2450),  # V2:  Mid-north Darkened Bank (south of river)
+    (0.3150, 0.2180),  # V3:  North-central slope following river curve NE
+    (0.3650, 0.1880),  # V4:  NE-central north edge (strictly south of Elwynn bank y<=0.135)
+    (0.4280, 0.1860),  # V5:  Far-east north limit
+    (0.4280, 0.2540),  # V6:  Far-east south limit (strictly north of Twilight Grove wall)
+    (0.3860, 0.2920),  # V7:  SE-central limit (strictly north of Hatchlings y>=0.3235)
+    (0.3420, 0.3040),  # V8:  South of East-central Rabid bench (north of Hatchlings)
+    (0.2650, 0.3000),  # V9:  North of Abercrombie shack
+    (0.2200, 0.3000),  # V10: North of Raven Hill Cemetery margin
+    (0.1480, 0.3000),  # V11: Inner elbow notch (west/north of Forlorn Rowe)
+    (0.1335, 0.3450),  # V12: Mid-west east margin (west of Raven Hill Cemetery)
+    (0.1335, 0.4480),  # V13: SW-east safe corridor
+    (0.0920, 0.4480),  # V14: SW corner
+)
+
 # West River <-> Westfall east shore dry-land confirmation thresholds:
 # Swimming speed in WoW 3.3.5a is ~4.72 yd/s; dry land running speed is ~7.0 yd/s (>= 6.5).
 # On the Westfall east bank (zone_hash=36615), x <= 0.662 is confirmed dry ground west of the river bank.
@@ -1093,6 +1121,96 @@ def duskwood_nw_safe_start_corridor(state):
     exclusion zones (Raven Hill Cemetery, Forlorn Rowe, Sven's Camp, Lupos).
     """
     return bool(duskwood_nw_escape_bounds(state))
+
+
+def _nav_point_in_polygon(pt, polygon):
+    px, py = pt
+    inside = False
+    x1, y1 = polygon[-1]
+    for x2, y2 in polygon:
+        if (y1 > py) != (y2 > py):
+            xi = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
+            if px <= xi + 1e-9:
+                inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+
+def duskwood_north_escape_bounds(state):
+    """Open-field escape bounds for expanded Duskwood North (Hushed Bank + Darkened Bank North-Central)."""
+    if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_DUSKWOOD:
+        return False
+    x, y = state['pos_x'], state['pos_y']
+    if not (0.0920 <= x <= 0.4280 and 0.1860 <= y <= 0.4480):
+        return False
+    for ex0, ex1, ey0, ey1 in _DUSKWOOD_NORTH_EXCLUSIONS:
+        if ex0 <= x <= ex1 and ey0 <= y <= ey1:
+            return False
+    return _nav_point_in_polygon((x, y), _DUSKWOOD_NORTH_ESCAPE_POLYGON)
+
+
+def _duskwood_north_hard_danger(state):
+    """Fatal hard-danger zones in Duskwood North escape: Elites/Hatchlings/exclusions, north river, east border."""
+    if state.get('map_id') != 0:
+        return True
+    zone = state.get('zone_hash')
+    if zone in (HASH_ZONE_WESTFALL, HASH_ZONE_ELWYNN_FOREST):
+        return False
+    if zone != HASH_ZONE_DUSKWOOD:
+        return True
+    x, y = state['pos_x'], state['pos_y']
+    if x > 0.4320 or y < 0.1820:
+        return True
+    if x > 0.1400 and y > 0.3050:
+        return True
+    for ex0, ex1, ey0, ey1 in _DUSKWOOD_NORTH_EXCLUSIONS:
+        if ex0 <= x <= ex1 and ey0 <= y <= ey1:
+            return True
+    return False
+
+
+duskwood_north_escape_bounds.bounds_box = (0.0920, 0.4280, 0.1860, 0.4480)
+duskwood_north_escape_bounds.exclusion_boxes = _DUSKWOOD_NORTH_EXCLUSIONS
+duskwood_north_escape_bounds.hard_danger_fn = _duskwood_north_hard_danger
+duskwood_north_escape_bounds.corridor_escape_fn = _duskwood_nw_west_river_escape_ok
+
+
+def duskwood_north_safe_start_corridor(state):
+    """Safe start corridor for expanded Duskwood North patrol entry."""
+    return bool(duskwood_north_escape_bounds(state))
+
+
+def duskwood_north_escape_heading(state, *, attempt=0, prev_heading=None):
+    """Emergency escape heading for expanded Duskwood North (x=0.095..0.422).
+
+    - East/north-central Darkened Bank (`x > 0.320`): steer W/WSW along the safe open
+      ridge toward `(0.265, 0.265)` — strictly south of Nazferiti River and >=55 yd north
+      of Black Widow Hatchlings (`y >= 0.3235`) and Abercrombie's shack (`0.281, 0.315`).
+    - Mid-central bridge (`0.205 < x <= 0.320`): steer due West/WSW toward `(0.165, 0.282)`.
+    - West arm / NW elbow (`x <= 0.205`) or Westfall: reuse proven `duskwood_nw_escape_heading`.
+    """
+    if state.get('zone_hash') == HASH_ZONE_WESTFALL:
+        return duskwood_nw_escape_heading(state, attempt=attempt, prev_heading=prev_heading)
+    x, y = xy(state)
+    if x > 0.320:
+        east_targets = (
+            (0.2650, max(y, 0.2620)),  # WSW along safe open Darkened Bank ridge (dy >= 0)
+            (0.2450, max(y, 0.2720)),  # Longer WSW runway clear of Hatchlings & river
+            (0.2850, max(y, 0.2580)),  # West-southwest alternate lane
+            (0.2200, max(y, 0.2780)),  # Direct west toward NW core
+        )
+        h = heading_to((x, y), east_targets[attempt % len(east_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
+        return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
+    if x > 0.205:
+        mid_targets = (
+            (0.1650, max(y, 0.2820)),  # West strictly north of Abercrombie & Raven Hill
+            (0.1400, max(y, 0.2860)),  # Longer west toward NW elbow
+            (0.1140, max(y, 0.2920)),  # West bank runway
+            (0.1750, max(y, 0.2860)),  # Alternate WSW lane
+        )
+        h = heading_to((x, y), mid_targets[attempt % len(mid_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
+        return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
+    return duskwood_nw_escape_heading(state, attempt=attempt, prev_heading=prev_heading)
 
 
 # Verified Raven Hill Cemetery ghost exit route (2026-12-07 live recovery t_4b43f1fffd):

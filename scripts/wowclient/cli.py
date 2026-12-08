@@ -68,6 +68,8 @@ from .navigation import (
     GOLDSHIRE_ROAD_TO_INN_TRAINER,
     GOLDSHIRE_ROAD_TO_THARYNN,
     GOLDSHIRE_THARYNN_TO_ROAD,
+    duskwood_north_escape_bounds,
+    duskwood_north_escape_heading,
     duskwood_nw_escape_bounds,
     duskwood_nw_escape_heading,
     eastvale_safe_escape_bounds,
@@ -86,6 +88,10 @@ from .navigation import (
 )
 from .owner import ClientRuntime
 from .patrol import (
+    DUSKWOOD_NORTH_BOX,
+    DUSKWOOD_NORTH_EXCLUSIONS,
+    DUSKWOOD_NORTH_LOOP,
+    DUSKWOOD_NORTH_POLYGON,
     DUSKWOOD_NW_BOX,
     DUSKWOOD_NW_EXCLUSIONS,
     DUSKWOOD_NW_LOOP,
@@ -990,31 +996,39 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         'westfall-crescent': (WESTFALL_CRESCENT_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
         'westfall-crescent-fast': (WESTFALL_CRESCENT_FAST_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
         'duskwood-nw': (DUSKWOOD_NW_LOOP, DUSKWOOD_NW_BOX, DUSKWOOD_NW_POLYGON, DUSKWOOD_NW_EXCLUSIONS),
+        'duskwood-north': (DUSKWOOD_NORTH_LOOP, DUSKWOOD_NORTH_BOX, DUSKWOOD_NORTH_POLYGON, DUSKWOOD_NORTH_EXCLUSIONS),
     }
     wps, box, poly, excl = profiles[profile]
     is_westfall = profile.startswith('westfall-')
     is_duskwood = profile.startswith('duskwood-')
+    is_duskwood_north = profile == 'duskwood-north'
     is_crescent = profile in ('westfall-crescent', 'westfall-crescent-fast')
     is_westfall_south = profile == 'westfall-south'
     zone_hash = HASH_ZONE_DUSKWOOD if is_duskwood else (HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST)
     allowed_subzones = None if (is_westfall or is_duskwood) else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     esc_bounds = (
-        duskwood_nw_escape_bounds if is_duskwood
+        duskwood_north_escape_bounds if is_duskwood_north
         else (
-            westfall_south_escape_bounds if is_westfall_south
+            duskwood_nw_escape_bounds if is_duskwood
             else (
-                westfall_crescent_escape_bounds if is_crescent
-                else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+                westfall_south_escape_bounds if is_westfall_south
+                else (
+                    westfall_crescent_escape_bounds if is_crescent
+                    else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+                )
             )
         )
     )
     esc_heading = (
-        duskwood_nw_escape_heading if is_duskwood
+        duskwood_north_escape_heading if is_duskwood_north
         else (
-            westfall_south_escape_heading if is_westfall_south
+            duskwood_nw_escape_heading if is_duskwood
             else (
-                westfall_crescent_escape_heading if is_crescent
-                else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+                westfall_south_escape_heading if is_westfall_south
+                else (
+                    westfall_crescent_escape_heading if is_crescent
+                    else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+                )
             )
         )
     )
@@ -1032,12 +1046,13 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         fire_blast_execute_hp_abs=155 if is_duskwood else 0,
         fire_blast_execute_min_casts=3 if is_duskwood else default_bar.fire_blast_execute_min_casts,
         fire_blast_weave_close_casts=4 if is_duskwood else default_bar.fire_blast_weave_close_casts,
+        fire_blast_weave_require_close=True if is_duskwood else default_bar.fire_blast_weave_require_close,
         prefer_frostbolt=(not fireball_rotation) if (is_crescent or is_westfall_south or is_duskwood or frost_rotation) else False,
         combat_skills=parsed_combat_skills,
         escape_skills=parsed_escape_skills if parsed_escape_skills is not None else default_bar.escape_skills,
     )
     min_lvl = min_level if min_level is not None else (
-        16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7)))
+        19 if is_duskwood_north else (16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7))))
     )
     max_lvl = max_level if max_level is not None else (
         23 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
@@ -1433,6 +1448,7 @@ def build_parser():
             'westfall-crescent',
             'westfall-crescent-fast',
             'duskwood-nw',
+            'duskwood-north',
         ),
         default='eastvale-grind',
     )
@@ -1467,7 +1483,7 @@ def build_parser():
     p_auto.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_auto.add_argument(
         '--profile',
-        choices=('auto', 'westfall-south', 'westfall-crescent', 'duskwood-nw'),
+        choices=('auto', 'westfall-south', 'westfall-crescent', 'duskwood-nw', 'duskwood-north'),
         default='auto',
         help='Grind profile (default: auto selects westfall-south <Lv20, duskwood-nw >=Lv20)',
     )

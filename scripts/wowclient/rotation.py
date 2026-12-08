@@ -54,6 +54,7 @@ class SkillSpec:
     execute_hp_abs: int = 0
     execute_min_casts: int = 1
     weave_close_casts: int = 0
+    weave_require_close: bool = False
     require_melee: bool = False
     require_aligned_heading: bool = False
     max_heading_err_rad: float = 0.26
@@ -362,8 +363,11 @@ class FireBlastCombatSkill(CombatSkillModule):
 
         if primary_n >= max(0, int(sp.min_primary_casts)):
             # Suppress mid-fight weave probes while a chilled 30yd pull hasn't closed to <=20yd yet:
-            # fire immediately once target has closed (took_hit / known_close), or after weave_close_casts.
+            # when weave_require_close is enabled, require explicit close-range confirmation
+            # (`took_hit` or `known_close`); execute mode above still harvests <=155 HP targets.
             if not took_hit and not known_close:
+                if sp.weave_require_close:
+                    return None
                 if sp.weave_close_casts > 0 and primary_n < int(sp.weave_close_casts):
                     return None
                 if sp.min_primary_casts >= 3 and ctx.icy_veins_active(state, now) and primary_n < int(sp.min_primary_casts) + 1:
@@ -693,6 +697,7 @@ def _default_combat_specs(bar):
             execute_hp_abs=bar.fire_blast_execute_hp_abs,
             execute_min_casts=bar.fire_blast_execute_min_casts,
             weave_close_casts=bar.fire_blast_weave_close_casts,
+            weave_require_close=bar.fire_blast_weave_require_close,
             require_known_spell=False,
             range_retry_s=4.5,
             failed_backoff_s=2.0,
