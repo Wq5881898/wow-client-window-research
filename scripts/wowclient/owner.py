@@ -447,6 +447,39 @@ class ClientRuntime:
             raise RuntimeError('world_frame_unavailable_' + (err or 'empty'))
         return frames[-1]
 
+    def active_attackers(self, state=None, primary_guid=None, window_s=6.0):
+        """Return set of active engaged hostile GUIDs within `window_s`."""
+        now = self.clock()
+        active = {
+            g for g, seen_at in self.attackers.items()
+            if g and g != ZERO_GUID and (now - seen_at) < window_s
+        }
+        if state is not None and state.get('combat'):
+            att_g = state.get('attacker_guid', ZERO_GUID)
+            if att_g and att_g != ZERO_GUID and state.get('attacker_serial'):
+                age_ms = (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32)
+                if age_ms < 2200 and state.get('attacker_serial') != self._ignored_attacker_serial:
+                    active.add(att_g)
+            t_guid = state.get('target_guid', ZERO_GUID)
+            if t_guid and t_guid != ZERO_GUID and state.get('target_dead'):
+                active.discard(t_guid)
+            if (primary_guid and primary_guid != ZERO_GUID
+                    and not (t_guid == primary_guid and state.get('target_dead'))):
+                if t_guid == primary_guid and state.get('target_attackable'):
+                    active.add(primary_guid)
+        elif primary_guid and primary_guid != ZERO_GUID and active:
+            active.add(primary_guid)
+        return active
+
+    def attacker_count(self, state=None, primary_guid=None, window_s=6.0):
+        """Return total count of active engaged mobs (primary + recent ADDs)."""
+        return len(self.active_attackers(state=state, primary_guid=primary_guid, window_s=window_s))
+
+    def remove_attacker(self, guid):
+        """Remove a killed/cleared GUID from the active attacker tracker."""
+        if guid:
+            self.attackers.pop(guid, None)
+
     def multiple_attackers(self, _state, guid, window_s=6.0):
         now = self.clock()
         return any(other != guid and (now - seen_at) < window_s for other, seen_at in self.attackers.items())

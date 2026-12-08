@@ -11814,22 +11814,22 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
         from wowclient.constants import DUSKWOOD_XY_RATIO, HASH_ZONE_DUSKWOOD
         from wowclient.navigation import duskwood_nw_escape_heading, forward_vector
 
-        # Dry east bank near river (0.100 <= x < 0.135): attempts 0 & 1 escape parallel south-SSW
-        # staying dry on the east bank even after a 20yd Blink; attempts 2 & 3 fall back to West River.
-        for pt in ((0.112, 0.305), (0.108, 0.340), (0.120, 0.380)):
+        # Near West River (0.100 <= x < 0.135): MUST jump perpendicularly into West River
+        # (NEVER run parallel south along the riverbank into unknown mobs!), clearing Sven's
+        # Camp tents WSW at y=0.340.
+        for pt in ((0.112, 0.305), (0.120, 0.380)):
             st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1], swimming=False, in_water=False)
             h0 = duskwood_nw_escape_heading(st, attempt=0)
             vx0, vy0 = forward_vector(h0, DUSKWOOD_XY_RATIO)
-            self.assertGreater(vy0, 0.90, (pt, vx0, vy0))
-            self.assertLess(vx0, 0.0, (pt, vx0, vy0))
-            # Simulated 20yd Blink (~0.014 map units) stays on dry east bank (x >= 0.100)!
-            blink_x = pt[0] + vx0 * 0.014
-            self.assertGreaterEqual(blink_x, 0.100, (pt, blink_x))
+            self.assertLess(vx0, -0.60, (pt, vx0, vy0))
+            self.assertAlmostEqual(vy0, 0.0, places=3)
 
-            h3 = duskwood_nw_escape_heading(st, attempt=3)
-            vx3, vy3 = forward_vector(h3, DUSKWOOD_XY_RATIO)
-            self.assertLess(vx3, -0.45, (pt, vx3, vy3))
-            self.assertGreaterEqual(vy3, -1e-6, (pt, vx3, vy3))
+        # Sven's Camp tent band (y=0.340): jumps WSW into West River clearing tents (vx < 0, vy > 0).
+        st_sven = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.108, pos_y=0.340, swimming=False, in_water=False)
+        h_sven = duskwood_nw_escape_heading(st_sven, attempt=0)
+        vx_s, vy_s = forward_vector(h_sven, DUSKWOOD_XY_RATIO)
+        self.assertLess(vx_s, -0.45, (vx_s, vy_s))
+        self.assertGreater(vy_s, 0.0, (vx_s, vy_s))
 
         # Already in water (x < 0.100 or swimming=True): keeps immediate West River crossing.
         st_wet = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.094, pos_y=0.380, swimming=True)
@@ -12186,8 +12186,8 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
 
         now = [0.0]
         tapped = []
-        hp = [750]  # 75% < 80% triggers rest
-        mp = [1300]  # 65% of 2000 (>= 55% AND >= 260 min_mana -> MUST NOT drink!)
+        hp = [780]   # 78% < 85% triggers HP-only rest
+        mp = [1500]  # 75% of 2000 (>= 70% min_mana_pct AND >= 260 min_mana -> MUST NOT drink!)
         eating = [False]
 
         class _HpOnlyRT:
@@ -12228,10 +12228,10 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
         self.assertNotIn(VK_9, tapped)
         self.assertNotIn(VK_F1, tapped)
         self.assertNotIn(VK_F4, tapped)
-        # Stops right after reaching >= 82% HP without waiting to drink to 80% mana (1600)
-        self.assertGreaterEqual(after['health'], 820)
-        self.assertLess(after['health'], 900)
-        self.assertEqual(after['power'], 1300)
+        # Stops right after reaching >= 87% HP without waiting to drink to 80% mana (1600)
+        self.assertGreaterEqual(after['health'], 870)
+        self.assertLess(after['health'], 950)
+        self.assertEqual(after['power'], 1500)
 
     def test_top1_rest_low_mana_under_45pct_still_drinks_to_80pct(self):
         from wowclient.constants import VK_0, VK_9
@@ -12293,10 +12293,13 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
 
         pat_args = build_parser().parse_args(['patrol', '--profile', 'duskwood-nw'])
         auto_args = build_parser().parse_args(['auto', '--profile', 'duskwood-nw'])
-        self.assertEqual(pat_args.min_hp_pct, 80)
-        self.assertEqual(auto_args.min_hp_pct, 80)
+        self.assertEqual(pat_args.min_hp_pct, 85)
+        self.assertEqual(auto_args.min_hp_pct, 85)
+        self.assertEqual(pat_args.min_mana_pct, 70)
+        self.assertEqual(auto_args.min_mana_pct, 70)
         cfg, _, _, _ = _build_patrol_spec('duskwood-nw')
-        self.assertEqual(cfg.target_policy.min_player_hp_pct, 80)
+        self.assertEqual(cfg.target_policy.min_player_hp_pct, 85)
+        self.assertEqual(cfg.target_policy.min_player_mana_pct, 70)
 
         # At Lv22 (6 bottles/cast), default conjure_water_batch (target_bottles=20) casts 4 times (24 bottles).
         now = [0.0]
@@ -12537,19 +12540,34 @@ class DuskwoodExpandedNorthLoopTests(unittest.TestCase):
             self.assertTrue(duskwood_north_escape_bounds.hard_danger_fn(st_d), (dx, dy))
 
     def test_duskwood_north_escape_heading_never_tilts_north_and_clears_dangers(self):
-        from wowclient.constants import HASH_ZONE_DUSKWOOD
-        from wowclient.navigation import duskwood_north_escape_heading, forward_vector
+        from wowclient.constants import DUSKWOOD_XY_RATIO, HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import (
+            duskwood_north_escape_bounds,
+            duskwood_north_escape_heading,
+            forward_vector,
+        )
         from wowclient.patrol import DUSKWOOD_NORTH_LOOP
 
+        # Every Duskwood North escape heading must clear all land redlines (Raven Hill,
+        # Black Widows, Abercrombie, Forlorn Rowe, Sven's Camp, Twilight Grove); points
+        # near the North Nazferiti River jump perpendicularly North into the river instead
+        # of running parallel down the unknown shore!
         for pt in DUSKWOOD_NORTH_LOOP:
             st = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=pt[0], pos_y=pt[1])
             prev_h = None
             for attempt in range(4):
                 h = duskwood_north_escape_heading(st, attempt=attempt, prev_heading=prev_h)
-                _vx, vy = forward_vector(h)
-                # Escape headings must NEVER tilt north into Nazferiti River (vy >= -1e-6).
-                self.assertGreaterEqual(vy, -1e-6, (pt, attempt, h, vy))
+                vx, vy = forward_vector(h, DUSKWOOD_XY_RATIO)
+                for step_d in (0.006, 0.014):
+                    probe = dict(st, pos_x=pt[0] + vx * step_d, pos_y=pt[1] + vy * step_d)
+                    self.assertFalse(duskwood_north_escape_bounds.hard_danger_fn(probe), (pt, attempt, h, probe['pos_x'], probe['pos_y']))
                 prev_h = h
+
+        # Near North Nazferiti River (e.g. P9 0.372,0.208): jumps perpendicularly North (vy < -0.75).
+        st_nr = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.372, pos_y=0.208)
+        h_nr = duskwood_north_escape_heading(st_nr, attempt=0)
+        _vx_nr, vy_nr = forward_vector(h_nr, DUSKWOOD_XY_RATIO)
+        self.assertLess(vy_nr, -0.75, (h_nr, vy_nr))
 
     def test_duskwood_north_cli_profile_and_close_range_fire_blast_weave(self):
         from wowclient.cli import _build_patrol_spec, build_parser
@@ -12820,6 +12838,774 @@ class ColdStartManaAndConjureWaterTests(unittest.TestCase):
         self.assertTrue(after['has_water'])
         self.assertIn(VK_9, [vk for vk, _ in tapped])
         self.assertGreaterEqual(after['power'], int(1220 * 0.80))
+
+
+class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
+    def test_pull_thresholds_mp_under_70_must_rest_and_hp_under_85_mp_ge_70_hp_only(self):
+        from wowclient.constants import SPELL_EVOCATION, VK_0, VK_9, VK_F1, VK_F4
+        from wowclient.targeting import TargetPolicy, player_ready_to_pull, rest_until_ready
+
+        pol = TargetPolicy(min_level=19, max_level=23, max_health=620)
+        self.assertEqual(pol.min_player_hp_pct, 85)
+        self.assertEqual(pol.min_player_mana_pct, 70)
+
+        # 1) MP < 70% (65% = 1300/2000) with 95% HP: NOT ready to pull -> MUST drink water to >= 80%.
+        st_low_mp = make_state(level=22, health=950, max_health=1000, power=1300, max_power=2000)
+        self.assertFalse(player_ready_to_pull(st_low_mp, pol, max_power=2000))
+
+        now = [0.0]
+        tapped = []
+        sim = {'hp': 950, 'mp': 1300, 'drinking': False, 'eating': False}
+
+        class _LowMpRestRT:
+            running = True
+            observed_max_power = 2000
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if sim['drinking']:
+                    sim['mp'] = min(2000, sim['mp'] + 160)
+                if sim['eating']:
+                    sim['hp'] = min(1000, sim['hp'] + 60)
+
+            def phase(self, _name):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_9:
+                    sim['drinking'] = True
+                elif vk == VK_0:
+                    sim['eating'] = True
+
+            def read(self):
+                return make_state(
+                    level=22,
+                    health=sim['hp'],
+                    max_health=1000,
+                    power=sim['mp'],
+                    max_power=2000,
+                    consumables_telemetry=True,
+                    has_water=True,
+                    has_food=True,
+                    drinking=sim['drinking'],
+                    eating=sim['eating'],
+                )
+
+        after_mp = rest_until_ready(_LowMpRestRT())
+        self.assertIn(VK_9, tapped)
+        self.assertGreaterEqual(after_mp['power'], 1600)
+
+        # 2) MP >= 70% (75% = 1500/2000) and HP < 85% (80% = 800/1000): NOT ready to pull,
+        #    rest recovers HP ONLY without tapping water or Evocation!
+        st_hp_only = make_state(level=22, health=800, max_health=1000, power=1500, max_power=2000)
+        self.assertFalse(player_ready_to_pull(st_hp_only, pol, max_power=2000))
+
+        now2 = [0.0]
+        tapped2 = []
+        sim2 = {'hp': 800, 'mp': 1500, 'eating': False}
+
+        class _HpOnlyRestRT:
+            running = True
+            observed_max_power = 2000
+
+            def clock(self):
+                return now2[0]
+
+            def sleep(self, dt):
+                now2[0] += dt
+                if sim2['eating']:
+                    sim2['hp'] = min(1000, sim2['hp'] + 45)
+
+            def phase(self, _name):
+                pass
+
+            def tap_key(self, vk):
+                tapped2.append(vk)
+                if vk == VK_0:
+                    sim2['eating'] = True
+
+            def read(self):
+                return make_state(
+                    level=22,
+                    health=sim2['hp'],
+                    max_health=1000,
+                    power=sim2['mp'],
+                    max_power=2000,
+                    consumables_telemetry=True,
+                    has_water=True,
+                    has_food=True,
+                    drinking=False,
+                    eating=sim2['eating'],
+                    known_spells=[116, 122, 133, 168, 1459, 1953, 2136, SPELL_EVOCATION],
+                )
+
+        after_hp = rest_until_ready(_HpOnlyRestRT())
+        self.assertIn(VK_0, tapped2)
+        self.assertNotIn(VK_9, tapped2)
+        self.assertNotIn(VK_F1, tapped2)
+        self.assertNotIn(VK_F4, tapped2)
+        self.assertGreaterEqual(after_hp['health'], 870)
+        self.assertEqual(after_hp['power'], 1500)
+
+        # 3) HP >= 85% and MP >= 70%: ready to pull!
+        st_ready = make_state(level=22, health=860, max_health=1000, power=1400, max_power=2000)
+        self.assertTrue(player_ready_to_pull(st_ready, pol, max_power=2000))
+
+    def test_two_mob_add_nova_turn_cleared_trail_run_blink_turn_back_kill_primary(self):
+        from unittest.mock import patch
+        from wowclient.combat import NovaTracker, engage_single_target
+        from wowclient.constants import (
+            DUSKWOOD_XY_RATIO,
+            HASH_ZONE_DUSKWOOD,
+            SPELL_BLINK,
+            SPELL_FIRE_BLAST,
+            SPELL_FROSTBOLT,
+            SPELL_FROST_NOVA,
+            VK_2,
+            VK_7,
+            VK_8,
+            VK_W,
+        )
+        from wowclient.navigation import ClearedTrail, duskwood_north_escape_bounds, forward_vector
+        from wowclient.rotation import BlinkTracker
+
+        bar = ActionBarConfig(prefer_frostbolt=True, fire_blast_execute_hp_abs=155)
+        blink_vk = bar.blink_key
+        fb_vk = bar.frostbolt_key
+        fblast_vk = bar.fire_blast_key
+        nova_vk = bar.frost_nova_key
+
+        # Populate cleared_trail running East: (0.260, 0.274) -> (0.280, 0.274) -> (0.300, 0.274)
+        # Player is now at (0.300, 0.274) facing East (1.5*pi) fighting primary 0xMOB1 when 0xMOB2 ADDs!
+        trail = ClearedTrail()
+        for px in (0.260, 0.272, 0.284, 0.296):
+            trail.record(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=px, pos_y=0.274), force=True)
+
+        now = [10.0]
+        seq = [1]
+        ev_serial = [10]
+        events = []
+        action_order = []
+        sim = dict(
+            pos_x=0.300,
+            pos_y=0.274,
+            facing=1.5 * math.pi,  # Facing East toward mobs
+            health=820,
+            max_health=967,
+            power=1400,
+            combat=True,
+            target_guid='0xMOB1',
+            target_health=240,
+            target_max_health=500,
+            target_dead=False,
+            xp=13000,
+            casting=False,
+            w_held=False,
+            add_active=True,
+            kited=False,
+            speed=0.0,
+        )
+
+        def send(vk, down):
+            if vk == VK_W:
+                sim['w_held'] = bool(down)
+                sim['speed'] = 7.0 if down else 0.0
+                if down:
+                    action_order.append(('run_w', round(sim['facing'], 2)))
+                    vx, vy = forward_vector(sim['facing'], DUSKWOOD_XY_RATIO)
+                    sim['pos_x'] += vx * 0.005
+                    sim['pos_y'] += vy * 0.005
+                return
+            if not down:
+                return
+            if vk == nova_vk:
+                action_order.append(('frost_nova', round(sim['facing'], 2)))
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=int(now[0] * 1000), reason=0))
+            elif vk == blink_vk:
+                action_order.append(('blink', round(sim['facing'], 2)))
+                vx, vy = forward_vector(sim['facing'], DUSKWOOD_XY_RATIO)
+                sim['pos_x'] += vx * 0.015  # 20yd Blink along cleared trail!
+                sim['pos_y'] += vy * 0.015
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_BLINK, at=int(now[0] * 1000), reason=0))
+                sim['kited'] = True
+            elif vk == fblast_vk:
+                action_order.append(('fire_blast', round(sim['facing'], 2)))
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=int(now[0] * 1000), reason=0))
+                sim['target_health'] = max(0, sim['target_health'] - 130)
+                if sim['target_health'] == 0:
+                    sim['target_dead'] = True
+                    sim['xp'] += 140
+            elif vk == fb_vk:
+                action_order.append(('frostbolt', round(sim['facing'], 2)))
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                sim['target_health'] = max(0, sim['target_health'] - 130)
+                if sim['target_health'] == 0:
+                    sim['target_dead'] = True
+                    sim['xp'] += 140
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                xp=sim['xp'],
+                xp_max=24000,
+                health=sim['health'],
+                max_health=sim['max_health'],
+                power=sim['power'],
+                combat=sim['combat'],
+                speed=sim['speed'],
+                casting=sim['casting'],
+                pos_x=sim['pos_x'],
+                pos_y=sim['pos_y'],
+                facing=sim['facing'],
+                target_guid=sim['target_guid'],
+                target_exists=True,
+                target_attackable=not sim['target_dead'],
+                target_dead=sim['target_dead'],
+                target_class=1,
+                target_level=20,
+                target_health=sim['target_health'],
+                target_max_health=sim['target_max_health'],
+                spell_range=1,
+                attacker_guid='0xMOB2' if sim['add_active'] else '0xMOB1',
+                attacker_at=int(now[0] * 1000),
+                attacker_serial=50,
+                event_serial=ev_serial[0],
+                event_kind=events[-1]['kind'] if events else 0,
+                event_spell=events[-1]['spell'] if events else 0,
+                events=events[-4:],
+                known_spells=[116, 122, 133, 168, 1459, 1953, 2136, 12051, 12472],
+            )
+
+        def fake_turn(goal, st_in, **_kw):
+            action_order.append(('turn', round(goal % math.tau, 2)))
+            sim['facing'] = goal % math.tau
+            return dict(st_in, facing=sim['facing']), [dict(key=37, duration=0.05)]
+
+        bar = ActionBarConfig(prefer_frostbolt=True, fire_blast_execute_hp_abs=155)
+        with patch('wowclient.combat.turn_and_confirm', side_effect=fake_turn):
+            res = engage_single_target(
+                read(),
+                '0xMOB1',
+                read=read,
+                send=send,
+                running=lambda: True,
+                multiple=lambda _s, _g: sim['add_active'],
+                attacker_count=lambda _s, _g: 2 if sim['add_active'] else 1,
+                action_bar=bar,
+                nova_tracker=NovaTracker(25.0),
+                blink_tracker=BlinkTracker(15.5),
+                cleared_trail=trail,
+                in_bounds=duskwood_north_escape_bounds,
+                enable_two_mob_kite=True,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+
+        self.assertEqual(res.outcome, 'two_mob_primary_killed')
+        self.assertEqual(res.xp_gain, 140)
+        self.assertEqual(res.skill_stats['two_mob_kite_attempts'], 1)
+        self.assertEqual(res.skill_stats['two_mob_kite_succeeded'], 1)
+        self.assertEqual(res.skill_stats['two_mob_primary_kills'], 1)
+        self.assertEqual(res.skill_stats['kite_blink_succeeded'], 1)
+
+        # Verify strict tactical order: Frost Nova -> Turn West (cleared trail) -> Run W -> Blink -> Turn East -> Kill!
+        names = [a[0] for a in action_order]
+        self.assertEqual(names[:5], ['frost_nova', 'turn', 'run_w', 'blink', 'turn'], action_order)
+        # First turn faces West (~pi/2 = 1.57) along cleared_trail; second turn faces back East (~4.71)!
+        self.assertAlmostEqual(action_order[1][1], round(math.pi / 2, 2), delta=0.15)
+        self.assertAlmostEqual(action_order[2][1], round(math.pi / 2, 2), delta=0.15)
+        self.assertAlmostEqual(action_order[3][1], round(math.pi / 2, 2), delta=0.15)
+        self.assertAlmostEqual(action_order[4][1], round(1.5 * math.pi, 2), delta=0.15)
+        # Player moved West along cleared_trail (0.300 - (0.005 + 0.015) * 0.6667 = 0.2867)!
+        self.assertLess(sim['pos_x'], 0.288)
+
+    def test_two_mob_after_primary_hp_over_60_kites_second_and_hp_le_60_retreats(self):
+        from unittest.mock import patch
+        from wowclient.combat import FightResult, NovaTracker, engage_single_target
+        from wowclient.constants import (
+            HASH_ZONE_DUSKWOOD,
+            SPELL_FROSTBOLT,
+            SPELL_FROST_NOVA,
+            VK_2,
+            VK_7,
+            VK_W,
+        )
+        from wowclient.navigation import ClearedTrail, duskwood_north_escape_bounds, forward_vector
+        from wowclient.patrol import DUSKWOOD_NORTH_BOX, DUSKWOOD_NORTH_EXCLUSIONS, DUSKWOOD_NORTH_POLYGON, PatrolConfig, run_patrol
+        from wowclient.rotation import BlinkTracker
+        from wowclient.targeting import TargetPolicy
+
+        # Part A: Verify `kite_mode=True` on Mob #2 uses Frost Nova + retreat-distance discipline
+        # when Mob #2 lands a melee hit instead of face-tanking!
+        trail = ClearedTrail()
+        trail.record(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.250, pos_y=0.274), force=True)
+        now = [20.0]
+        seq = [1]
+        ev_serial = [20]
+        events = []
+        k_sim = dict(
+            pos_x=0.280,
+            pos_y=0.274,
+            facing=1.5 * math.pi,
+            health=720,  # Starts at 72% HP (> 60%), drops on first tick to trigger melee hit!
+            max_health=1000,
+            power=1100,
+            target_health=220,
+            target_dead=False,
+            combat=True,
+            xp=13140,
+            reads=0,
+        )
+
+        k_bar = ActionBarConfig(prefer_frostbolt=True)
+
+        def k_send(vk, down):
+            if not down:
+                return
+            if vk == k_bar.frost_nova_key:
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=int(now[0] * 1000), reason=0))
+            elif vk == k_bar.frostbolt_key:
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                k_sim['target_health'] = max(0, k_sim['target_health'] - 220)
+                if k_sim['target_health'] == 0:
+                    k_sim['target_dead'] = True
+                    k_sim['combat'] = False
+                    k_sim['xp'] += 140
+            elif vk == VK_W:
+                vx, vy = forward_vector(k_sim['facing'], 0.6667)
+                k_sim['pos_x'] += vx * 0.008
+                k_sim['pos_y'] += vy * 0.008
+
+        def k_read():
+            seq[0] += 1
+            k_sim['reads'] += 1
+            now[0] += 0.05
+            # Simulate melee hit from Mob #2 right after fight starts.
+            if k_sim['reads'] == 2:
+                k_sim['health'] = 670
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                xp=k_sim['xp'],
+                xp_max=24000,
+                health=k_sim['health'],
+                max_health=k_sim['max_health'],
+                power=k_sim['power'],
+                combat=k_sim['combat'],
+                pos_x=k_sim['pos_x'],
+                pos_y=k_sim['pos_y'],
+                facing=k_sim['facing'],
+                target_guid='0xMOB2',
+                target_exists=True,
+                target_attackable=not k_sim['target_dead'],
+                target_dead=k_sim['target_dead'],
+                target_class=1,
+                target_level=20,
+                target_health=k_sim['target_health'],
+                target_max_health=480,
+                spell_range=1,
+                attacker_guid='0xMOB2',
+                attacker_at=int(now[0] * 1000),
+                attacker_serial=60,
+                target_attacking_player=True,
+                event_serial=ev_serial[0],
+                event_kind=events[-1]['kind'] if events else 0,
+                event_spell=events[-1]['spell'] if events else 0,
+                events=events[-4:],
+                known_spells=[116, 122, 133, 168, 1459, 1953, 2136],
+            )
+
+        with patch('wowclient.combat.turn_and_confirm', side_effect=lambda g, s, **_kw: (dict(s, facing=g % math.tau), [])):
+            res2 = engage_single_target(
+                k_read(),
+                '0xMOB2',
+                read=k_read,
+                send=k_send,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                action_bar=ActionBarConfig(prefer_frostbolt=True),
+                nova_tracker=NovaTracker(25.0),
+                blink_tracker=BlinkTracker(15.5),
+                cleared_trail=trail,
+                in_bounds=duskwood_north_escape_bounds,
+                kite_mode=True,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+        self.assertEqual(res2.skill_stats['second_mob_kites'], 1)
+        self.assertEqual(res2.skill_stats['frost_nova_succeeded'], 1)
+        self.assertEqual(res2.xp_gain, 140)
+
+        # Part B: Verify `run_patrol` post-primary routing:
+        #   - HP > 60% (720/1000) & MP >= 100 -> kite_mode=True, force_retreat=False
+        #   - HP <= 60% (600/1000) OR OOM (50 MP) -> force_retreat=True
+        for label, hp_after, mp_after, expect_force_retreat, expect_kite_mode in (
+            ('hp_72pct_ok_mp', 720, 900, False, True),
+            ('hp_exact_60pct', 600, 900, True, False),
+            ('hp_45pct', 450, 900, True, False),
+            ('hp_80pct_oom', 800, 50, True, False),
+        ):
+            p_now = [0.0]
+            p_seq = [1]
+            ambush_calls = []
+
+            class _PostPrimaryRT:
+                running = True
+                observed_max_power = 1800
+                report = {}
+
+                def __init__(self):
+                    self.attackers = {'0xMOB1': 0.0, '0xMOB2': 0.0}
+                    self.latest = None
+
+                def clock(self):
+                    return p_now[0]
+
+                def sleep(self, dt):
+                    p_now[0] += dt
+
+                def phase(self, _name):
+                    pass
+
+                def persist(self, force=False):
+                    pass
+
+                def clear_attackers(self):
+                    self.attackers.clear()
+
+                def remove_attacker(self, g):
+                    self.attackers.pop(g, None)
+
+                def attacker_count(self, _st=None, _pg=None):
+                    return len(self.attackers)
+
+                def multiple_attackers(self, _st, g):
+                    return any(k != g for k in self.attackers)
+
+                def send_key(self, _vk, _down):
+                    pass
+
+                def wait_ready(self, **_kw):
+                    return self.read()
+
+                def read(self):
+                    p_seq[0] += 1
+                    p_now[0] += 0.1
+                    st = make_state(
+                        seq=p_seq[0],
+                        game_ms=int(p_now[0] * 1000),
+                        map_id=0,
+                        zone_hash=HASH_ZONE_DUSKWOOD,
+                        level=22,
+                        health=950,
+                        max_health=1000,
+                        power=1600,
+                        max_power=1800,
+                        combat=False,
+                        pos_x=0.286,
+                        pos_y=0.274,
+                        frost_armor=True,
+                        arcane_intellect=True,
+                        has_water=True,
+                        has_food=True,
+                        consumables_telemetry=True,
+                        target_guid='0xMOB1',
+                        target_exists=True,
+                        target_attackable=True,
+                        target_dead=False,
+                        target_class=1,
+                        target_level=20,
+                        target_health=500,
+                        target_max_health=500,
+                        spell_range=1,
+                    )
+                    self.latest = st
+                    return st
+
+            rt = _PostPrimaryRT()
+            after_primary_st = make_state(
+                seq=50,
+                game_ms=5000,
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                xp=13140,
+                health=hp_after,
+                max_health=1000,
+                power=mp_after,
+                max_power=1800,
+                combat=True,
+                pos_x=0.270,
+                pos_y=0.274,
+                attacker_guid='0xMOB2',
+            )
+
+            def fake_engage(st, guid, **_kw):
+                rt.attackers = {'0xMOB1': p_now[0], '0xMOB2': p_now[0]}
+                return FightResult('two_mob_primary_killed', guid, 140, st, after_primary_st)
+
+            def fake_ambush(st, source, **kw):
+                ambush_calls.append(dict(source=source, force_retreat=kw.get('force_retreat'), kite_mode=kw.get('kite_mode')))
+                rt.running = False
+                return dict(state=dict(st, combat=False), actions=['retreat' if kw.get('force_retreat') else 'fight'], decision='mocked')
+
+            cfg = PatrolConfig(
+                waypoints=((0.286, 0.274), (0.332, 0.280)),
+                bounds_box=DUSKWOOD_NORTH_BOX,
+                bounds_polygon=DUSKWOOD_NORTH_POLYGON,
+                bounds_exclusions=DUSKWOOD_NORTH_EXCLUSIONS,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                allowed_subzones=None,
+                time_budget_s=10.0,
+                enable_loot=False,
+                target_policy=TargetPolicy(min_level=19, max_level=23, max_health=620, min_player_hp_pct=85, min_player_mana_pct=70),
+            )
+            with patch('wowclient.patrol.engage_single_target', side_effect=fake_engage), \
+                 patch('wowclient.patrol.handle_ambush', side_effect=fake_ambush):
+                run_patrol(rt, cfg, escape_bounds_fn=duskwood_north_escape_bounds, lease_type=InstantLease)
+
+            self.assertEqual(len(ambush_calls), 1, label)
+            self.assertEqual(ambush_calls[0]['force_retreat'], expect_force_retreat, label)
+            self.assertEqual(ambush_calls[0]['kite_mode'], expect_kite_mode, label)
+
+    def test_three_plus_mob_add_retreats_immediately_without_hard_fighting(self):
+        from unittest.mock import patch
+        from wowclient.combat import NovaTracker, engage_single_target, handle_ambush
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.navigation import ClearedTrail, duskwood_north_escape_bounds
+        from wowclient.rotation import BlinkTracker
+
+        now = [0.0]
+        seq = [1]
+        sent_keys = []
+        trail = ClearedTrail()
+        trail.record(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.250, pos_y=0.274), force=True)
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                health=920,
+                max_health=967,
+                power=1500,
+                combat=True,
+                pos_x=0.286,
+                pos_y=0.274,
+                facing=1.5 * math.pi,
+                target_guid='0xMOB1',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_class=1,
+                target_level=20,
+                target_health=120,  # Even if primary is low HP, 3+ mobs must NOT hard-fight!
+                target_max_health=500,
+                spell_range=1,
+                known_spells=[116, 122, 133, 168, 1459, 1953, 2136],
+            )
+
+        res = engage_single_target(
+            read(),
+            '0xMOB1',
+            read=read,
+            send=lambda vk, down: sent_keys.append((vk, down)),
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            attacker_count=lambda _s, _g: 3,  # 3+ mobs!
+            nova_tracker=NovaTracker(25.0),
+            blink_tracker=BlinkTracker(15.5),
+            cleared_trail=trail,
+            in_bounds=duskwood_north_escape_bounds,
+            enable_two_mob_kite=True,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.outcome, 'multiple_attackers_3plus')
+        self.assertEqual(res.skill_stats['two_mob_kite_attempts'], 0)
+        self.assertEqual(res.skill_stats['multi_harvest_attempts'], 0)
+        self.assertEqual(sent_keys, [])
+
+        # Confirm handle_ambush(force_retreat=True) goes straight to retreat_with_nova without fighting.
+        ambush = AmbushResponse(clock=lambda: now[0])
+        ret_called = []
+
+        def fake_retreat(st, **kw):
+            ret_called.append(kw.get('cleared_trail'))
+            return dict(after=dict(st, combat=False), retreat_mode='cleared_trail_backtrack', combat_exit_passed=True)
+
+        with patch('wowclient.combat.retreat_with_nova', side_effect=fake_retreat):
+            out = handle_ambush(
+                read(),
+                'patrol_3plus_add_retreat',
+                ambush_state=ambush,
+                read=read,
+                send=lambda _vk, _d: None,
+                running=lambda: True,
+                multiple=lambda _s, _g: True,
+                cleared_trail=trail,
+                force_retreat=True,
+                clock=lambda: now[0],
+                sleep=lambda _dt: None,
+                lease_type=InstantLease,
+            )
+        self.assertEqual(out['actions'], ['retreat'])
+        self.assertEqual(out['decision'], 'forced_safe_retreat')
+        self.assertEqual(len(ret_called), 1)
+        self.assertIs(ret_called[0], trail)
+
+    def test_retreat_direction_cleared_trail_vs_perpendicular_river_and_no_forward_blink(self):
+        from unittest.mock import patch
+        from client_forward_escape import angle_error
+        from wowclient.combat import NovaTracker, retreat_with_nova
+        from wowclient.constants import (
+            DUSKWOOD_XY_RATIO,
+            HASH_ZONE_DUSKWOOD,
+            HASH_ZONE_ELWYNN_FOREST,
+            HASH_ZONE_WESTFALL,
+            VK_W,
+        )
+        blink_vk = ActionBarConfig().blink_key
+        from wowclient.navigation import (
+            ClearedTrail,
+            _duskwood_east_bank_return_heading,
+            choose_safe_retreat_decision,
+            duskwood_north_escape_bounds,
+            forward_vector,
+            needs_duskwood_east_bank_return,
+        )
+        from wowclient.rotation import BlinkTracker
+
+        # 1) Inland with cleared_trail behind player (facing East 1.5*pi toward mob):
+        #    MUST choose Option A (`cleared_trail_backtrack`), turning 180 deg West away from mob!
+        trail = ClearedTrail()
+        for px in (0.260, 0.280, 0.300, 0.320):
+            trail.record(make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=px, pos_y=0.278), force=True)
+        st_inland = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.332, pos_y=0.280, facing=1.5 * math.pi, combat=True)
+        dec_trail = choose_safe_retreat_decision(
+            st_inland,
+            cleared_trail=trail,
+            in_bounds=duskwood_north_escape_bounds,
+            avoid_forward_facing=True,
+        )
+        self.assertEqual(dec_trail['mode'], 'cleared_trail_backtrack')
+        vx_t, _vy_t = forward_vector(dec_trail['heading'], DUSKWOOD_XY_RATIO)
+        self.assertLess(vx_t, -0.60)  # Backtracks West along cleared trail, NOT East into mobs!
+        self.assertGreater(abs(angle_error(dec_trail['heading'], 1.5 * math.pi)), 2.5)
+
+        # 2) Near North Nazferiti River bank (0.372, 0.208) facing East along shore:
+        #    MUST choose Option B (`river_perpendicular_jump`, `north_nazferiti_river`) -> jump North!
+        st_north_bank = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.372, pos_y=0.208, facing=1.5 * math.pi, combat=True)
+        dec_north = choose_safe_retreat_decision(
+            st_north_bank,
+            cleared_trail=ClearedTrail(),
+            in_bounds=duskwood_north_escape_bounds,
+            avoid_forward_facing=True,
+        )
+        self.assertEqual(dec_north['mode'], 'river_perpendicular_jump')
+        self.assertEqual(dec_north['river_bank'], 'north_nazferiti_river')
+        _vx_n, vy_n = forward_vector(dec_north['heading'], DUSKWOOD_XY_RATIO)
+        self.assertLess(vy_n, -0.75)
+
+        # 3) Near West River bank (0.112, 0.305) facing South along shore:
+        #    MUST choose Option B (`river_perpendicular_jump`, `west_river`) -> jump due West (NOT parallel south)!
+        st_west_bank = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.112, pos_y=0.305, facing=math.pi, combat=True)
+        dec_west = choose_safe_retreat_decision(
+            st_west_bank,
+            cleared_trail=ClearedTrail(),
+            in_bounds=duskwood_north_escape_bounds,
+            avoid_forward_facing=True,
+        )
+        self.assertEqual(dec_west['mode'], 'river_perpendicular_jump')
+        self.assertEqual(dec_west['river_bank'], 'west_river')
+        self.assertAlmostEqual(angle_error(dec_west['heading'], math.pi / 2), 0.0, delta=0.05)
+
+        # 4) Redline guard: a trail point inside Raven Hill / Black Widows is NEVER selected!
+        bad_trail = ClearedTrail()
+        bad_trail.points.append((0.350, 0.330, HASH_ZONE_DUSKWOOD, 0, True))  # Black Widow Hatchlings
+        bad_trail.points.append((0.175, 0.360, HASH_ZONE_DUSKWOOD, 0, True))  # Mor'Ladim / Raven Hill
+        self.assertIsNone(bad_trail.backtrack_candidate(st_inland, in_bounds=duskwood_north_escape_bounds))
+
+        # 5) Turn-before-Blink & Turn-before-Run invariant: if `turn_and_confirm` fails,
+        #    `retreat_with_nova` MUST abort without pressing W or Blink!
+        sent_fail = []
+        now_f = [0.0]
+        seq_f = [1]
+
+        def read_f():
+            seq_f[0] += 1
+            now_f[0] += 0.05
+            return make_state(
+                seq=seq_f[0],
+                game_ms=int(now_f[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                health=600,
+                max_health=967,
+                power=1200,
+                combat=True,
+                pos_x=0.332,
+                pos_y=0.280,
+                facing=1.5 * math.pi,
+                known_spells=[116, 122, 133, 168, 1953],
+            )
+
+        with patch('wowclient.combat.turn_and_confirm', return_value=(None, [])):
+            rec_fail = retreat_with_nova(
+                read_f(),
+                read=read_f,
+                send=lambda vk, down: sent_fail.append((vk, down)),
+                running=lambda: True,
+                nova_tracker=NovaTracker(25.0),
+                blink_tracker=BlinkTracker(15.5),
+                cleared_trail=trail,
+                in_bounds=duskwood_north_escape_bounds,
+                clock=lambda: now_f[0],
+                sleep=lambda dt: now_f.__setitem__(0, now_f[0] + dt),
+                lease_type=InstantLease,
+            )
+        self.assertEqual(rec_fail.get('reason'), 'turn_unconfirmed')
+        self.assertEqual(rec_fail.get('retreat_mode'), 'cleared_trail_backtrack')
+        self.assertNotIn(VK_W, [vk for vk, _ in sent_fail])
+        self.assertNotIn(blink_vk, [vk for vk, _ in sent_fail])
+
+        # 6) Bidirectional river return: North Nazferiti River / Elwynn swims due South (pi),
+        #    West River / Westfall swims East (1.5*pi).
+        st_in_north_river = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.360, pos_y=0.165, swimming=True)
+        self.assertTrue(needs_duskwood_east_bank_return(st_in_north_river))
+        self.assertAlmostEqual(_duskwood_east_bank_return_heading(st_in_north_river), math.pi, places=4)
+        st_elwynn = make_state(map_id=0, zone_hash=HASH_ZONE_ELWYNN_FOREST, pos_x=0.360, pos_y=0.920)
+        self.assertTrue(needs_duskwood_east_bank_return(st_elwynn))
+        self.assertAlmostEqual(_duskwood_east_bank_return_heading(st_elwynn), math.pi, places=4)
+        st_westfall = make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.665, pos_y=0.350)
+        self.assertAlmostEqual(_duskwood_east_bank_return_heading(st_westfall), 1.5 * math.pi, places=4)
 
 
 if __name__ == '__main__':

@@ -47,8 +47,9 @@ class TargetPolicy:
     require_ordinary: bool = True
     require_in_range: bool = True
     excluded_name_hashes: frozenset = field(default_factory=lambda: frozenset({HASH_WILD_TURKEY, HASH_DUST_DEVIL}))
-    min_player_hp_pct: int = 95
-    min_player_mana: int = 300
+    min_player_hp_pct: int = 85
+    min_player_mana: int = 260
+    min_player_mana_pct: int = 70
 
 
 def effective_max_target_level(policy_max, player_level):
@@ -86,10 +87,10 @@ def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_
     return True
 
 
-def player_ready_to_pull(state, policy=None):
+def player_ready_to_pull(state, policy=None, *, max_power=None):
     p = policy or TargetPolicy()
     max_hp = state.get('max_health', 0)
-    return bool(
+    if not (
         max_hp > 0
         and not state.get('combat')
         and not state.get('dead')
@@ -98,7 +99,18 @@ def player_ready_to_pull(state, policy=None):
         and not state.get('game_menu')
         and state.get('health', 0) * 100 >= p.min_player_hp_pct * max_hp
         and state.get('power', 0) >= p.min_player_mana
-    )
+    ):
+        return False
+    min_mp_pct = int(getattr(p, 'min_player_mana_pct', 0) or 0)
+    if min_mp_pct > 0:
+        eff_max_mp = int(max_power or 0)
+        if eff_max_mp <= 0:
+            explicit_max = int(state.get('max_power') or 0)
+            floor_mp = estimated_mage_max_power_floor(state.get('level', 0))
+            eff_max_mp = max(explicit_max, floor_mp)
+        if eff_max_mp > 0 and state.get('power', 0) * 100 < min_mp_pct * eff_max_mp:
+            return False
+    return True
 
 
 def red_name_probes(image, *, region=(140, 255, 1840, 475), offsets=(45, 64), max_labels=2):
@@ -446,10 +458,11 @@ def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=Non
     return True, 'evocated', cur
 
 
-def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
+def rest_until_ready(runtime, *, min_hp_pct=85, min_mana=260,
+                     min_mana_pct=70,
                      target_mana_pct=80, eat_when_sitting_hp_pct=95,
-                     hp_only_target_pct=82, mp_trigger_pct=45,
-                     hp_only_min_mp_pct=55,
+                     hp_only_target_pct=87, mp_trigger_pct=70,
+                     hp_only_min_mp_pct=70,
                      use_consumables=True, auto_conjure=True,
                      conjure_min_mana=60, conjure_verify_s=2.6,
                      buff_verify_s=1.2,
@@ -459,12 +472,13 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
                      action_bar=None, timeout=45.0, max_transient_recoveries=3):
     """Recover HP/MP via conjured water/food while staying immediately interruptible by combat or death.
 
-    - Triggers rest when HP < `min_hp_pct` (default 80%) OR mana < `min_mana`.
+    - Triggers rest when HP < `min_hp_pct` (default 85%) OR mana < `max(min_mana, min_mana_pct% of max_power)`
+      (default 70%).
     - Trigger-reason routing (decoupled HP-only vs MP rest):
-      * Only requires drinking to `max(min_mana, target_mana_pct% of max_power)` (default 80%)
-        when `force_rest_to_target`, `power < min_mana`, OR entry mana < `mp_trigger_pct` (45%).
-      * When entered solely for low HP while `power >= min_mana` and `power >= hp_only_min_mp_pct`
-        (55%), recovers HP to `max(min_hp_pct, hp_only_target_pct)` (default 82%) and exits
+      * Only requires drinking/Evocation to `max(min_mp_floor, target_mana_pct% of max_power)` (default 80%)
+        when `force_rest_to_target`, `power < min_mp_floor`, OR entry mana < `mp_trigger_pct` (70%).
+      * When entered solely for low HP while `power >= min_mp_floor` and `power >= hp_only_min_mp_pct`
+        (70%), recovers HP to `max(min_hp_pct, hp_only_target_pct)` (default 87%) and exits
         immediately without forcing a water/drinking cycle.
     - Whenever sitting down to drink, also eats simultaneously if HP < `eat_when_sitting_hp_pct`
       (default 95%) so HP stays cleanly topped up.
@@ -529,6 +543,11 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
         return state
     init_max_mp = _effective_max_power(state)
     init_water_min_mp = effective_conjure_water_min_mana(state.get('level', 0), conjure_min_mana)
+    init_min_mp_abs = (
+        max(min_mana, int(min_mana_pct * init_max_mp / 100))
+        if (min_mana_pct and init_max_mp > 0)
+        else min_mana
+    )
     need_cold_conjure_mp = bool(
         use_consumables
         and auto_conjure
@@ -539,24 +558,33 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
         and state['power'] < init_water_min_mp
     )
     init_mp_gate = (
-        max(min_mana, int(target_mana_pct * init_max_mp / 100))
+        max(init_min_mp_abs, int(target_mana_pct * init_max_mp / 100))
         if (force_rest_to_target and target_mana_pct and init_max_mp > 0)
-        else max(min_mana, init_water_min_mp) if need_cold_conjure_mp
-        else min_mana
+        else max(init_min_mp_abs, init_water_min_mp) if need_cold_conjure_mp
+        else init_min_mp_abs
     )
     if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= init_mp_gate:
         return state
 
-    # Trigger-reason routing:
-    # Only enforce full drinking to `target_mana_pct` (80%) when mana triggered rest
-    # (`power < min_mana`, `power < mp_trigger_pct` [45%], `need_cold_conjure_mp`, or `force_rest_to_target`).
-    # When entered solely for low HP while mana >= hp_only_min_mp_pct (55%), recover HP
-    # to `max(min_hp_pct, hp_only_target_pct)` (82%) and exit immediately without drinking.
+    # Trigger-reason routing (Top 1 decoupled HP-only vs MP rest):
+    # Only enforce full drinking/Evocation to `target_mana_pct` (80%) when mana triggered rest
+    # (`power < min_mp_floor`, `power < mp_trigger_pct` [70%], `need_cold_conjure_mp`, or `force_rest_to_target`).
+    # When entered solely for low HP while mana >= `min_mana_pct` (70%) and >= `hp_only_min_mp_pct` (70%),
+    # recover HP to `max(min_hp_pct, hp_only_target_pct)` (87%) and exit immediately without drinking.
+    mp_trigger_gate = (
+        max(init_min_mp_abs, int(mp_trigger_pct * init_max_mp / 100))
+        if (mp_trigger_pct and init_max_mp > 0)
+        else init_min_mp_abs
+    )
+    hp_only_mp_ok = (
+        state['power'] >= init_min_mp_abs
+        and (init_max_mp <= 0 or state['power'] * 100 >= hp_only_min_mp_pct * init_max_mp)
+    )
     require_full_mana = bool(
         force_rest_to_target
         or need_cold_conjure_mp
-        or state['power'] < min_mana
-        or (init_max_mp > 0 and state['power'] * 100 < mp_trigger_pct * init_max_mp)
+        or state['power'] < mp_trigger_gate
+        or not hp_only_mp_ok
     )
     hp_goal_pct = min_hp_pct if require_full_mana else max(min_hp_pct, hp_only_target_pct)
 
@@ -605,10 +633,17 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
             and not conjured_water
             and bar.conjure_water_key is not None
         )
-        if water_unavailable or not require_full_mana:
+        cur_min_mp_abs = (
+            max(min_mana, int(min_mana_pct * max_mp / 100))
+            if (min_mana_pct and max_mp > 0)
+            else min_mana
+        )
+        if water_unavailable:
             target_mp = min_mana
+        elif not require_full_mana:
+            target_mp = cur_min_mp_abs
         else:
-            target_mp = max(min_mana, int(target_mana_pct * max_mp / 100)) if (target_mana_pct and max_mp > 0) else min_mana
+            target_mp = max(cur_min_mp_abs, int(target_mana_pct * max_mp / 100)) if (target_mana_pct and max_mp > 0) else cur_min_mp_abs
         need_hp = state['max_health'] > 0 and state['health'] * 100 < hp_goal_pct * state['max_health']
         need_mp = state['power'] < target_mp
         if not need_hp and not need_mp and not need_conjure_water:
@@ -862,7 +897,8 @@ def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=20,
     return state, casts_done, casts_done * per_cast
 
 
-def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
+def ensure_mage_ready(runtime, state=None, *, min_hp_pct=85, min_mana=260,
+                      min_mana_pct=70,
                       target_mana_pct=80, eat_when_sitting_hp_pct=95,
                       use_consumables=True, auto_conjure=True,
                       conjure_min_mana=60, buff_min_mana=60,
@@ -1073,11 +1109,16 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
             and bar.conjure_water_key is not None
             and state.get('power', 0) < water_min_mp
         )
-        low_startup_mp = bool(max_mp > 0 and state.get('power', 0) * 100 < 45 * max_mp)
+        low_startup_mp = bool(max_mp > 0 and min_mana_pct and state.get('power', 0) * 100 < min_mana_pct * max_mp)
+        min_mp_abs = (
+            max(min_mana, int(min_mana_pct * max_mp / 100))
+            if (min_mana_pct and max_mp > 0)
+            else min_mana
+        )
         mp_gate = (
             _target_mp_for(state) if conjured_batch
-            else max(min_mana, water_min_mp) if need_water_conjure_mp
-            else min_mana
+            else max(min_mp_abs, water_min_mp) if need_water_conjure_mp
+            else min_mp_abs
         )
         needs_rest = (
             (max_hp > 0 and state.get('health', 0) * 100 < min_hp_pct * max_hp)
@@ -1094,6 +1135,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
                 runtime,
                 min_hp_pct=min_hp_pct,
                 min_mana=min_mana,
+                min_mana_pct=min_mana_pct,
                 target_mana_pct=target_mana_pct,
                 eat_when_sitting_hp_pct=eat_when_sitting_hp_pct,
                 use_consumables=use_consumables,

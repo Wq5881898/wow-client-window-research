@@ -973,7 +973,7 @@ def cmd_bind_spells(args):
 def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
                        stop_at_level=None, bag_full_limit=0,
                        min_level=None, max_level=None, max_target_hp=None,
-                       min_hp_pct=80, min_mana=260,
+                       min_hp_pct=85, min_mana=260, min_mana_pct=70,
                        no_loot=False, auto_loot=False, no_consumables=False,
                        nova_key=None, fire_blast_key=None, blink_key=None,
                        icy_veins_key=None, evocation_key=None,
@@ -1082,6 +1082,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         excluded_name_hashes=excluded_hashes,
         min_player_hp_pct=min_hp_pct,
         min_player_mana=min_mana,
+        min_player_mana_pct=min_mana_pct,
     )
     cfg = PatrolConfig(
         waypoints=wps,
@@ -1128,6 +1129,7 @@ def cmd_patrol(args):
         max_target_hp=args.max_target_hp,
         min_hp_pct=args.min_hp_pct,
         min_mana=args.min_mana,
+        min_mana_pct=getattr(args, 'min_mana_pct', 70),
         no_loot=args.no_loot,
         auto_loot=args.auto_loot,
         no_consumables=args.no_consumables,
@@ -1459,8 +1461,9 @@ def build_parser():
     p_pat.add_argument('--min-level', type=int, default=None, help='Minimum ordinary target level (profile default: 7 Eastvale / 9 Westfall)')
     p_pat.add_argument('--max-level', type=int, default=None, help='Maximum ordinary target level (profile default: 10 Eastvale / 13 Westfall)')
     p_pat.add_argument('--max-target-hp', type=int, default=None, help='Maximum ordinary target max_health (profile default: 180 Eastvale / 290 Westfall)')
-    p_pat.add_argument('--min-hp-pct', type=int, default=80)
+    p_pat.add_argument('--min-hp-pct', type=int, default=85)
     p_pat.add_argument('--min-mana', type=int, default=260)
+    p_pat.add_argument('--min-mana-pct', type=int, default=70)
     p_pat.add_argument('--no-loot', action='store_true')
     p_pat.add_argument('--auto-loot', action='store_true')
     p_pat.add_argument('--consumables', action='store_true', default=True, help='Use conjured water/food (default: enabled)')
@@ -1498,8 +1501,9 @@ def build_parser():
     p_auto.add_argument('--min-level', type=int, default=None)
     p_auto.add_argument('--max-level', type=int, default=None)
     p_auto.add_argument('--max-target-hp', type=int, default=None)
-    p_auto.add_argument('--min-hp-pct', type=int, default=80)
+    p_auto.add_argument('--min-hp-pct', type=int, default=85)
     p_auto.add_argument('--min-mana', type=int, default=260)
+    p_auto.add_argument('--min-mana-pct', type=int, default=70)
     p_auto.add_argument('--no-loot', action='store_true')
     p_auto.add_argument('--auto-loot', action='store_true')
     p_auto.add_argument('--no-consumables', action='store_true')

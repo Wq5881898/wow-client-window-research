@@ -170,6 +170,7 @@ class CombatContext:
     turns_used: int = 0
     not_ready_retries: int = 0
     multi_harvest_used: bool = False
+    two_mob_kite_used: bool = False
     last_fb_oor_primary_casts: int = -999
     casts: list = field(default_factory=list)
     facing_turns: list = field(default_factory=list)
@@ -190,6 +191,12 @@ class CombatContext:
         overkill_kills_saved=0,
         multi_harvest_attempts=0,
         multi_harvest_kills=0,
+        two_mob_kite_attempts=0,
+        two_mob_kite_succeeded=0,
+        two_mob_primary_kills=0,
+        second_mob_kites=0,
+        kite_blink_attempts=0,
+        kite_blink_succeeded=0,
     ))
 
     def primary_casts_started(self):

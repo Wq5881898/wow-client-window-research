@@ -782,33 +782,74 @@ DUSKWOOD_WEST_RIVER_WATER_X = 0.088
 DUSKWOOD_WEST_RIVER_RETURN_X = 0.095
 DUSKWOOD_EAST_DRY_LAND_X = 0.100
 EAST_HEADING = 1.5 * math.pi
+SOUTH_HEADING = math.pi
+
+# Nazferiti River north-bank shoreline polyline along Duskwood North (x=0.092..0.428).
+# Water lies immediately north (`y < duskwood_north_river_y(x)`) toward Elwynn Forest.
+DUSKWOOD_NORTH_RIVER_POLYLINE = (
+    (0.0920, 0.2400),
+    (0.1600, 0.2330),
+    (0.2600, 0.2330),
+    (0.3150, 0.2060),
+    (0.3650, 0.1740),
+    (0.4280, 0.1720),
+)
+
+
+def duskwood_north_river_y(x):
+    """Interpolate the Northern Nazferiti River water edge `y` for Duskwood map coordinate `x`."""
+    pts = DUSKWOOD_NORTH_RIVER_POLYLINE
+    px = float(x)
+    if px <= pts[0][0]:
+        return pts[0][1]
+    if px >= pts[-1][0]:
+        return pts[-1][1]
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+        if x1 <= px <= x2:
+            if abs(x2 - x1) < 1e-9:
+                return min(y1, y2)
+            t = (px - x1) / (x2 - x1)
+            return y1 + t * (y2 - y1)
+    return pts[-1][1]
 
 
 def is_duskwood_east_dry_land(state, *, dry_x=DUSKWOOD_EAST_DRY_LAND_X):
-    """True when the character is confirmed back on Duskwood east bank dry land."""
+    """True when the character is confirmed back on Duskwood dry land (east of West River & south of North River)."""
     if state.get('map_id', 0) != 0:
         return False
     if state.get('zone_hash') != HASH_ZONE_DUSKWOOD:
         return False
     if state.get('swimming') or state.get('in_water'):
         return False
-    return bool(state.get('pos_x', 0.0) >= dry_x)
+    x = float(state.get('pos_x', 0.0) or 0.0)
+    y = float(state.get('pos_y', 0.0) or 0.0)
+    if x < dry_x:
+        return False
+    if 0.0920 <= x <= 0.4320 and y < duskwood_north_river_y(x) + 0.0080:
+        return False
+    return True
 
 
 def needs_duskwood_east_bank_return(state, *, river_x=DUSKWOOD_WEST_RIVER_RETURN_X,
                                     any_non_duskwood=True):
-    """True after Duskwood NW west-river escape when still in river or across in Westfall.
+    """True after Duskwood west/north river escape when still in river or across in Westfall/Elwynn.
 
     Triggers when alive, on Eastern Kingdoms (`map_id == 0`), and either:
-      - In Duskwood (`zone_hash == 16437`) with `pos_x < river_x` (default `0.095`) or `swimming`/`in_water`, OR
-      - Crossed out of Duskwood (e.g. Westfall east bank `zone_hash == 36615`).
+      - In Duskwood (`zone_hash == 16437`) with `pos_x < river_x` (default `0.095`),
+        north of the Nazferiti River bank (`pos_y < duskwood_north_river_y(x) + 0.004`),
+        or `swimming`/`in_water`, OR
+      - Crossed out of Duskwood (e.g. Westfall `zone_hash == 36615` or Elwynn `48885`).
     """
     if state.get('dead') or state.get('map_id', 0) != 0:
         return False
     zone = state.get('zone_hash')
     if zone == HASH_ZONE_DUSKWOOD:
+        x = float(state.get('pos_x', 1.0) or 0.0)
+        y = float(state.get('pos_y', 0.5) or 0.0)
+        in_north_river = (0.0920 <= x <= 0.4320 and y < duskwood_north_river_y(x) + 0.0040)
         return bool(
-            state.get('pos_x', 1.0) < river_x
+            x < river_x
+            or in_north_river
             or state.get('swimming')
             or state.get('in_water')
         )
@@ -820,15 +861,12 @@ def needs_duskwood_east_bank_return(state, *, river_x=DUSKWOOD_WEST_RIVER_RETURN
 
 
 def _duskwood_east_bank_return_heading(state):
-    """Choose east-bank return heading that clears both Sven's Camp tents and the SW mob pack.
-
-    Escapes from the SW bank (`Duskwood y > 0.405` -> `Westfall y > 0.425`) previously swam due
-    East straight back into the dense SW riverbank mob pack (`y > 0.41`), triggering repeated
-    river-return combat loops. Angling ENE (`EAST_HEADING + delta`, decreasing y) steers the
-    crossing into the safe inner loop (`Duskwood y <= 0.39`, south of Sven's Camp `y <= 0.358`).
-    """
+    """Choose river-return heading back onto Duskwood dry land (East from West River, South from North River)."""
     zone = state.get('zone_hash')
+    x = float(state.get('pos_x', 0.0) or 0.0)
     y = float(state.get('pos_y', 0.0) or 0.0)
+    if zone == HASH_ZONE_ELWYNN_FOREST:
+        return SOUTH_HEADING
     if zone == HASH_ZONE_WESTFALL:
         if y > 0.435:
             return (EAST_HEADING + 0.52) % math.tau
@@ -836,6 +874,9 @@ def _duskwood_east_bank_return_heading(state):
             return (EAST_HEADING + 0.32) % math.tau
         return EAST_HEADING
     if zone == HASH_ZONE_DUSKWOOD:
+        if x >= 0.1120 and y < duskwood_north_river_y(x) + 0.0160:
+            # Returning from Northern Nazferiti River: swim South back onto Duskwood north bank.
+            return SOUTH_HEADING
         if y > 0.405:
             return (EAST_HEADING + 0.55) % math.tau
         if y > 0.390:
@@ -1043,11 +1084,414 @@ def is_in_water(state, *, westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
         return True
     zone = state.get('zone_hash')
     x = state.get('pos_x', 0.5)
+    y = state.get('pos_y', 0.5)
     if zone == HASH_ZONE_DUSKWOOD and x < duskwood_river_x:
+        return True
+    if zone == HASH_ZONE_DUSKWOOD and 0.0920 <= x <= 0.4320 and y < duskwood_north_river_y(x):
         return True
     if zone == HASH_ZONE_WESTFALL and x > westfall_dry_x:
         return True
     return False
+
+
+def _point_in_hard_danger(state, pt, in_bounds):
+    """Return True if map coordinate `pt=(x, y)` lies inside `in_bounds` hard danger / exclusions."""
+    if in_bounds is None:
+        return False
+    probe = dict(state, pos_x=float(pt[0]), pos_y=float(pt[1]))
+    hard_fn = getattr(in_bounds, 'hard_danger_fn', None)
+    if hard_fn is not None and hard_fn(probe):
+        return True
+    excl = getattr(in_bounds, 'exclusion_boxes', None)
+    if excl:
+        px, py = float(pt[0]), float(pt[1])
+        for ex0, ex1, ey0, ey1 in excl:
+            if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                return True
+    return False
+
+
+def _segment_hits_hard_danger(state, start_pt, end_pt, in_bounds, *, steps=4):
+    """Return True if any sample along `start_pt -> end_pt` enters a hard-danger zone."""
+    if in_bounds is None:
+        return False
+    x0, y0 = float(start_pt[0]), float(start_pt[1])
+    x1, y1 = float(end_pt[0]), float(end_pt[1])
+    for i in range(1, steps + 1):
+        t = i / float(steps)
+        if _point_in_hard_danger(state, (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t), in_bounds):
+            return True
+    return False
+
+
+def _ray_hits_hard_danger(state, heading, in_bounds, *, xy_ratio=None, dists=(0.006, 0.013, 0.022)):
+    """Return True if stepping along `heading` hits a hard-danger zone within `dists`."""
+    if in_bounds is None:
+        return False
+    ratio = xy_ratio
+    if ratio is None:
+        ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    vx, vy = forward_vector(heading % math.tau, ratio)
+    px, py = float(state.get('pos_x', 0.0)), float(state.get('pos_y', 0.0))
+    for d in dists:
+        if _point_in_hard_danger(state, (px + vx * d, py + vy * d), in_bounds):
+            return True
+    return False
+
+
+class ClearedTrail:
+    """Rolling trail of recently traversed and cleared safe coordinates for retreat & 2-mob kiting.
+
+    Records safe out-of-combat positions while patrolling/approaching and immediately after
+    clean kills so the mage always knows which direction behind it is already cleared.
+    """
+
+    def __init__(self, *, max_points=48, min_step=0.0040):
+        self.max_points = int(max_points)
+        self.min_step = float(min_step)
+        self.points = []  # list of (x, y, zone_hash, map_id, cleared_flag)
+
+    def clear(self):
+        self.points.clear()
+
+    def __len__(self):
+        return len(self.points)
+
+    def record(self, state, *, force=False, cleared=False, in_bounds=None):
+        """Record `state`'s position if alive, on dry land, and outside hard danger."""
+        if not state or state.get('dead'):
+            return False
+        if state.get('swimming') or state.get('in_water') or is_in_water(state):
+            return False
+        if in_bounds is not None and _point_in_hard_danger(state, xy(state), in_bounds):
+            return False
+        x, y = xy(state)
+        zone = state.get('zone_hash')
+        map_id = state.get('map_id', 0)
+        ratio = DUSKWOOD_XY_RATIO if zone == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        if self.points:
+            lx, ly, lzone, lmap, _ = self.points[-1]
+            if lzone != zone or lmap != map_id:
+                self.points.clear()
+            elif not force and world_dist((x, y), (lx, ly), ratio) < self.min_step:
+                if cleared:
+                    self.points[-1] = (x, y, zone, map_id, True)
+                    return True
+                return False
+        self.points.append((float(x), float(y), zone, map_id, bool(cleared)))
+        if len(self.points) > self.max_points:
+            del self.points[:-self.max_points]
+        return True
+
+    def record_cleared(self, state, *, in_bounds=None):
+        """Explicitly mark `state`'s current spot as a cleared safe anchor (e.g. after a kill)."""
+        return self.record(state, force=True, cleared=True, in_bounds=in_bounds)
+
+    def backtrack_candidate(self, state, *, in_bounds=None, min_dist=0.0060,
+                            max_dist=0.0900, avoid_facing=None, min_away_rad=1.05):
+        """Find the safest recently-cleared backtrack anchor behind `state`.
+
+        Prefers anchors at distance `>= min_dist` (ideal ~0.015..0.045) that are clear of
+        `in_bounds` hard danger and, when `avoid_facing` is set, point away from the mob
+        (`abs(angle_error(heading, avoid_facing)) >= min_away_rad`).
+        Returns `dict(heading, anchor, dist, away_rad, cleared)` or `None`.
+        """
+        if not self.points or not state:
+            return None
+        cur = xy(state)
+        zone = state.get('zone_hash')
+        map_id = state.get('map_id', 0)
+        ratio = DUSKWOOD_XY_RATIO if zone == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+
+        best_away = None
+        best_any = None
+        for idx in range(len(self.points) - 1, -1, -1):
+            px, py, pzone, pmap, was_cleared = self.points[idx]
+            if pzone != zone or pmap != map_id:
+                continue
+            d = world_dist(cur, (px, py), ratio)
+            if d < min_dist or d > max_dist:
+                continue
+            if _segment_hits_hard_danger(state, cur, (px, py), in_bounds, steps=4):
+                continue
+            h = heading_to(cur, (px, py), xy_ratio=ratio)
+            if _ray_hits_hard_danger(state, h, in_bounds, xy_ratio=ratio, dists=(0.006, 0.013)):
+                continue
+            away_rad = abs(angle_error(h, avoid_facing % math.tau)) if avoid_facing is not None else math.pi
+            # Score: prefer recent cleared anchors at ~0.018..0.045 distance cleanly behind avoid_facing.
+            recency_bonus = (len(self.points) - 1 - idx) * 0.0015
+            ideal_dist_pen = abs(d - 0.028) * 1.4
+            cleared_bonus = -0.006 if was_cleared else 0.0
+            away_bonus = -0.012 * (away_rad / math.pi)
+            score = ideal_dist_pen + recency_bonus + cleared_bonus + away_bonus
+            cand = dict(
+                heading=h % math.tau,
+                anchor=(px, py),
+                dist=d,
+                away_rad=away_rad,
+                cleared=bool(was_cleared),
+                score=score,
+            )
+            if avoid_facing is None or away_rad >= min_away_rad:
+                if best_away is None or cand['score'] < best_away['score']:
+                    best_away = cand
+            if best_any is None or cand['score'] < best_any['score']:
+                best_any = cand
+        if best_away is not None:
+            return best_away
+        if avoid_facing is None:
+            return best_any
+        return None
+
+
+def _closest_point_on_segment_scaled(pt, a, b, xy_ratio):
+    """Return `(closest_pt, scaled_dist)` from `pt` to segment `a->b` in aspect-corrected space."""
+    px, py = pt[0] / xy_ratio, pt[1]
+    ax, ay = a[0] / xy_ratio, a[1]
+    bx, by = b[0] / xy_ratio, b[1]
+    dx, dy = bx - ax, by - ay
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-12:
+        t = 0.0
+    else:
+        t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len_sq))
+    cx_s = ax + t * dx
+    cy_s = ay + t * dy
+    dist = math.hypot(px - cx_s, py - cy_s)
+    return (cx_s * xy_ratio, cy_s), dist
+
+
+def nearest_river_escape(state, *, in_bounds=None, max_dist=0.0580,
+                         north_max_dist=0.0450, west_max_dist=None):
+    """Compute shortest perpendicular jump into Duskwood's West River or North Nazferiti River.
+
+    Returns `dict(heading, target, dist, bank)` when within `west_max_dist`/`north_max_dist`
+    of a safe river entry (strictly avoiding land redlines such as Sven's Camp tents, Lupos,
+    Raven Hill, Black Widows), or `None` when inland / outside Duskwood.
+    """
+    if not state or state.get('map_id', 0) != 0:
+        return None
+    zone = state.get('zone_hash')
+    if zone == HASH_ZONE_WESTFALL:
+        return dict(heading=math.pi / 2, target=(0.650, state.get('pos_y', 0.40)), dist=0.0, bank='westfall_shore')
+    if zone == HASH_ZONE_ELWYNN_FOREST:
+        return dict(heading=0.0, target=(state.get('pos_x', 0.30), 0.80), dist=0.0, bank='elwynn_north_shore')
+    if zone != HASH_ZONE_DUSKWOOD:
+        return None
+
+    eff_west_max = float(max_dist if west_max_dist is None else west_max_dist)
+    eff_north_max = float(min(max_dist, north_max_dist) if north_max_dist is not None else max_dist)
+    x, y = xy(state)
+    candidates = []
+
+    # Candidate 1: West River (runs N-S along x ~= 0.080, y in [0.240, 0.520]).
+    if 0.2400 <= y <= 0.5300:
+        if 0.3180 <= y <= 0.3620:
+            # Clear Sven's Camp tents (0.070..0.096, 0.325..0.358) via WSW river opening
+            # just south of the tents, never running parallel down the entire riverbank.
+            sven_exits = (
+                (0.0680, max(y + 0.032, 0.3680)),
+            )
+            best_sven = None
+            for tgt in sven_exits:
+                d_s = world_dist((x, y), tgt, DUSKWOOD_XY_RATIO)
+                if not _segment_hits_hard_danger(state, (x, y), tgt, in_bounds, steps=5):
+                    if best_sven is None or d_s < best_sven[0]:
+                        best_sven = (d_s, tgt)
+            if best_sven is not None and best_sven[0] <= eff_west_max + 0.025:
+                d_s, tgt = best_sven
+                candidates.append(dict(
+                    heading=heading_to((x, y), tgt, xy_ratio=DUSKWOOD_XY_RATIO) % math.tau,
+                    target=tgt,
+                    dist=d_s,
+                    bank='west_river',
+                ))
+        else:
+            west_target = (min(x - 0.008, 0.0800), y)
+            d_w = max(0.0, (x - 0.0840) / DUSKWOOD_XY_RATIO)
+            if d_w <= eff_west_max and not _segment_hits_hard_danger(state, (x, y), west_target, in_bounds, steps=4):
+                candidates.append(dict(
+                    heading=math.pi / 2,  # Exact perpendicular due West into West River
+                    target=west_target,
+                    dist=d_w,
+                    bank='west_river',
+                ))
+
+    # Candidate 2: North Nazferiti River (runs W-E/NE along DUSKWOOD_NORTH_RIVER_POLYLINE).
+    if 0.0900 <= x <= 0.4320:
+        best_n_pt = None
+        best_n_dist = None
+        pts = DUSKWOOD_NORTH_RIVER_POLYLINE
+        for a, b in zip(pts, pts[1:]):
+            cpt, cdist = _closest_point_on_segment_scaled((x, y), a, b, DUSKWOOD_XY_RATIO)
+            if best_n_dist is None or cdist < best_n_dist:
+                best_n_dist = cdist
+                best_n_pt = cpt
+        if best_n_pt is not None and best_n_dist <= eff_north_max:
+            # Push target slightly into the water north of the bank edge so heading is strictly perpendicular into river.
+            if best_n_dist < 1e-4:
+                n_heading = 0.0
+                water_target = (x, y - 0.015)
+            else:
+                n_heading = heading_to((x, y), best_n_pt, xy_ratio=DUSKWOOD_XY_RATIO) % math.tau
+                vx_n, vy_n = forward_vector(n_heading, DUSKWOOD_XY_RATIO)
+                water_target = (best_n_pt[0] + vx_n * 0.010, best_n_pt[1] + vy_n * 0.010)
+            if not _segment_hits_hard_danger(state, (x, y), water_target, in_bounds, steps=4):
+                candidates.append(dict(
+                    heading=n_heading,
+                    target=water_target,
+                    dist=best_n_dist,
+                    bank='north_nazferiti_river',
+                ))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c['dist'])
+    return candidates[0]
+
+
+def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
+                                 fallback_heading_fn=None, attempt=0,
+                                 prev_heading=None, avoid_forward_facing=True,
+                                 max_turn=math.pi / 2):
+    """Choose safe retreat direction strictly between Option A (cleared trail) and Option B (perpendicular river jump).
+
+    Never runs forward into mobs along `state['facing']` (when `avoid_forward_facing=True` and a
+    safe away-direction exists) and never runs parallel along a riverbank into unknown territory.
+    All candidates are validated against `in_bounds` hard-danger redlines (Raven Hill, Black Widows,
+    Forlorn Rowe, Lupos, Sven's Camp, Twilight Grove).
+    """
+    facing = float(state.get('facing', 0.0) or 0.0) % math.tau
+    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    avoid_f = facing if (avoid_forward_facing and prev_heading is None) else None
+
+    trail_obj = cleared_trail if hasattr(cleared_trail, 'backtrack_candidate') else None
+    opt_a = None
+    if trail_obj is not None:
+        opt_a = trail_obj.backtrack_candidate(
+            state,
+            in_bounds=in_bounds,
+            avoid_facing=avoid_f,
+            min_away_rad=1.05,
+        )
+
+    opt_b = nearest_river_escape(state, in_bounds=in_bounds, max_dist=0.0550)
+    if opt_b is not None and avoid_f is not None:
+        opt_b = dict(opt_b, away_rad=abs(angle_error(opt_b['heading'], avoid_f)))
+    elif opt_b is not None:
+        opt_b = dict(opt_b, away_rad=math.pi)
+
+    def _finalize(heading, mode, reason, *, anchor=None, river_bank=None, dist=None):
+        h = clamp_escape_heading(heading % math.tau, prev_heading, max_turn=max_turn)
+        return dict(
+            heading=h % math.tau,
+            mode=mode,
+            reason=reason,
+            anchor=anchor,
+            river_bank=river_bank,
+            dist=dist,
+        )
+
+    # Arbitrate strictly between Option A (cleared_trail backtrack) and Option B (perpendicular river jump).
+    if opt_a is not None and opt_b is not None:
+        b_into_mob = (avoid_f is not None and opt_b['away_rad'] < 0.85)
+        if b_into_mob:
+            return _finalize(
+                opt_a['heading'],
+                'cleared_trail_backtrack',
+                'river_blocked_by_mob_use_trail',
+                anchor=opt_a['anchor'],
+                dist=opt_a['dist'],
+            )
+        # Close to riverbank (<= 0.032 ~ 45yd) and river is closer/comparable: jump straight into river!
+        river_preferred = (opt_b['dist'] <= 0.0320 and opt_b['dist'] <= opt_a['dist'] * 1.20)
+        if river_preferred:
+            if attempt % 2 == 0:
+                return _finalize(
+                    opt_b['heading'],
+                    'river_perpendicular_jump',
+                    f"near_{opt_b['bank']}_perpendicular_jump",
+                    anchor=opt_b['target'],
+                    river_bank=opt_b['bank'],
+                    dist=opt_b['dist'],
+                )
+            return _finalize(
+                opt_a['heading'],
+                'cleared_trail_backtrack',
+                'alternate_cleared_trail',
+                anchor=opt_a['anchor'],
+                dist=opt_a['dist'],
+            )
+        # Otherwise prefer backtracking along our recently cleared trail (with river as alternate).
+        if attempt % 2 == 0:
+            return _finalize(
+                opt_a['heading'],
+                'cleared_trail_backtrack',
+                'cleared_trail_safer_than_river',
+                anchor=opt_a['anchor'],
+                dist=opt_a['dist'],
+            )
+        return _finalize(
+            opt_b['heading'],
+            'river_perpendicular_jump',
+            f"alternate_{opt_b['bank']}_jump",
+            anchor=opt_b['target'],
+            river_bank=opt_b['bank'],
+            dist=opt_b['dist'],
+        )
+
+    if opt_b is not None and not (avoid_f is not None and opt_b['away_rad'] < 0.75):
+        return _finalize(
+            opt_b['heading'],
+            'river_perpendicular_jump',
+            f"direct_{opt_b['bank']}_perpendicular_jump",
+            anchor=opt_b['target'],
+            river_bank=opt_b['bank'],
+            dist=opt_b['dist'],
+        )
+
+    if opt_a is not None:
+        return _finalize(
+            opt_a['heading'],
+            'cleared_trail_backtrack',
+            'cleared_trail_only',
+            anchor=opt_a['anchor'],
+            dist=opt_a['dist'],
+        )
+
+    # Even if river is slightly ahead of facing, if there is no cleared trail and we're right on the bank,
+    # still prefer perpendicular river jump over running parallel down the unknown shore.
+    if opt_b is not None and opt_b['dist'] <= 0.0350:
+        return _finalize(
+            opt_b['heading'],
+            'river_perpendicular_jump',
+            f"bank_fallback_{opt_b['bank']}_jump",
+            anchor=opt_b['target'],
+            river_bank=opt_b['bank'],
+            dist=opt_b['dist'],
+        )
+
+    # Safe fallback (e.g. inland with no trail history): call fallback_heading_fn, then guard against
+    # running forward into mobs along `avoid_f`!
+    fb_h = None
+    if fallback_heading_fn is not None:
+        try:
+            fb_h = fallback_heading_fn(state, attempt=attempt, prev_heading=prev_heading)
+        except TypeError:
+            fb_h = fallback_heading_fn(state)
+    if fb_h is None:
+        fb_h = (facing + math.pi) % math.tau
+
+    if avoid_f is not None and abs(angle_error(fb_h % math.tau, avoid_f)) < 1.05:
+        # Fallback pointed straight ahead into the mob! Turn explicitly to the safest rear/flank
+        # direction that clears all hard-danger redlines.
+        opp = (avoid_f + math.pi) % math.tau
+        for delta in (0.0, 0.45, -0.45, 0.90, -0.90, 1.35, -1.35):
+            cand_h = (opp + delta) % math.tau
+            if not _ray_hits_hard_danger(state, cand_h, in_bounds, xy_ratio=xy_ratio):
+                return _finalize(cand_h, 'safe_rear_turn', 'avoid_forward_into_mob')
+
+    return _finalize(fb_h, 'safe_fallback', 'fallback_heading')
 
 
 def duskwood_nw_escape_bounds(state):
@@ -1072,6 +1516,7 @@ def _duskwood_nw_hard_danger(state):
     Western river crossing (`x < 0.0880`), south road to West Bridge (`y > 0.5050`), and
     adjacent safe zones (`HASH_ZONE_WESTFALL`, `HASH_ZONE_ELWYNN_FOREST`) are explicitly
     ALLOWED as emergency escape and corpse-revive exit corridors.
+    (Expanded `duskwood_north_escape_bounds` additionally enables Northern Nazferiti River jumps.)
     """
     if state.get('map_id') != 0:
         return True
@@ -1101,8 +1546,48 @@ def _duskwood_nw_west_river_escape_ok(state, heading):
         return True
     if zone == HASH_ZONE_DUSKWOOD:
         x, y = state['pos_x'], state['pos_y']
-        return x <= 0.1550 and y >= 0.2800 and not _duskwood_nw_hard_danger(state)
+        return x <= 0.1550 and y >= 0.2450 and not _duskwood_nw_hard_danger(state)
     return False
+
+
+def _duskwood_north_river_escape_ok(state, heading):
+    """True when jumping perpendicularly North into the Nazferiti River or crossing to Elwynn."""
+    if state.get('map_id') != 0:
+        return False
+    vx, vy = forward_vector(heading % math.tau, DUSKWOOD_XY_RATIO)
+    if vy > -0.35:
+        return False
+    zone = state.get('zone_hash')
+    if zone == HASH_ZONE_ELWYNN_FOREST:
+        return True
+    if zone == HASH_ZONE_DUSKWOOD:
+        x, y = state['pos_x'], state['pos_y']
+        return (
+            0.0920 <= x <= 0.4320
+            and y <= duskwood_north_river_y(x) + 0.0650
+            and not _duskwood_north_hard_danger(state)
+        )
+    return False
+
+
+def _duskwood_nw_corridor_escape_ok(state, heading):
+    """Approve perpendicular West River or North Nazferiti River escape corridors in Duskwood NW."""
+    if _duskwood_nw_west_river_escape_ok(state, heading):
+        return True
+    if state.get('map_id') == 0 and state.get('zone_hash') == HASH_ZONE_DUSKWOOD:
+        x, y = state['pos_x'], state['pos_y']
+        if x <= 0.2050 and y <= duskwood_north_river_y(x) + 0.0550 and not _duskwood_nw_hard_danger(state):
+            _vx, vy = forward_vector(heading % math.tau, DUSKWOOD_XY_RATIO)
+            return vy < -0.35
+    return state.get('zone_hash') == HASH_ZONE_ELWYNN_FOREST
+
+
+def _duskwood_north_corridor_escape_ok(state, heading):
+    """Approve perpendicular West River or North Nazferiti River escape corridors in Duskwood North."""
+    return bool(
+        _duskwood_nw_west_river_escape_ok(state, heading)
+        or _duskwood_north_river_escape_ok(state, heading)
+    )
 
 
 duskwood_nw_escape_bounds.bounds_box = (0.0920, 0.2680, 0.2520, 0.4480)
@@ -1150,7 +1635,13 @@ def duskwood_north_escape_bounds(state):
 
 
 def _duskwood_north_hard_danger(state):
-    """Fatal hard-danger zones in Duskwood North escape: Elites/Hatchlings/exclusions, north river, east border."""
+    """Fatal hard-danger zones in Duskwood North escape: Elites/Hatchlings/exclusions, east border.
+
+    Strictly forbids Raven Hill Cemetery, Forlorn Rowe, Morbent Fel, Mor'Ladim, Abercrombie shack,
+    Black Widow Hatchlings (`y > 0.305` for `x > 0.140`), Sven's Camp tents, and Twilight Grove (`x > 0.432`).
+    West River and Northern Nazferiti River water corridors (and Westfall/Elwynn) are ALLOWED for
+    perpendicular river-jump disengagement.
+    """
     if state.get('map_id') != 0:
         return True
     zone = state.get('zone_hash')
@@ -1159,7 +1650,7 @@ def _duskwood_north_hard_danger(state):
     if zone != HASH_ZONE_DUSKWOOD:
         return True
     x, y = state['pos_x'], state['pos_y']
-    if x > 0.4320 or y < 0.1820:
+    if x > 0.4320:
         return True
     if x > 0.1400 and y > 0.3050:
         return True
@@ -1172,7 +1663,7 @@ def _duskwood_north_hard_danger(state):
 duskwood_north_escape_bounds.bounds_box = (0.0920, 0.4280, 0.1860, 0.4480)
 duskwood_north_escape_bounds.exclusion_boxes = _DUSKWOOD_NORTH_EXCLUSIONS
 duskwood_north_escape_bounds.hard_danger_fn = _duskwood_north_hard_danger
-duskwood_north_escape_bounds.corridor_escape_fn = _duskwood_nw_west_river_escape_ok
+duskwood_north_escape_bounds.corridor_escape_fn = _duskwood_north_corridor_escape_ok
 
 
 def duskwood_north_safe_start_corridor(state):
@@ -1180,37 +1671,49 @@ def duskwood_north_safe_start_corridor(state):
     return bool(duskwood_north_escape_bounds(state))
 
 
-def duskwood_north_escape_heading(state, *, attempt=0, prev_heading=None):
-    """Emergency escape heading for expanded Duskwood North (x=0.095..0.422).
-
-    - East/north-central Darkened Bank (`x > 0.320`): steer W/WSW along the safe open
-      ridge toward `(0.265, 0.265)` — strictly south of Nazferiti River and >=55 yd north
-      of Black Widow Hatchlings (`y >= 0.3235`) and Abercrombie's shack (`0.281, 0.315`).
-    - Mid-central bridge (`0.205 < x <= 0.320`): steer due West/WSW toward `(0.165, 0.282)`.
-    - West arm / NW elbow (`x <= 0.205`) or Westfall: reuse proven `duskwood_nw_escape_heading`.
-    """
+def _duskwood_north_inland_fallback(state, *, attempt=0, prev_heading=None):
+    """Inland safe fallback for Duskwood North when neither cleared_trail nor near-river applies."""
     if state.get('zone_hash') == HASH_ZONE_WESTFALL:
         return duskwood_nw_escape_heading(state, attempt=attempt, prev_heading=prev_heading)
     x, y = xy(state)
     if x > 0.320:
         east_targets = (
-            (0.2650, max(y, 0.2620)),  # WSW along safe open Darkened Bank ridge (dy >= 0)
-            (0.2450, max(y, 0.2720)),  # Longer WSW runway clear of Hatchlings & river
-            (0.2850, max(y, 0.2580)),  # West-southwest alternate lane
-            (0.2200, max(y, 0.2780)),  # Direct west toward NW core
+            (0.2650, max(y, 0.2620)),
+            (0.2450, max(y, 0.2720)),
+            (0.2850, max(y, 0.2580)),
+            (0.2200, max(y, 0.2780)),
         )
         h = heading_to((x, y), east_targets[attempt % len(east_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
         return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
     if x > 0.205:
         mid_targets = (
-            (0.1650, max(y, 0.2820)),  # West strictly north of Abercrombie & Raven Hill
-            (0.1400, max(y, 0.2860)),  # Longer west toward NW elbow
-            (0.1140, max(y, 0.2920)),  # West bank runway
-            (0.1750, max(y, 0.2860)),  # Alternate WSW lane
+            (0.1650, max(y, 0.2820)),
+            (0.1400, max(y, 0.2860)),
+            (0.1140, max(y, 0.2920)),
+            (0.1750, max(y, 0.2860)),
         )
         h = heading_to((x, y), mid_targets[attempt % len(mid_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
         return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
-    return duskwood_nw_escape_heading(state, attempt=attempt, prev_heading=prev_heading)
+    return _duskwood_nw_inland_fallback(state, attempt=attempt, prev_heading=prev_heading)
+
+
+def duskwood_north_escape_heading(state, *, attempt=0, prev_heading=None,
+                                  cleared_trail=None, avoid_forward_facing=False):
+    """Safe retreat heading for Duskwood North: strictly Option A (cleared trail) or Option B (perpendicular river jump).
+
+    Never runs parallel along the riverbank into unknown territory and strictly respects all
+    map redlines (Raven Hill, Forlorn Rowe, Abercrombie, Black Widows, Sven's Camp, Twilight Grove).
+    """
+    dec = choose_safe_retreat_decision(
+        state,
+        cleared_trail=cleared_trail,
+        in_bounds=duskwood_north_escape_bounds,
+        fallback_heading_fn=_duskwood_north_inland_fallback,
+        attempt=attempt,
+        prev_heading=prev_heading,
+        avoid_forward_facing=avoid_forward_facing,
+    )
+    return dec['heading']
 
 
 # Verified Raven Hill Cemetery ghost exit route (2026-12-07 live recovery t_4b43f1fffd):
@@ -1236,15 +1739,8 @@ DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS = (
 )
 
 
-def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None):
-    """Emergency escape heading for Duskwood NW with direct West-River -> Westfall crossing.
-
-    - Already in Westfall (`zone_hash=36615`): keep heading due West onto dry east bank until clear.
-    - West arm (`x <= 0.145, y >= 0.285`): head straight due West (`pi/2 ≈ 1.5708`) into the West
-      River and swim across to Westfall east shore (with slight WSW detour around Sven's Camp
-      tents at `y in [0.318, 0.362]`).
-    - North arm (`x > 0.145`): bypass Lupos south flank / head W/WSW toward NW elbow, never north.
-    """
+def _duskwood_nw_inland_fallback(state, *, attempt=0, prev_heading=None):
+    """Inland safe fallback for Duskwood NW when neither cleared_trail nor near-river applies."""
     if state.get('zone_hash') == HASH_ZONE_WESTFALL:
         westfall_shore = (
             math.pi / 2,
@@ -1262,51 +1758,24 @@ def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None):
         # Near/east of Lupos west-roam pocket (0.2198, 0.2609): dip SW to the south flank
         # (y>=0.292) first so escape vectors clear (0.2080..0.2340, 0.2450..0.2730).
         lupos_bypass = (
-            (max(0.1800, x - 0.025), 0.2920),  # SW around Lupos west-roam south flank (dy > 0)
-            (max(0.1650, x - 0.045), 0.2940),  # WSW along safe bench north of Forlorn Rowe
-            (0.1040, 0.2920),                  # Long WSW toward west bank
-            (max(0.1950, x - 0.018), 0.2920),  # Steeper SSW drop away from river & Lupos
+            (max(0.1800, x - 0.025), 0.2920),
+            (max(0.1650, x - 0.045), 0.2940),
+            (0.1040, 0.2920),
+            (max(0.1950, x - 0.018), 0.2920),
         )
         h = heading_to((x, y), lupos_bypass[attempt % len(lupos_bypass)], xy_ratio=DUSKWOOD_XY_RATIO)
     elif x > 0.175 and y <= 0.298:
         safe_y = max(y, 0.2860)
         north_targets = (
-            (0.1040, safe_y),          # Strictly due West / slight WSW (dy >= 0, NEVER crosses northern river!)
-            (0.1040, max(y, 0.3150)),  # WSW along open Hushed Bank west lane
-            (0.1140, max(y, 0.3450)),  # SW toward west bank (west of Forlorn Rowe)
-            (0.1060, max(y, 0.2950)),  # West-southwest staying strictly south of river
+            (0.1040, safe_y),
+            (0.1040, max(y, 0.3150)),
+            (0.1140, max(y, 0.3450)),
+            (0.1060, max(y, 0.2950)),
         )
         h = heading_to((x, y), north_targets[attempt % len(north_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
-    elif (0.100 <= x < 0.135
-            and 0.260 <= y <= 0.425
-            and not state.get('swimming')
-            and not state.get('in_water')):
-        # Near-river dry east bank (x < 0.135, still on dry ground): escape/Blink parallel
-        # south-SSW along the open Hushed Bank east shore first to avoid unnecessary river
-        # plunges & swim-back overhead; fall back to West River crossing on attempts 2-3 if blocked.
-        if 0.3180 <= y <= 0.3620:
-            # Clear Sven's Camp tents (0.0700..0.0960, 0.3250..0.3580) on east side first,
-            # then fall back to WSW river bypass strictly south of the tents.
-            east_bank_or_sven_fallback = (
-                math.pi - 0.14,  # Parallel south-SSW along dry east bank (east of Sven's Camp)
-                math.pi - 0.34,  # Slightly wider SSW along east bank
-                heading_to((x, y), (0.0600, max(y + 0.036, 0.3720)), xy_ratio=DUSKWOOD_XY_RATIO),
-                heading_to((x, y), (0.0650, max(y + 0.045, 0.3820)), xy_ratio=DUSKWOOD_XY_RATIO),
-            )
-            h = east_bank_or_sven_fallback[attempt % len(east_bank_or_sven_fallback)]
-        else:
-            east_bank_or_river_fallback = (
-                math.pi - 0.14,       # Parallel south-SSW along dry east bank (stays dry, vx<0, vy>0)
-                math.pi - 0.34,       # SSW along east bank (sidestep obstacles, stays dry)
-                math.pi / 2 + 0.35,   # WSW fallback toward West River if east bank blocked
-                math.pi / 2,          # Direct due West into West River fallback
-            )
-            h = east_bank_or_river_fallback[attempt % len(east_bank_or_river_fallback)]
     elif x <= 0.145 and y >= 0.285:
-        # West arm: rush straight West into the West River and swim across to Westfall east shore!
+        # West arm: perpendicular West jump into West River (never running parallel down the bank!).
         if 0.3180 <= y <= 0.3620:
-            # Clear Sven's Camp tents (0.0700..0.0960, 0.3250..0.3580) via WSW into the river
-            # (strictly dy >= 0 so escape headings NEVER tilt north).
             sven_bypass = (
                 heading_to((x, y), (0.0600, max(y + 0.036, 0.3720)), xy_ratio=DUSKWOOD_XY_RATIO),
                 heading_to((x, y), (0.0650, max(y + 0.045, 0.3820)), xy_ratio=DUSKWOOD_XY_RATIO),
@@ -1324,14 +1793,13 @@ def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None):
             h = west_river_headings[attempt % len(west_river_headings)]
     elif x > 0.145 and y <= 0.298:
         elbow_targets = (
-            (0.0850, max(y + 0.015, 0.2950)),  # WSW straight across NW elbow toward West River
-            (0.1100, 0.3750),                  # Long SW runway down open Hushed Bank (west of Forlorn Rowe)
-            (0.1040, max(y, 0.3150)),          # WSW open grass
-            (0.1040, max(y, 0.2920)),          # Due West fallback
+            (0.0850, max(y + 0.015, 0.2950)),
+            (0.1100, 0.3750),
+            (0.1040, max(y, 0.3150)),
+            (0.1040, max(y, 0.2920)),
         )
         h = heading_to((x, y), elbow_targets[attempt % len(elbow_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
     else:
-        # Fallback (e.g. NW corner y < 0.285 or east of west arm): head W/WSW toward West River.
         fallback_targets = (
             (0.0720, max(y + 0.012, 0.2920)),
             (0.0720, max(y + 0.025, 0.3050)),
@@ -1340,6 +1808,26 @@ def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None):
         )
         h = heading_to((x, y), fallback_targets[attempt % len(fallback_targets)], xy_ratio=DUSKWOOD_XY_RATIO)
     return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
+
+
+def duskwood_nw_escape_heading(state, *, attempt=0, prev_heading=None,
+                               cleared_trail=None, avoid_forward_facing=False):
+    """Emergency escape heading for Duskwood NW: strictly Option A (cleared trail) or Option B (perpendicular river jump).
+
+    Never runs parallel along the west/north riverbank into unknown mobs; jumps perpendicularly
+    into the nearest safe river bank (West River or North Nazferiti River) or backtracks along
+    `cleared_trail`, strictly clearing Sven's Camp tents, Lupos, Forlorn Rowe, and Raven Hill.
+    """
+    dec = choose_safe_retreat_decision(
+        state,
+        cleared_trail=cleared_trail,
+        in_bounds=duskwood_nw_escape_bounds,
+        fallback_heading_fn=_duskwood_nw_inland_fallback,
+        attempt=attempt,
+        prev_heading=prev_heading,
+        avoid_forward_facing=avoid_forward_facing,
+    )
+    return dec['heading']
 
 
 # Verified Goldshire town service routes (from 11-17/11-18/11-19 live trajectories in Elwynn Forest).
