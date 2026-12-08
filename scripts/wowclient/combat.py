@@ -1029,6 +1029,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       shore_push_s=2.5, max_shore_push_s=12.0,
                       dry_land_speed=LAND_RUN_SPEED_MIN,
                       westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
+                      cross_water_to_westfall=True,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
     """Single-turn forward escape driven by a pluggable `EscapePipeline` (`frost_nova`, `blink`, ...).
@@ -1276,7 +1277,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
 
                 decision = plan.observe(state, clock())
                 if decision == 'complete':
-                    if crossed_to_westfall and westfall_entered_at is not None:
+                    if cross_water_to_westfall and crossed_to_westfall and westfall_entered_at is not None:
                         shore_elapsed = clock() - westfall_entered_at
                         shore_cap = max(float(shore_push_s or 0.0), float(max_shore_push_s or 0.0))
                         if shore_cap > 0 and shore_elapsed >= shore_cap:
@@ -1288,7 +1289,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                             pass
                         else:
                             break
-                    elif water_corridor_active and cur_zone == HASH_ZONE_DUSKWOOD and corridor_ok:
+                    elif cross_water_to_westfall and water_corridor_active and cur_zone == HASH_ZONE_DUSKWOOD and corridor_ok:
                         pass
                     else:
                         break
@@ -1644,6 +1645,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   action_bar=None, facing_offsets=OPPOSITE_THEN_SIDES,
                   hover_guid=None, select_hovered=None, max_run_s=35.0,
                   prev_escape_heading=None, max_turn_rad=math.pi / 2,
+                  cross_water_to_westfall=True,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
 
@@ -1717,6 +1719,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             max_turn_rad=max_turn_rad,
             action_bar=bar,
             max_run_s=max_run_s,
+            cross_water_to_westfall=cross_water_to_westfall,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,

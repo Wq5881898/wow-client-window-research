@@ -252,14 +252,21 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
         runtime.click_mouse('right', shift=not auto_loot, hold_s=0.05)
         rec['clicked'] = True
 
-        # Wait briefly for loot window, money, or bag delta.
-        receipt_end = min(deadline + 1.2, runtime.clock() + 1.2)
+        # Wait briefly for loot window, money, or bag delta (fast 0.75s exit on empty corpse;
+        # extend up to 1.2s if `loot_shown` opens so real drops are never truncated).
+        base_receipt_s = 0.75
+        max_receipt_s = 1.2
+        receipt_started = runtime.clock()
+        receipt_end = min(deadline + max_receipt_s, receipt_started + base_receipt_s)
+        receipt_max_end = min(deadline + max_receipt_s, receipt_started + max_receipt_s)
         after = state
         while runtime.running and runtime.clock() < receipt_end:
             runtime.sleep(0.08)
             after = runtime.read()
             if after['combat'] or after['dead']:
                 break
+            if after.get('loot_shown') and receipt_end < receipt_max_end:
+                receipt_end = receipt_max_end
             if abs(after['pos_x'] - loot_origin[0]) + abs(after['pos_y'] - loot_origin[1]) > 0.00012:
                 # Cancel accidental walk-to-loot if corpse was slightly out of reach.
                 runtime.tap_key(0x53)

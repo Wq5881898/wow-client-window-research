@@ -665,7 +665,7 @@ def _default_combat_specs(bar):
             execute_hp_abs=bar.fire_blast_execute_hp_abs,
             execute_min_casts=bar.fire_blast_execute_min_casts,
             require_known_spell=False,
-            range_retry_s=1.2,
+            range_retry_s=2.0,
             failed_backoff_s=2.0,
         ),
         'frost_nova': SkillSpec(

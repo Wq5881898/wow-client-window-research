@@ -9876,7 +9876,8 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
         self.assertTrue(cfg.enable_chase_rng0)
         self.assertTrue(cfg.enable_cautious_scan)
         self.assertEqual(bar.blink_key, VK_OEM_MINUS)
-        self.assertEqual(bar.fire_blast_after_fireballs, 2)
+        self.assertEqual(bar.fire_blast_after_fireballs, 3)
+        self.assertEqual(cfg.loot_budget_s, 2.4)
         self.assertEqual(bar.combat_skills, ('fire_blast', 'frostbolt'))
         self.assertEqual(bar.escape_skills, ('frost_nova', 'blink'))
 
@@ -10916,14 +10917,22 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
         self.assertNotIn(VK_F1, tapped)
         self.assertEqual(tapped, [VK_9])
 
-        # Rest 3 (250s later, off CD, but mana=900/2000 = 45% > 35% threshold): skips Evocation!
+        # Rest 3 (250s later, off CD, mana=1150/2000 = 57.5% > 50% threshold): skips Evocation!
         now[0] += 250.0
+        mp[0] = 1150
+        drinking[0] = False
+        tapped.clear()
+        after3 = rest_until_ready(rt, min_hp_pct=90, min_mana=1200, target_mana_pct=80, evocation_tracker=evo_tracker)
+        self.assertGreaterEqual(after3['power'], 1600)
+        self.assertNotIn(VK_F1, tapped)
+
+        # Rest 4 (still off CD, mana=900/2000 = 45% <= 50% threshold): triggers Evocation!
         mp[0] = 900
         drinking[0] = False
         tapped.clear()
-        after3 = rest_until_ready(rt, min_hp_pct=90, min_mana=1000, target_mana_pct=80, evocation_tracker=evo_tracker)
-        self.assertGreaterEqual(after3['power'], 1600)
-        self.assertNotIn(VK_F1, tapped)
+        after4 = rest_until_ready(rt, min_hp_pct=90, min_mana=1000, target_mana_pct=80, evocation_tracker=evo_tracker)
+        self.assertGreaterEqual(after4['power'], 1600)
+        self.assertIn(VK_F1, tapped)
 
     def test_key_chord_parsing_forbidden_chords_send_key_and_release_all(self):
         from wowclient.cli import build_parser, _action_key_vk
@@ -11351,6 +11360,163 @@ class DuskwoodEfficiencyFixTests(unittest.TestCase):
         self.assertEqual(rr['end_zone'], HASH_ZONE_DUSKWOOD)
         self.assertGreaterEqual(rr['end_pos'][0], 0.100)
         self.assertLessEqual(rr['end_pos'][1], 0.390)
+
+
+class DuskwoodTimeWasteOptimizationTests(unittest.TestCase):
+    def test_patrol_retreat_stops_in_water_once_combat_drops_when_cross_water_disabled(self):
+        from wowclient.combat import retreat_with_nova
+        from wowclient.constants import ActionBarConfig, HASH_ZONE_DUSKWOOD, VK_W
+        from wowclient.navigation import duskwood_nw_escape_bounds, duskwood_nw_escape_heading
+
+        now = [0.0]
+        seq = [1]
+        pos = [0.095, 0.295]
+        w_held = [False]
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.25
+            if w_held[0]:
+                pos[0] -= 0.0008
+            # Combat drops after 3.0s (once in water x < 0.092).
+            in_combat = now[0] < 3.0
+            return make_state(
+                seq=seq[0],
+                game_ms=int(now[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=math.pi / 2,
+                combat=in_combat,
+                speed=4.7 if w_held[0] else 0.0,
+            )
+
+        def send(vk, down):
+            if vk == VK_W:
+                w_held[0] = bool(down)
+
+        class _MultiLease:
+            def __init__(self, send_fn, duration):
+                self._send = send_fn
+                self.expired = _MultiEvent()
+            def __enter__(self):
+                self._send(True)
+                return self
+            def __exit__(self, *a):
+                self._send(False)
+
+        class _MultiEvent:
+            def __init__(self):
+                self._calls = 0
+            def wait(self, _dt):
+                self._calls += 1
+                return self._calls > 60
+
+        rec = retreat_with_nova(
+            make_state(
+                seq=1,
+                game_ms=0,
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=0.095,
+                pos_y=0.295,
+                facing=math.pi / 2,
+                combat=True,
+            ),
+            read=read,
+            send=send,
+            running=lambda: True,
+            heading_fn=duskwood_nw_escape_heading,
+            in_bounds=duskwood_nw_escape_bounds,
+            action_bar=ActionBarConfig(frost_nova_key=None, blink_key=None),
+            max_run_s=35.0,
+            cross_water_to_westfall=False,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=_MultiLease,
+        )
+        # Stops promptly once combat clears (< 10s), NOT burning full 35s budget across river!
+        self.assertTrue(rec['combat_exit_passed'])
+        self.assertNotIn('budget_stop', rec)
+        self.assertLess(now[0], 10.0)
+        self.assertGreater(rec['after']['pos_x'], 0.060)
+
+    def test_duskwood_nw_loop_trims_east_multi_add_pocket_and_sets_tuned_defaults(self):
+        from wowclient.cli import _build_patrol_spec
+        from wowclient.constants import ActionBarConfig
+        from wowclient.patrol import DUSKWOOD_NW_EXCLUSIONS, DUSKWOOD_NW_LOOP, DUSKWOOD_NW_POLYGON, make_polygon_bounds
+        from wowclient.rotation import _default_combat_specs
+
+        in_field = make_polygon_bounds(
+            DUSKWOOD_NW_POLYGON,
+            zone_hash=16437,
+            allowed_subzones=None,
+            exclusion_boxes=DUSKWOOD_NW_EXCLUSIONS,
+        )
+        for pt in DUSKWOOD_NW_LOOP:
+            self.assertLessEqual(pt[0], 0.225, pt)
+            self.assertTrue(in_field(make_state(map_id=0, zone_hash=16437, pos_x=pt[0], pos_y=pt[1])), pt)
+        cfg, _eh, _eb, bar = _build_patrol_spec('duskwood-nw', budget=1500.0)
+        self.assertEqual(bar.fire_blast_after_fireballs, 3)
+        self.assertEqual(cfg.loot_budget_s, 2.4)
+        self.assertEqual(ActionBarConfig().evocation_trigger_mana_pct, 0.50)
+        self.assertEqual(_default_combat_specs(bar)['fire_blast'].range_retry_s, 2.0)
+
+    def test_loot_corpse_fast_empty_receipt_and_loot_shown_extension(self):
+        from wowclient.targeting import loot_corpse_by_guid
+
+        def _run_case(loot_shown_after):
+            now = [0.0]
+            seq = [1]
+            clicked = [False]
+            bag = [10]
+
+            class _LootRT:
+                running = True
+                latest = None
+                def can_send_input(self):
+                    return True
+                def phase(self, _p):
+                    pass
+                def clock(self):
+                    return now[0]
+                def sleep(self, dt):
+                    now[0] += dt
+                def move_mouse_rel(self, dx, dy, require_fresh=True):
+                    now[0] += 0.01
+                def click_mouse(self, btn, shift=False, hold_s=0.05):
+                    clicked[0] = True
+                    now[0] += hold_s
+                def tap_key(self, vk):
+                    pass
+                def read(self):
+                    seq[0] += 1
+                    if clicked[0] and loot_shown_after and now[0] >= 0.95:
+                        bag[0] = 11
+                    st = make_state(
+                        seq=seq[0],
+                        bag_items=bag[0],
+                        money=100,
+                        mouseover_guid='0xF130000000000001',
+                        mouseover_exists=True,
+                        mouseover_dead=True,
+                        loot_shown=(clicked[0] and loot_shown_after),
+                    )
+                    self.latest = st
+                    return st
+
+            rt = _LootRT()
+            rec = loot_corpse_by_guid(rt, '0xF130000000000001', candidate_points=((0.5, 0.5),), auto_loot=True, budget=2.4)
+            return rec, now[0]
+
+        rec_empty, t_empty = _run_case(False)
+        self.assertEqual(rec_empty['result'], 'clicked_no_slot_or_money_delta')
+        self.assertLess(t_empty, 1.05)
+
+        rec_drop, t_drop = _run_case(True)
+        self.assertEqual(rec_drop['result'], 'success_receipt')
+        self.assertEqual(rec_drop['bag_delta'], 1)
 
 
 if __name__ == '__main__':

@@ -30,6 +30,10 @@ from .constants import (
     ELWYNN_XY_RATIO,
     HASH_DUST_DEVIL,
     HASH_EMPTY,
+    HASH_LUPOS,
+    HASH_MORBENT_FEL,
+    HASH_MORLADIM,
+    HASH_STITCHES,
     HASH_SUBZONE_TOWER_OF_AZORA,
     HASH_WILD_TURKEY,
     HASH_ZONE_DUSKWOOD,
@@ -354,16 +358,14 @@ DUSKWOOD_NW_LOOP = (
     (0.1400, 0.2880),  # P5:  Inner elbow turning east
     (0.1720, 0.2850),  # P6:  North of Forlorn Rowe safe bench
     (0.2050, 0.2850),  # P7:  Central-south Darkened Bank
-    (0.2380, 0.2840),  # P8:  East-south Darkened Bank
-    (0.2550, 0.2800),  # P9:  East turnaround south (west of 0.266 tree & 0.282 add cluster)
-    (0.2550, 0.2600),  # P10: East turnaround north (strictly south of river, east of Lupos west-roam)
-    (0.2380, 0.2780),  # P11: North-east Darkened Bank wolf belt (clears Lupos west-roam 0.2198,0.2609)
-    (0.2000, 0.2780),  # P12: North-central Darkened Bank south-flank bypass around Lupos west-roam
-    (0.1650, 0.2560),  # P13: North-west Darkened Bank ridge
-    (0.1220, 0.2600),  # P14: NW corner Hushed Bank north
-    (0.1060, 0.2880),  # P15: West Hushed Bank north (east of river)
-    (0.1040, 0.3350),  # P16: West Hushed Bank mid (east of Sven's Camp)
-    (0.1060, 0.3820),  # P17: West Hushed Bank south return to P0
+    (0.2240, 0.2850),  # P8:  East turnaround south (strictly west of 0.229..0.255 multi-add cluster)
+    (0.2240, 0.2770),  # P9:  East turnaround north (strictly south of Lupos buffer y<=0.273)
+    (0.1980, 0.2770),  # P10: North-central Darkened Bank south-flank bypass around Lupos west-roam
+    (0.1650, 0.2560),  # P11: North-west Darkened Bank ridge
+    (0.1220, 0.2600),  # P12: NW corner Hushed Bank north
+    (0.1060, 0.2880),  # P13: West Hushed Bank north (east of river)
+    (0.1040, 0.3350),  # P14: West Hushed Bank mid (east of Sven's Camp)
+    (0.1060, 0.3820),  # P15: West Hushed Bank south return to P0
 )
 
 
@@ -1265,6 +1267,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             in_bounds=escape_bounds_fn,
             action_bar=cfg.action_bar,
             facing_offsets=cfg.facing_offsets,
+            cross_water_to_westfall=False,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -1327,15 +1330,25 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             # overleveled mob > player_level + 1) so `ensure_in_field` cools down and skips
             # waypoints near hazard_pos.
             cur_player_lvl = int(cur_state.get('level') or 0)
-            is_high_threat = (
-                cur_state.get('target_name_hash') == HASH_DUST_DEVIL
-                or after.get('target_name_hash') == HASH_DUST_DEVIL
-                or (cur_player_lvl > 0 and cur_state.get('target_level', 0) > cur_player_lvl + 1)
-                or (xp_gain == 0 and any('retreat' in str(a) for a in out.get('actions', [])))
+            high_threat_hashes = (
+                HASH_DUST_DEVIL,
+                HASH_STITCHES,
+                HASH_MORLADIM,
+                HASH_LUPOS,
+                HASH_MORBENT_FEL,
             )
-            if is_high_threat and cfg.hazard_avoid_s > 0:
+            is_elite_or_overlevel = (
+                cur_state.get('target_name_hash') in high_threat_hashes
+                or after.get('target_name_hash') in high_threat_hashes
+                or (cur_player_lvl > 0 and cur_state.get('target_level', 0) > cur_player_lvl + 1)
+            )
+            is_retreat_escape = (
+                xp_gain == 0 and any('retreat' in str(a) for a in out.get('actions', []))
+            )
+            if (is_elite_or_overlevel or is_retreat_escape) and cfg.hazard_avoid_s > 0:
                 hazard_pos = xy(cur_state)
-                hazard_avoid_until = runtime.clock() + cfg.hazard_avoid_s
+                cooldown_s = cfg.hazard_avoid_s if is_elite_or_overlevel else min(cfg.hazard_avoid_s, 10.0)
+                hazard_avoid_until = runtime.clock() + cooldown_s
                 # Even when retreat stays inside a large polygon, skip waypoints near hazard_pos
                 # so the patrol never walks straight back into the same high-level/blocked mob.
                 if len(corners) > 1:
