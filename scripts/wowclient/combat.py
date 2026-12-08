@@ -77,6 +77,100 @@ from .rotation import (
 OPPOSITE_THEN_SIDES = (180, 90, 270)
 QUARTER_THEN_OPPOSITE = (90, 180, 270)
 
+COMBAT_FRAME_READ_MAX_RETRIES = 3
+COMBAT_FRAME_READ_BACKOFF_S = (0.15, 0.20, 0.25)
+COMBAT_FRAME_READ_MAX_WINDOW_S = 1.5
+
+
+def _is_transient_combat_frame_error(exc):
+    """Return True only for transient stale / advancing-frame RuntimeErrors during combat."""
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc).lower()
+    return (
+        'waiting for advancing game frames' in msg
+        or 'stale frame' in msg
+        or 'stale_frame' in msg
+    )
+
+
+def _read_combat_resilient(read, *, max_retries=COMBAT_FRAME_READ_MAX_RETRIES,
+                           backoff_schedule=COMBAT_FRAME_READ_BACKOFF_S,
+                           max_window_s=COMBAT_FRAME_READ_MAX_WINDOW_S,
+                           running=None, clock=time.monotonic, sleep=time.sleep,
+                           stats=None):
+    """Read a live combat frame with strictly bounded retries on transient stale-frame hiccups.
+
+    Only retries `waiting for advancing game frames` / transient stale-frame `RuntimeError`s:
+      - At most `max_retries` retries (clamped to `<= 3`);
+      - Short backoff (`0.15s–0.25s`, clamped to remaining window);
+      - Hard total tolerance window `<= max_window_s` (clamped to `<= 1.5s`);
+      - Records `combat_frame_read_retries`, `combat_frame_read_recoveries`, and
+        `combat_frame_read_failures` into `stats` when provided.
+    Non-transient errors, `running() == False`, or exceeding the retry/time cap re-raise
+    immediately so callers abort cleanly into safe retreat / `safe_finish`.
+    """
+    cap_retries = max(0, min(int(max_retries), COMBAT_FRAME_READ_MAX_RETRIES))
+    cap_window = max(0.0, min(float(max_window_s), COMBAT_FRAME_READ_MAX_WINDOW_S))
+    started = clock()
+    retries_used = 0
+    while True:
+        try:
+            frame = read()
+            if retries_used > 0 and stats is not None:
+                stats['combat_frame_read_recoveries'] = int(stats.get('combat_frame_read_recoveries', 0)) + 1
+            return frame
+        except RuntimeError as exc:
+            if not _is_transient_combat_frame_error(exc):
+                raise
+            if running is not None and not running():
+                if stats is not None:
+                    stats['combat_frame_read_failures'] = int(stats.get('combat_frame_read_failures', 0)) + 1
+                raise
+            elapsed = max(0.0, clock() - started)
+            if retries_used >= cap_retries or elapsed >= cap_window:
+                if stats is not None:
+                    stats['combat_frame_read_failures'] = int(stats.get('combat_frame_read_failures', 0)) + 1
+                raise
+            delay = (
+                float(backoff_schedule[min(retries_used, len(backoff_schedule) - 1)])
+                if backoff_schedule
+                else 0.15
+            )
+            delay = max(0.0, min(delay, cap_window - elapsed))
+            retries_used += 1
+            if stats is not None:
+                stats['combat_frame_read_retries'] = int(stats.get('combat_frame_read_retries', 0)) + 1
+            if delay > 0.0:
+                sleep(delay)
+            if running is not None and not running():
+                if stats is not None:
+                    stats['combat_frame_read_failures'] = int(stats.get('combat_frame_read_failures', 0)) + 1
+                raise
+
+
+def _wrap_combat_read(read, *, running=None, clock=time.monotonic, sleep=time.sleep,
+                      stats=None, max_retries=COMBAT_FRAME_READ_MAX_RETRIES,
+                      backoff_schedule=COMBAT_FRAME_READ_BACKOFF_S,
+                      max_window_s=COMBAT_FRAME_READ_MAX_WINDOW_S):
+    if getattr(read, '_is_combat_resilient', False):
+        return read
+
+    def _safe_read():
+        return _read_combat_resilient(
+            read,
+            max_retries=max_retries,
+            backoff_schedule=backoff_schedule,
+            max_window_s=max_window_s,
+            running=running,
+            clock=clock,
+            sleep=sleep,
+            stats=stats,
+        )
+
+    _safe_read._is_combat_resilient = True
+    return _safe_read
+
 
 def cast_spell_guarded(key, spell_id, guid, *, read, send, can_cast,
                        deadline=None, tap_s=0.065, wait_s=0.85,
@@ -1065,6 +1159,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         last_target_hp=state['target_health'],
         cooldowns=cooldowns,
     )
+    read = _wrap_combat_read(
+        read,
+        running=running,
+        clock=clock,
+        sleep=sleep,
+        stats=ctx.skill_counts,
+    )
     combat_nova_tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
     combat_blink_tracker = blink_tracker or BlinkTracker(bar.blink_cooldown_s)
     kite_hp_mark = state.get('health', 0)
@@ -1961,6 +2062,18 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
         boundary_slides=[],
         combat_exit_passed=False,
         stalled=False,
+        frame_read_stats=dict(
+            combat_frame_read_retries=0,
+            combat_frame_read_recoveries=0,
+            combat_frame_read_failures=0,
+        ),
+    )
+    read = _wrap_combat_read(
+        read,
+        running=running,
+        clock=clock,
+        sleep=sleep,
+        stats=rec['frame_read_stats'],
     )
 
     if state['dead'] or not running():
@@ -2460,6 +2573,12 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
     tab_pending = False
     clicked = False
     player = state['player_guid']
+    read = _wrap_combat_read(
+        read,
+        running=running,
+        clock=clock,
+        sleep=sleep,
+    )
 
     while running() and clock() < (bound_grace_deadline if bound_grace_deadline is not None else deadline):
         if state['player_guid'] != player:

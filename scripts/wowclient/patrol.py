@@ -650,6 +650,9 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             second_mob_execute_commits=0,
             kite_blink_attempts=0,
             kite_blink_succeeded=0,
+            combat_frame_read_retries=0,
+            combat_frame_read_recoveries=0,
+            combat_frame_read_failures=0,
         ),
         escape_skills=dict(
             nova_casts=0,
@@ -1385,6 +1388,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 if sk_k in summary['combat_skills'] and isinstance(sk_v, (int, float)):
                     summary['combat_skills'][sk_k] += sk_v
         ret_info = out.get('retreat') or {}
+        for sk_k, sk_v in (ret_info.get('frame_read_stats') or {}).items():
+            if sk_k in summary['combat_skills'] and isinstance(sk_v, (int, float)):
+                summary['combat_skills'][sk_k] += sk_v
         blink_events = ret_info.get('blink_events') or []
         if (ret_info.get('nova') or {}).get('succeeded') or (ret_info.get('moving_nova') or {}).get('succeeded'):
             summary['escape_skills']['nova_casts'] += 1

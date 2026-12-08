@@ -199,6 +199,9 @@ class CombatContext:
         second_mob_execute_commits=0,
         kite_blink_attempts=0,
         kite_blink_succeeded=0,
+        combat_frame_read_retries=0,
+        combat_frame_read_recoveries=0,
+        combat_frame_read_failures=0,
     ))
 
     def primary_casts_started(self):

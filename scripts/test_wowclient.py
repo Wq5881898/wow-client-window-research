@@ -14044,6 +14044,326 @@ class PolicyConfigAndSecondMobExecuteTests(unittest.TestCase):
         )
         self.assertEqual(res_3m.outcome, 'multiple_attackers_3plus')
 
+    def test_combat_frame_read_resilient_recovers_transient_and_enforces_bounds(self):
+        """_read_combat_resilient retries <=3 transient stale-frame errors within <=1.5s and fails fast on others."""
+        from wowclient.combat import _read_combat_resilient
+
+        # Case 1: 2 transient 'waiting for advancing game frames' errors recover cleanly.
+        now = [100.0]
+        sleeps = []
+        calls = [0]
+        stats = {}
+
+        def read_two_glitches():
+            calls[0] += 1
+            if calls[0] <= 2:
+                raise RuntimeError('waiting for advancing game frames')
+            return {'ok': True, 'call': calls[0]}
+
+        def fake_sleep(dt):
+            sleeps.append(round(dt, 4))
+            now[0] += dt
+
+        out = _read_combat_resilient(
+            read_two_glitches,
+            running=lambda: True,
+            clock=lambda: now[0],
+            sleep=fake_sleep,
+            stats=stats,
+        )
+        self.assertEqual(out, {'ok': True, 'call': 3})
+        self.assertEqual(sleeps, [0.15, 0.2])
+        self.assertEqual(stats['combat_frame_read_retries'], 2)
+        self.assertEqual(stats['combat_frame_read_recoveries'], 1)
+        self.assertEqual(stats.get('combat_frame_read_failures', 0), 0)
+
+        # Case 2: Persistent stale frames exhaust retry cap (<= 3) and raise immediately.
+        now2 = [200.0]
+        sleeps2 = []
+        calls2 = [0]
+        stats2 = {}
+
+        def read_always_stale():
+            calls2[0] += 1
+            raise RuntimeError('waiting for advancing game frames')
+
+        with self.assertRaisesRegex(RuntimeError, 'waiting for advancing game frames'):
+            _read_combat_resilient(
+                read_always_stale,
+                running=lambda: True,
+                clock=lambda: now2[0],
+                sleep=lambda dt: (sleeps2.append(round(dt, 4)), now2.__setitem__(0, now2[0] + dt)),
+                stats=stats2,
+            )
+        self.assertEqual(calls2[0], 4)  # 1 initial + 3 retries
+        self.assertEqual(sleeps2, [0.15, 0.2, 0.25])
+        self.assertLessEqual(now2[0] - 200.0, 1.5)
+        self.assertEqual(stats2['combat_frame_read_retries'], 3)
+        self.assertEqual(stats2.get('combat_frame_read_recoveries', 0), 0)
+        self.assertEqual(stats2['combat_frame_read_failures'], 1)
+
+        # Case 3: Hard 1.5s window cap stops retries even before 3 attempts if reads stall.
+        now3 = [300.0]
+        sleeps3 = []
+        calls3 = [0]
+        stats3 = {}
+
+        def read_slow_stale():
+            calls3[0] += 1
+            now3[0] += 0.85
+            raise RuntimeError('stale frame')
+
+        with self.assertRaisesRegex(RuntimeError, 'stale frame'):
+            _read_combat_resilient(
+                read_slow_stale,
+                running=lambda: True,
+                clock=lambda: now3[0],
+                sleep=lambda dt: (sleeps3.append(round(dt, 4)), now3.__setitem__(0, now3[0] + dt)),
+                stats=stats3,
+            )
+        self.assertEqual(calls3[0], 2)  # 0.85s -> retry (sleep 0.15s) -> 1.85s >= 1.5s -> stop
+        self.assertEqual(stats3['combat_frame_read_retries'], 1)
+        self.assertEqual(stats3['combat_frame_read_failures'], 1)
+
+        # Case 4: Non-transient RuntimeErrors fail fast with zero retries and zero sleep.
+        for err_msg in ('focus', 'capture interrupted', 'unexpected player identity'):
+            sleeps_nt = []
+            calls_nt = [0]
+
+            def read_non_transient(msg=err_msg):
+                calls_nt[0] += 1
+                raise RuntimeError(msg)
+
+            with self.assertRaisesRegex(RuntimeError, err_msg):
+                _read_combat_resilient(
+                    read_non_transient,
+                    running=lambda: True,
+                    clock=lambda: 400.0,
+                    sleep=lambda dt: sleeps_nt.append(dt),
+                )
+            self.assertEqual(calls_nt[0], 1)
+            self.assertEqual(sleeps_nt, [])
+
+    def test_engage_single_target_recovers_from_transient_stale_frames_and_kills(self):
+        """engage_single_target survives 1-2 transient stale frames mid-combat and finishes the kill."""
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_START,
+            HASH_ZONE_DUSKWOOD,
+            SPELL_FROSTBOLT,
+            VK_1,
+        )
+
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            frostbolt_key=VK_1,
+            frostbolt_spell=SPELL_FROSTBOLT,
+            fire_blast_key=None,
+            icy_veins_key=None,
+            frost_nova_key=0x37,
+        )
+        now = [50.0]
+        seq = [100]
+        serial = [10]
+        events = []
+        mob_hp = [180]
+        mob_dead = [False]
+        xp = [1000]
+        read_calls = [0]
+        # Inject two consecutive transient stale frames on reads 1-2 (loop entry)
+        # and one transient stale frame on read 6 (inside cast_spell_guarded feedback poll).
+        transient_fail_on = {1, 2, 6}
+
+        def make_cur():
+            seq[0] += 1
+            return make_state(
+                sequence=seq[0],
+                game_ms=int(now[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                xp=xp[0],
+                xp_max=24000,
+                health=800,
+                max_health=800,
+                power=900,
+                max_power=1100,
+                combat=not mob_dead[0],
+                target_guid='0xMOB1',
+                target_exists=True,
+                target_attackable=True,
+                target_dead=mob_dead[0],
+                target_class=1,
+                target_level=22,
+                target_health=mob_hp[0],
+                target_max_health=180,
+                target_attacking_player=not mob_dead[0],
+                attacker_guid='0xMOB1' if not mob_dead[0] else '0x0000000000000000',
+                attacker_serial=1,
+                attacker_at=int(now[0] * 1000),
+                spell_range=1,
+                event_serial=serial[0],
+                events=list(events),
+            )
+
+        initial = make_cur()
+
+        def flaky_read():
+            read_calls[0] += 1
+            if read_calls[0] in transient_fail_on:
+                raise RuntimeError('waiting for advancing game frames')
+            return make_cur()
+
+        def send(vk, down):
+            if not down:
+                return
+            if vk == VK_1 and not mob_dead[0]:
+                serial[0] += 1
+                events.append(dict(
+                    serial=serial[0],
+                    kind=EVENT_CAST_START,
+                    spell=SPELL_FROSTBOLT,
+                    reason=0,
+                    at=int(now[0] * 1000),
+                ))
+                mob_hp[0] = max(0, mob_hp[0] - 95)
+                if mob_hp[0] == 0:
+                    mob_dead[0] = True
+                    xp[0] += 165
+
+        res = engage_single_target(
+            initial,
+            '0xMOB1',
+            read=flaky_read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.xp_gain, 165)
+        self.assertTrue(res.after['target_dead'])
+        self.assertEqual(res.skill_stats['combat_frame_read_retries'], 3)
+        self.assertEqual(res.skill_stats['combat_frame_read_recoveries'], 2)
+        self.assertEqual(res.skill_stats['combat_frame_read_failures'], 0)
+
+    def test_engage_single_target_raises_on_persistent_stale_frames_without_hanging(self):
+        """Continuous stale frames in engage_single_target exceed retry cap (<=3, <=1.5s) and raise safely."""
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+
+        now = [10.0]
+        calls = [0]
+        st = make_state(
+            map_id=0,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            level=22,
+            health=800,
+            max_health=800,
+            power=900,
+            combat=True,
+            target_guid='0xMOB1',
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_class=1,
+            target_level=22,
+            target_health=400,
+            target_max_health=400,
+            spell_range=1,
+        )
+
+        def frozen_read():
+            calls[0] += 1
+            raise RuntimeError('waiting for advancing game frames')
+
+        with self.assertRaisesRegex(RuntimeError, 'waiting for advancing game frames'):
+            engage_single_target(
+                st,
+                '0xMOB1',
+                read=frozen_read,
+                send=lambda *_: None,
+                running=lambda: True,
+                multiple=lambda *_: False,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+        self.assertEqual(calls[0], 4)
+        self.assertLessEqual(now[0] - 10.0, 1.5)
+
+    def test_retreat_with_nova_recovers_from_transient_stale_frame(self):
+        """retreat_with_nova also survives a brief transient stale frame while disengaging."""
+        from unittest.mock import patch
+        from wowclient.combat import retreat_with_nova
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+
+        now = [100.0]
+        seq = [50]
+        read_calls = [0]
+
+        def cur_state(combat=False):
+            seq[0] += 1
+            now[0] += 0.35
+            return make_state(
+                sequence=seq[0],
+                game_ms=int(now[0] * 1000),
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                level=22,
+                health=600,
+                max_health=800,
+                power=600,
+                facing=math.pi,
+                pos_x=0.1400,
+                pos_y=0.2500,
+                speed=7.0 if combat else 0.0,
+                combat=combat,
+            )
+
+        start = make_state(
+            sequence=49,
+            game_ms=100000,
+            map_id=0,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            level=22,
+            health=600,
+            max_health=800,
+            power=600,
+            facing=0.0,
+            pos_x=0.1400,
+            pos_y=0.2500,
+            combat=True,
+        )
+
+        def flaky_read():
+            read_calls[0] += 1
+            if read_calls[0] == 1:
+                raise RuntimeError('waiting for advancing game frames')
+            return cur_state(combat=False)
+
+        def fake_turn(goal, st, **_kw):
+            return dict(st, facing=goal % math.tau), [dict(goal=goal)]
+
+        with patch('wowclient.combat.turn_and_confirm', side_effect=fake_turn):
+            rec = retreat_with_nova(
+                start,
+                read=flaky_read,
+                send=lambda *_: None,
+                running=lambda: True,
+                allow_nova=False,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+        self.assertTrue(rec['combat_exit_passed'])
+        self.assertEqual(rec['frame_read_stats']['combat_frame_read_retries'], 1)
+        self.assertEqual(rec['frame_read_stats']['combat_frame_read_recoveries'], 1)
+        self.assertEqual(rec['frame_read_stats']['combat_frame_read_failures'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()
