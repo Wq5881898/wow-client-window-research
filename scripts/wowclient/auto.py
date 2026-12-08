@@ -295,6 +295,15 @@ def run_auto_leveling(runtime, config, *, build_patrol_fn,
             xp_gain=slice_xp,
             kills=slice_kills,
             xp_per_hour=p_out.get('xp_per_hour', 0.0),
+            chase_rng0_starts=p_out.get('chase_rng0_starts', 0),
+            chase_rng0_hits=p_out.get('chase_rng0_hits', 0),
+            chase_rng0_timeouts=p_out.get('chase_rng0_timeouts', 0),
+            cautious_scans=p_out.get('cautious_scans', 0),
+            cautious_scan_hits=p_out.get('cautious_scan_hits', 0),
+            cautious_scan_close_ins=p_out.get('cautious_scan_close_ins', 0),
+            combat_skills=p_out.get('combat_skills'),
+            escape_skills=p_out.get('escape_skills'),
+            river_returns=p_out.get('river_returns', []),
         ))
         rec['total_xp_gain'] += slice_xp
         rec['total_kills'] += slice_kills

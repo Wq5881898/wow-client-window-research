@@ -26,6 +26,7 @@ from .constants import (
     HASH_ZONE_WESTFALL,
     VK_A,
     VK_D,
+    VK_SPACE,
     VK_W,
 )
 
@@ -750,6 +751,220 @@ _DUSKWOOD_NW_EXCLUSIONS = (
 LAND_RUN_SPEED_MIN = 6.5
 WESTFALL_EAST_DRY_LAND_X = 0.662
 DUSKWOOD_WEST_RIVER_WATER_X = 0.088
+DUSKWOOD_WEST_RIVER_RETURN_X = 0.095
+DUSKWOOD_EAST_DRY_LAND_X = 0.100
+EAST_HEADING = 1.5 * math.pi
+
+
+def is_duskwood_east_dry_land(state, *, dry_x=DUSKWOOD_EAST_DRY_LAND_X):
+    """True when the character is confirmed back on Duskwood east bank dry land."""
+    if state.get('map_id', 0) != 0:
+        return False
+    if state.get('zone_hash') != HASH_ZONE_DUSKWOOD:
+        return False
+    if state.get('swimming') or state.get('in_water'):
+        return False
+    return bool(state.get('pos_x', 0.0) >= dry_x)
+
+
+def needs_duskwood_east_bank_return(state, *, river_x=DUSKWOOD_WEST_RIVER_RETURN_X,
+                                    any_non_duskwood=True):
+    """True after Duskwood NW west-river escape when still in river or across in Westfall.
+
+    Triggers when alive, on Eastern Kingdoms (`map_id == 0`), and either:
+      - In Duskwood (`zone_hash == 16437`) with `pos_x < river_x` (default `0.095`) or `swimming`/`in_water`, OR
+      - Crossed out of Duskwood (e.g. Westfall east bank `zone_hash == 36615`).
+    """
+    if state.get('dead') or state.get('map_id', 0) != 0:
+        return False
+    zone = state.get('zone_hash')
+    if zone == HASH_ZONE_DUSKWOOD:
+        return bool(
+            state.get('pos_x', 1.0) < river_x
+            or state.get('swimming')
+            or state.get('in_water')
+        )
+    if any_non_duskwood and zone in (HASH_ZONE_WESTFALL, HASH_ZONE_ELWYNN_FOREST):
+        return True
+    if any_non_duskwood and zone != HASH_ZONE_DUSKWOOD:
+        return True
+    return False
+
+
+def swim_to_duskwood_east_bank(runtime, state=None, *,
+                               dry_x=DUSKWOOD_EAST_DRY_LAND_X,
+                               river_x=DUSKWOOD_WEST_RIVER_RETURN_X,
+                               budget_s=28.0,
+                               allow_ui_open=False,
+                               active_fn=None,
+                               lease_type=TimedKey):
+    """Swim/walk due East from West River or Westfall east bank back onto Duskwood east dry land.
+
+    Continues due East (`heading = 1.5 * pi`) until `zone_hash == HASH_ZONE_DUSKWOOD` and
+    `pos_x >= dry_x` (default `0.100`) and not swimming/in_water. Aborts immediately on combat,
+    death, stop, or budget exhaustion; taps Space + slight ESE/ENE nudge if stalled on a bank lip.
+    """
+    def _active():
+        if active_fn is not None:
+            return bool(active_fn())
+        return bool(getattr(runtime, 'running', True))
+
+    def _read():
+        if allow_ui_open:
+            try:
+                return runtime.read(allow_ui_open=True)
+            except TypeError:
+                return runtime.read()
+        return runtime.read()
+
+    if state is None:
+        state = _read()
+
+    start_zone = state.get('zone_hash')
+    start_pos = list(xy(state))
+    if state.get('dead') or state.get('combat'):
+        return dict(
+            needed=False,
+            arrived=False,
+            reason='dead_or_combat',
+            start_zone=start_zone,
+            start_pos=start_pos,
+            end_zone=start_zone,
+            end_pos=start_pos,
+            elapsed_s=0.0,
+            jumps=0,
+            after=state,
+        )
+    if not needs_duskwood_east_bank_return(state, river_x=river_x):
+        return dict(
+            needed=False,
+            arrived=True,
+            reason='already_east_bank',
+            start_zone=start_zone,
+            start_pos=start_pos,
+            end_zone=start_zone,
+            end_pos=start_pos,
+            elapsed_s=0.0,
+            jumps=0,
+            after=state,
+        )
+
+    if hasattr(runtime, 'phase'):
+        runtime.phase('river_return_east_bank')
+    started = runtime.clock()
+    deadline = started + max(1.0, float(budget_s))
+    heading_offsets = (0.0, -0.26, 0.26, -0.45, 0.45)
+    offset_idx = 0
+    jumps = 0
+    arrived = False
+    reason = 'budget_exhausted'
+
+    while _active() and runtime.clock() < deadline:
+        if state.get('dead'):
+            reason = 'player_dead'
+            break
+        if state.get('combat'):
+            reason = 'combat_interrupted'
+            break
+        if is_duskwood_east_dry_land(state, dry_x=dry_x):
+            arrived = True
+            reason = 'arrived_east_dry_land'
+            break
+
+        # Bias slightly south-east around Sven's Camp tents (0.070..0.096, 0.325..0.358) if needed.
+        base_heading = EAST_HEADING
+        if (state.get('zone_hash') == HASH_ZONE_DUSKWOOD
+                and 0.322 <= state.get('pos_y', 0.0) <= 0.360
+                and offset_idx == 0):
+            base_heading = (EAST_HEADING - 0.22) % math.tau
+        goal_heading = (base_heading + heading_offsets[offset_idx % len(heading_offsets)]) % math.tau
+
+        if abs(angle_error(goal_heading, state.get('facing', 0.0))) > 0.16:
+            confirmed, _ = turn_to(
+                goal_heading,
+                state,
+                read=_read,
+                send=runtime.send_key,
+                allowed=lambda s: _active() and not s.get('dead') and not s.get('combat') and not s.get('chat_open') and not s.get('game_menu'),
+                tolerance=0.16,
+                timeout=min(2.0, max(0.3, deadline - runtime.clock())),
+                clock=runtime.clock,
+                lease_type=lease_type,
+            )
+            state = confirmed if confirmed is not None else _read()
+            if state.get('dead'):
+                reason = 'player_dead'
+                break
+            if state.get('combat'):
+                reason = 'combat_interrupted'
+                break
+            if is_duskwood_east_dry_land(state, dry_x=dry_x):
+                arrived = True
+                reason = 'arrived_east_dry_land'
+                break
+
+        chunk_s = min(3.5, max(0.15, deadline - runtime.clock()))
+        anchor_pos = xy(state)
+        anchor_zone = state.get('zone_hash')
+        anchor_at = runtime.clock()
+        stalled = False
+        with lease_type(lambda down: runtime.send_key(VK_W, down), chunk_s) as lease:
+            while not lease.expired.wait(0.04):
+                state = _read()
+                if not _active() or state.get('dead') or state.get('combat'):
+                    break
+                if is_duskwood_east_dry_land(state, dry_x=dry_x):
+                    arrived = True
+                    reason = 'arrived_east_dry_land'
+                    break
+                if state.get('zone_hash') != anchor_zone:
+                    anchor_zone = state.get('zone_hash')
+                    anchor_pos = xy(state)
+                    anchor_at = runtime.clock()
+                elif (runtime.clock() - anchor_at) >= 1.15:
+                    cur_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+                    if world_dist(anchor_pos, xy(state), cur_ratio) < 0.00012:
+                        stalled = True
+                        break
+                    anchor_pos = xy(state)
+                    anchor_at = runtime.clock()
+        if arrived:
+            break
+        if state.get('dead'):
+            reason = 'player_dead'
+            break
+        if state.get('combat'):
+            reason = 'combat_interrupted'
+            break
+        if stalled and _active() and runtime.clock() < deadline:
+            jumps += 1
+            offset_idx += 1
+            with lease_type(lambda down: runtime.send_key(VK_SPACE, down), 0.08):
+                runtime.sleep(0.08)
+            state = _read()
+
+    if not arrived and not state.get('dead') and not state.get('combat') and is_duskwood_east_dry_land(state, dry_x=dry_x):
+        arrived = True
+        reason = 'arrived_east_dry_land'
+
+    if arrived and _active() and not state.get('dead') and not state.get('combat'):
+        settle_end = min(deadline + 0.6, runtime.clock() + 0.5)
+        while _active() and state.get('speed', 0.0) > 0 and not state.get('dead') and not state.get('combat') and runtime.clock() < settle_end:
+            runtime.sleep(0.03)
+            state = _read()
+
+    return dict(
+        needed=True,
+        arrived=arrived,
+        reason=reason,
+        start_zone=start_zone,
+        start_pos=start_pos,
+        end_zone=state.get('zone_hash'),
+        end_pos=list(xy(state)),
+        elapsed_s=round(runtime.clock() - started, 2),
+        jumps=jumps,
+        after=state,
+    )
 
 
 def is_westfall_river_dry_land(state, *, min_land_speed=LAND_RUN_SPEED_MIN,

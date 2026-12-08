@@ -9587,5 +9587,757 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         self.assertGreaterEqual(out['cautious_scan_hits'], 1)
 
 
+class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
+    def test_duskwood_east_bank_river_return_from_river_and_westfall(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, HASH_ZONE_WESTFALL, VK_W
+        from wowclient.navigation import (
+            EAST_HEADING,
+            is_duskwood_east_dry_land,
+            needs_duskwood_east_bank_return,
+            swim_to_duskwood_east_bank,
+        )
+
+        # River in Duskwood (x < 0.095) and crossed into Westfall both trigger east return.
+        self.assertTrue(needs_duskwood_east_bank_return(
+            make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.042, pos_y=0.310)
+        ))
+        self.assertTrue(needs_duskwood_east_bank_return(
+            make_state(map_id=0, zone_hash=HASH_ZONE_WESTFALL, pos_x=0.642, pos_y=0.363)
+        ))
+        self.assertFalse(needs_duskwood_east_bank_return(
+            make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.105, pos_y=0.310)
+        ))
+        self.assertTrue(is_duskwood_east_dry_land(
+            make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.101, pos_y=0.310)
+        ))
+
+        # Simulate starting in Westfall east shore (36615, x=0.655), swimming east into Duskwood river,
+        # and reaching Duskwood east dry land (16437, x >= 0.100).
+        now = [0.0]
+        seq = [1]
+        sim = dict(zone=HASH_ZONE_WESTFALL, x=0.655, y=0.365, facing=math.pi / 2, speed=0.0, w_held=False)
+        keys = []
+
+        class _SwimRT:
+            running = True
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def phase(self, _p):
+                pass
+            def send_key(self, vk, down):
+                keys.append((vk, down))
+                if vk in (0x25, 0x27) and not down:
+                    sim['facing'] = EAST_HEADING
+                elif vk == VK_W:
+                    sim['w_held'] = bool(down)
+                    sim['speed'] = 4.7 if down else 0.0
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.15
+                if sim['w_held']:
+                    if sim['zone'] == HASH_ZONE_WESTFALL:
+                        sim['x'] += 0.015
+                        if sim['x'] >= 0.690:
+                            sim['zone'] = HASH_ZONE_DUSKWOOD
+                            sim['x'] = 0.045
+                    else:
+                        sim['x'] += 0.018
+                        if sim['x'] >= 0.100:
+                            sim['speed'] = 7.0
+                return make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=sim['zone'],
+                    pos_x=sim['x'],
+                    pos_y=sim['y'],
+                    facing=sim['facing'],
+                    speed=sim['speed'],
+                )
+
+        rt = _SwimRT()
+        rr = swim_to_duskwood_east_bank(rt, rt.read(), budget_s=20.0, lease_type=InstantLease)
+        self.assertTrue(rr['needed'])
+        self.assertTrue(rr['arrived'])
+        self.assertEqual(rr['reason'], 'arrived_east_dry_land')
+        self.assertEqual(rr['end_zone'], HASH_ZONE_DUSKWOOD)
+        self.assertGreaterEqual(rr['end_pos'][0], 0.100)
+        self.assertIn((VK_W, True), keys)
+
+    def test_logout_via_menu_blocks_in_water_and_returns_east_before_logout(self):
+        from unittest import mock
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, HASH_ZONE_ELWYNN_FOREST
+        from wowclient.navigation import duskwood_nw_escape_bounds
+        from wowclient.recovery import logout_via_menu
+        import wowclient.recovery as rec_mod
+
+        now = [0.0]
+        seq = [1]
+
+        class _WaterRT:
+            running = True
+            handed_off = False
+            command = 'run'
+            latest = None
+            telemetry = SimpleNamespace(
+                expected_player_guid=PLAYER_GUID_PROBEHUMAN,
+                display_check=lambda: dict(ready=True),
+                capture=lambda: None,
+            )
+            io = SimpleNamespace(capture=lambda *a, **k: True)
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def phase(self, _p):
+                pass
+            def can_send_input(self):
+                return True
+            def send_key(self, _vk, _down):
+                pass
+            def move_mouse_rel(self, _dx, _dy, require_fresh=True):
+                pass
+            def click_mouse(self, _btn):
+                raise AssertionError('must never click logout menu while in water')
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.05
+                st = make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+                    pos_x=0.50,
+                    pos_y=0.50,
+                    swimming=True,
+                )
+                self.latest = st
+                return st
+
+        rt = _WaterRT()
+        out = logout_via_menu(
+            rt,
+            selection_reference=object(),
+            defend_on_combat=False,
+            max_combat_retries=0,
+            lease_type=InstantLease,
+        )
+        self.assertEqual(out['result'], 'logout_blocked_in_water')
+
+        # In Duskwood NW mode, if stranded in West River (x=0.05), logout_via_menu must call
+        # swim_to_duskwood_east_bank first before attempting menu clicks.
+        swim_called = []
+
+        def fake_swim(_rt, st, **_kw):
+            swim_called.append(st['pos_x'])
+            return dict(
+                needed=True,
+                arrived=False,
+                reason='budget_exhausted',
+                after=dict(st, pos_x=0.070, zone_hash=HASH_ZONE_DUSKWOOD, in_water=True),
+            )
+
+        class _DuskWaterRT(_WaterRT):
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.05
+                st = make_state(
+                    seq=seq[0],
+                    map_id=0,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    pos_x=0.050,
+                    pos_y=0.310,
+                )
+                self.latest = st
+                return st
+
+        rt2 = _DuskWaterRT()
+        with mock.patch.object(rec_mod, 'swim_to_duskwood_east_bank', side_effect=fake_swim):
+            out2 = logout_via_menu(
+                rt2,
+                selection_reference=object(),
+                escape_bounds_fn=duskwood_nw_escape_bounds,
+                defend_on_combat=False,
+                max_combat_retries=0,
+                lease_type=InstantLease,
+            )
+        self.assertEqual(swim_called, [0.050])
+        self.assertEqual(out2['result'], 'logout_blocked_in_water')
+
+    def test_ensure_mage_ready_allocates_fresh_post_conjure_rest_budget_to_80pct(self):
+        from wowclient.constants import VK_5, VK_9
+        from wowclient.targeting import ensure_mage_ready
+
+        now = [0.0]
+        seq = [1]
+        sim = dict(power=1800, max_power=2000, has_water=False, drinking=False, water_casts=0)
+        tapped = []
+
+        class _ConjureRestRT:
+            running = True
+            observed_max_power = 2000
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+                if sim['drinking']:
+                    sim['power'] = min(sim['max_power'], sim['power'] + int(dt * 85))
+            def phase(self, _p):
+                pass
+            def send_key(self, _vk, _down):
+                pass
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_5:
+                    # Simulate slow batch conjure consuming the initial 45s timeout and draining mana to 400
+                    # (still > min_mana=260, but far below 80% = 1600!).
+                    sim['water_casts'] += 1
+                    sim['has_water'] = True
+                    now[0] += 3.0
+                    sim['power'] = max(400, sim['power'] - 140)
+                elif vk == VK_9:
+                    sim['drinking'] = True
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.05
+                return make_state(
+                    seq=seq[0],
+                    level=20,
+                    health=937,
+                    max_health=937,
+                    power=sim['power'],
+                    max_power=sim['max_power'],
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    consumables_telemetry=True,
+                    has_water=sim['has_water'],
+                    has_food=True,
+                    drinking=sim['drinking'],
+                )
+
+        rt = _ConjureRestRT()
+        # Initial timeout is only 45s — batch conjure (20 casts * 3s = 60s) exhausts initial deadline,
+        # yet ensure_mage_ready MUST still allocate an independent >= 35s rest budget and drink to >= 80%!
+        rec = ensure_mage_ready(
+            rt,
+            rt.read(),
+            min_hp_pct=90,
+            min_mana=260,
+            target_mana_pct=80,
+            timeout=45.0,
+            post_conjure_rest_budget_s=40.0,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(rec['ready'])
+        self.assertTrue(rec['conjured_water'])
+        self.assertGreaterEqual(rec['conjured_water_casts'], 1)
+        self.assertTrue(rec['post_conjure_rested'])
+        self.assertGreaterEqual(rec['post_conjure_rest_budget_s'], 35.0)
+        self.assertIn(VK_9, tapped)
+        self.assertGreaterEqual(rec['after']['power'], 1600)
+
+    def test_cli_auto_exposes_chase_rng0_duration_and_pluggable_skills(self):
+        from wowclient.cli import _build_patrol_spec, build_parser
+        from wowclient.constants import VK_OEM_MINUS
+
+        parser = build_parser()
+        args = parser.parse_args([
+            'auto',
+            '--profile', 'duskwood-nw',
+            '--duration', '1800',
+            '--cautious-scan',
+            '--chase-rng0',
+            '--combat-skills', 'fire_blast,frostbolt',
+            '--escape-skills', 'frost_nova,blink',
+            '--blink-key', '-',
+        ])
+        self.assertEqual(args.profile, 'duskwood-nw')
+        self.assertEqual(args.budget, 1800.0)
+        self.assertTrue(args.cautious_scan)
+        self.assertTrue(args.chase_rng0)
+        self.assertEqual(args.combat_skills, 'fire_blast,frostbolt')
+        self.assertEqual(args.escape_skills, 'frost_nova,blink')
+
+        cfg, _eh, _eb, bar = _build_patrol_spec(
+            args.profile,
+            budget=args.budget,
+            chase_rng0=args.chase_rng0,
+            cautious_scan=args.cautious_scan,
+            combat_skills=args.combat_skills,
+            escape_skills=args.escape_skills,
+            blink_key=args.blink_key,
+        )
+        self.assertTrue(cfg.enable_chase_rng0)
+        self.assertTrue(cfg.enable_cautious_scan)
+        self.assertEqual(bar.blink_key, VK_OEM_MINUS)
+        self.assertEqual(bar.fire_blast_after_fireballs, 2)
+        self.assertEqual(bar.combat_skills, ('fire_blast', 'frostbolt'))
+        self.assertEqual(bar.escape_skills, ('frost_nova', 'blink'))
+
+    def test_pluggable_combat_rotation_fire_blast_execute_and_overkill_settle(self):
+        from wowclient.constants import SPELL_FIRE_BLAST, SPELL_FROSTBOLT, VK_3, VK_8
+
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        hp = [532]
+        combat = [True]
+        events = []
+        keys = []
+
+        def send(vk, down):
+            if not down:
+                return
+            keys.append(vk)
+            ev_serial[0] += 1
+            if vk == VK_3:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                hp[0] = max(0, hp[0] - 85)
+            elif vk == VK_8:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=int(now[0] * 1000), reason=0))
+                hp[0] = max(0, hp[0] - 115)
+                if hp[0] <= 0:
+                    combat[0] = False
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.25
+            dead_t = hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                level=20,
+                health=937,
+                max_health=937,
+                power=1600,
+                max_power=2000,
+                combat=combat[0] and not dead_t,
+                target_guid='0xDUSK_WOLF_21',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_level=21,
+                target_health=hp[0],
+                target_max_health=532,
+                target_attacking_player=combat[0] and not dead_t,
+                spell_range=1,
+                known_spells=[116, 122, 133, 168, 1459, 2136],
+                event_serial=ev_serial[0],
+                events=events[-4:],
+                xp=15090 if not dead_t else 15242,
+            )
+
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            fire_blast_after_fireballs=2,
+            fire_blast_execute_hp_pct=0.25,
+            fire_blast_execute_hp_abs=125,
+            fire_blast_cooldown_s=8.5,
+            combat_skills=('fire_blast', 'frostbolt'),
+        )
+        res = engage_single_target(
+            read(),
+            '0xDUSK_WOLF_21',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.xp_gain, 152)
+        self.assertEqual(res.rotation_skills, ['fire_blast', 'frostbolt'])
+        # Expect 2x Frostbolt -> weave Fire Blast -> 3x Frostbolt -> execute Fire Blast (zero 6th Frostbolt!)
+        self.assertEqual(keys[:3], [VK_3, VK_3, VK_8])
+        self.assertEqual(keys[-1], VK_8)
+        self.assertEqual(res.skill_stats['fire_blast_succeeded'], 2)
+        self.assertGreaterEqual(res.skill_stats['fire_blast_executes'], 1)
+        self.assertEqual(res.skill_stats['frostbolt_started'], 4)
+
+    def test_pluggable_combat_rotation_hot_swap_disable_and_frost_nova_module(self):
+        from wowclient.constants import SPELL_FROSTBOLT, SPELL_FROST_NOVA, VK_3, VK_7, VK_8
+        from wowclient.rotation import build_combat_rotation
+
+        # 1) Omitting fire_blast disables Fire Blast cleanly.
+        rot_fb_only = build_combat_rotation(ActionBarConfig(prefer_frostbolt=True, combat_skills=('frostbolt',)))
+        self.assertEqual(rot_fb_only.names(), ['frostbolt'])
+
+        # 2) Plugging in frost_nova ahead of frostbolt triggers melee Nova when player takes damage.
+        now = [0.0]
+        seq = [1]
+        ev_serial = [10]
+        hp = [200]
+        events = []
+        keys = []
+
+        def send(vk, down):
+            if not down:
+                return
+            keys.append(vk)
+            ev_serial[0] += 1
+            if vk == VK_7:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=int(now[0] * 1000), reason=0))
+            elif vk == VK_3:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                hp[0] = max(0, hp[0] - 110)
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.2
+            dead_t = hp[0] <= 0
+            return make_state(
+                seq=seq[0],
+                level=20,
+                health=937 if seq[0] <= 2 else 880,
+                max_health=937,
+                power=1200,
+                max_power=2000,
+                combat=not dead_t,
+                target_guid='0xMELEE_ADD',
+                target_exists=not dead_t,
+                target_attackable=not dead_t,
+                target_dead=dead_t,
+                target_health=hp[0],
+                target_max_health=200,
+                target_attacking_player=not dead_t,
+                spell_range=1,
+                known_spells=[116, 122, 133, 168, 1459, 2136],
+                event_serial=ev_serial[0],
+                events=events[-4:],
+                xp=100 if not dead_t else 220,
+            )
+
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            combat_skills=('frost_nova', 'frostbolt'),
+        )
+        res = engage_single_target(
+            read(),
+            '0xMELEE_ADD',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(res.rotation_skills, ['frost_nova', 'frostbolt'])
+        self.assertEqual(keys[0], VK_7)
+        self.assertNotIn(VK_8, keys)
+        self.assertEqual(res.skill_stats['frost_nova_succeeded'], 1)
+        self.assertGreaterEqual(res.skill_stats['frostbolt_started'], 1)
+
+    def test_try_hotkey_blink_confirms_displacement_and_enforces_15s_cd(self):
+        from wowclient.combat import try_hotkey_blink
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, VK_OEM_MINUS
+        from wowclient.rotation import BlinkTracker
+
+        now = [100.0]
+        seq = [1]
+        pos = [0.140, 0.300]
+        keys = []
+
+        def send(vk, down):
+            if down:
+                keys.append(vk)
+                if vk == VK_OEM_MINUS:
+                    # Simulate ~20yd westward Blink teleport (~0.0074 map units in Duskwood).
+                    pos[0] -= 0.0075
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                level=20,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=math.pi / 2,
+                power=1500,
+                combat=True,
+            )
+
+        tracker = BlinkTracker(15.5)
+        bar = ActionBarConfig(blink_key=VK_OEM_MINUS)
+        r1 = try_hotkey_blink(
+            read(),
+            read=read,
+            send=send,
+            allowed=lambda s: not s['dead'],
+            tracker=tracker,
+            action_bar=bar,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertTrue(r1['submitted'])
+        self.assertTrue(r1['succeeded'])
+        self.assertEqual(r1['confirm'], 'displacement')
+        self.assertGreaterEqual(r1['displacement_est_yd'], 15.0)
+        self.assertEqual(keys, [VK_OEM_MINUS])
+
+        # Immediate second attempt must be gated by 15.5s CD.
+        r2 = try_hotkey_blink(
+            read(),
+            read=read,
+            send=send,
+            allowed=lambda s: not s['dead'],
+            tracker=tracker,
+            action_bar=bar,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertFalse(r2['submitted'])
+        self.assertEqual(r2['reason'], 'not_ready')
+
+        # Unbound hotkey smoothly degrades.
+        r3 = try_hotkey_blink(
+            read(),
+            read=read,
+            send=send,
+            allowed=lambda s: not s['dead'],
+            tracker=BlinkTracker(15.5),
+            action_bar=ActionBarConfig(blink_key=None),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertFalse(r3['submitted'])
+        self.assertEqual(r3['reason'], 'hotkey_unbound')
+
+    def test_retreat_with_nova_blinks_only_after_alignment_and_skips_hard_danger(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, VK_7, VK_OEM_MINUS, VK_W
+        from wowclient.navigation import duskwood_nw_escape_bounds
+        from wowclient.rotation import BlinkTracker
+
+        now = [0.0]
+        seq = [10]
+        keys = []
+        facing = [0.0]  # Initially facing North, escape target is West (pi/2).
+        pos = [0.140, 0.300]
+        combat = [True]
+        ev_serial = [10]
+        events = []
+
+        def send(vk, down):
+            keys.append((vk, down))
+            if not down:
+                if vk in (0x25, 0x27):
+                    facing[0] = math.pi / 2
+                return
+            if vk == VK_7:
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FROST_NOVA, at=seq[0] * 100, reason=0))
+            elif vk == VK_OEM_MINUS:
+                # Blink fires ONLY after turn_and_confirm aligned facing to West (pi/2)!
+                self.assertAlmostEqual(facing[0], math.pi / 2, places=2)
+                ev_serial[0] += 1
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=0, at=seq[0] * 100, reason=0))
+                pos[0] -= 0.0075
+            elif vk == VK_W:
+                combat[0] = False
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.6
+            return make_state(
+                seq=seq[0],
+                level=20,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=pos[0],
+                pos_y=pos[1],
+                facing=facing[0],
+                combat=combat[0],
+                power=1200,
+                event_serial=ev_serial[0],
+                events=events[-4:],
+            )
+
+        rec = retreat_with_nova(
+            read(),
+            read=read,
+            send=send,
+            running=lambda: True,
+            blink_tracker=BlinkTracker(15.5),
+            heading_fn=lambda _s: math.pi / 2,
+            in_bounds=duskwood_nw_escape_bounds,
+            allow_nova=True,
+            nova_require_close=False,
+            action_bar=ActionBarConfig(frost_nova_key=VK_7, blink_key=VK_OEM_MINUS, escape_skills=('frost_nova', 'blink')),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertTrue(rec['nova']['succeeded'])
+        self.assertEqual(rec['blink_count'], 1)
+        self.assertTrue(rec['combat_exit_passed'])
+        vk_down = [vk for vk, d in keys if d]
+        self.assertLess(vk_down.index(VK_7), vk_down.index(VK_OEM_MINUS))
+        self.assertLess(vk_down.index(VK_OEM_MINUS), vk_down.index(VK_W))
+
+        # When hard danger (Forlorn Rowe exclusion) is 10-20yd straight East ahead, Blink must NOT fire.
+        keys2 = []
+        facing2 = [1.5 * math.pi]  # Due East straight into Forlorn Rowe (0.155..0.205, 0.300..0.365)
+        combat2 = [True]
+
+        def send2(vk, down):
+            keys2.append((vk, down))
+            if vk == VK_W and down:
+                combat2[0] = False
+
+        def read2():
+            seq[0] += 1
+            now[0] += 0.6
+            return make_state(
+                seq=seq[0],
+                level=20,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=0.150,
+                pos_y=0.330,
+                facing=facing2[0],
+                combat=combat2[0],
+                power=1200,
+            )
+
+        rec2 = retreat_with_nova(
+            read2(),
+            read=read2,
+            send=send2,
+            running=lambda: True,
+            blink_tracker=BlinkTracker(15.5),
+            heading_fn=lambda _s: 1.5 * math.pi,
+            in_bounds=duskwood_nw_escape_bounds,
+            allow_nova=False,
+            action_bar=ActionBarConfig(blink_key=VK_OEM_MINUS, escape_skills=('blink',)),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(rec2['blink_count'], 0)
+        self.assertNotIn(VK_OEM_MINUS, [vk for vk, d in keys2 if d])
+        self.assertTrue(any(e.get('reason') == 'hard_danger_ahead' for e in rec2['blink_events']))
+
+    def test_patrol_duskwood_west_river_escape_auto_returns_east_before_rest(self):
+        from unittest import mock
+        import wowclient.patrol as pat_mod
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.patrol import DUSKWOOD_NW_BOX, DUSKWOOD_NW_EXCLUSIONS, DUSKWOOD_NW_LOOP, DUSKWOOD_NW_POLYGON
+
+        now = [0.0]
+        seq = [1]
+        sim = dict(x=0.118, y=0.370, combat=True, river_returned=False, steps=0)
+
+        class _RiverPatrolRT:
+            running = True
+            latest = None
+            last_gain = None
+            report = {}
+            telemetry = SimpleNamespace(display_check=lambda: dict(ready=True), capture=lambda: None)
+            io = SimpleNamespace(capture=lambda *a, **k: True)
+            def clock(self):
+                return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+            def phase(self, _p):
+                pass
+            def persist(self, force=False):
+                pass
+            def clear_attackers(self):
+                pass
+            def multiple_attackers(self, _s, _g):
+                return False
+            def send_key(self, _vk, _down):
+                pass
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                now[0] += 0.1
+                sim['steps'] += 1
+                if sim['river_returned'] and sim['steps'] > 12:
+                    self.running = False
+                st = make_state(
+                    seq=seq[0],
+                    level=20,
+                    map_id=0,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    pos_x=sim['x'],
+                    pos_y=sim['y'],
+                    facing=0.0,
+                    combat=sim['combat'],
+                    health=937,
+                    max_health=937,
+                    power=1800,
+                    max_power=2000,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    has_water=True,
+                    has_food=True,
+                    consumables_telemetry=True,
+                )
+                self.latest = st
+                return st
+            def wait_ready(self):
+                return self.read()
+
+        rt = _RiverPatrolRT()
+
+        def fake_ambush(st, _origin, **_kw):
+            # Simulate west-river escape dropping the character in West River (x=0.038, combat cleared) with 1 Blink!
+            sim['combat'] = False
+            sim['x'] = 0.038
+            after = rt.read()
+            return dict(
+                state=after,
+                actions=['retreat'],
+                decision='multiple_attackers',
+                retreat=dict(
+                    blink_count=1,
+                    blink_events=[dict(skill='blink', phase='post_turn', submitted=True, succeeded=True, displacement_est_yd=19.8)],
+                    escape_skills=[dict(skill='blink', phase='post_turn', submitted=True, succeeded=True)],
+                ),
+            )
+
+        def fake_swim(_rt, _st, **_kw):
+            sim['x'] = 0.112
+            sim['river_returned'] = True
+            after = rt.read()
+            return dict(
+                needed=True,
+                arrived=True,
+                reason='arrived_east_dry_land',
+                start_zone=HASH_ZONE_DUSKWOOD,
+                start_pos=[0.038, 0.370],
+                end_zone=HASH_ZONE_DUSKWOOD,
+                end_pos=[0.112, 0.370],
+                elapsed_s=6.5,
+                jumps=0,
+                after=after,
+            )
+
+        cfg = PatrolConfig(
+            waypoints=DUSKWOOD_NW_LOOP,
+            bounds_box=DUSKWOOD_NW_BOX,
+            bounds_polygon=DUSKWOOD_NW_POLYGON,
+            bounds_exclusions=DUSKWOOD_NW_EXCLUSIONS,
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            allowed_subzones=None,
+            time_budget_s=60.0,
+            return_to_field_radius=0.095,
+        )
+        with mock.patch.object(pat_mod, 'handle_ambush', side_effect=fake_ambush), \
+             mock.patch.object(pat_mod, 'swim_to_duskwood_east_bank', side_effect=fake_swim):
+            out = run_patrol(rt, cfg, lease_type=InstantLease)
+
+        # Must NOT fail with outside_patrol_bounds; must auto-return east and record Blink + river return!
+        self.assertNotEqual(out['result'], 'outside_patrol_bounds')
+        self.assertEqual(len(out['river_returns']), 1)
+        self.assertTrue(out['river_returns'][0]['arrived'])
+        self.assertEqual(out['escape_skills']['blink_succeeded'], 1)
+
+
 if __name__ == '__main__':
     unittest.main()

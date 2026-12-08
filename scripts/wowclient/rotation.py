@@ -1,0 +1,849 @@
+"""Configurable, pluggable combat and escape skill module architecture.
+
+Provides declarative skill specifications (`SkillSpec`), per-skill cooldown trackers
+(`SkillCooldownTracker`, `BlinkTracker`), and hot-swappable ordered pipelines:
+  - `CombatRotation`: ordered `CombatSkillModule` pipeline driving `engage_single_target`
+    (e.g. `fire_blast` execute/weave + `frostbolt` / `fireball` + optional `frost_nova`).
+  - `EscapePipeline`: phase-aware `EscapeSkillModule` pipeline driving `retreat_with_nova`
+    (`pre_turn` Frost Nova -> aligned `post_turn` Blink -> `while_running` reactive Nova/Blink).
+
+Skills can be enabled, disabled, reordered, or replaced via `ActionBarConfig`, CLI flags
+(`--combat-skills`, `--escape-skills`), or registry hooks (`register_combat_skill`,
+`register_escape_skill`) without modifying the core combat/escape state machines.
+"""
+from dataclasses import dataclass, field
+import math
+import time
+
+from client_attacker_guard import below_retreat_health
+from client_forward_escape import angle_error
+
+from .constants import (
+    ActionBarConfig,
+    REASON_NOT_READY,
+    SPELL_BLINK,
+    SPELL_FIREBALL,
+    SPELL_FIRE_BLAST,
+    SPELL_FROSTBOLT,
+    SPELL_FROST_NOVA,
+)
+
+
+@dataclass
+class SkillSpec:
+    """Declarative metadata and gating rules for a pluggable skill module."""
+    name: str
+    kind: str  # 'cast_target' | 'instant_target' | 'instant_self'
+    key: int = None
+    spell_id: int = 0
+    slot: int = 0
+    enabled: bool = True
+    priority: int = 100
+    cooldown_s: float = 0.0
+    gcd_s: float = 1.55
+    min_mana: int = 25
+    min_level: int = 0
+    max_range_yd: float = 30.0
+    min_primary_casts: int = 0
+    execute_hp_pct: float = 0.0
+    execute_hp_abs: int = 0
+    execute_min_casts: int = 1
+    require_melee: bool = False
+    require_aligned_heading: bool = False
+    max_heading_err_rad: float = 0.26
+    require_known_spell: bool = True
+    range_retry_s: float = 1.4
+    failed_backoff_s: float = 2.0
+
+
+class SkillCooldownTracker:
+    """Generic per-skill cooldown, retry backoff, and invocation counter tracker."""
+
+    def __init__(self, cooldown_s=0.0):
+        self.cooldown_s = float(cooldown_s)
+        self.last_cast_mono = -1e9
+        self.retry_after_mono = -1e9
+        self.range_retry_after_mono = -1e9
+        self.attempts = 0
+        self.successes = 0
+
+    def ready(self, state, now, *, min_mana=0, spell_id=0, require_known=False, min_level=0):
+        if (now - self.last_cast_mono) < self.cooldown_s:
+            return False
+        if now < self.retry_after_mono or now < self.range_retry_after_mono:
+            return False
+        if state.get('dead') or state.get('chat_open') or state.get('game_menu'):
+            return False
+        if state.get('power', 0) < min_mana:
+            return False
+        lvl = int(state.get('level') or 0)
+        if min_level > 0 and lvl > 0 and lvl < min_level:
+            return False
+        if require_known and spell_id:
+            known = state.get('known_spells', ())
+            if known and spell_id not in known:
+                return False
+        return True
+
+    def record_success(self, now):
+        self.attempts += 1
+        self.successes += 1
+        self.last_cast_mono = now
+        self.retry_after_mono = -1e9
+        self.range_retry_after_mono = -1e9
+
+    def record_backoff(self, now, backoff_s):
+        self.attempts += 1
+        self.retry_after_mono = max(self.retry_after_mono, now + float(backoff_s))
+
+    def record_range_backoff(self, now, backoff_s):
+        self.attempts += 1
+        self.range_retry_after_mono = max(self.range_retry_after_mono, now + float(backoff_s))
+
+
+class BlinkTracker(SkillCooldownTracker):
+    """Tracks Blink (spell 1953, 15s CD) across escapes within a session."""
+
+    def __init__(self, cooldown_s=15.5):
+        super().__init__(cooldown_s=cooldown_s)
+
+
+def parse_skill_names(spec):
+    """Parse a comma-separated skill string or iterable into canonical lowercase names.
+
+    Returns `None` when `spec is None` (meaning: use profile/ActionBarConfig defaults).
+    Returns an empty tuple `()` when `spec` is `'none'` or `''` (meaning: all disabled).
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        raw = spec.strip()
+        if not raw or raw.lower() == 'none':
+            return ()
+        items = [part.strip().lower() for part in raw.split(',') if part.strip()]
+        return tuple(items)
+    return tuple(str(x).strip().lower() for x in spec if str(x).strip())
+
+
+@dataclass
+class CombatContext:
+    """Mutable per-fight execution state shared across pluggable combat modules."""
+    guid: str
+    start_hp: int
+    deadline: float
+    finish_deadline: float = None
+    observed_hit: int = 0
+    hit_at: float = 0.0
+    last_target_hp: int = 0
+    turns_used: int = 0
+    not_ready_retries: int = 0
+    casts: list = field(default_factory=list)
+    facing_turns: list = field(default_factory=list)
+    cooldowns: dict = field(default_factory=dict)
+    skill_counts: dict = field(default_factory=lambda: dict(
+        frostbolt_started=0,
+        fireball_started=0,
+        fire_blast_attempts=0,
+        fire_blast_succeeded=0,
+        fire_blast_executes=0,
+        fire_blast_out_of_range=0,
+        fire_blast_target_gone=0,
+        frost_nova_attempts=0,
+        frost_nova_succeeded=0,
+        overkill_waits=0,
+        overkill_kills_saved=0,
+    ))
+
+    def primary_casts_started(self):
+        return sum(
+            1 for c in self.casts
+            if c.get('spell') not in ('fire_blast', 'frost_nova') and c.get('result') == 'started'
+        )
+
+    def tracker_for(self, name, cooldown_s):
+        tr = self.cooldowns.get(name)
+        if tr is None:
+            tr = SkillCooldownTracker(cooldown_s=cooldown_s)
+            self.cooldowns[name] = tr
+        return tr
+
+
+class CombatSkillModule:
+    """Base interface for pluggable combat rotation skills."""
+
+    def __init__(self, spec):
+        self.spec = spec
+
+    @property
+    def name(self):
+        return self.spec.name
+
+    @property
+    def enabled(self):
+        return bool(self.spec.enabled)
+
+    def can_trigger(self, state, ctx, now):
+        return False
+
+    def execute(self, state, ctx, executors):
+        return 'fallthrough', state
+
+
+class FireBlastCombatSkill(CombatSkillModule):
+    """Instant 20yd Fire Blast module with low-HP execute priority and mid-fight weave.
+
+    Triggers in two prioritized modes:
+      1. `execute`: Target is low HP (`<= execute_hp_pct` or `<= max(execute_hp_abs, observed_hit)`)
+         after at least `execute_min_casts` started casts (or already in combat) -> instant kill
+         without starting a slow 2.5s Frostbolt/Fireball cast.
+      2. `weave`: Target has closed toward melee after `min_primary_casts` primary casts (default 2),
+         keeping Fire Blast on cooldown so a second Fire Blast comes ready in time to execute.
+    """
+
+    def trigger_mode(self, state, ctx, now):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return None
+        if state.get('power', 0) < sp.min_mana:
+            return None
+        tr = ctx.tracker_for(sp.name, sp.cooldown_s)
+        if not tr.ready(state, now, min_mana=sp.min_mana, spell_id=sp.spell_id, require_known=False):
+            return None
+        # If probe ever provides a valid finite yard distance > max_range_yd, skip immediately.
+        dist = state.get('target_distance', 0) or 0
+        if 0 < dist < 60000 and dist > sp.max_range_yd:
+            return None
+
+        primary_n = ctx.primary_casts_started()
+        t_hp = int(state.get('target_health') or 0)
+        t_max = int(state.get('target_max_health') or 0)
+        engaged = primary_n >= sp.execute_min_casts or (sp.execute_min_casts <= 0 and state.get('combat'))
+        if engaged and t_hp > 0:
+            hp_pct = (float(t_hp) / float(t_max)) if t_max > 0 else 1.0
+            low_pct = sp.execute_hp_pct > 0 and t_max > 0 and hp_pct <= sp.execute_hp_pct
+            low_abs = sp.execute_hp_abs > 0 and t_hp <= int(sp.execute_hp_abs) and hp_pct <= 0.35
+            low_one_hit = ctx.observed_hit > 0 and t_hp <= int(ctx.observed_hit) and hp_pct <= 0.30
+            if low_pct or low_abs or low_one_hit:
+                return 'execute'
+
+        if primary_n >= max(0, int(sp.min_primary_casts)):
+            return 'weave'
+        return None
+
+    def can_trigger(self, state, ctx, now):
+        return self.trigger_mode(state, ctx, now) is not None
+
+    def execute(self, state, ctx, executors):
+        sp = self.spec
+        clock = executors['clock']
+        sleep = executors['sleep']
+        read = executors['read']
+        running = executors['running']
+        multiple = executors['multiple']
+        can_act = executors['can_act']
+
+        now = clock()
+        mode = self.trigger_mode(state, ctx, now)
+        if mode is None or not can_act(state):
+            return 'fallthrough', state
+
+        tr = ctx.tracker_for(sp.name, sp.cooldown_s)
+        fb_started = clock()
+        fb_res, fb_state = executors['fire_blast'](state, sp)
+        ctx.skill_counts['fire_blast_attempts'] += 1
+        ctx.casts.append(dict(
+            spell='fire_blast',
+            mode=mode,
+            result=fb_res,
+            event_spell=fb_state.get('event_spell', 0),
+            event_kind=fb_state.get('event_kind', 0),
+        ))
+        state = fb_state
+        if fb_res == 'succeeded':
+            tr.record_success(clock())
+            ctx.skill_counts['fire_blast_succeeded'] += 1
+            if mode == 'execute':
+                ctx.skill_counts['fire_blast_executes'] += 1
+            gcd_until = fb_started + sp.gcd_s
+            while clock() < gcd_until:
+                t = read()
+                state = t
+                if (t['dead'] or not running() or multiple(t, ctx.guid)
+                        or below_retreat_health(t)
+                        or t['target_guid'] != ctx.guid or t['target_dead']
+                        or not t['combat']):
+                    break
+                sleep(0.04)
+            return 'continue', state
+        if fb_res == 'out_of_range':
+            ctx.skill_counts['fire_blast_out_of_range'] += 1
+            tr.record_range_backoff(clock(), sp.range_retry_s)
+            return 'fallthrough', state
+        if fb_res == 'cooldown':
+            tr.record_backoff(clock(), sp.failed_backoff_s)
+            return 'fallthrough', state
+        if fb_res == 'unconfirmed':
+            tr.record_range_backoff(clock(), min(1.0, sp.range_retry_s))
+            return 'fallthrough', state
+        if fb_res == 'target_gone':
+            ctx.skill_counts['fire_blast_target_gone'] += 1
+            return 'continue', state
+        if fb_res == 'player_dead':
+            return 'break:player_dead', state
+        return 'fallthrough', state
+
+
+class FrostNovaCombatSkill(CombatSkillModule):
+    """Pluggable melee-control Frost Nova skill for combat rotation (opt-in)."""
+
+    def can_trigger(self, state, ctx, now):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return False
+        if not state.get('combat') or state.get('power', 0) < sp.min_mana:
+            return False
+        if sp.require_melee:
+            dist = state.get('target_distance', 0) or 0
+            took_hit = state.get('health', 0) < ctx.start_hp
+            in_melee = (0 < dist <= sp.max_range_yd)
+            if not (took_hit or in_melee):
+                return False
+        tr = ctx.tracker_for(sp.name, sp.cooldown_s)
+        return tr.ready(
+            state,
+            now,
+            min_mana=sp.min_mana,
+            spell_id=sp.spell_id,
+            require_known=sp.require_known_spell,
+        )
+
+    def execute(self, state, ctx, executors):
+        sp = self.spec
+        clock = executors['clock']
+        if not self.can_trigger(state, ctx, clock()):
+            return 'fallthrough', state
+        tr = ctx.tracker_for(sp.name, sp.cooldown_s)
+        res = executors['frost_nova'](state, sp)
+        ctx.skill_counts['frost_nova_attempts'] += 1
+        after = res.get('after', state)
+        ctx.casts.append(dict(
+            spell='frost_nova',
+            result='succeeded' if res.get('succeeded') else str(res.get('reason', 'failed')),
+        ))
+        if res.get('succeeded'):
+            tr.record_success(clock())
+            ctx.skill_counts['frost_nova_succeeded'] += 1
+            return 'continue', after
+        if res.get('submitted'):
+            tr.record_backoff(clock(), sp.failed_backoff_s)
+        return 'fallthrough', after
+
+
+class PrimaryCastSkill(CombatSkillModule):
+    """Primary cast-time nuke skill (Frostbolt or Fireball) with facing correction & overkill settle."""
+
+    def can_trigger(self, state, ctx, now):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return False
+        if state.get('power', 0) < sp.min_mana:
+            return False
+        if sp.require_known_spell and sp.spell_id:
+            known = state.get('known_spells', ())
+            if known and sp.spell_id not in known:
+                return False
+        return True
+
+    def execute(self, state, ctx, executors):
+        sp = self.spec
+        clock = executors['clock']
+        sleep = executors['sleep']
+        read = executors['read']
+        running = executors['running']
+        multiple = executors['multiple']
+        if not self.can_trigger(state, ctx, clock()):
+            return 'fallthrough', state
+
+        result, attempts, corrections, observed_state = executors['primary_cast'](state, sp, ctx)
+        for att in attempts:
+            if 'spell' not in att:
+                att['spell'] = sp.name
+        ctx.casts.extend(attempts)
+        if corrections:
+            ctx.facing_turns.extend(corrections)
+            ctx.turns_used += len(corrections)
+
+        if result != 'started':
+            after = read()
+            if (result == f'error_{REASON_NOT_READY}' and ctx.not_ready_retries < 2
+                    and running() and not after['dead']
+                    and not below_retreat_health(after)
+                    and not multiple(after, ctx.guid)
+                    and after['target_guid'] == ctx.guid and not after['target_dead']
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.not_ready_retries += 1
+                sleep(0.25)
+                return 'continue', read()
+            if (result == 'error_4' and after['combat']
+                    and not below_retreat_health(after) and not multiple(after, ctx.guid)):
+                recheck_end = min(ctx.deadline, clock() + 0.35)
+                while after['combat'] and clock() < recheck_end:
+                    sleep(0.04)
+                    after = read()
+                    if below_retreat_health(after) or multiple(after, ctx.guid):
+                        break
+            return f'break:cast_{result}', after
+
+        ctx.not_ready_retries = 0
+        count_key = 'frostbolt_started' if sp.name == 'frostbolt' else 'fireball_started'
+        if count_key in ctx.skill_counts:
+            ctx.skill_counts[count_key] += 1
+
+        cast_start = clock()
+        cast_until = cast_start + 3.2
+        saw_casting = bool(observed_state.get('casting'))
+        cur = observed_state
+        hp_at_finish = cur.get('target_health', 0)
+        while clock() < cast_until:
+            t = read()
+            cur = t
+            if t['casting']:
+                saw_casting = True
+            if (t['dead'] or multiple(t, ctx.guid) or below_retreat_health(t)
+                    or not running() or t['target_dead'] or t['target_guid'] != ctx.guid):
+                break
+            if not t['casting'] and (saw_casting or (clock() - cast_start) > 1.8):
+                hp_at_finish = t.get('target_health', 0)
+                sleep(0.08)
+                cur = read()
+                # Smart projectile-in-flight overkill settle:
+                # If the mob's remaining HP is within one bolt (~1.15x observed_hit), wait
+                # briefly (<= 0.35s) for the in-flight bolt to land so we don't fire a wasted
+                # Fire Blast (`target_gone`) or start an unnecessary extra bolt (`cast_identity`).
+                if (ctx.observed_hit > 0
+                        and cur.get('combat')
+                        and not cur.get('dead')
+                        and not cur.get('target_dead')
+                        and cur.get('target_guid') == ctx.guid
+                        and 0 < cur.get('target_health', 0) <= int(ctx.observed_hit * 1.15)
+                        and cur.get('target_health', 0) == hp_at_finish):
+                    ctx.skill_counts['overkill_waits'] += 1
+                    flight_until = min(ctx.finish_deadline or ctx.deadline, clock() + 0.35)
+                    while running() and clock() < flight_until:
+                        sleep(0.04)
+                        cur = read()
+                        if (cur['dead'] or multiple(cur, ctx.guid) or below_retreat_health(cur)
+                                or cur['target_dead'] or cur['target_guid'] != ctx.guid
+                                or not cur['combat']):
+                            if cur['target_dead'] or cur['target_guid'] != ctx.guid or not cur['combat']:
+                                ctx.skill_counts['overkill_kills_saved'] += 1
+                            break
+                        if cur.get('target_health', 0) < hp_at_finish:
+                            break
+                break
+            sleep(0.04)
+        return 'continue', cur
+
+
+COMBAT_SKILL_REGISTRY = {
+    'fire_blast': FireBlastCombatSkill,
+    'frost_nova': FrostNovaCombatSkill,
+    'frostbolt': PrimaryCastSkill,
+    'fireball': PrimaryCastSkill,
+}
+
+
+def register_combat_skill(name, cls):
+    """Register a custom pluggable combat skill class under `name`."""
+    COMBAT_SKILL_REGISTRY[str(name).strip().lower()] = cls
+
+
+class CombatRotation:
+    """Ordered, hot-swappable combat skill pipeline."""
+
+    def __init__(self, modules):
+        self.modules = list(modules)
+
+    def names(self):
+        return [m.name for m in self.modules if m.enabled]
+
+    def get(self, name):
+        key = str(name).strip().lower()
+        for m in self.modules:
+            if m.name == key:
+                return m
+        return None
+
+    def set_enabled(self, name, enabled):
+        mod = self.get(name)
+        if mod is not None:
+            mod.spec.enabled = bool(enabled)
+        return mod
+
+    def reorder(self, names):
+        order = {str(n).strip().lower(): i for i, n in enumerate(names)}
+        self.modules.sort(key=lambda m: order.get(m.name, 999))
+
+    def step(self, state, ctx, executors):
+        """Run the first eligible skill module in priority order."""
+        now = executors['clock']()
+        for mod in self.modules:
+            if not mod.enabled:
+                continue
+            if not mod.can_trigger(state, ctx, now):
+                continue
+            action, state = mod.execute(state, ctx, executors)
+            if action != 'fallthrough':
+                return action, state
+        return 'no_skill', state
+
+
+def _default_combat_specs(bar):
+    return {
+        'fire_blast': SkillSpec(
+            name='fire_blast',
+            kind='instant_target',
+            key=bar.fire_blast_key,
+            spell_id=bar.fire_blast_spell,
+            slot=8,
+            enabled=(bar.fire_blast_key is not None),
+            priority=20,
+            cooldown_s=bar.fire_blast_cooldown_s,
+            gcd_s=1.55,
+            min_mana=bar.fire_blast_min_mana,
+            max_range_yd=20.0,
+            min_primary_casts=bar.fire_blast_after_fireballs,
+            execute_hp_pct=bar.fire_blast_execute_hp_pct,
+            execute_hp_abs=bar.fire_blast_execute_hp_abs,
+            execute_min_casts=bar.fire_blast_execute_min_casts,
+            require_known_spell=False,
+            range_retry_s=1.2,
+            failed_backoff_s=2.0,
+        ),
+        'frost_nova': SkillSpec(
+            name='frost_nova',
+            kind='instant_self',
+            key=bar.frost_nova_key,
+            spell_id=bar.frost_nova_spell,
+            slot=7,
+            enabled=False,
+            priority=10,
+            cooldown_s=bar.nova_cooldown_s,
+            gcd_s=1.55,
+            min_mana=bar.nova_min_mana,
+            max_range_yd=10.0,
+            require_melee=True,
+            require_known_spell=True,
+            failed_backoff_s=2.5,
+        ),
+        'frostbolt': SkillSpec(
+            name='frostbolt',
+            kind='cast_target',
+            key=bar.frostbolt_key,
+            spell_id=bar.frostbolt_spell,
+            slot=3,
+            enabled=(bar.frostbolt_key is not None),
+            priority=50,
+            min_mana=25,
+            max_range_yd=30.0,
+            require_known_spell=True,
+        ),
+        'fireball': SkillSpec(
+            name='fireball',
+            kind='cast_target',
+            key=bar.fireball_key,
+            spell_id=bar.fireball_spell,
+            slot=1,
+            enabled=(bar.fireball_key is not None),
+            priority=60,
+            min_mana=25,
+            max_range_yd=35.0,
+            require_known_spell=False,
+        ),
+    }
+
+
+def build_combat_rotation(action_bar=None, *, skill_names=None, overrides=None):
+    """Build a `CombatRotation` from `ActionBarConfig` and optional skill list / overrides."""
+    bar = action_bar or ActionBarConfig()
+    specs = _default_combat_specs(bar)
+    names = parse_skill_names(skill_names if skill_names is not None else bar.combat_skills)
+    if names is None:
+        if bar.prefer_frostbolt:
+            names = ('fire_blast', 'frostbolt', 'fireball')
+        else:
+            names = ('fire_blast', 'fireball')
+    modules = []
+    seen = set()
+    for idx, raw_name in enumerate(names):
+        name = raw_name.strip().lower()
+        if not name or name in seen:
+            continue
+        cls = COMBAT_SKILL_REGISTRY.get(name)
+        if cls is None:
+            raise ValueError(f'unknown combat skill: {name}')
+        seen.add(name)
+        base = specs.get(name)
+        if base is None:
+            spec = SkillSpec(name=name, kind='instant_target', enabled=True, priority=idx * 10)
+        else:
+            spec = SkillSpec(**vars(base))
+            spec.priority = idx * 10
+            if skill_names is not None or bar.combat_skills is not None:
+                # Explicitly listed skills are enabled as long as their hotkey is bound.
+                spec.enabled = (spec.key is not None)
+        if overrides and name in overrides:
+            for k, v in overrides[name].items():
+                setattr(spec, k, v)
+        modules.append(cls(spec))
+    return CombatRotation(modules)
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Escape Skill Pipeline (`frost_nova`, `blink`, ...)
+# ---------------------------------------------------------------------------
+
+class EscapeSkillModule:
+    """Base interface for pluggable escape skills executed in retreat phases."""
+    phases = ()
+
+    def __init__(self, spec):
+        self.spec = spec
+
+    @property
+    def name(self):
+        return self.spec.name
+
+    @property
+    def enabled(self):
+        return bool(self.spec.enabled)
+
+    def supports_phase(self, phase):
+        return phase in self.phases
+
+    def execute(self, phase, state, ctx, executors):
+        return None, state
+
+
+class FrostNovaEscapeSkill(EscapeSkillModule):
+    """Instant melee-root Frost Nova during `pre_turn` and reactive `while_running`."""
+    phases = ('pre_turn', 'while_running')
+
+    def execute(self, phase, state, ctx, executors):
+        sp = self.spec
+        if not sp.enabled or sp.key is None or not ctx.get('allow_nova', True):
+            return None, state
+        if not state.get('combat') or state.get('dead'):
+            return None, state
+        if ctx.get('nova_require_close', True) and not executors['melee_threat'](state, ctx['retreat_start_hp']):
+            return None, state
+        tracker = executors['nova_tracker']
+        now = executors['clock']()
+        if not tracker.ready(state, now, min_mana=sp.min_mana, spell_id=sp.spell_id):
+            return None, state
+        res = executors['frost_nova'](state, sp)
+        after = res.get('after', state)
+        if res.get('succeeded'):
+            ctx['retreat_start_hp'] = after.get('health', ctx['retreat_start_hp'])
+        event = dict(
+            skill=sp.name,
+            phase=phase,
+            submitted=bool(res.get('submitted')),
+            succeeded=bool(res.get('succeeded')),
+            reason=res.get('reason'),
+            raw=res,
+        )
+        return event, after
+
+
+class BlinkEscapeSkill(EscapeSkillModule):
+    """Directional 20-yard forward Blink executed ONLY after escape heading alignment.
+
+    Never fires in `pre_turn` (prevents blinking into pursuers or walls).
+    Fires in `post_turn` (immediately after `turn_and_confirm` aligns facing) and
+    `while_running` (if 15s CD refreshes mid-escape while facing remains aligned and
+    forward 20yd path is clear of hard danger).
+    """
+    phases = ('post_turn', 'while_running')
+
+    def execute(self, phase, state, ctx, executors):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return None, state
+        if not state.get('combat') or state.get('dead'):
+            return None, state
+        if state.get('chat_open') or state.get('game_menu'):
+            return None, state
+        tracker = executors.get('blink_tracker')
+        now = executors['clock']()
+        if tracker is not None and not tracker.ready(
+            state,
+            now,
+            min_mana=sp.min_mana,
+            spell_id=sp.spell_id,
+            require_known=False,
+            min_level=sp.min_level,
+        ):
+            return None, state
+
+        target_heading = ctx.get('current_heading')
+        if sp.require_aligned_heading and target_heading is not None:
+            err = abs(angle_error(target_heading % math.tau, state.get('facing', 0.0) % math.tau))
+            if err > sp.max_heading_err_rad:
+                return dict(
+                    skill=sp.name,
+                    phase=phase,
+                    submitted=False,
+                    succeeded=False,
+                    reason='heading_unaligned',
+                    heading_err_rad=round(err, 4),
+                ), state
+
+        forward_safe = executors.get('forward_safe')
+        if forward_safe is not None and target_heading is not None:
+            if not forward_safe(state, target_heading):
+                return dict(
+                    skill=sp.name,
+                    phase=phase,
+                    submitted=False,
+                    succeeded=False,
+                    reason='hard_danger_ahead',
+                ), state
+
+        res = executors['blink'](state, sp, target_heading)
+        after = res.get('after', state)
+        event = dict(
+            skill=sp.name,
+            phase=phase,
+            submitted=bool(res.get('submitted')),
+            succeeded=bool(res.get('succeeded')),
+            reason=res.get('reason'),
+            confirm=res.get('confirm'),
+            displacement_map_dist=res.get('displacement_map_dist', 0.0),
+            displacement_est_yd=res.get('displacement_est_yd', 0.0),
+            before_pos=res.get('before_pos'),
+            after_pos=res.get('after_pos'),
+            facing=round(float(state.get('facing', 0.0)), 4),
+            target_heading=round(float(target_heading), 4) if target_heading is not None else None,
+            raw=res,
+        )
+        return event, after
+
+
+ESCAPE_SKILL_REGISTRY = {
+    'frost_nova': FrostNovaEscapeSkill,
+    'blink': BlinkEscapeSkill,
+}
+
+
+def register_escape_skill(name, cls):
+    """Register a custom pluggable escape skill class under `name`."""
+    ESCAPE_SKILL_REGISTRY[str(name).strip().lower()] = cls
+
+
+class EscapePipeline:
+    """Ordered, phase-aware escape skill pipeline (`pre_turn`, `post_turn`, `while_running`)."""
+
+    def __init__(self, modules):
+        self.modules = list(modules)
+
+    def names(self):
+        return [m.name for m in self.modules if m.enabled]
+
+    def get(self, name):
+        key = str(name).strip().lower()
+        for m in self.modules:
+            if m.name == key:
+                return m
+        return None
+
+    def set_enabled(self, name, enabled):
+        mod = self.get(name)
+        if mod is not None:
+            mod.spec.enabled = bool(enabled)
+        return mod
+
+    def reorder(self, names):
+        order = {str(n).strip().lower(): i for i, n in enumerate(names)}
+        self.modules.sort(key=lambda m: order.get(m.name, 999))
+
+    def run_phase(self, phase, state, ctx, executors):
+        events = []
+        for mod in self.modules:
+            if not mod.enabled or not mod.supports_phase(phase):
+                continue
+            ev, state = mod.execute(phase, state, ctx, executors)
+            if ev is not None:
+                events.append(ev)
+            if state.get('dead') or not executors['running']():
+                break
+        return events, state
+
+
+def _default_escape_specs(bar):
+    return {
+        'frost_nova': SkillSpec(
+            name='frost_nova',
+            kind='instant_self',
+            key=bar.frost_nova_key,
+            spell_id=bar.frost_nova_spell,
+            slot=7,
+            enabled=(bar.frost_nova_key is not None),
+            priority=10,
+            cooldown_s=bar.nova_cooldown_s,
+            min_mana=bar.nova_min_mana,
+            max_range_yd=10.0,
+            require_melee=True,
+            require_known_spell=True,
+            failed_backoff_s=2.5,
+        ),
+        'blink': SkillSpec(
+            name='blink',
+            kind='instant_self',
+            key=bar.blink_key,
+            spell_id=bar.blink_spell,
+            slot=11,
+            enabled=(bar.blink_key is not None),
+            priority=20,
+            cooldown_s=bar.blink_cooldown_s,
+            min_mana=bar.blink_min_mana,
+            min_level=bar.blink_min_level,
+            max_range_yd=20.0,
+            require_aligned_heading=True,
+            max_heading_err_rad=0.26,
+            require_known_spell=False,
+            failed_backoff_s=2.0,
+        ),
+    }
+
+
+def build_escape_pipeline(action_bar=None, *, skill_names=None, overrides=None):
+    """Build an `EscapePipeline` from `ActionBarConfig` and optional skill list / overrides."""
+    bar = action_bar or ActionBarConfig()
+    specs = _default_escape_specs(bar)
+    names = parse_skill_names(skill_names if skill_names is not None else bar.escape_skills)
+    if names is None:
+        names = ('frost_nova', 'blink')
+    modules = []
+    seen = set()
+    for idx, raw_name in enumerate(names):
+        name = raw_name.strip().lower()
+        if not name or name in seen:
+            continue
+        cls = ESCAPE_SKILL_REGISTRY.get(name)
+        if cls is None:
+            raise ValueError(f'unknown escape skill: {name}')
+        seen.add(name)
+        base = specs.get(name)
+        if base is None:
+            spec = SkillSpec(name=name, kind='instant_self', enabled=True, priority=idx * 10)
+        else:
+            spec = SkillSpec(**vars(base))
+            spec.priority = idx * 10
+            if skill_names is not None or bar.escape_skills is not None:
+                spec.enabled = (spec.key is not None)
+        if overrides and name in overrides:
+            for k, v in overrides[name].items():
+                setattr(spec, k, v)
+        modules.append(cls(spec))
+    return EscapePipeline(modules)

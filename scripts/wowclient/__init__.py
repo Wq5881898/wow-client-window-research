@@ -11,7 +11,7 @@ Layered modules (no `exec()` patching, fully injectable for offline tests):
   - `targeting`  : TargetPolicy, is_eligible_target, red_name_probes, loot_corpse_by_guid, rest_until_ready.
   - `patrol`     : PatrolConfig, run_patrol.
 """
-from . import auto, combat, constants, cursor, detour, navigation, owner, patrol, recovery, spellbook, targeting, telemetry, town, unstuck
+from . import auto, combat, constants, cursor, detour, navigation, owner, patrol, recovery, rotation, spellbook, targeting, telemetry, town, unstuck
 from .auto import (
     AutoConfig,
     extract_life_threatening_events,
@@ -34,10 +34,26 @@ from .combat import (
     ensure_frost_armor,
     handle_ambush,
     retreat_with_nova,
+    try_hotkey_blink,
     try_hotkey_fire_blast,
     try_hotkey_nova,
     wilderness_actionable_attacker,
     wilderness_counterattack_target,
+)
+from .rotation import (
+    BlinkTracker,
+    CombatContext,
+    CombatRotation,
+    CombatSkillModule,
+    EscapePipeline,
+    EscapeSkillModule,
+    SkillCooldownTracker,
+    SkillSpec,
+    build_combat_rotation,
+    build_escape_pipeline,
+    parse_skill_names,
+    register_combat_skill,
+    register_escape_skill,
 )
 from .constants import ActionBarConfig
 from .cursor import (
@@ -60,6 +76,8 @@ from .navigation import (
     GOLDSHIRE_ROAD_TO_INN_TRAINER,
     GOLDSHIRE_ROAD_TO_THARYNN,
     GOLDSHIRE_THARYNN_TO_ROAD,
+    DUSKWOOD_EAST_DRY_LAND_X,
+    DUSKWOOD_WEST_RIVER_RETURN_X,
     LAND_RUN_SPEED_MIN,
     WESTFALL_EAST_DRY_LAND_X,
     boundary_retrace,
@@ -69,10 +87,13 @@ from .navigation import (
     elwynn_or_westfall_bounds,
     follow_waypoints,
     heading_to,
+    is_duskwood_east_dry_land,
     is_in_water,
     is_westfall_river_dry_land,
+    needs_duskwood_east_bank_return,
     north_east_dry_lane,
     north_east_exit_heading,
+    swim_to_duskwood_east_bank,
     trim_waypoints_from_position,
     turn_to,
     walk_to_waypoint,

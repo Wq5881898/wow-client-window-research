@@ -31,13 +31,16 @@ from .constants import (
     ActionBarConfig,
     DUSKWOOD_XY_RATIO,
     ELWYNN_XY_RATIO,
+    EVENT_CAST_FAILED,
     EVENT_CAST_SUCCEEDED,
     EVENT_UI_ERROR,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_WESTFALL,
     REASON_FACING,
+    REASON_MANA,
     REASON_NOT_READY,
     REASON_RANGE,
+    SPELL_BLINK,
     VK_A,
     VK_ESCAPE,
     VK_W,
@@ -48,7 +51,14 @@ from .navigation import (
     clamp_escape_heading,
     forward_vector,
     is_westfall_river_dry_land,
+    world_dist,
     xy,
+)
+from .rotation import (
+    BlinkTracker,
+    CombatContext,
+    build_combat_rotation,
+    build_escape_pipeline,
 )
 
 OPPOSITE_THEN_SIDES = (180, 90, 270)
@@ -319,6 +329,140 @@ def try_hotkey_nova(state, *, read, send, allowed, tracker,
     return res
 
 
+def try_hotkey_blink(state, *, read, send, allowed, tracker=None,
+                     action_bar=None, key=None, spell_id=None,
+                     min_mana=None, min_level=None,
+                     tap_s=0.065, confirm_timeout=0.35,
+                     failed_backoff_s=2.0,
+                     clock=time.monotonic, sleep=time.sleep,
+                     lease_type=TimedKey):
+    """Fire Blink (spell 1953) via configured action-bar hotkey (`-` / Slot 11).
+
+    Confirms success via either:
+      1. `UNIT_SPELLCAST_SUCCEEDED` for spell `1953` or unmapped `0` (since v19
+         probe does not map Blink's name in `spell_id()`), OR
+      2. Instantaneous forward teleport displacement (`world_dist >= 0.0040`).
+    Records full 15.5s CD on confirmation, or short retry backoff on cooldown/unconfirmed.
+    """
+    bar = action_bar or ActionBarConfig()
+    blink_vk = bar.blink_key if key is None else key
+    blink_sp = bar.blink_spell if spell_id is None else spell_id
+    mana_req = bar.blink_min_mana if min_mana is None else min_mana
+    lvl_req = bar.blink_min_level if min_level is None else min_level
+
+    before = state
+    before_pos = list(xy(before))
+    if blink_vk is None:
+        return dict(
+            submitted=False, succeeded=False, reason='hotkey_unbound', confirm=None,
+            displacement_map_dist=0.0, displacement_est_yd=0.0,
+            before_pos=before_pos, after_pos=before_pos, before=before, after=before,
+        )
+    now = clock()
+    if tracker is not None and not tracker.ready(
+        before, now, min_mana=mana_req, spell_id=blink_sp, require_known=False, min_level=lvl_req
+    ):
+        return dict(
+            submitted=False, succeeded=False, reason='not_ready', confirm=None,
+            displacement_map_dist=0.0, displacement_est_yd=0.0,
+            before_pos=before_pos, after_pos=before_pos, before=before, after=before,
+        )
+    lvl = int(before.get('level') or 0)
+    if (not allowed(before)
+            or before.get('power', 0) < mana_req
+            or (lvl_req > 0 and lvl > 0 and lvl < lvl_req)):
+        return dict(
+            submitted=False, succeeded=False, reason='gate_closed', confirm=None,
+            displacement_map_dist=0.0, displacement_est_yd=0.0,
+            before_pos=before_pos, after_pos=before_pos, before=before, after=before,
+        )
+
+    before_serial = before.get('event_serial', 0)
+    with lease_type(lambda down: send(blink_vk, down), tap_s):
+        sleep(tap_s)
+
+    xy_ratio = DUSKWOOD_XY_RATIO if before.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    yd_scale = 1800.0 if before.get('zone_hash') == HASH_ZONE_DUSKWOOD else 2200.0
+    end = clock() + confirm_timeout
+    after = before
+    succeeded = False
+    reason = 'unconfirmed'
+    confirm = None
+    max_jump = 0.0
+
+    while clock() < end:
+        after = read()
+        if after.get('dead'):
+            reason = 'player_dead'
+            break
+        cur_jump = (
+            world_dist(xy(before), xy(after), xy_ratio)
+            if after.get('zone_hash') == before.get('zone_hash')
+            else 0.0
+        )
+        if cur_jump > max_jump:
+            max_jump = cur_jump
+
+        events = after.get('events', ())
+        new_events = [
+            e for e in events
+            if 0 < (e['serial'] - before_serial) % 65536 < 32768
+        ]
+        ui_errs = [e['reason'] for e in new_events if e['kind'] == EVENT_UI_ERROR]
+        if REASON_NOT_READY in ui_errs:
+            reason = 'cooldown'
+            break
+        if REASON_MANA in ui_errs:
+            reason = 'low_mana'
+            break
+        if any(e['kind'] == EVENT_CAST_FAILED and e.get('spell', 0) in (0, blink_sp) for e in new_events):
+            reason = 'failed_event'
+            break
+        if any(e['kind'] == EVENT_CAST_SUCCEEDED and e.get('spell', 0) in (0, blink_sp) for e in new_events):
+            succeeded = True
+            reason = 'succeeded'
+            confirm = 'cast_event'
+            # Let one short frame land so after_pos reflects post-blink coordinates.
+            if max_jump < 0.0040:
+                sleep(0.05)
+                after = read()
+                if after.get('zone_hash') == before.get('zone_hash'):
+                    max_jump = max(max_jump, world_dist(xy(before), xy(after), xy_ratio))
+            break
+        if max_jump >= 0.0040:
+            succeeded = True
+            reason = 'succeeded'
+            confirm = 'displacement'
+            break
+        if (not events
+                and after.get('cast_succeeded', 0) != before.get('cast_succeeded', 0)
+                and after.get('event_spell', 0) in (0, blink_sp)):
+            succeeded = True
+            reason = 'succeeded'
+            confirm = 'counter'
+            break
+        sleep(0.03)
+
+    if tracker is not None:
+        if succeeded:
+            tracker.record_success(clock())
+        else:
+            tracker.record_backoff(clock(), failed_backoff_s)
+
+    return dict(
+        submitted=True,
+        succeeded=succeeded,
+        reason=reason,
+        confirm=confirm,
+        displacement_map_dist=round(max_jump, 5),
+        displacement_est_yd=round(max_jump * yd_scale, 1),
+        before_pos=before_pos,
+        after_pos=list(xy(after)),
+        before=before,
+        after=after,
+    )
+
+
 @dataclass
 class FightResult:
     outcome: str
@@ -329,6 +473,8 @@ class FightResult:
     casts: list = field(default_factory=list)
     facing_turns: list = field(default_factory=list)
     defense_result: str = None
+    skill_stats: dict = field(default_factory=dict)
+    rotation_skills: list = field(default_factory=list)
 
 
 def engage_single_target(state, guid, *, read, send, running, multiple,
@@ -336,33 +482,33 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                          compact_defense=False,
                          facing_offsets=OPPOSITE_THEN_SIDES,
                          budget_s=24.0, error_grace_s=0.22,
+                         rotation=None, nova_tracker=None,
                          clock=time.monotonic, sleep=time.sleep,
                          lease_type=TimedKey):
-    """Single-GUID combat loop with strict 30% retreat, bounded execute finish, and facing retry.
+    """Single-GUID combat loop driven by pluggable `CombatRotation` skill modules.
 
-    Does NOT invoke retreat directly when `compact_defense=True` (returns control to the
-    caller's `AmbushResponse` / `retreat_with_nova` so escape ownership stays in one place).
+    Preserves strict 30% retreat, bounded execute finish, facing correction, and
+    in-flight overkill protection while delegating skill selection/execution to the
+    ordered pluggable `CombatRotation` pipeline (`fire_blast`, `frostbolt`, `fireball`,
+    optional `frost_nova`, or user-registered modules).
     """
     bar = action_bar or ActionBarConfig()
+    rot = rotation or build_combat_rotation(bar)
     before = state
     if (state['target_guid'] != guid or state['dead'] or state['speed']
             or state['spell_range'] != 1 or state['target_dead']
             or not state['target_attackable']):
-        return FightResult('precondition_rejected', guid, 0, before, state)
+        return FightResult('precondition_rejected', guid, 0, before, state, rotation_skills=rot.names())
     if require_attacker and (attacker_binding(state) != guid or multiple(state, guid)):
-        return FightResult('attacker_gate_rejected', guid, 0, before, state)
+        return FightResult('attacker_gate_rejected', guid, 0, before, state, rotation_skills=rot.names())
 
-    casts = []
-    facing_turns = []
-    deadline = clock() + budget_s
-    observed_hit = 0
-    hit_at = 0.0
-    last_target_hp = state['target_health']
-    finish_deadline = None
-    turns_used = 0
-    not_ready_retries = 0
-    fire_blast_cd_until = -1e9
-    fire_blast_range_retry_at = -1e9
+    ctx = CombatContext(
+        guid=guid,
+        start_hp=state.get('health', 0),
+        deadline=clock() + budget_s,
+        last_target_hp=state['target_health'],
+    )
+    combat_nova_tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
     outcome = 'completed'
     defense_result = None
 
@@ -384,11 +530,9 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             outcome = 'attacker_cleared_or_changed'
             break
         if state['spell_range'] != 1:
-            # If we already initiated combat with this target (e.g. it wandered 1yd past 35yd
-            # while our opening Fireball was in flight), hold briefly while it closes back in.
-            already_pulled = state['combat'] and any(c.get('result') == 'started' for c in casts)
+            already_pulled = state['combat'] and any(c.get('result') == 'started' for c in ctx.casts)
             if already_pulled and not below_retreat_health(state):
-                close_deadline = min(deadline, clock() + 2.5)
+                close_deadline = min(ctx.deadline, clock() + 2.5)
                 while running() and clock() < close_deadline:
                     sleep(0.06)
                     state = read()
@@ -415,22 +559,22 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 outcome = 'target_dead_or_gone'
             break
 
-        if 0 < state['target_health'] < last_target_hp:
-            observed_hit = last_target_hp - state['target_health']
-            last_target_hp = state['target_health']
-            hit_at = clock()
+        if 0 < state['target_health'] < ctx.last_target_hp:
+            ctx.observed_hit = ctx.last_target_hp - state['target_health']
+            ctx.last_target_hp = state['target_health']
+            ctx.hit_at = clock()
 
         # Strict < 30% max_health OR normal budget triggers boundary; bounded execute finish allowed.
-        boundary = below_retreat_health(state) or clock() > deadline
-        if boundary and finish_deadline is None:
-            finish_deadline = clock() + 5.0
+        boundary = below_retreat_health(state) or clock() > ctx.deadline
+        if boundary and ctx.finish_deadline is None:
+            ctx.finish_deadline = clock() + 5.0
         if boundary and not (
             not multiple(state, guid)
             and may_finish(
                 state,
                 guid,
-                observed_hit,
-                clock() < finish_deadline and (clock() - hit_at) < 6.0,
+                ctx.observed_hit,
+                clock() < ctx.finish_deadline and (clock() - ctx.hit_at) < 6.0,
             )
         ):
             outcome = defense_result = 'low_health_or_budget'
@@ -443,7 +587,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             sleep(0.04)
             continue
 
-        opening = not any(c['result'] == 'started' for c in casts)
+        opening = not any(c.get('result') == 'started' for c in ctx.casts)
 
         def can_act(t):
             binding = attacker_binding(t)
@@ -468,153 +612,113 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 )
             )
 
-        # Mixed Fireball + Fire Blast rotation:
-        # Fire `fire_blast_after_fireballs` (default 3) Fireballs first while the mob closes
-        # from 35 yards; if the target is still alive, weave instant Fire Blast at close range
-        # so we never waste taps out of 20-yard range and finish with zero cast pushback.
-        fireballs_started = sum(
-            1 for c in casts if c.get('spell') != 'fire_blast' and c.get('result') == 'started'
-        )
-        now = clock()
-        if (bar.fire_blast_key is not None
-                and fireballs_started >= max(0, bar.fire_blast_after_fireballs)
-                and now >= fire_blast_cd_until
-                and now >= fire_blast_range_retry_at
-                and state['power'] >= bar.fire_blast_min_mana
-                and can_act(state)):
-            fb_started = clock()
-            fb_res, fb_state = try_hotkey_fire_blast(
-                state,
+        def exec_fire_blast(cur_s, spec):
+            fb_bar = ActionBarConfig(
+                **{
+                    **vars(bar),
+                    'fire_blast_key': spec.key,
+                    'fire_blast_spell': spec.spell_id,
+                    'fire_blast_min_mana': spec.min_mana,
+                    'fire_blast_cooldown_s': spec.cooldown_s,
+                }
+            )
+            return try_hotkey_fire_blast(
+                cur_s,
                 guid,
                 read=read,
                 send=send,
                 can_cast=can_act,
-                action_bar=bar,
+                action_bar=fb_bar,
                 clock=clock,
                 sleep=sleep,
                 lease_type=lease_type,
             )
-            casts.append(dict(
-                spell='fire_blast',
-                result=fb_res,
-                event_spell=fb_state.get('event_spell', 0),
-                event_kind=fb_state.get('event_kind', 0),
-            ))
-            state = fb_state
-            if fb_res == 'succeeded':
-                fire_blast_cd_until = clock() + bar.fire_blast_cooldown_s
-                # Settle the 1.5s Mage GCD while staying interruptible by death/adds/low HP.
-                gcd_until = fb_started + 1.55
-                while clock() < gcd_until:
-                    t = read()
-                    state = t
-                    if (t['dead'] or not running() or multiple(t, guid)
-                            or below_retreat_health(t)
-                            or t['target_guid'] != guid or t['target_dead']
-                            or not t['combat']):
-                        break
-                    sleep(0.04)
-                continue
-            if fb_res == 'out_of_range':
-                fire_blast_range_retry_at = clock() + 1.2
-            elif fb_res == 'cooldown':
-                fire_blast_cd_until = clock() + 2.0
-            elif fb_res == 'unconfirmed':
-                fire_blast_range_retry_at = clock() + 1.0
-            elif fb_res == 'target_gone':
-                continue
-            elif fb_res == 'player_dead':
-                outcome = 'player_dead'
-                break
 
-        observed_holder = [state]
-
-        def do_cast(key, spell, target_guid, *, deadline=None):
-            res, st = cast_spell_guarded(
-                key,
-                spell,
-                target_guid,
+        def exec_frost_nova(cur_s, spec):
+            nova_bar = ActionBarConfig(
+                **{
+                    **vars(bar),
+                    'frost_nova_key': spec.key,
+                    'frost_nova_spell': spec.spell_id,
+                    'nova_min_mana': spec.min_mana,
+                    'nova_cooldown_s': spec.cooldown_s,
+                }
+            )
+            return try_hotkey_nova(
+                cur_s,
                 read=read,
                 send=send,
-                can_cast=can_act,
-                deadline=deadline,
-                error_grace_s=error_grace_s,
+                allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                tracker=combat_nova_tracker,
+                action_bar=nova_bar,
                 clock=clock,
                 sleep=sleep,
                 lease_type=lease_type,
             )
-            observed_holder[0] = st
-            return res
 
-        use_frostbolt = (
-            bar.prefer_frostbolt
-            and bar.frostbolt_key is not None
-            and (not state.get('known_spells') or bar.frostbolt_spell in state.get('known_spells', ()))
-        )
-        primary_key = bar.frostbolt_key if use_frostbolt else bar.fireball_key
-        primary_spell = bar.frostbolt_spell if use_frostbolt else bar.fireball_spell
-        remaining_offsets = facing_offsets[turns_used:] if turns_used < len(facing_offsets) else ()
-        result, attempts, corrections = cast_with_facing(
-            state,
-            primary_key,
-            primary_spell,
-            cast=do_cast,
-            read=read,
-            observed=lambda: observed_holder[0],
-            send=send,
-            can_turn=can_act,
-            offsets=remaining_offsets,
-            budget=min(3.5, max(0.0, (finish_deadline or deadline) - clock())),
+        def exec_primary_cast(cur_s, spec, c_ctx):
+            observed_holder = [cur_s]
+
+            def do_cast(key, spell, target_guid, *, deadline=None):
+                res, st = cast_spell_guarded(
+                    key,
+                    spell,
+                    target_guid,
+                    read=read,
+                    send=send,
+                    can_cast=can_act,
+                    deadline=deadline,
+                    error_grace_s=error_grace_s,
+                    clock=clock,
+                    sleep=sleep,
+                    lease_type=lease_type,
+                )
+                observed_holder[0] = st
+                return res
+
+            remaining_offsets = (
+                facing_offsets[c_ctx.turns_used:]
+                if c_ctx.turns_used < len(facing_offsets)
+                else ()
+            )
+            result, attempts, corrections = cast_with_facing(
+                cur_s,
+                spec.key,
+                spec.spell_id,
+                cast=do_cast,
+                read=read,
+                observed=lambda: observed_holder[0],
+                send=send,
+                can_turn=can_act,
+                offsets=remaining_offsets,
+                budget=min(3.5, max(0.0, (c_ctx.finish_deadline or c_ctx.deadline) - clock())),
+                clock=clock,
+                turn=lambda goal, s, **kw: turn_and_confirm(goal, s, lease_type=lease_type, **kw),
+            )
+            return result, attempts, corrections, observed_holder[0]
+
+        executors = dict(
             clock=clock,
-            turn=lambda goal, s, **kw: turn_and_confirm(goal, s, lease_type=lease_type, **kw),
+            sleep=sleep,
+            read=read,
+            running=running,
+            multiple=multiple,
+            can_act=can_act,
+            fire_blast=exec_fire_blast,
+            frost_nova=exec_frost_nova,
+            primary_cast=exec_primary_cast,
         )
-        casts.extend(attempts)
-        if corrections:
-            facing_turns.extend(corrections)
-            turns_used += len(corrections)
-
-        if result != 'started':
-            after = read()
-            if (result == f'error_{REASON_NOT_READY}' and not_ready_retries < 2
-                    and running() and not after['dead']
-                    and not below_retreat_health(after)
-                    and not multiple(after, guid)
-                    and after['target_guid'] == guid and not after['target_dead']
-                    and clock() < (finish_deadline or deadline)):
-                not_ready_retries += 1
-                sleep(0.25)
-                state = read()
-                continue
-            if result == 'error_4' and after['combat'] and not below_retreat_health(after) and not multiple(after, guid):
-                # Projectile in flight can kill the mob just before combat clears.
-                recheck_end = min(deadline, clock() + 0.35)
-                while after['combat'] and clock() < recheck_end:
-                    sleep(0.04)
-                    after = read()
-                    if below_retreat_health(after) or multiple(after, guid):
-                        break
-            state = after
-            outcome = defense_result = f'cast_{result}'
+        action, state = rot.step(state, ctx, executors)
+        if action == 'continue':
+            continue
+        if action.startswith('break:'):
+            outcome = action.split(':', 1)[1]
+            if outcome != 'player_dead':
+                defense_result = outcome
             break
-
-        not_ready_retries = 0
-        # Wait for cast completion while continuously checking HP/adds/target death.
-        cast_start = clock()
-        cast_until = cast_start + 3.2
-        saw_casting = bool(observed_holder[0].get('casting'))
-        while clock() < cast_until:
-            t = read()
-            state = t
-            if t['casting']:
-                saw_casting = True
-            if (t['dead'] or multiple(t, guid) or below_retreat_health(t)
-                    or not running() or t['target_dead'] or t['target_guid'] != guid):
-                break
-            if not t['casting'] and (saw_casting or (clock() - cast_start) > 1.8):
-                sleep(0.08)
-                state = read()
-                break
-            sleep(0.04)
+        if action == 'no_skill':
+            outcome = defense_result = 'no_eligible_skill'
+            break
 
     after = state
     if after['level'] == before['level']:
@@ -627,9 +731,11 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         xp_gain=xp_gain,
         before=before,
         after=after,
-        casts=casts,
-        facing_turns=facing_turns,
+        casts=ctx.casts,
+        facing_turns=ctx.facing_turns,
         defense_result=defense_result,
+        skill_stats=dict(ctx.skill_counts),
+        rotation_skills=rot.names(),
     )
 
 
@@ -815,6 +921,7 @@ def _pick_boundary_slide_heading(state, current_heading, in_bounds, *,
 
 
 def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
+                      blink_tracker=None, escape_pipeline=None,
                       heading_fn=None, in_bounds=None, allow_nova=True,
                       nova_require_close=True,
                       prev_escape_heading=None, max_turn_rad=math.pi / 2,
@@ -824,27 +931,33 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
-    """Single-turn forward escape with reactive instant hotkey Frost Nova (`7`).
+    """Single-turn forward escape driven by a pluggable `EscapePipeline` (`frost_nova`, `blink`, ...).
 
     Order of operations:
       1. If casting, cancel cast once via ESC (only when `casting=True` in-world).
-      2. If `allow_nova` and Nova is ready AND (already in melee range <= 10yd or
-         `not nova_require_close`), fire instant hotkey `7` before turning; otherwise
-         turn and run immediately without whiffing Nova at long range, and fire Nova
-         reactively while running the moment the player takes melee damage (`health < start_hp`).
+      2. Run `'pre_turn'` escape modules (e.g. `frost_nova` when in melee range / took hit).
       3. Turn ONCE to `heading_fn(state)` (if provided) or opposite (`facing + pi`),
-         clamped within `+-max_turn_rad` (default <= 90 deg) of `prev_escape_heading`
-         whenever continuing an unresolved combat escape without a physical stall.
-      4. Hold `W` continuously until `ForwardEscape` confirms >= 3 advancing out-of-combat
-         frames over >= 2s; if touching a soft `in_bounds` edge while still in combat,
-         slide along an open tangent (<= 90 deg) instead of stopping or reversing 180 deg.
+         clamped within `+-max_turn_rad` (default <= 90 deg) of `prev_escape_heading`.
+      4. Run `'post_turn'` escape modules ONLY after escape heading alignment is confirmed
+         (e.g. `blink` forward 20 yards along the safe escape heading; never blindly into
+         pursuers or hard danger).
+      5. Hold `W` continuously until `ForwardEscape` confirms >= 3 advancing out-of-combat
+         frames over >= 2s, running `'while_running'` modules (reactive Nova / refreshed Blink)
+         and sliding along open tangents (<= 90 deg) on soft boundaries.
     """
     bar = action_bar or ActionBarConfig()
     tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
+    b_tracker = blink_tracker or BlinkTracker(bar.blink_cooldown_s)
+    pipeline = escape_pipeline or build_escape_pipeline(bar)
     retreat_start_hp = state.get('health', 0)
     rec = dict(
         before=state,
         nova=None,
+        blink=None,
+        blink_events=[],
+        blink_count=0,
+        escape_pipeline=pipeline.names(),
+        escape_skills=[],
         turned=None,
         motion=[],
         boundary_slides=[],
@@ -861,23 +974,99 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             sleep(0.065)
         state = read()
 
-    if (allow_nova and state['combat']
-            and (not nova_require_close or _melee_threat_for_nova(state, retreat_start_hp))):
-        rec['nova'] = try_hotkey_nova(
-            state,
+    esc_ctx = dict(
+        allow_nova=allow_nova,
+        nova_require_close=nova_require_close,
+        retreat_start_hp=retreat_start_hp,
+        current_heading=None,
+    )
+
+    def _forward_blink_safe(cur_s, heading):
+        if in_bounds is None:
+            return True
+        if _is_corridor_escape_ok(cur_s, heading, in_bounds):
+            return True
+        xy_r = DUSKWOOD_XY_RATIO if cur_s.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        vx, vy = forward_vector(heading, xy_r)
+        px, py = cur_s['pos_x'], cur_s['pos_y']
+        for d in (0.005, 0.011):
+            probe = dict(cur_s, pos_x=px + vx * d, pos_y=py + vy * d)
+            if _is_hard_danger(probe, in_bounds):
+                return False
+        return True
+
+    def _exec_esc_nova(cur_s, spec):
+        nova_bar = ActionBarConfig(
+            **{
+                **vars(bar),
+                'frost_nova_key': spec.key,
+                'frost_nova_spell': spec.spell_id,
+                'nova_min_mana': spec.min_mana,
+                'nova_cooldown_s': spec.cooldown_s,
+            }
+        )
+        return try_hotkey_nova(
+            cur_s,
             read=read,
             send=send,
             allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
             tracker=tracker,
-            action_bar=bar,
+            action_bar=nova_bar,
+            failed_backoff_s=spec.failed_backoff_s,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
         )
-        state = rec['nova']['after']
-        if state['dead'] or not running():
-            rec['after'] = state
-            return rec
+
+    def _exec_esc_blink(cur_s, spec, _heading):
+        return try_hotkey_blink(
+            cur_s,
+            read=read,
+            send=send,
+            allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+            tracker=b_tracker,
+            action_bar=bar,
+            key=spec.key,
+            spell_id=spec.spell_id,
+            min_mana=spec.min_mana,
+            min_level=spec.min_level,
+            failed_backoff_s=spec.failed_backoff_s,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+
+    esc_executors = dict(
+        clock=clock,
+        running=running,
+        nova_tracker=tracker,
+        blink_tracker=b_tracker,
+        melee_threat=_melee_threat_for_nova,
+        forward_safe=_forward_blink_safe,
+        frost_nova=_exec_esc_nova,
+        blink=_exec_esc_blink,
+    )
+
+    def _record_escape_events(events):
+        for ev in events:
+            clean = {k: v for k, v in ev.items() if k != 'raw'}
+            rec['escape_skills'].append(clean)
+            if ev['skill'] == 'frost_nova':
+                if ev['phase'] == 'pre_turn':
+                    rec['nova'] = ev.get('raw')
+                else:
+                    rec['moving_nova'] = ev.get('raw')
+            elif ev['skill'] == 'blink':
+                rec['blink'] = ev.get('raw') or clean
+                rec['blink_events'].append(clean)
+                if ev.get('succeeded'):
+                    rec['blink_count'] += 1
+
+    pre_evs, state = pipeline.run_phase('pre_turn', state, esc_ctx, esc_executors)
+    _record_escape_events(pre_evs)
+    if state['dead'] or not running():
+        rec['after'] = state
+        return rec
 
     plan = ForwardEscape(state['facing'], clock(), budget=max_run_s)
     directed = heading_fn(state) if heading_fn is not None else None
@@ -925,6 +1114,14 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     plan.turned = True
     state = confirmed
     rec['turned'] = state
+
+    # Run post-turn directional escape skills (e.g. Blink) ONLY after heading alignment is confirmed.
+    esc_ctx['current_heading'] = current_heading
+    post_evs, state = pipeline.run_phase('post_turn', state, esc_ctx, esc_executors)
+    _record_escape_events(post_evs)
+    if state['dead'] or not running():
+        rec['after'] = state
+        return rec
 
     motion_anchor = state
     motion_at = clock()
@@ -1080,22 +1277,15 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                                 rec['boundary_stop'] = state
                                 rec['boundary_stop_reason'] = 'oob_diverging'
                                 break
-                if (allow_nova and state['combat']
-                        and (not nova_require_close or _melee_threat_for_nova(state, retreat_start_hp))
-                        and tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell)):
-                    rec['moving_nova'] = try_hotkey_nova(
-                        state,
-                        read=read,
-                        send=send,
-                        allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
-                        tracker=tracker,
-                        action_bar=bar,
-                        clock=clock,
-                        sleep=sleep,
-                        lease_type=lease_type,
-                    )
-                    if rec['moving_nova'].get('succeeded'):
-                        retreat_start_hp = rec['moving_nova']['after'].get('health', retreat_start_hp)
+                esc_ctx['current_heading'] = current_heading
+                run_evs, state = pipeline.run_phase('while_running', state, esc_ctx, esc_executors)
+                if run_evs:
+                    _record_escape_events(run_evs)
+                    if state['dead'] or not running():
+                        break
+                    if any(e['skill'] == 'blink' and e.get('succeeded') for e in run_evs):
+                        motion_anchor = state
+                        motion_at = clock()
                 if clock() - motion_at > 0.85:
                     if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
                         rec['collision'] = state
@@ -1133,6 +1323,10 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                 if confirmed is not None:
                     state = confirmed
             current_heading = slide_heading % math.tau
+            esc_ctx['current_heading'] = current_heading
+            slide_evs, state = pipeline.run_phase('post_turn', state, esc_ctx, esc_executors)
+            if slide_evs:
+                _record_escape_events(slide_evs)
             plan.target = current_heading
             rec['final_heading'] = current_heading
             soft_escape_override = (slide_mode == 'soft_escape_continue')
@@ -1313,7 +1507,9 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
 
 
 def handle_ambush(state, origin, *, ambush_state, read, send, running,
-                  multiple, nova_tracker=None, heading_fn=None, in_bounds=None,
+                  multiple, nova_tracker=None, blink_tracker=None,
+                  combat_rotation=None, escape_pipeline=None,
+                  heading_fn=None, in_bounds=None,
                   action_bar=None, facing_offsets=OPPOSITE_THEN_SIDES,
                   hover_guid=None, select_hovered=None, max_run_s=35.0,
                   prev_escape_heading=None, max_turn_rad=math.pi / 2,
@@ -1360,6 +1556,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             require_attacker=True,
             compact_defense=True,
             facing_offsets=facing_offsets,
+            rotation=combat_rotation,
+            nova_tracker=nova_tracker,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -1375,6 +1573,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             send=send,
             running=running,
             nova_tracker=nova_tracker,
+            blink_tracker=blink_tracker,
+            escape_pipeline=escape_pipeline,
             heading_fn=heading_fn,
             in_bounds=in_bounds,
             allow_nova=True,

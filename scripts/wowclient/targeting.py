@@ -281,6 +281,8 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                      use_consumables=True, auto_conjure=True,
                      conjure_min_mana=60, conjure_verify_s=2.6,
                      buff_verify_s=1.2,
+                     force_rest_to_target=False,
+                     post_conjure_rest_budget_s=40.0,
                      action_bar=None, timeout=45.0, max_transient_recoveries=3):
     """Recover HP/MP via conjured water/food while staying immediately interruptible by combat or death.
 
@@ -352,7 +354,13 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
     state = _read_resilient()
     if state['dead'] or state['combat']:
         return state
-    if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= min_mana:
+    init_max_mp = _effective_max_power(state)
+    init_mp_gate = (
+        max(min_mana, int(target_mana_pct * init_max_mp / 100))
+        if (force_rest_to_target and target_mana_pct and init_max_mp > 0)
+        else min_mana
+    )
+    if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= init_mp_gate:
         return state
 
     runtime.phase('rest')
@@ -414,6 +422,11 @@ def rest_until_ready(runtime, *, min_hp_pct=90, min_mana=260,
                     )
                     if state['dead'] or state['combat']:
                         return state
+                    # Allocate an independent fresh post-conjure drinking budget (>= 35s)
+                    # so batch water conjuring never starves mana recovery to target_mana_pct.
+                    if _wc > 0:
+                        fresh_rest = max(35.0, float(post_conjure_rest_budget_s or 40.0))
+                        deadline = max(deadline, runtime.clock() + fresh_rest)
                     drank = False
                     drink_tapped_at = None
                     continue
@@ -626,6 +639,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
                       use_consumables=True, auto_conjure=True,
                       conjure_min_mana=60, buff_min_mana=60,
                       target_water_bottles=40,
+                      post_conjure_rest_budget_s=40.0,
                       action_bar=None, timeout=45.0,
                       allow_ui_open=False, in_water_fn=None,
                       lease_type=TimedKey):
@@ -668,6 +682,8 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
         conjured_water_casts=0,
         conjured_food=False,
         rested=False,
+        post_conjure_rested=False,
+        post_conjure_rest_budget_s=0.0,
         after=state,
     )
 
@@ -794,15 +810,38 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
         rec['reason'] = 'interrupted_after_conjure'
         return rec
 
-    # 4. Rest until HP/MP ready
+    def _effective_max_mp(cur):
+        return max(
+            int(cur.get('max_power') or 0),
+            int(getattr(runtime, 'observed_max_power', 0) or 0),
+            int(cur.get('power') or 0),
+        )
+
+    def _target_mp_for(cur):
+        max_mp = _effective_max_mp(cur)
+        if target_mana_pct and max_mp > 0:
+            return max(min_mana, int(target_mana_pct * max_mp / 100))
+        return min_mana
+
+    # 4. Rest until HP/MP ready.
+    # If batch water conjuring ran in Step 3, allocate an independent fresh drinking budget
+    # (>= 35s) and force drinking all the way back to >= target_mana_pct (80%), even if
+    # `deadline` was already spent during `conjure_water_batch` or current mana >= min_mana.
     rem_budget = max(0.0, deadline - runtime.clock())
-    if _can_prep(state) and rem_budget > 0.1:
+    conjured_batch = bool(rec['conjured_water_casts'] > 0)
+    fresh_post_conjure = max(35.0, float(post_conjure_rest_budget_s or 40.0))
+    step4_budget = max(rem_budget, fresh_post_conjure) if conjured_batch else rem_budget
+    if _can_prep(state) and step4_budget > 0.1:
         max_hp = state.get('max_health', 0)
+        mp_gate = _target_mp_for(state) if conjured_batch else min_mana
         needs_rest = (max_hp > 0 and state.get('health', 0) * 100 < min_hp_pct * max_hp) or (
-            state.get('power', 0) < min_mana
+            state.get('power', 0) < mp_gate
         )
         if needs_rest:
             rec['rested'] = True
+            if conjured_batch:
+                rec['post_conjure_rested'] = True
+                rec['post_conjure_rest_budget_s'] = round(step4_budget, 2)
             state = rest_until_ready(
                 runtime,
                 min_hp_pct=min_hp_pct,
@@ -812,8 +851,10 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
                 use_consumables=use_consumables,
                 auto_conjure=auto_conjure,
                 conjure_min_mana=conjure_min_mana,
+                force_rest_to_target=conjured_batch,
+                post_conjure_rest_budget_s=fresh_post_conjure,
                 action_bar=bar,
-                timeout=rem_budget,
+                timeout=step4_budget,
             )
             rec['after'] = state
             if state.get('dead') or state.get('combat') or not runtime.running:
@@ -859,11 +900,40 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=90, min_mana=260,
             if state.get('dead') or state.get('combat') or not runtime.running:
                 rec['reason'] = 'interrupted_post_rest_ai'
                 return rec
+        prev_water_casts = rec['conjured_water_casts']
         state = _ensure_dual_supplies(state)
         rec['after'] = state
         if state.get('dead') or state.get('combat') or not runtime.running:
             rec['reason'] = 'interrupted_post_rest_conjure'
             return rec
+        # If batch water conjuring happened in the post-rest pass, give it an independent
+        # fresh drinking budget (>= 35s) to drink back to >= target_mana_pct before pulling.
+        if rec['conjured_water_casts'] > prev_water_casts and _can_prep(state):
+            mp_gate = _target_mp_for(state)
+            max_hp = state.get('max_health', 0)
+            if (state.get('power', 0) < mp_gate
+                    or (max_hp > 0 and state.get('health', 0) * 100 < min_hp_pct * max_hp)):
+                rec['rested'] = True
+                rec['post_conjure_rested'] = True
+                rec['post_conjure_rest_budget_s'] = round(fresh_post_conjure, 2)
+                state = rest_until_ready(
+                    runtime,
+                    min_hp_pct=min_hp_pct,
+                    min_mana=min_mana,
+                    target_mana_pct=target_mana_pct,
+                    eat_when_sitting_hp_pct=eat_when_sitting_hp_pct,
+                    use_consumables=use_consumables,
+                    auto_conjure=auto_conjure,
+                    conjure_min_mana=conjure_min_mana,
+                    force_rest_to_target=True,
+                    post_conjure_rest_budget_s=fresh_post_conjure,
+                    action_bar=bar,
+                    timeout=fresh_post_conjure,
+                )
+                rec['after'] = state
+                if state.get('dead') or state.get('combat') or not runtime.running:
+                    rec['reason'] = 'interrupted_post_conjure_rest'
+                    return rec
 
     rec['ready'] = True
     rec['reason'] = 'ready'

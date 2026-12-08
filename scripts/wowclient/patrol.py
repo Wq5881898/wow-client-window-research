@@ -51,14 +51,17 @@ from .navigation import (
     eastvale_safe_escape_bounds,
     eastvale_safe_escape_heading,
     heading_to,
+    needs_duskwood_east_bank_return,
     north_east_dry_lane,
     north_east_exit_heading,
     project_segment,
+    swim_to_duskwood_east_bank,
     turn_to,
     walk_to_waypoint,
     world_dist,
     xy,
 )
+from .rotation import BlinkTracker
 from .targeting import (
     TargetPolicy,
     ensure_mage_ready,
@@ -536,6 +539,26 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         chase_rng0_starts=0,
         chase_rng0_hits=0,
         chase_rng0_timeouts=0,
+        river_returns=[],
+        combat_skills=dict(
+            frostbolt_started=0,
+            fireball_started=0,
+            fire_blast_attempts=0,
+            fire_blast_succeeded=0,
+            fire_blast_executes=0,
+            fire_blast_out_of_range=0,
+            fire_blast_target_gone=0,
+            frost_nova_attempts=0,
+            frost_nova_succeeded=0,
+            overkill_waits=0,
+            overkill_kills_saved=0,
+        ),
+        escape_skills=dict(
+            nova_casts=0,
+            blink_attempts=0,
+            blink_succeeded=0,
+            blink_events=[],
+        ),
         started_mono=started,
     )
     if isinstance(getattr(runtime, 'report', None), dict):
@@ -603,6 +626,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
+    blink_tracker = BlinkTracker(cfg.action_bar.blink_cooldown_s)
     blacklist = {}
 
     total_deadline = started + cfg.time_budget_s
@@ -717,6 +741,41 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             runtime.persist(force=True)
         return bool(cfg.stop_at_level is not None and cur_lvl >= cfg.stop_at_level)
 
+    def ensure_duskwood_east_bank(cur_state, source):
+        """After Duskwood NW west-river escape, swim due East back onto Duskwood dry land."""
+        nonlocal no_gain_deadline
+        if (cfg.zone_hash != HASH_ZONE_DUSKWOOD
+                or cur_state.get('dead')
+                or cur_state.get('combat')
+                or not runtime.running
+                or not needs_duskwood_east_bank_return(cur_state)):
+            return cur_state
+        t0 = runtime.clock()
+        budget = min(28.0, max(2.0, total_deadline - t0))
+        rr = swim_to_duskwood_east_bank(
+            runtime,
+            cur_state,
+            budget_s=budget,
+            lease_type=lease_type,
+        )
+        no_gain_deadline += max(0.0, runtime.clock() - t0)
+        entry = dict(
+            source=source,
+            arrived=rr.get('arrived', False),
+            reason=rr.get('reason'),
+            start_zone=rr.get('start_zone'),
+            start_pos=rr.get('start_pos'),
+            end_zone=rr.get('end_zone'),
+            end_pos=rr.get('end_pos'),
+            elapsed_s=rr.get('elapsed_s'),
+            jumps=rr.get('jumps', 0),
+            at_elapsed_s=round(runtime.clock() - started, 2),
+        )
+        summary['river_returns'].append(entry)
+        summary['incidents'].append(dict(kind='river_return_east_bank', **entry))
+        runtime.persist(force=True)
+        return rr['after']
+
     def ensure_in_field(cur_state):
         """Walk back into the patrol box if slightly outside (e.g. after Nova escape).
 
@@ -727,6 +786,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         nonlocal corner_idx, no_gain_deadline
         if in_field(cur_state):
             return True, cur_state
+        if cfg.zone_hash == HASH_ZONE_DUSKWOOD and needs_duskwood_east_bank_return(cur_state):
+            cur_state = ensure_duskwood_east_bank(cur_state, 'ensure_in_field')
+            if cur_state.get('dead') or cur_state.get('combat') or in_field(cur_state):
+                return (in_field(cur_state) or cur_state.get('combat')), cur_state
         def _within_escape_overshoot(st, fn, margin=0.006):
             box = getattr(fn, 'bounds_box', None)
             if not box:
@@ -886,6 +949,13 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     if check_level_milestone(state):
         summary['result'] = 'target_level_reached'
         return finalize_metrics(state)
+    if (cfg.zone_hash == HASH_ZONE_DUSKWOOD
+            and not state['combat']
+            and needs_duskwood_east_bank_return(state)):
+        state = ensure_duskwood_east_bank(state, 'startup')
+        if state['dead']:
+            summary['result'] = 'player_dead'
+            return finalize_metrics(state)
     if not _can_enter_field(state):
         summary['result'] = 'outside_patrol_bounds'
         return finalize_metrics(state)
@@ -1170,6 +1240,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             running=lambda: runtime.running,
             multiple=runtime.multiple_attackers,
             nova_tracker=nova,
+            blink_tracker=blink_tracker,
             heading_fn=escape_heading_fn,
             in_bounds=escape_bounds_fn,
             action_bar=cfg.action_bar,
@@ -1179,6 +1250,20 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             lease_type=lease_type,
         )
         after = out['state']
+        ret_info = out.get('retreat') or {}
+        blink_events = ret_info.get('blink_events') or []
+        if (ret_info.get('nova') or {}).get('succeeded') or (ret_info.get('moving_nova') or {}).get('succeeded'):
+            summary['escape_skills']['nova_casts'] += 1
+        for bev in blink_events:
+            if bev.get('submitted'):
+                summary['escape_skills']['blink_attempts'] += 1
+            if bev.get('succeeded'):
+                summary['escape_skills']['blink_succeeded'] += 1
+            summary['escape_skills']['blink_events'].append(dict(
+                source=source,
+                at_elapsed_s=round(runtime.clock() - started, 2),
+                **bev,
+            ))
         summary['ambush_fights'] += 1
         if after.get('level', 0) == before_lvl:
             xp_gain = max(0, after.get('xp', 0) - before_xp)
@@ -1191,6 +1276,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             decision=out.get('decision'),
             xp=xp_gain,
             hp_after=after.get('health'),
+            blink_count=ret_info.get('blink_count', 0),
+            blink_events=blink_events,
+            escape_skills=ret_info.get('escape_skills', []),
             start_pos=list(xy(cur_state)),
             end_pos=list(xy(after)),
             duration_s=round(runtime.clock() - began, 2),
@@ -1210,6 +1298,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             ambush.observe_clear(after)
             if hasattr(runtime, 'clear_attackers'):
                 runtime.clear_attackers()
+            # If Duskwood west-river escape left us in the West River (x < 0.095) or across
+            # in Westfall (zone_hash != 16437), swim due East back onto Duskwood east dry land
+            # BEFORE resting or resuming patrol!
+            if cfg.zone_hash == HASH_ZONE_DUSKWOOD and needs_duskwood_east_bank_return(after):
+                after = ensure_duskwood_east_bank(after, 'post_escape')
             # Record high-threat hazard escape (e.g. roaming Dust Devil, skull mob, or any
             # overleveled mob > player_level + 1) so `ensure_in_field` cools down and skips
             # waypoints near hazard_pos.
@@ -1255,6 +1348,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             action_bar=cfg.action_bar,
             facing_offsets=cfg.facing_offsets,
             budget_s=cfg.fight_budget_s,
+            nova_tracker=nova,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -1262,7 +1356,12 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         summary['fights'] += 1
         after = res.after
         fb_attempts = [c['result'] for c in res.casts if c.get('spell') == 'fire_blast']
-        fireball_started = sum(1 for c in res.casts if c.get('spell') != 'fire_blast' and c.get('result') == 'started')
+        fireball_started = sum(1 for c in res.casts if c.get('spell') not in ('fire_blast', 'frost_nova') and c.get('result') == 'started')
+        skill_stats = dict(getattr(res, 'skill_stats', None) or {})
+        for sk_k, sk_v in skill_stats.items():
+            if sk_k in summary['combat_skills'] and isinstance(sk_v, (int, float)):
+                summary['combat_skills'][sk_k] += sk_v
+        ttk_s = round(runtime.clock() - began, 2)
         fight_rec = dict(
             guid=guid,
             corner=corner_idx,
@@ -1270,8 +1369,13 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             target_max_hp=cur_state.get('target_max_health'),
             outcome=res.outcome,
             xp=res.xp_gain,
+            ttk_s=ttk_s,
+            rotation_skills=list(getattr(res, 'rotation_skills', None) or ()),
+            skill_stats=skill_stats,
             fireball_started=fireball_started,
+            frostbolt_started=skill_stats.get('frostbolt_started', 0),
             fire_blast=fb_attempts,
+            fire_blast_executes=skill_stats.get('fire_blast_executes', 0),
             fire_blast_event_spells=[
                 c.get('event_spell', 0)
                 for c in res.casts
@@ -1388,6 +1492,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 last_ai_mono = runtime.clock()
                 if ai_ref.get('submitted'):
                     summary['ai_refreshes'] += 1
+            if state['dead'] or state['combat'] or not runtime.running:
+                continue
+
+        if cfg.zone_hash == HASH_ZONE_DUSKWOOD and needs_duskwood_east_bank_return(state):
+            state = ensure_duskwood_east_bank(state, 'pre_rest')
             if state['dead'] or state['combat'] or not runtime.running:
                 continue
 

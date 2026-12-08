@@ -52,11 +52,14 @@ from .navigation import (
     heading_to,
     is_in_water,
     is_westfall_river_dry_land,
+    needs_duskwood_east_bank_return,
+    swim_to_duskwood_east_bank,
     trim_waypoints_from_position,
     turn_to,
     walk_to_waypoint,
     xy,
 )
+from .rotation import BlinkTracker
 from .targeting import ensure_mage_ready, loot_corpse_by_guid, rest_until_ready
 from .telemetry import frames_advance, wait_advancing_frames
 
@@ -1013,6 +1016,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
     bar = action_bar or ActionBarConfig()
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(bar.nova_cooldown_s)
+    blink = BlinkTracker(bar.blink_cooldown_s)
     out_of_combat_since = runtime.clock()
 
     def reset_ambush_if_peaceful(cur_state):
@@ -1327,6 +1331,7 @@ def _close_game_menu(runtime, *, active, strip_nudge, can_act=None):
 
 def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                         escape_heading_fn, escape_bounds_fn, origin,
+                        blink_tracker=None,
                         max_rounds=3, budget_s=None, confirm_clear_frames=2,
                         attempt_offset=0, max_read_failures=3,
                         prev_escape_heading=None, max_turn_rad=math.pi / 2,
@@ -1400,6 +1405,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                     send=runtime.send_key,
                     running=is_active,
                     nova_tracker=nova_tracker,
+                    blink_tracker=blink_tracker,
                     heading_fn=round_heading_fn,
                     in_bounds=escape_bounds_fn,
                     allow_nova=True,
@@ -1684,6 +1690,7 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
             can_act()
             and s.get('player_guid') == expected_guid
             and (allow_open_menu or attempt > 0 or not s.get('game_menu'))
+            and not is_in_water(s)
             and not any(s.get(k) for k in ('combat', 'dead', 'speed', 'casting', 'chat_open', 'loot_shown'))
         )
 
@@ -1728,6 +1735,47 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
             probe_state, ok_continue = _defend_and_rest('logout_preflight', probe_state)
             if not ok_continue:
                 rec['result'] = 'logout_interrupted_by_combat_or_death'
+                rec['last_world_frame'] = probe_state
+                return rec
+
+        # Strictly prohibit clicking menu logout while in water (avoids logout_click_cursor_unresponsive)
+        # and auto-swim due East onto Duskwood east dry land if west-river escape left us in river/Westfall.
+        need_east_return = (
+            escape_bounds_fn is duskwood_nw_escape_bounds
+            and needs_duskwood_east_bank_return(probe_state)
+        )
+        if is_in_water(probe_state) or need_east_return:
+            if probe_state.get('game_menu'):
+                _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
+                probe_state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=can_act)
+            if need_east_return or probe_state.get('zone_hash') in (HASH_ZONE_DUSKWOOD, HASH_ZONE_WESTFALL):
+                rr = swim_to_duskwood_east_bank(
+                    runtime,
+                    probe_state,
+                    budget_s=28.0,
+                    allow_ui_open=True,
+                    active_fn=can_act,
+                    lease_type=lease_type,
+                )
+                rec['river_return'] = {k: v for k, v in rr.items() if k != 'after'}
+                probe_state = rr['after']
+                if probe_state.get('dead'):
+                    rec['result'] = 'logout_blocked_player_dead'
+                    rec['last_world_frame'] = probe_state
+                    return rec
+                if probe_state.get('combat'):
+                    if not defend_on_combat:
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = probe_state
+                        return rec
+                    probe_state, ok_continue = _defend_and_rest('logout_river_return', probe_state)
+                    if not ok_continue:
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = probe_state
+                        return rec
+                    continue
+            if is_in_water(probe_state):
+                rec['result'] = 'logout_blocked_in_water'
                 rec['last_world_frame'] = probe_state
                 return rec
 
@@ -2144,6 +2192,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
 
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(bar.nova_cooldown_s)
+    blink = BlinkTracker(bar.blink_cooldown_s)
     drain_deadline = runtime.clock() + combat_drain_budget_s
     attempt_cursor = 0
 
@@ -2160,6 +2209,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     runtime,
                     ambush_state=ambush,
                     nova_tracker=nova,
+                    blink_tracker=blink,
                     action_bar=bar,
                     escape_heading_fn=escape_heading_fn,
                     escape_bounds_fn=escape_bounds_fn,
@@ -2234,6 +2284,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     send=runtime.send_key,
                     running=is_active,
                     nova_tracker=nova,
+                    blink_tracker=blink,
                     heading_fn=alt_heading,
                     in_bounds=escape_bounds_fn,
                     allow_nova=True,
@@ -2271,6 +2322,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                 combat_exit_passed=esc.get('combat_exit_passed', False),
                 boundary_stop=bool(esc.get('boundary_stop')),
                 nova_succeeded=bool((esc.get('nova') or {}).get('succeeded') or (esc.get('moving_nova') or {}).get('succeeded')),
+                blink_count=esc.get('blink_count', 0),
                 hp_after=cur_state.get('health'),
                 combat_after=cur_state.get('combat'),
                 dead_after=cur_state.get('dead'),
@@ -2318,6 +2370,40 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         if status != 'cleared':
             rec.update(result=status, final=state)
             return rec
+
+    # Step 1.25: If Duskwood NW west-river escape left us in the West River (x < 0.095)
+    # or across in Westfall (zone_hash != 16437), or anywhere in water, swim due East
+    # back onto Duskwood east dry land (x >= 0.100, zone_hash == 16437) BEFORE eating or
+    # opening the logout menu!
+    for _rr_round in range(2):
+        need_east = (
+            escape_bounds_fn is duskwood_nw_escape_bounds
+            and needs_duskwood_east_bank_return(state)
+        )
+        if (not is_active() or state['dead'] or state['combat']
+                or (not need_east and not is_in_water(state))):
+            break
+        if need_east or state.get('zone_hash') in (HASH_ZONE_DUSKWOOD, HASH_ZONE_WESTFALL):
+            rr = swim_to_duskwood_east_bank(
+                runtime,
+                state,
+                budget_s=28.0,
+                allow_ui_open=True,
+                active_fn=is_active,
+                lease_type=lease_type,
+            )
+            rec['river_return'] = {k: v for k, v in rr.items() if k != 'after'}
+            state = rr['after']
+            if state['dead']:
+                rec.update(result='player_dead', final=state)
+                return rec
+            if state['combat']:
+                state, status = drain_until_safe(state)
+                if status != 'cleared':
+                    rec.update(result=status, final=state)
+                    return rec
+                continue
+        break
 
     # Step 1.5: avoid standing still for 10s menu-logout at critically low HP (<60%).
     # Retry up to 3 bounded rounds if combat interrupts eating; when `has_food` is False,

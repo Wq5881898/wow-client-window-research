@@ -28,6 +28,8 @@ VK_6 = 0x36
 VK_7 = 0x37
 VK_8 = 0x38
 VK_9 = 0x39
+VK_OEM_MINUS = 0xBD  # Main keyboard '-' (ActionButton11 default binding)
+VK_OEM_PLUS = 0xBB   # Main keyboard '=' (ActionButton12 default binding)
 
 VK_A = 0x41
 VK_D = 0x44
@@ -60,6 +62,7 @@ SPELL_FROST_NOVA = 122
 SPELL_FIREBALL = 133      # Family ID reported by probe for Fireball casts.
 SPELL_FROST_ARMOR = 168
 SPELL_ARCANE_INTELLECT = 1459
+SPELL_BLINK = 1953        # Instant 20-yard forward teleport (15s cooldown, Lv20 Mage).
 SPELL_FIRE_BLAST = 2136   # Instant 20-yard nuke (8s cooldown).
 SPELL_CONJURE_WATER = 5504
 SPELL_CONJURE_FOOD = 587
@@ -133,7 +136,8 @@ class ActionBarConfig:
       1 = Fireball (133), 2 = Frost Armor (168), 3 = Frostbolt (116),
       4 = Arcane Intellect (1459), 5 = Conjure Water (5504), 6 = Conjure Food (587),
       7 = Frost Nova (122, 20 mana, 25s CD), 8 = Fire Blast (2136, 46 mana, 8s CD),
-      9 = Conjured Water item (drink), 0 = Conjured Food item (eat).
+      9 = Conjured Water item (drink), 0 = Conjured Food item (eat),
+      - (Slot 11) = Blink (1953, ~70 mana, 15s CD).
     """
     fireball_key: int = VK_1
     fireball_spell: int = SPELL_FIREBALL
@@ -154,9 +158,19 @@ class ActionBarConfig:
     fire_blast_cooldown_s: float = 8.5
     fire_blast_min_mana: int = 46
     fire_blast_after_fireballs: int = 3
+    fire_blast_execute_hp_pct: float = 0.25
+    fire_blast_execute_hp_abs: int = 0
+    fire_blast_execute_min_casts: int = 2
     prefer_frostbolt: bool = False
     water_key: int = VK_9
     food_key: int = VK_0
+    blink_key: int = VK_OEM_MINUS
+    blink_spell: int = SPELL_BLINK
+    blink_cooldown_s: float = 15.5
+    blink_min_mana: int = 70
+    blink_min_level: int = 20
     target_macro_key: int = None
     nova_cooldown_s: float = 25.0
     nova_min_mana: int = 20
+    combat_skills: tuple = None
+    escape_skills: tuple = ('frost_nova', 'blink')
