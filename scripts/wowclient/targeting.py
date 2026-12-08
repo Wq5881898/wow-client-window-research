@@ -288,6 +288,52 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
     return rec
 
 
+def estimated_mage_max_power_floor(player_level):
+    """Conservative cold-start max-mana floor when v19 telemetry omits `max_power`.
+
+    Prevents low-mana logins (e.g. power=165..350 at Lv22) from treating the initial
+    power reading as 100% max mana, which would suppress Evocation and exit rest early.
+    """
+    lvl = int(player_level or 0)
+    if lvl <= 0:
+        return 0
+    if lvl >= 30:
+        return 1800
+    if lvl >= 20:
+        # Lv20: 1100, Lv21: 1160, Lv22: 1220, ..., Lv29: 1640
+        return 1100 + (lvl - 20) * 60
+    if lvl >= 14:
+        return 550 + (lvl - 14) * 70
+    return 0
+
+
+def effective_max_power(runtime, state):
+    """Return effective max mana, applying a level-based floor when telemetry omits `max_power`."""
+    explicit_max = int(state.get('max_power') or 0)
+    obs_max = int(getattr(runtime, 'observed_max_power', 0) or 0)
+    cur_mp = int(state.get('power') or 0)
+    if explicit_max > 0:
+        return max(explicit_max, obs_max, cur_mp)
+    floor_mp = estimated_mage_max_power_floor(state.get('level', 0))
+    return max(obs_max, cur_mp, floor_mp)
+
+
+def effective_conjure_water_min_mana(player_level, conjure_min_mana=60):
+    """Return the minimum mana required to cast Conjure Water for `player_level`.
+
+    At Lv20+, Conjure Water R3 costs ~420 MP (R4 at Lv30+ ~780 MP). Enforcing a
+    level-scaled floor prevents premature casts at 60..419 MP that fail OOM and
+    incorrectly lock `water_unavailable=True`.
+    """
+    base = int(conjure_min_mana or 0)
+    lvl = int(player_level or 0)
+    if lvl >= 30:
+        return max(base, 790)
+    if lvl >= 20:
+        return max(base, 430)
+    return base
+
+
 def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=None,
                        deadline=None, trigger_mana_pct=None, channel_s=None,
                        confirm_timeout=0.50, read_fn=None):
@@ -313,11 +359,7 @@ def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=Non
     if bar.evocation_min_level > 0 and lvl > 0 and lvl < bar.evocation_min_level:
         return False, 'level_too_low', state
 
-    max_mp = max(
-        int(state.get('max_power') or 0),
-        int(getattr(runtime, 'observed_max_power', 0) or 0),
-        int(state.get('power') or 0),
-    )
+    max_mp = effective_max_power(runtime, state)
     pct_gate = bar.evocation_trigger_mana_pct if trigger_mana_pct is None else float(trigger_mana_pct)
     if max_mp <= 0 or (float(state.get('power', 0)) / float(max_mp)) > pct_gate:
         return False, 'mana_above_threshold', state
@@ -397,12 +439,8 @@ def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=Non
             saw_casting = True
         elif saw_casting:
             break
-        cur_max_mp = max(
-            int(cur.get('max_power') or 0),
-            int(getattr(runtime, 'observed_max_power', 0) or 0),
-            max_mp,
-        )
-        if cur_max_mp > 0 and int(cur.get('power') or 0) >= cur_max_mp:
+        explicit_max_mp = int(cur.get('max_power') or 0)
+        if explicit_max_mp > 0 and int(cur.get('power') or 0) >= explicit_max_mp:
             break
         runtime.sleep(0.10)
     return True, 'evocated', cur
@@ -484,19 +522,26 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
         return st
 
     def _effective_max_power(st):
-        return max(
-            int(st.get('max_power') or 0),
-            int(getattr(runtime, 'observed_max_power', 0) or 0),
-            int(st.get('power') or 0),
-        )
+        return effective_max_power(runtime, st)
 
     state = _read_resilient()
     if state['dead'] or state['combat']:
         return state
     init_max_mp = _effective_max_power(state)
+    init_water_min_mp = effective_conjure_water_min_mana(state.get('level', 0), conjure_min_mana)
+    need_cold_conjure_mp = bool(
+        use_consumables
+        and auto_conjure
+        and state.get('consumables_telemetry')
+        and not state.get('has_water')
+        and not state.get('drinking')
+        and bar.conjure_water_key is not None
+        and state['power'] < init_water_min_mp
+    )
     init_mp_gate = (
         max(min_mana, int(target_mana_pct * init_max_mp / 100))
         if (force_rest_to_target and target_mana_pct and init_max_mp > 0)
+        else max(min_mana, init_water_min_mp) if need_cold_conjure_mp
         else min_mana
     )
     if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= init_mp_gate:
@@ -504,11 +549,12 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
 
     # Trigger-reason routing:
     # Only enforce full drinking to `target_mana_pct` (80%) when mana triggered rest
-    # (`power < min_mana`, `power < mp_trigger_pct` [45%], or `force_rest_to_target`).
+    # (`power < min_mana`, `power < mp_trigger_pct` [45%], `need_cold_conjure_mp`, or `force_rest_to_target`).
     # When entered solely for low HP while mana >= hp_only_min_mp_pct (55%), recover HP
     # to `max(min_hp_pct, hp_only_target_pct)` (82%) and exit immediately without drinking.
     require_full_mana = bool(
         force_rest_to_target
+        or need_cold_conjure_mp
         or state['power'] < min_mana
         or (init_max_mp > 0 and state['power'] * 100 < mp_trigger_pct * init_max_mp)
     )
@@ -548,21 +594,32 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
             )
         )
         max_mp = _effective_max_power(state)
+        water_min_mp = effective_conjure_water_min_mana(state.get('level', 0), conjure_min_mana)
+        need_conjure_water = bool(
+            require_full_mana
+            and use_consumables
+            and has_tel
+            and auto_conjure
+            and not state.get('has_water')
+            and not state.get('drinking')
+            and not conjured_water
+            and bar.conjure_water_key is not None
+        )
         if water_unavailable or not require_full_mana:
             target_mp = min_mana
         else:
             target_mp = max(min_mana, int(target_mana_pct * max_mp / 100)) if (target_mana_pct and max_mp > 0) else min_mana
         need_hp = state['max_health'] > 0 and state['health'] * 100 < hp_goal_pct * state['max_health']
         need_mp = state['power'] < target_mp
-        if not need_hp and not need_mp:
+        if not need_hp and not need_mp and not need_conjure_water:
             return state
 
         now = runtime.clock()
         if (use_consumables and hasattr(runtime, 'tap_key')
                 and not state['speed'] and not state['casting']
                 and not state.get('chat_open') and not state.get('game_menu')):
-            # --- Evocation (Bar 2 F1, 0 mana, 240s session CD): fast 8s channel when mana <= 35% ---
-            if need_mp and not drank and not state.get('drinking'):
+            # --- Evocation (Bar 2 F1, 0 mana, 240s session CD): fast 8s channel when mana <= 58% ---
+            if (need_mp or need_conjure_water) and not drank and not state.get('drinking'):
                 evoked, _evo_reason, state = try_evocation_rest(
                     runtime,
                     state,
@@ -577,18 +634,18 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
                     continue
 
             # --- Water / Drinking ---
-            if need_mp and bar.water_key is not None:
+            if (need_mp or need_conjure_water) and bar.water_key is not None:
                 if (has_tel and auto_conjure and not state.get('has_water')
                         and not state.get('drinking') and not conjured_water
                         and bar.conjure_water_key is not None
-                        and state['power'] >= conjure_min_mana):
+                        and state['power'] >= water_min_mp):
                     conjured_water = True
                     state, _wc, _wb = conjure_water_batch(
                         runtime,
                         state,
                         action_bar=bar,
                         target_bottles=20,
-                        conjure_min_mana=conjure_min_mana,
+                        conjure_min_mana=water_min_mp,
                         deadline=deadline,
                     )
                     if state['dead'] or state['combat']:
@@ -613,7 +670,7 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
                             and not state.get('drinking')):
                         if (auto_conjure and not state.get('has_water') and not conjured_water
                                 and bar.conjure_water_key is not None
-                                and state['power'] >= conjure_min_mana):
+                                and state['power'] >= water_min_mp):
                             conjured_water = True
                             state = _conjure_and_wait(bar.conjure_water_key)
                             if state['dead'] or state['combat']:
@@ -630,7 +687,7 @@ def rest_until_ready(runtime, *, min_hp_pct=80, min_mana=260,
                         and (now - drink_tapped_at) >= conjure_verify_s
                         and state['power'] <= (drink_baseline_mp or 0) + 45
                         and bar.conjure_water_key is not None
-                        and state['power'] >= conjure_min_mana):
+                        and state['power'] >= water_min_mp):
                     conjured_water = True
                     state = _conjure_and_wait(bar.conjure_water_key)
                     if state['dead'] or state['combat']:
@@ -756,7 +813,7 @@ def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=20,
     if int(state.get('level') or 0) < 20:
         needed_casts = 1
 
-    cast_mana_floor = max(int(conjure_min_mana), 180 if int(state.get('level') or 0) >= 20 else int(conjure_min_mana))
+    cast_mana_floor = effective_conjure_water_min_mana(state.get('level', 0), conjure_min_mana)
     end_at = deadline if deadline is not None else (runtime.clock() + 95.0)
     casts_done = 0
 
@@ -767,8 +824,8 @@ def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=20,
         if state.get('power', 0) < cast_mana_floor:
             if not state.get('has_water') or bar.water_key is None:
                 break
-            max_mp = max(state.get('power', 0), getattr(runtime, 'observed_max_power', 0) or 0)
-            drink_goal = max(cast_mana_floor * 3, int(max_mp * 0.80)) if max_mp > 0 else cast_mana_floor * 4
+            max_mp = effective_max_power(runtime, state)
+            drink_goal = max(cast_mana_floor * 2, int(max_mp * 0.80)) if max_mp > 0 else cast_mana_floor * 3
             runtime.tap_key(bar.water_key)
             drink_end = min(end_at, runtime.clock() + 15.0)
             while runtime.running and runtime.clock() < drink_end:
@@ -794,10 +851,10 @@ def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=20,
             elif saw_cast or (first_cast and state.get('has_water')):
                 break
             runtime.sleep(0.10)
-        casts_done += 1
-        # If the first cast did not produce water (e.g. bags full / spell failed), stop immediately.
+        # If the first cast did not produce water (e.g. bags full / spell failed / OOM), stop immediately.
         if first_cast and state.get('consumables_telemetry') and not state.get('has_water'):
             break
+        casts_done += 1
         if casts_done < needed_casts:
             runtime.sleep(0.12)
             state = _read()
@@ -905,13 +962,14 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
     def _ensure_dual_supplies(cur):
         if not (use_consumables and auto_conjure and cur.get('consumables_telemetry') and hasattr(runtime, 'tap_key')):
             return cur
+        water_min_mp = effective_conjure_water_min_mana(cur.get('level', 0), conjure_min_mana)
         if (not rec['conjured_water']
                 and _can_prep(cur)
                 and not cur.get('casting')
                 and not cur.get('has_water')
                 and not cur.get('drinking')
                 and bar.conjure_water_key is not None
-                and cur.get('power', 0) >= conjure_min_mana
+                and cur.get('power', 0) >= water_min_mp
                 and runtime.clock() < deadline):
             rec['conjured_water'] = True
             cur, wc, _wb = conjure_water_batch(
@@ -919,7 +977,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
                 cur,
                 action_bar=bar,
                 target_bottles=target_water_bottles,
-                conjure_min_mana=conjure_min_mana,
+                conjure_min_mana=water_min_mp,
                 deadline=deadline,
                 allow_ui_open=allow_ui_open,
                 in_water_fn=water_check,
@@ -983,11 +1041,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
         return rec
 
     def _effective_max_mp(cur):
-        return max(
-            int(cur.get('max_power') or 0),
-            int(getattr(runtime, 'observed_max_power', 0) or 0),
-            int(cur.get('power') or 0),
-        )
+        return effective_max_power(runtime, cur)
 
     def _target_mp_for(cur):
         max_mp = _effective_max_mp(cur)
@@ -999,21 +1053,43 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
     # If batch water conjuring ran in Step 3, allocate an independent fresh drinking budget
     # (>= 35s) and force drinking all the way back to >= target_mana_pct (80%), even if
     # `deadline` was already spent during `conjure_water_batch` or current mana >= min_mana.
+    # Also enter rest when cold-start mana is below water conjure cost (e.g. < 430 MP at Lv20+)
+    # or below 45% of effective max mana so Evocation + water conjure can run before pulling.
     rem_budget = max(0.0, deadline - runtime.clock())
     conjured_batch = bool(rec['conjured_water_casts'] > 0)
     fresh_post_conjure = max(35.0, float(post_conjure_rest_budget_s or 40.0))
     step4_budget = max(rem_budget, fresh_post_conjure) if conjured_batch else rem_budget
     if _can_prep(state) and step4_budget > 0.1:
         max_hp = state.get('max_health', 0)
-        mp_gate = _target_mp_for(state) if conjured_batch else min_mana
-        needs_rest = (max_hp > 0 and state.get('health', 0) * 100 < min_hp_pct * max_hp) or (
-            state.get('power', 0) < mp_gate
+        max_mp = _effective_max_mp(state)
+        water_min_mp = effective_conjure_water_min_mana(state.get('level', 0), conjure_min_mana)
+        need_water_conjure_mp = bool(
+            use_consumables
+            and auto_conjure
+            and state.get('consumables_telemetry')
+            and not state.get('has_water')
+            and not state.get('drinking')
+            and not rec['conjured_water']
+            and bar.conjure_water_key is not None
+            and state.get('power', 0) < water_min_mp
+        )
+        low_startup_mp = bool(max_mp > 0 and state.get('power', 0) * 100 < 45 * max_mp)
+        mp_gate = (
+            _target_mp_for(state) if conjured_batch
+            else max(min_mana, water_min_mp) if need_water_conjure_mp
+            else min_mana
+        )
+        needs_rest = (
+            (max_hp > 0 and state.get('health', 0) * 100 < min_hp_pct * max_hp)
+            or state.get('power', 0) < mp_gate
+            or low_startup_mp
         )
         if needs_rest:
             rec['rested'] = True
             if conjured_batch:
                 rec['post_conjure_rested'] = True
                 rec['post_conjure_rest_budget_s'] = round(step4_budget, 2)
+            had_water_before_rest = bool(state.get('has_water'))
             state = rest_until_ready(
                 runtime,
                 min_hp_pct=min_hp_pct,
@@ -1023,12 +1099,14 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=80, min_mana=260,
                 use_consumables=use_consumables,
                 auto_conjure=auto_conjure,
                 conjure_min_mana=conjure_min_mana,
-                force_rest_to_target=conjured_batch,
+                force_rest_to_target=(conjured_batch or need_water_conjure_mp or low_startup_mp),
                 post_conjure_rest_budget_s=fresh_post_conjure,
                 evocation_tracker=evocation_tracker,
                 action_bar=bar,
                 timeout=step4_budget,
             )
+            if not had_water_before_rest and state.get('has_water'):
+                rec['conjured_water'] = True
             rec['after'] = state
             if state.get('dead') or state.get('combat') or not runtime.running:
                 rec['reason'] = 'interrupted_during_rest'

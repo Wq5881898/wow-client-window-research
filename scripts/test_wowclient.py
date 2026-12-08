@@ -12592,5 +12592,235 @@ class DuskwoodExpandedNorthLoopTests(unittest.TestCase):
         self.assertEqual(fb.trigger_mode(dict(st_blind, target_health=150), ctx, 12.0), 'execute')
 
 
+class ColdStartManaAndConjureWaterTests(unittest.TestCase):
+    def test_cold_start_mana_floor_and_conjure_water_min_mana_helpers(self):
+        from wowclient.targeting import (
+            effective_conjure_water_min_mana,
+            effective_max_power,
+            estimated_mage_max_power_floor,
+        )
+
+        self.assertEqual(estimated_mage_max_power_floor(0), 0)
+        self.assertEqual(estimated_mage_max_power_floor(12), 0)
+        self.assertGreaterEqual(estimated_mage_max_power_floor(20), 1100)
+        self.assertGreaterEqual(estimated_mage_max_power_floor(22), 1200)
+        self.assertGreater(estimated_mage_max_power_floor(23), estimated_mage_max_power_floor(22))
+        self.assertGreaterEqual(estimated_mage_max_power_floor(30), 1800)
+
+        self.assertEqual(effective_conjure_water_min_mana(12, 60), 60)
+        self.assertGreaterEqual(effective_conjure_water_min_mana(20, 60), 430)
+        self.assertGreaterEqual(effective_conjure_water_min_mana(22, 60), 430)
+        self.assertGreaterEqual(effective_conjure_water_min_mana(30, 60), 790)
+
+        class _RT:
+            observed_max_power = 350
+
+        rt = _RT()
+        # v19 telemetry omits max_power (0) -> Lv22 cold start uses >= 1200 floor instead of 350!
+        st_v19 = make_state(level=22, power=350, max_power=0)
+        self.assertGreaterEqual(effective_max_power(rt, st_v19), 1200)
+        # Explicit max_power (> 0) is respected directly without floor inflation.
+        st_explicit = make_state(level=22, power=350, max_power=900)
+        self.assertEqual(effective_max_power(rt, st_explicit), 900)
+        # Once observed_max_power exceeds floor, true observed max wins.
+        rt.observed_max_power = 1950
+        self.assertEqual(effective_max_power(rt, st_v19), 1950)
+
+    def test_cold_start_low_mana_no_water_triggers_evocation_then_conjures_and_drinks(self):
+        from wowclient.constants import SPELL_EVOCATION, VK_9, VK_F1, VK_F4
+        from wowclient.rotation import EvocationTracker
+        from wowclient.targeting import ensure_mage_ready
+
+        now = [0.0]
+        seq = [1]
+        sim = dict(
+            power=350,
+            true_max_power=1950,
+            has_water=False,
+            has_food=True,
+            drinking=False,
+            evo_until=-1e9,
+            conjure_ticks=0,
+        )
+        tapped = []
+        premature_conjure_mp = []
+        evo_tracker = EvocationTracker(cooldown_s=240.0)
+
+        class _ColdStartRT:
+            running = True
+            observed_max_power = 350
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                if now[0] < sim['evo_until']:
+                    # Evocation channels 8s -> +1200 MP total (350 -> 1550)
+                    sim['power'] = min(sim['true_max_power'], sim['power'] + int(dt * 155))
+                elif sim['drinking']:
+                    sim['power'] = min(sim['true_max_power'], sim['power'] + int(dt * 95))
+                if sim['power'] > self.observed_max_power:
+                    self.observed_max_power = sim['power']
+
+            def phase(self, _p):
+                pass
+
+            def send_key(self, _vk, _down):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append((vk, sim['power']))
+                if vk == VK_F1:
+                    sim['drinking'] = False
+                    sim['evo_until'] = now[0] + 8.0
+                elif vk == VK_F4:
+                    sim['drinking'] = False
+                    if sim['power'] < 420:
+                        # Conjure Water R3 real cost ~420 MP: fails silently if cast OOM!
+                        premature_conjure_mp.append(sim['power'])
+                    else:
+                        sim['power'] = max(0, sim['power'] - 420)
+                        sim['has_water'] = True
+                        sim['conjure_ticks'] = 1
+                elif vk == VK_9 and sim['has_water']:
+                    sim['drinking'] = True
+
+            def read(self, allow_ui_open=False):
+                seq[0] += 1
+                casting = (now[0] < sim['evo_until']) or (sim['conjure_ticks'] > 0)
+                if sim['conjure_ticks'] > 0:
+                    sim['conjure_ticks'] -= 1
+                if sim['power'] > self.observed_max_power:
+                    self.observed_max_power = sim['power']
+                # v19 telemetry omits max_power (0)!
+                return make_state(
+                    seq=seq[0],
+                    level=22,
+                    health=912,
+                    max_health=967,
+                    power=sim['power'],
+                    max_power=0,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    consumables_telemetry=True,
+                    has_water=sim['has_water'],
+                    has_food=sim['has_food'],
+                    casting=casting,
+                    drinking=sim['drinking'],
+                    known_spells=[116, 122, 133, 168, 1459, 1953, 2136, 12472, SPELL_EVOCATION],
+                )
+
+        rt = _ColdStartRT()
+        rec = ensure_mage_ready(
+            rt,
+            rt.read(),
+            min_hp_pct=80,
+            min_mana=260,
+            target_mana_pct=80,
+            evocation_tracker=evo_tracker,
+            timeout=120.0,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(rec['ready'])
+        self.assertTrue(rec['conjured_water'])
+        self.assertEqual(premature_conjure_mp, [])
+        self.assertEqual(evo_tracker.successes, 1)
+        # Evocation MUST fire FIRST before any water conjure attempt, and channel past the 1220 floor!
+        self.assertGreaterEqual(len(tapped), 3)
+        self.assertEqual(tapped[0][0], VK_F1)
+        f4_mps = [mp for vk, mp in tapped if vk == VK_F4]
+        self.assertGreaterEqual(len(f4_mps), 4)
+        self.assertTrue(all(mp >= 430 for mp in f4_mps), f4_mps)
+        self.assertTrue(rec['after']['has_water'])
+        self.assertIn(VK_9, [vk for vk, _ in tapped])
+        self.assertGreaterEqual(rt.observed_max_power, 1500)
+        self.assertGreaterEqual(rec['after']['power'], int(rt.observed_max_power * 0.80))
+
+    def test_cold_start_low_mana_evocation_on_cd_waits_for_430mp_without_locking_water_unavailable(self):
+        from wowclient.constants import SPELL_EVOCATION, VK_9, VK_F1, VK_F4
+        from wowclient.rotation import EvocationTracker
+        from wowclient.targeting import rest_until_ready
+
+        now = [100.0]
+        seq = [1]
+        sim = dict(
+            power=350.0,
+            true_max_power=1800.0,
+            has_water=False,
+            drinking=False,
+            conjure_ticks=0,
+        )
+        tapped = []
+        evo_tracker = EvocationTracker(cooldown_s=240.0)
+        evo_tracker.record_success(90.0)  # On cooldown!
+
+        class _ColdCdRT:
+            running = True
+            observed_max_power = 350
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+                rate = 95.0 if sim['drinking'] else 10.0  # Passive spirit regen when not drinking
+                sim['power'] = min(sim['true_max_power'], sim['power'] + dt * rate)
+                if int(sim['power']) > self.observed_max_power:
+                    self.observed_max_power = int(sim['power'])
+
+            def phase(self, _p):
+                pass
+
+            def tap_key(self, vk):
+                tapped.append((vk, int(sim['power'])))
+                if vk == VK_F4:
+                    sim['drinking'] = False
+                    if sim['power'] >= 420:
+                        sim['power'] = max(0.0, sim['power'] - 420.0)
+                        sim['has_water'] = True
+                        sim['conjure_ticks'] = 1
+                elif vk == VK_9 and sim['has_water']:
+                    sim['drinking'] = True
+
+            def read(self):
+                seq[0] += 1
+                casting = sim['conjure_ticks'] > 0
+                if casting:
+                    sim['conjure_ticks'] -= 1
+                return make_state(
+                    seq=seq[0],
+                    level=22,
+                    health=912,
+                    max_health=967,
+                    power=int(sim['power']),
+                    max_power=0,
+                    consumables_telemetry=True,
+                    has_water=sim['has_water'],
+                    has_food=True,
+                    casting=casting,
+                    drinking=sim['drinking'],
+                    known_spells=[116, 122, 133, 168, 1459, 1953, 2136, 12472, SPELL_EVOCATION],
+                )
+
+        rt = _ColdCdRT()
+        after = rest_until_ready(
+            rt,
+            min_hp_pct=80,
+            min_mana=260,
+            target_mana_pct=80,
+            evocation_tracker=evo_tracker,
+            timeout=95.0,
+        )
+        self.assertNotIn(VK_F1, [vk for vk, _ in tapped])
+        f4_mps = [mp for vk, mp in tapped if vk == VK_F4]
+        self.assertGreaterEqual(len(f4_mps), 1)
+        # Never prematurely tapped Conjure Water R3 below 430 MP!
+        self.assertTrue(all(mp >= 430 for mp in f4_mps), f4_mps)
+        self.assertTrue(after['has_water'])
+        self.assertIn(VK_9, [vk for vk, _ in tapped])
+        self.assertGreaterEqual(after['power'], int(1220 * 0.80))
+
+
 if __name__ == '__main__':
     unittest.main()
