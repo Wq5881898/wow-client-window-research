@@ -550,6 +550,20 @@ class CursorServoTests(unittest.TestCase):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_ironforge_street_leg_rejects_shortcut_over_grate(self):
+        from wowclient.constants import HASH_ZONE_IRONFORGE
+        from wowclient.navigation import ironforge_street_leg_avoids_nw_grate
+
+        state = make_state(map_id=0, zone_hash=HASH_ZONE_IRONFORGE, pos_x=.21, pos_y=.40)
+        self.assertFalse(ironforge_street_leg_avoids_nw_grate(state, (.26, .40)))
+        self.assertFalse(ironforge_street_leg_avoids_nw_grate(state, (.225, .40)))
+        self.assertTrue(ironforge_street_leg_avoids_nw_grate(state, (.21, .34)))
+        self.assertTrue(ironforge_street_leg_avoids_nw_grate(
+            dict(state, pos_x=.24816, pos_y=.34205), (.26, .34)))
+        self.assertFalse(ironforge_street_leg_avoids_nw_grate(
+            dict(state, zone_hash=0), (.21, .34)))
+        self.assertFalse(ironforge_street_leg_avoids_nw_grate(state, (.26,)))
+
     def test_heading_and_trim_waypoints(self):
         # Walking directly East (+x) has WoW facing ~3*pi/2 (4.712 rad).
         self.assertAlmostEqual(heading_to((0.5, 0.5), (0.6, 0.5)), 1.5 * math.pi, places=4)

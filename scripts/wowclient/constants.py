@@ -245,6 +245,7 @@ HASH_ZONE_ELWYNN_FOREST = 48885
 HASH_ZONE_WESTFALL = 36615
 HASH_ZONE_DUSKWOOD = 16437
 HASH_ZONE_WETLANDS = 27655
+HASH_ZONE_IRONFORGE = 61712
 HASH_SUBZONE_TOWER_OF_AZORA = 18920
 HASH_SUBZONE_WESTBROOK_GARRISON = 39946
 HASH_SUBZONE_FURLBROWS_PUMPKIN_FARM = 57564
@@ -294,6 +295,9 @@ DUSKWOOD_GHOST_Y_RATE = 0.00583
 WETLANDS_XY_RATIO = 0.6665
 WETLANDS_WALK_Y_RATE = 0.00254  # 7.0 yd/s / 2756.25 yd (Wetlands WorldMapArea height)
 WETLANDS_GHOST_Y_RATE = 0.00381
+# Normalized X/Y is map height / width, the inverse of the world width/height.
+IRONFORGE_MAP_HEIGHT_YD = 527.60449
+IRONFORGE_XY_RATIO = IRONFORGE_MAP_HEIGHT_YD / 790.62506
 
 
 def zone_xy_ratio(zone_hash):
@@ -302,6 +306,8 @@ def zone_xy_ratio(zone_hash):
         return DUSKWOOD_XY_RATIO
     if zone_hash == HASH_ZONE_WETLANDS:
         return WETLANDS_XY_RATIO
+    if zone_hash == HASH_ZONE_IRONFORGE:
+        return IRONFORGE_XY_RATIO
     return ELWYNN_XY_RATIO
 
 
@@ -311,6 +317,8 @@ def zone_yd_scale(zone_hash):
         return 1800.0
     if zone_hash == HASH_ZONE_WETLANDS:
         return 2756.25
+    if zone_hash == HASH_ZONE_IRONFORGE:
+        return IRONFORGE_MAP_HEIGHT_YD
     return 2200.0
 
 # Runtime owner defaults.

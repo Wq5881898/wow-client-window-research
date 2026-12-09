@@ -24,6 +24,7 @@ from .constants import (
     HASH_SUBZONE_TOWER_OF_AZORA,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_IRONFORGE,
     HASH_ZONE_WESTFALL,
     HASH_ZONE_WETLANDS,
     VK_A,
@@ -2166,3 +2167,47 @@ def wetlands_greenbelt_escape_heading(state, *, attempt=0, prev_heading=None,
     )
     return dec['heading']
 
+
+# Ironforge, 2026-12-10: one-way, living character, confirmed on screen.
+# Start at the northwest dead end on the lower grate. The turn at the lower
+# landing is required: do not trim by nearest XY or reverse from the plaza.
+IRONFORGE_NW_GRATE_ASCENT = (
+    (0.23879, 0.34894),  # lower grate, dead end
+    (0.23928, 0.37568),
+    (0.23479, 0.42232),
+    (0.23416, 0.43247),
+    (0.23653, 0.43700),  # low metal landing
+    (0.23874, 0.42348),  # on the slope
+    (0.23784, 0.40606),
+    (0.24128, 0.38479),  # near upper lip
+    (0.24474, 0.36330),
+    (0.24816, 0.34205),  # level plaza beyond the rim
+)
+
+# Conservative exclusion for ordinary street shortcuts in this surveyed area.
+# It includes the ramp itself; the ascent is a separate, ordered route.
+# This box is not a survey of every trench around the city.
+IRONFORGE_NW_GRATE_EXCLUSION = (0.225, 0.246, 0.347, 0.445)
+
+
+def ironforge_street_leg_avoids_nw_grate(state, destination):
+    """Reject wrong-zone legs and any segment touching the surveyed trench box."""
+    if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_IRONFORGE:
+        return False
+    start = xy(state)
+    end = tuple(destination)
+    if len(end) != 2 or not all(math.isfinite(v) and 0 <= v <= 1 for v in (*start, *end)):
+        return False
+    x0, x1, y0, y1 = IRONFORGE_NW_GRATE_EXCLUSION
+    enter, leave = 0.0, 1.0
+    for origin, target, lo, hi in zip(start, end, (x0, y0), (x1, y1)):
+        delta = target - origin
+        if delta == 0:
+            if not lo <= origin <= hi:
+                return True
+            continue
+        near, far = sorted(((lo - origin) / delta, (hi - origin) / delta))
+        enter, leave = max(enter, near), min(leave, far)
+        if enter > leave:
+            return True
+    return False
