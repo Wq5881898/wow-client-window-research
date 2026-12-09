@@ -1814,6 +1814,8 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
         state = frames[-1]
 
         # Step 1: open game menu via MainMenuMicroButton if not already open.
+        chat_logout_submitted = False
+        ui_errors_before_logout = state.get('ui_errors', 0) or 0
         if not state.get('game_menu'):
             btn_hash = name_hash('MainMenuMicroButton')
             menu_res = aim_and_click(
@@ -1847,141 +1849,180 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                 if menu_res.reason in ('frame_timeout_during_aim', 'focus_lost_before_click', 'inactive') and attempt < max_combat_retries:
                     runtime.sleep(0.18)
                     continue
-                rec['result'] = 'menu_button_' + menu_res.reason
+                # Fallback to `/logout` chat command when MainMenuMicroButton loses focus / exhausts aim budget.
+                if (menu_res.reason in ('budget_exhausted', 'step_budget_exhausted', 'focus_mismatch_at_target')
+                        and hasattr(runtime, 'type_text')
+                        and hasattr(runtime, 'tap_key')):
+                    from .town import send_chat_command
+                    ui_errors_before_logout = (latest.get('ui_errors', 0) or 0) if latest else (state.get('ui_errors', 0) or 0)
+                    try:
+                        if getattr(runtime, 'running', False):
+                            chat_res = send_chat_command(runtime, '/logout')
+                        else:
+                            chat_res = send_chat_command(runtime, '/logout', active_fn=can_act)
+                    except (RuntimeError, ValueError) as exc:
+                        chat_res = dict(ok=False, reason=f'chat_error:{exc}', state=runtime.latest)
+                    rec['logout_fallback'] = 'chat_logout'
+                    rec['menu_button_error'] = 'menu_button_' + menu_res.reason
+                    rec['chat_logout'] = {k: v for k, v in chat_res.items() if k != 'state'}
+                    chat_st = chat_res.get('state') or runtime.latest
+                    if chat_st and chat_st.get('dead'):
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = chat_st
+                        return rec
+                    if chat_res.get('reason') == 'interrupted_by_combat' or (chat_st and chat_st.get('combat')):
+                        if not defend_on_combat:
+                            rec['result'] = 'logout_interrupted_by_combat_or_death'
+                            rec['last_world_frame'] = chat_st
+                            return rec
+                        after_fight, ok_continue = _defend_and_rest('logout_chat_fallback_ambush', chat_st)
+                        if not ok_continue:
+                            rec['result'] = 'logout_interrupted_by_combat_or_death'
+                            rec['last_world_frame'] = after_fight
+                            return rec
+                        continue
+                    if chat_res.get('ok'):
+                        chat_logout_submitted = True
+                        if chat_st is not None:
+                            state = chat_st
+                if not chat_logout_submitted:
+                    rec['result'] = 'menu_button_' + menu_res.reason
+                    if latest is not None:
+                        rec['last_world_frame'] = latest
+                    return rec
+
+            if not chat_logout_submitted:
+                open_deadline = runtime.clock() + 3.0
+                opened = None
+                interrupted_combat = False
+                open_read_errors = 0
+                while can_act() and runtime.clock() < open_deadline:
+                    try:
+                        cand = runtime.read(allow_ui_open=True)
+                        open_read_errors = 0
+                    except (RuntimeError, ValueError) as exc:
+                        rec['last_read_error'] = str(exc)
+                        if str(exc) == 'waiting for advancing game frames':
+                            runtime.sleep(0.04)
+                            continue
+                        open_read_errors += 1
+                        if open_read_errors <= 3:
+                            if str(exc) == 'capture interrupted' and runtime.telemetry.display_check()['ready']:
+                                strip_nudge(0, -60)
+                            runtime.sleep(0.08)
+                            continue
+                        rec['result'] = 'menu_open_read_error'
+                        if runtime.latest is not None:
+                            rec['last_world_frame'] = runtime.latest
+                        return rec
+                    if cand.get('dead'):
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = cand
+                        return rec
+                    if cand.get('combat'):
+                        interrupted_combat = True
+                        rec['last_world_frame'] = cand
+                        break
+                    if cand.get('game_menu'):
+                        opened = cand
+                        break
+                    runtime.sleep(0.05)
+
+                if interrupted_combat:
+                    if not defend_on_combat:
+                        if rec.get('last_world_frame', {}).get('game_menu'):
+                            _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        return rec
+                    after_fight, ok_continue = _defend_and_rest('logout_menu_open', rec.get('last_world_frame'))
+                    if not ok_continue:
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = after_fight
+                        return rec
+                    continue
+
+                if opened is None:
+                    rec['result'] = 'menu_open_unconfirmed'
+                    if runtime.latest is not None:
+                        rec['last_world_frame'] = runtime.latest
+                    return rec
+                state = opened
+
+        # Step 2: locate Logout button on current frame image, aim via servo, verify focus, click once.
+        if not chat_logout_submitted:
+            img = runtime.last_image
+            runtime.io.capture(lambda: img, 'logout_menu.png')
+            logout_screen = find_logout_button(img) if (img is not None and game_menu_open(img)) else None
+            if logout_screen is None:
+                latest = runtime.latest
+                if defend_on_combat and latest and latest.get('combat') and not latest.get('dead'):
+                    after_fight, ok_continue = _defend_and_rest('logout_menu_missing', latest)
+                    if not ok_continue:
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = after_fight
+                        return rec
+                    continue
+                rec['result'] = 'logout_button_not_detected'
                 if latest is not None:
                     rec['last_world_frame'] = latest
                 return rec
 
-            open_deadline = runtime.clock() + 3.0
-            opened = None
-            interrupted_combat = False
-            open_read_errors = 0
-            while can_act() and runtime.clock() < open_deadline:
-                try:
-                    cand = runtime.read(allow_ui_open=True)
-                    open_read_errors = 0
-                except (RuntimeError, ValueError) as exc:
-                    rec['last_read_error'] = str(exc)
-                    if str(exc) == 'waiting for advancing game frames':
-                        runtime.sleep(0.04)
-                        continue
-                    open_read_errors += 1
-                    if open_read_errors <= 3:
-                        if str(exc) == 'capture interrupted' and runtime.telemetry.display_check()['ready']:
-                            strip_nudge(0, -60)
-                        runtime.sleep(0.08)
-                        continue
-                    rec['result'] = 'menu_open_read_error'
-                    if runtime.latest is not None:
-                        rec['last_world_frame'] = runtime.latest
-                    return rec
-                if cand.get('dead'):
-                    rec['result'] = 'logout_interrupted_by_combat_or_death'
-                    rec['last_world_frame'] = cand
-                    return rec
-                if cand.get('combat'):
-                    interrupted_combat = True
-                    rec['last_world_frame'] = cand
-                    break
-                if cand.get('game_menu'):
-                    opened = cand
-                    break
-                runtime.sleep(0.05)
-
-            if interrupted_combat:
-                if not defend_on_combat:
-                    if rec.get('last_world_frame', {}).get('game_menu'):
-                        _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
-                    rec['result'] = 'logout_interrupted_by_combat_or_death'
-                    return rec
-                after_fight, ok_continue = _defend_and_rest('logout_menu_open', rec.get('last_world_frame'))
-                if not ok_continue:
-                    rec['result'] = 'logout_interrupted_by_combat_or_death'
-                    rec['last_world_frame'] = after_fight
-                    return rec
-                continue
-
-            if opened is None:
-                rec['result'] = 'menu_open_unconfirmed'
-                if runtime.latest is not None:
-                    rec['last_world_frame'] = runtime.latest
-                return rec
-            state = opened
-
-        # Step 2: locate Logout button on current frame image, aim via servo, verify focus, click once.
-        img = runtime.last_image
-        runtime.io.capture(lambda: img, 'logout_menu.png')
-        logout_screen = find_logout_button(img) if (img is not None and game_menu_open(img)) else None
-        if logout_screen is None:
-            latest = runtime.latest
-            if defend_on_combat and latest and latest.get('combat') and not latest.get('dead'):
-                after_fight, ok_continue = _defend_and_rest('logout_menu_missing', latest)
-                if not ok_continue:
-                    rec['result'] = 'logout_interrupted_by_combat_or_death'
-                    rec['last_world_frame'] = after_fight
-                    return rec
-                continue
-            rec['result'] = 'logout_button_not_detected'
-            if latest is not None:
-                rec['last_world_frame'] = latest
-            return rec
-
-        ui_errors_before_logout = state.get('ui_errors', 0) or 0
-        logout_hash = name_hash('GameMenuButtonLogout')
-        click_res = aim_and_click(
-            screen_to_raw_ui(*logout_screen),
-            read=lambda: runtime.read(allow_ui_open=True),
-            move_rel=runtime.move_mouse_rel,
-            click=lambda: runtime.click_mouse('left'),
-            active=active,
-            focus_check=lambda s: (
-                s.get('mouse_focus_hash') == logout_hash
-                and not s.get('combat')
-                and not s.get('dead')
-                and (s.get('ui_errors', 0) or 0) <= ui_errors_before_logout
-            ),
-            strip_nudge=strip_nudge,
-            clock=runtime.clock,
-            sleep=runtime.sleep,
-        )
-        if not click_res.ok:
-            latest = runtime.latest
-            if latest and latest.get('dead'):
-                rec['result'] = 'logout_interrupted_by_combat_or_death'
-                rec['last_world_frame'] = latest
-                return rec
-            ui_err_bumped = bool(latest and (latest.get('ui_errors', 0) or 0) > ui_errors_before_logout)
-            if latest and (latest.get('combat') or ui_err_bumped):
-                if ui_err_bumped:
-                    rec['logout_ui_error'] = True
-                if not defend_on_combat:
-                    _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
+            ui_errors_before_logout = state.get('ui_errors', 0) or 0
+            logout_hash = name_hash('GameMenuButtonLogout')
+            click_res = aim_and_click(
+                screen_to_raw_ui(*logout_screen),
+                read=lambda: runtime.read(allow_ui_open=True),
+                move_rel=runtime.move_mouse_rel,
+                click=lambda: runtime.click_mouse('left'),
+                active=active,
+                focus_check=lambda s: (
+                    s.get('mouse_focus_hash') == logout_hash
+                    and not s.get('combat')
+                    and not s.get('dead')
+                    and (s.get('ui_errors', 0) or 0) <= ui_errors_before_logout
+                ),
+                strip_nudge=strip_nudge,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+            )
+            if not click_res.ok:
+                latest = runtime.latest
+                if latest and latest.get('dead'):
                     rec['result'] = 'logout_interrupted_by_combat_or_death'
                     rec['last_world_frame'] = latest
                     return rec
-                after_fight, ok_continue = _defend_and_rest('logout_click_ambush', latest)
-                if not ok_continue:
-                    rec['result'] = 'logout_interrupted_by_combat_or_death'
-                    rec['last_world_frame'] = after_fight
-                    return rec
-                continue
-            retryable_aim = (
-                'frame_timeout_during_aim',
-                'focus_lost_before_click',
-                'focus_mismatch_at_target',
-                'step_budget_exhausted',
-                'budget_exhausted',
-                'inactive',
-            )
-            if click_res.reason in retryable_aim and attempt < max_combat_retries:
-                # Keep GameMenu open when retrying peaceful Logout aim (avoid unnecessary strip crossing).
-                runtime.sleep(0.18)
-                continue
-            _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
-            rec['result'] = 'logout_click_' + click_res.reason
-            if latest is not None:
-                rec['last_world_frame'] = latest
-            return rec
+                ui_err_bumped = bool(latest and (latest.get('ui_errors', 0) or 0) > ui_errors_before_logout)
+                if latest and (latest.get('combat') or ui_err_bumped):
+                    if ui_err_bumped:
+                        rec['logout_ui_error'] = True
+                    if not defend_on_combat:
+                        _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = latest
+                        return rec
+                    after_fight, ok_continue = _defend_and_rest('logout_click_ambush', latest)
+                    if not ok_continue:
+                        rec['result'] = 'logout_interrupted_by_combat_or_death'
+                        rec['last_world_frame'] = after_fight
+                        return rec
+                    continue
+                retryable_aim = (
+                    'frame_timeout_during_aim',
+                    'focus_lost_before_click',
+                    'focus_mismatch_at_target',
+                    'step_budget_exhausted',
+                    'budget_exhausted',
+                    'inactive',
+                )
+                if click_res.reason in retryable_aim and attempt < max_combat_retries:
+                    # Keep GameMenu open when retrying peaceful Logout aim (avoid unnecessary strip crossing).
+                    runtime.sleep(0.18)
+                    continue
+                _close_game_menu(runtime, active=active, strip_nudge=strip_nudge, can_act=can_act)
+                rec['result'] = 'logout_click_' + click_res.reason
+                if latest is not None:
+                    rec['last_world_frame'] = latest
+                return rec
 
         rec['submitted'] = True
         rec['result'] = 'selection_not_confirmed'

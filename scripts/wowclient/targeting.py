@@ -25,12 +25,15 @@ from .rotation import EvocationTracker
 
 # Candidate loot screen points (1920x1080) strictly OUTSIDE the 7px telemetry strip
 # band (screen y~637..742 / raw UI y~240..315) so cursor hover never occludes telemetry.
-# Ordered as a compact near-melee alternating right/left fan to catch corpses that die
-# slightly left or right of center within the strict <=2.0s per-corpse budget.
+# Ordered as a compact near-melee alternating right/left fan with high-frequency blind
+# spots (head-left, outer-left feet, outer-right feet) front-loaded within <=2.0s budget.
 DEFAULT_LOOT_SCREEN_POINTS = (
     (960, 608),
     (1025, 598),
     (895, 598),
+    (875, 515),   # head-left blind spot
+    (820, 612),   # outer-left feet blind spot
+    (1095, 612),  # outer-right feet blind spot
     (960, 560),
     (1045, 560),
     (875, 560),
@@ -39,6 +42,8 @@ DEFAULT_LOOT_SCREEN_POINTS = (
     (960, 520),
     (960, 755),
 )
+
+LOOT_SUCCESS_RESULTS = ('success_receipt', 'success_loot_window')
 
 
 @dataclass(frozen=True)
@@ -253,7 +258,10 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
         baseline_money=before['money'],
         baseline_bag=before['bag_items'],
         result='corpse_not_found',
+        succeeded=False,
         clicked=False,
+        loot_window_opened=False,
+        hit_point=None,
         points_tried=0,
     )
 
@@ -293,7 +301,7 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
             per_pt_budget = min(1.0, remaining) if multi_point else remaining
             per_pt_steps = 16
         else:
-            per_pt_budget = min(0.32, remaining)
+            per_pt_budget = min(0.25, remaining)
             per_pt_steps = 6
         target_raw = screen_to_raw_ui(*pt)
         tx, ty = target_raw
@@ -330,6 +338,7 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
             continue
 
         loot_origin = xy(state)
+        rec['hit_point'] = [int(pt[0]), int(pt[1])]
         runtime.click_mouse('right', shift=not auto_loot, hold_s=0.05)
         rec['clicked'] = True
 
@@ -340,14 +349,17 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
         receipt_started = runtime.clock()
         receipt_end = min(deadline, receipt_started + base_receipt_s)
         receipt_max_end = min(deadline, receipt_started + max_receipt_s)
+        loot_window_opened = bool(state.get('loot_shown'))
         after = state
         while runtime.running and runtime.clock() < receipt_end:
             runtime.sleep(0.08)
             after = runtime.read()
             if after['combat'] or after['dead']:
                 break
-            if after.get('loot_shown') and receipt_end < receipt_max_end:
-                receipt_end = receipt_max_end
+            if after.get('loot_shown'):
+                loot_window_opened = True
+                if receipt_end < receipt_max_end:
+                    receipt_end = receipt_max_end
             if abs(after['pos_x'] - loot_origin[0]) + abs(after['pos_y'] - loot_origin[1]) > 0.00012:
                 # Cancel accidental walk-to-loot if corpse was slightly out of reach.
                 runtime.tap_key(0x53)
@@ -358,10 +370,16 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
 
         rec['money_delta'] = after['money'] - rec['baseline_money']
         rec['bag_delta'] = after['bag_items'] - rec['baseline_bag']
+        rec['loot_window_opened'] = loot_window_opened
         if rec['money_delta'] > 0 or rec['bag_delta'] > 0:
             rec['result'] = 'success_receipt'
+            rec['succeeded'] = True
+        elif loot_window_opened:
+            rec['result'] = 'success_loot_window'
+            rec['succeeded'] = True
         else:
             rec['result'] = 'clicked_no_slot_or_money_delta'
+            rec['succeeded'] = False
         rec['elapsed_s'] = round(runtime.clock() - started, 3)
         rec['after'] = after
         return rec

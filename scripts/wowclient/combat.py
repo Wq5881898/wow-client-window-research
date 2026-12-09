@@ -793,15 +793,18 @@ def is_second_mob_in_execute(state, combat_config=None, *, action_bar=None,
 
 def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None,
                              nova_tracker=None, blink_tracker=None,
-                             action_bar=None, now=None, observed_hit=0):
+                             action_bar=None, now=None, observed_hit=0,
+                             max_power=None):
     """Decide whether to kite-kill the remaining 2nd mob or safely retreat after killing Mob #1.
 
     Never abandons a killable 2nd mob when `remaining_attackers <= max(1, max_adds_to_fight - 1)`
     and ANY of the three conditions holds:
-      1. Player HP% >= `second_mob_engage_min_hp_pct` (default 60%, configurable e.g. 40%) and
-         mana >= `second_mob_engage_min_mana` (default 100).
+      1. Player HP% >= `second_mob_engage_min_hp_pct` (default 60%, configurable e.g. 40%),
+         mana >= `second_mob_engage_min_mana` (default 100), and (when `max_power` is known)
+         mana% >= `second_mob_engage_min_mana_pct` (default 40%).
       2. A kiting skill (Frost Nova or Blink, respecting enable flags) is ready, player HP% >=
-         `second_mob_kite_skill_min_hp_pct` (default 40%), and player has enough mana to kite + cast.
+         `second_mob_kite_skill_min_hp_pct` (default 40%), mana >= kite + cast floor, and
+         (when `max_power` is known) mana% >= `second_mob_engage_min_mana_pct`.
       3. Mob #2 is already in execute range (`is_second_mob_in_execute`) AND player HP% >=
          `second_mob_execute_player_min_hp_pct` (default 30%) AND mana >= `second_mob_execute_min_mana`.
     """
@@ -811,7 +814,14 @@ def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None
     max_hp = int(state.get('max_health') or 0)
     hp = int(state.get('health') or 0)
     power = int(state.get('power') or 0)
+    eff_max_mp = int(max_power or state.get('max_power') or 0)
     hp_pct = round(hp * 100.0 / max_hp, 1) if max_hp > 0 else 0.0
+    mana_pct = round(power * 100.0 / eff_max_mp, 1) if eff_max_mp > 0 else None
+    mana_pct_ok = bool(
+        c_cfg.second_mob_engage_min_mana_pct <= 0
+        or eff_max_mp <= 0
+        or power * 100 >= c_cfg.second_mob_engage_min_mana_pct * eff_max_mp
+    )
 
     nova_ready = bool(
         c_cfg.kite_nova_enabled
@@ -843,6 +853,8 @@ def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None
         max_health=max_hp,
         hp_pct=hp_pct,
         power=power,
+        max_power=eff_max_mp,
+        mana_pct=mana_pct,
         remaining_attackers=int(remaining_attackers),
         nova_ready=nova_ready,
         blink_ready=blink_ready,
@@ -853,22 +865,30 @@ def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None
         return dict(decision='safe_retreat', reason='too_many_remaining_adds', **base)
     if state.get('dead') or max_hp <= 0:
         return dict(decision='safe_retreat', reason='invalid_or_dead', **base)
-    if (hp * 100 >= c_cfg.second_mob_engage_min_hp_pct * max_hp
-            and power >= c_cfg.second_mob_engage_min_mana):
+    hp_direct_ok = bool(
+        hp * 100 >= c_cfg.second_mob_engage_min_hp_pct * max_hp
+        and power >= c_cfg.second_mob_engage_min_mana
+    )
+    if hp_direct_ok and mana_pct_ok:
         return dict(decision='kite_kill_second', reason='hp_and_mana_ready', **base)
     kite_mp_costs = []
     if nova_ready:
         kite_mp_costs.append(bar.nova_min_mana + c_cfg.min_cast_mana)
     if blink_ready:
         kite_mp_costs.append(bar.blink_min_mana + c_cfg.min_cast_mana)
-    if (kite_mp_costs
-            and hp * 100 >= c_cfg.second_mob_kite_skill_min_hp_pct * max_hp
-            and power >= max(c_cfg.second_mob_engage_min_mana, min(kite_mp_costs))):
+    kite_direct_ok = bool(
+        kite_mp_costs
+        and hp * 100 >= c_cfg.second_mob_kite_skill_min_hp_pct * max_hp
+        and power >= max(c_cfg.second_mob_engage_min_mana, min(kite_mp_costs))
+    )
+    if kite_direct_ok and mana_pct_ok:
         return dict(decision='kite_kill_second', reason='kite_tool_ready', **base)
     if (target_in_execute
             and hp * 100 >= c_cfg.second_mob_execute_player_min_hp_pct * max_hp
             and power >= c_cfg.second_mob_execute_min_mana):
         return dict(decision='kite_kill_second', reason='target_in_execute_range', **base)
+    if not mana_pct_ok and (hp_direct_ok or kite_direct_ok):
+        return dict(decision='safe_retreat', reason='low_mana_pct', **base)
     return dict(decision='safe_retreat', reason='insufficient_hp_or_mana_no_kite', **base)
 
 

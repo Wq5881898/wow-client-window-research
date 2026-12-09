@@ -15283,6 +15283,313 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertEqual(out['fight'].outcome, 'two_mob_primary_killed')
         self.assertFalse(ambush.retreat_used)
 
+    # --- 6. Blind-spot loot points, loot_shown receipt, 40% mana ADD rule, ambush fight_outcome, /logout fallback ---
+    def test_loot_blind_spot_points_policy_config_and_loot_window_receipt(self):
+        from wowclient.config import BotPolicyConfig, PatrolPolicyConfig
+        from wowclient.targeting import DEFAULT_LOOT_SCREEN_POINTS, LOOT_SUCCESS_RESULTS, loot_corpse_by_guid
+
+        # 1) All 3 new blind-spot points are front-loaded (first 6 points) and strictly outside telemetry strip
+        for pt in ((875, 515), (820, 612), (1095, 612)):
+            self.assertIn(pt, DEFAULT_LOOT_SCREEN_POINTS[:6])
+        for sx, sy in DEFAULT_LOOT_SCREEN_POINTS:
+            self.assertFalse(637 <= sy <= 742, f'loot point {(sx, sy)} overlaps telemetry strip')
+
+        # 2) BotPolicyConfig supports custom loot_screen_points and rejects strip coordinates
+        custom_pts = ((875, 515), (820, 612), (1095, 612))
+        pol = BotPolicyConfig(patrol=PatrolPolicyConfig(loot_screen_points=custom_pts))
+        rt_pol = BotPolicyConfig.from_json(pol.to_json())
+        self.assertEqual(rt_pol.patrol.loot_screen_points, custom_pts)
+        with self.assertRaises(ValueError):
+            PatrolPolicyConfig(loot_screen_points=((960, 670),))
+
+        # 3) Stacked item loot: exact mouseover_guid right-click + loot_shown=True (no bag/money delta) -> success_loot_window
+        corpse_guid = '0xF130000235007777'
+        target_pt = (875, 515)
+        world = FakeCursorWorld(start_xy=(650, 380), target_xy=screen_to_raw_ui(*target_pt), gain=(1.6, -1.6))
+        loot_opened = [False]
+        img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+        class _Backend:
+            def send_key(self, *_a):
+                pass
+            def move_mouse_rel(self, dx, dy):
+                world.move_rel(dx, dy)
+            def mouse_button(self, btn, down):
+                if btn == 'right' and not down:
+                    loot_opened[0] = True
+            def modifier_held(self):
+                return False
+
+        def decode_fake(_im):
+            st = world.read()
+            tx, ty = screen_to_raw_ui(*target_pt)
+            hovered = abs(world.x - tx) <= 20 and abs(world.y - ty) <= 20
+            st.update(
+                loot_shown=loot_opened[0],
+                mouseover_guid=corpse_guid if hovered else ZERO_GUID,
+                mouseover_exists=hovered,
+                mouseover_dead=hovered,
+            )
+            return st
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fake,
+                clock=lambda: world.now,
+            )
+            with ClientRuntime(
+                run_name='loot_window_receipt_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_Backend(),
+                clock=lambda: world.now,
+                sleep=lambda dt: setattr(world, 'now', world.now + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                rec = loot_corpse_by_guid(rt, corpse_guid, candidate_points=custom_pts, auto_loot=True, budget=2.0)
+        self.assertEqual(rec['result'], 'success_loot_window', rec)
+        self.assertIn(rec['result'], LOOT_SUCCESS_RESULTS)
+        self.assertTrue(rec['succeeded'])
+        self.assertTrue(rec['loot_window_opened'])
+        self.assertEqual(rec['hit_point'], [875, 515])
+        self.assertLessEqual(rec['elapsed_s'], 2.05)
+
+    def test_second_mob_engage_min_mana_pct_40_rule(self):
+        from wowclient.combat import NovaTracker, decide_second_mob_action
+        from wowclient.config import CombatKiteConfig
+        from wowclient.rotation import BlinkTracker
+
+        now = 200.0
+        cfg = CombatKiteConfig()
+        self.assertEqual(cfg.second_mob_engage_min_mana_pct, 40)
+        nova_ready = NovaTracker(25.0)
+        blink_ready = BlinkTracker(15.5)
+
+        # 1) Mana 42% (>= 40%) + safe HP (70%) -> prioritizes double kill!
+        st_ok = make_state(level=23, health=700, max_health=1000, power=760, max_power=1800, combat=True)
+        d_ok = decide_second_mob_action(
+            st_ok, remaining_attackers=1, combat_config=cfg,
+            nova_tracker=nova_ready, blink_tracker=blink_ready, now=now,
+        )
+        self.assertEqual(d_ok['decision'], 'kite_kill_second')
+        self.assertEqual(d_ok['reason'], 'hp_and_mana_ready')
+        self.assertGreaterEqual(d_ok['mana_pct'], 40.0)
+
+        # 2) Mana 35% (< 40%) even with safe HP + Nova/Blink ready -> retreats cleanly with reason='low_mana_pct'
+        st_low_mp = make_state(
+            level=23, health=750, max_health=1000, power=630, max_power=1800, combat=True,
+            target_guid='0xMOB2', target_exists=True, target_attackable=True, target_dead=False,
+            target_health=450, target_max_health=500,
+        )
+        d_low = decide_second_mob_action(
+            st_low_mp, remaining_attackers=1, combat_config=cfg,
+            nova_tracker=nova_ready, blink_tracker=blink_ready, now=now,
+        )
+        self.assertEqual(d_low['decision'], 'safe_retreat')
+        self.assertEqual(d_low['reason'], 'low_mana_pct')
+        self.assertLess(d_low['mana_pct'], 40.0)
+
+        # 3) Mana 25% (< 40%) BUT Mob #2 already in execute range (25% HP) -> still commits execute kill!
+        st_exec = dict(st_low_mp, power=450, target_health=125)
+        d_exec = decide_second_mob_action(
+            st_exec, remaining_attackers=1, combat_config=cfg,
+            nova_tracker=nova_ready, blink_tracker=blink_ready, now=now,
+        )
+        self.assertEqual(d_exec['decision'], 'kite_kill_second')
+        self.assertEqual(d_exec['reason'], 'target_in_execute_range')
+
+    def test_patrol_ambush_incident_logs_fight_outcome_and_counts_loot_window(self):
+        from unittest.mock import patch
+        from wowclient.combat import FightResult
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.patrol import DUSKWOOD_NORTH_LOOP, DUSKWOOD_NORTH_POLYGON, PatrolConfig, run_patrol
+
+        now = [0.0]
+        seq = [1]
+        combat_flag = [True]
+        xp = [9675]
+        img = Image.new('RGB', (16, 16), (10, 10, 10))
+
+        def cur_frame():
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=100000 + seq[0] * 50,
+                map_id=0,
+                zone_hash=HASH_ZONE_DUSKWOOD,
+                pos_x=DUSKWOOD_NORTH_LOOP[0][0],
+                pos_y=DUSKWOOD_NORTH_LOOP[0][1],
+                level=23,
+                xp=xp[0],
+                xp_max=25500,
+                health=982,
+                max_health=982,
+                power=1800,
+                max_power=1800,
+                combat=combat_flag[0],
+                frost_armor=True,
+                arcane_intellect=True,
+                consumables_telemetry=True,
+                has_water=True,
+                has_food=True,
+            )
+
+        def fake_ambush(st, origin, **_kw):
+            combat_flag[0] = False
+            xp[0] += 126
+            after = cur_frame()
+            fight = FightResult(
+                guid='0xF130000235004444',
+                outcome='out_of_combat',
+                xp_gain=126,
+                before=st,
+                after=after,
+            )
+            return dict(state=after, actions=['fight'], decision='counterattack_killed', origin=origin, fight=fight)
+
+        def fake_loot(_rt, guid, **_kw):
+            return dict(
+                guid=guid,
+                result='success_loot_window',
+                succeeded=True,
+                clicked=True,
+                hit_point=[820, 612],
+            )
+
+        class _NoopBackend:
+            def send_key(self, *_a):
+                pass
+            def move_mouse_rel(self, *_a):
+                pass
+            def mouse_button(self, *_a):
+                pass
+            def modifier_held(self):
+                return False
+            def type_text(self, *_a, **_kw):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=lambda: img,
+                display_check=lambda: dict(ready=True),
+                decode_fn=lambda _im: cur_frame(),
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='ambush_outcome_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_NoopBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with self.assertRaises(RuntimeError):
+                    rt.read()
+                rt.read()
+                cfg = PatrolConfig(
+                    waypoints=DUSKWOOD_NORTH_LOOP,
+                    bounds_polygon=DUSKWOOD_NORTH_POLYGON,
+                    zone_hash=HASH_ZONE_DUSKWOOD,
+                    allowed_subzones=None,
+                    time_budget_s=0.8,
+                    enable_loot=True,
+                    auto_loot=True,
+                    loot_budget_s=2.0,
+                )
+                with patch('wowclient.patrol.handle_ambush', side_effect=fake_ambush), \
+                     patch('wowclient.patrol.loot_corpse_by_guid', side_effect=fake_loot):
+                    summary = run_patrol(rt, cfg, lease_type=InstantLease)
+
+        ambush_inc = [inc for inc in summary['incidents'] if inc.get('kind') == 'ambush']
+        self.assertGreaterEqual(len(ambush_inc), 1)
+        self.assertEqual(ambush_inc[0]['fight_outcome'], 'out_of_combat')
+        self.assertEqual(summary['loot_succeeded'], 1)
+        self.assertEqual(summary['loot_hit_points'].get('820,612'), 1)
+        self.assertEqual(summary['loot_results'].get('success_loot_window'), 1)
+
+    def test_logout_via_menu_falls_back_to_chat_logout_on_menu_button_budget_exhausted(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from wowclient.recovery import logout_via_menu
+
+        now = [0.0]
+        seq = [0]
+        chat_cmds = []
+        logged_out = [False]
+        world_img = Image.new('RGB', (16, 16), (10, 10, 10))
+        ref_img = Image.new('RGB', (16, 16), (200, 200, 200))
+
+        class _NoopBackend:
+            def send_key(self, *_a):
+                pass
+            def move_mouse_rel(self, *_a):
+                pass
+            def mouse_button(self, *_a):
+                pass
+            def modifier_held(self):
+                return False
+            def type_text(self, *_a, **_kw):
+                pass
+
+        def capture_fn():
+            return ref_img if logged_out[0] else world_img
+
+        def decode_fn(im):
+            if im is ref_img:
+                raise ValueError('telemetry strip absent on char select')
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=100000 + seq[0] * 50,
+                combat=False,
+                dead=False,
+                speed=0.0,
+                casting=False,
+                chat_open=False,
+                game_menu=False,
+                loot_shown=False,
+            )
+
+        def fake_aim_and_click(*_a, **_kw):
+            return SimpleNamespace(ok=False, clicked=False, reason='budget_exhausted', state=decode_fn(world_img), trace=[])
+
+        def fake_send_chat(rt, cmd, **_kw):
+            chat_cmds.append(cmd)
+            logged_out[0] = True
+            return dict(ok=True, reason='sent', state=rt.latest)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = TelemetryReader(
+                capture=capture_fn,
+                display_check=lambda: dict(ready=True),
+                decode_fn=decode_fn,
+                clock=lambda: now[0],
+            )
+            with ClientRuntime(
+                run_name='logout_chat_fallback_test',
+                run_dir=Path(tmp) / 'run',
+                telemetry=tel,
+                input_backend=_NoopBackend(),
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            ) as rt:
+                with patch('wowclient.recovery.aim_and_click', side_effect=fake_aim_and_click), \
+                     patch('wowclient.town.send_chat_command', side_effect=fake_send_chat), \
+                     patch('wowclient.recovery.selection_screen_matches', side_effect=lambda im, ref: im is ref):
+                    rec = logout_via_menu(rt, selection_reference=ref_img, confirm_timeout=5.0)
+
+        self.assertEqual(chat_cmds, ['/logout'])
+        self.assertEqual(rec['result'], 'character_selection_confirmed', rec)
+        self.assertTrue(rec['submitted'])
+        self.assertEqual(rec['logout_fallback'], 'chat_logout')
+        self.assertEqual(rec['menu_button_error'], 'menu_button_budget_exhausted')
+
 
 if __name__ == '__main__':
     unittest.main()

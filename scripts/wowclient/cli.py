@@ -1014,6 +1014,7 @@ def _resolve_policy_config_from_args(args):
         ('max_adds_to_fight', 'max_adds_to_fight'),
         ('second_mob_min_hp_pct', 'second_mob_engage_min_hp_pct'),
         ('second_mob_min_mana', 'second_mob_engage_min_mana'),
+        ('second_mob_min_mana_pct', 'second_mob_engage_min_mana_pct'),
         ('second_mob_execute_hp_pct', 'second_mob_execute_target_hp_pct'),
         ('second_mob_execute_player_min_hp_pct', 'second_mob_execute_player_min_hp_pct'),
     ):
@@ -1064,6 +1065,7 @@ def _add_policy_args(subparser):
     subparser.add_argument('--max-adds-to-fight', type=int, default=None, help='Max total engaged mobs to kite-fight before retreating (default: 2)')
     subparser.add_argument('--second-mob-min-hp-pct', type=int, default=None, help='Player HP%% threshold to directly engage Mob #2 after Mob #1 dies (default: 60)')
     subparser.add_argument('--second-mob-min-mana', type=int, default=None, help='Player mana floor to directly engage Mob #2 (default: 100)')
+    subparser.add_argument('--second-mob-min-mana-pct', type=int, default=None, help='Player mana%% floor to engage Mob #2 after ADD (default: 40)')
     subparser.add_argument('--second-mob-execute-hp-pct', type=int, default=None, help='Mob #2 HP%% execute commit threshold (default: 35)')
     subparser.add_argument('--second-mob-execute-player-min-hp-pct', type=int, default=None, help='Minimum player HP%% to commit finishing Mob #2 in execute range (default: 30)')
     subparser.add_argument('--retreat-low-hp-pct', type=int, default=None, help='Low-HP emergency retreat threshold %% (default: 30)')

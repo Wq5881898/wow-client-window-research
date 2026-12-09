@@ -158,13 +158,14 @@ def _read_advancing(runtime, timeout=2.5):
     return runtime.read(allow_ui_open=True)
 
 
-def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10):
+def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active_fn=None):
     """Send a normal chat command (e.g. `/targetexact` or read-only `/run print(...)`).
 
     Verifies `chat_open` transitions to `True` before typing and back to `False` after Enter.
     Uses `chunk_size=10` (~0.32s per chunk) so FrameGuard's freshness window is never exceeded.
     """
-    state = runtime.wait_ready(allow_ui_open=True)
+    is_active = active_fn if active_fn is not None else (lambda: runtime.running)
+    state = runtime.wait_ready(allow_ui_open=True, running=is_active)
     if state['dead'] or state['combat'] or state.get('game_menu'):
         return dict(ok=False, reason='unsafe_for_chat', state=state)
 
@@ -172,7 +173,7 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10):
     if state.get('chat_open'):
         runtime.tap_key(VK_RETURN)
         end = runtime.clock() + 1.5
-        while runtime.running and runtime.clock() < end:
+        while is_active() and runtime.clock() < end:
             state = _read_advancing(runtime)
             if not state.get('chat_open'):
                 break
@@ -181,7 +182,7 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10):
     if not state.get('chat_open'):
         runtime.tap_key(VK_RETURN)
         end = runtime.clock() + 1.5
-        while runtime.running and runtime.clock() < end:
+        while is_active() and runtime.clock() < end:
             state = _read_advancing(runtime)
             if state.get('chat_open'):
                 break
@@ -190,7 +191,7 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10):
             return dict(ok=False, reason='chat_did_not_open', state=state)
 
     for idx in range(0, len(text), chunk_size):
-        if not runtime.running:
+        if not is_active():
             return dict(ok=False, reason='interrupted', state=runtime.latest)
         state = _read_advancing(runtime)
         if state['dead'] or state['combat']:
@@ -201,7 +202,7 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10):
     _read_advancing(runtime)
     runtime.tap_key(VK_RETURN)
     end = runtime.clock() + 1.8
-    while runtime.running and runtime.clock() < end:
+    while is_active() and runtime.clock() < end:
         state = _read_advancing(runtime)
         if not state.get('chat_open'):
             break

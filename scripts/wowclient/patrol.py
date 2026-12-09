@@ -74,6 +74,8 @@ from .navigation import (
 )
 from .rotation import BlinkTracker, EvocationTracker, IcyVeinsTracker
 from .targeting import (
+    DEFAULT_LOOT_SCREEN_POINTS,
+    LOOT_SUCCESS_RESULTS,
     TargetPolicy,
     effective_max_power,
     ensure_mage_ready,
@@ -631,6 +633,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         loot_attempts=0,
         loot_succeeded=0,
         loot_rate=0.0,
+        loot_hit_points=dict(),
+        loot_results=dict(),
         chase_rng0_starts=0,
         chase_rng0_hits=0,
         chase_rng0_timeouts=0,
@@ -756,6 +760,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         if cfg.loot_budget_s != PatrolConfig.loot_budget_s
         else policy_cfg.patrol.loot_budget_s
     )
+    eff_loot_points = policy_cfg.patrol.loot_screen_points or DEFAULT_LOOT_SCREEN_POINTS
     next_cautious_side = 'left'
     if cfg.zone_hash == HASH_ZONE_DUSKWOOD:
         if escape_bounds_fn is eastvale_safe_escape_bounds:
@@ -1374,10 +1379,22 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         """Loot corpse while isolating transient cursor strip-occlusion errors from patrol crash."""
         summary['loot_attempts'] += 1
         try:
-            loot_rec = loot_corpse_by_guid(runtime, guid, auto_loot=cfg.auto_loot, budget=eff_loot_budget_s)
+            loot_rec = loot_corpse_by_guid(
+                runtime,
+                guid,
+                candidate_points=eff_loot_points,
+                auto_loot=cfg.auto_loot,
+                budget=eff_loot_budget_s,
+            )
             loot_status = loot_rec.get('result')
-            if loot_status == 'success_receipt':
+            if loot_status:
+                summary['loot_results'][loot_status] = summary['loot_results'].get(loot_status, 0) + 1
+            if loot_rec.get('succeeded') or loot_status in LOOT_SUCCESS_RESULTS:
                 summary['loot_succeeded'] += 1
+            hit_pt = loot_rec.get('hit_point')
+            if hit_pt and len(hit_pt) == 2:
+                pt_key = f'{int(hit_pt[0])},{int(hit_pt[1])}'
+                summary['loot_hit_points'][pt_key] = summary['loot_hit_points'].get(pt_key, 0) + 1
             if runtime.telemetry.display_check()['ready']:
                 # Park cursor well above the y=664..672 v19 telemetry strip so a melee mob
                 # switching the cursor to the larger crossed-swords attack icon cannot occlude it.
@@ -1467,6 +1484,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             source=source,
             actions=out.get('actions', []),
             decision=out.get('decision'),
+            fight_outcome=getattr(ambush_fight, 'outcome', None),
             retreat_mode=ret_info.get('retreat_mode'),
             retreat_reason=ret_info.get('retreat_reason'),
             retreat_river_bank=ret_info.get('retreat_river_bank'),
@@ -1522,6 +1540,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 blink_tracker=blink_tracker,
                 action_bar=cfg.action_bar,
                 now=runtime.clock(),
+                max_power=effective_max_power(runtime, after),
             )
             if dec2['decision'] == 'kite_kill_second':
                 summary['incidents'].append(dict(
@@ -1533,6 +1552,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     max_health=dec2['max_health'],
                     hp_pct=dec2['hp_pct'],
                     power=dec2['power'],
+                    max_power=dec2.get('max_power'),
+                    mana_pct=dec2.get('mana_pct'),
                     remaining_attackers=dec2['remaining_attackers'],
                     nova_ready=dec2['nova_ready'],
                     blink_ready=dec2['blink_ready'],
@@ -1551,6 +1572,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 max_health=dec2['max_health'],
                 hp_pct=dec2['hp_pct'],
                 power=dec2['power'],
+                max_power=dec2.get('max_power'),
+                mana_pct=dec2.get('mana_pct'),
                 remaining_attackers=dec2['remaining_attackers'],
                 nova_ready=dec2['nova_ready'],
                 blink_ready=dec2['blink_ready'],
@@ -1720,6 +1743,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     blink_tracker=blink_tracker,
                     action_bar=cfg.action_bar,
                     now=runtime.clock(),
+                    max_power=effective_max_power(runtime, after),
                 )
                 if dec2['decision'] == 'kite_kill_second':
                     summary['incidents'].append(dict(
@@ -1730,6 +1754,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         max_health=dec2['max_health'],
                         hp_pct=dec2['hp_pct'],
                         power=dec2['power'],
+                        max_power=dec2.get('max_power'),
+                        mana_pct=dec2.get('mana_pct'),
                         remaining_attackers=dec2['remaining_attackers'],
                         nova_ready=dec2['nova_ready'],
                         blink_ready=dec2['blink_ready'],
@@ -1746,6 +1772,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         max_health=dec2['max_health'],
                         hp_pct=dec2['hp_pct'],
                         power=dec2['power'],
+                        max_power=dec2.get('max_power'),
+                        mana_pct=dec2.get('mana_pct'),
                         remaining_attackers=dec2['remaining_attackers'],
                         nova_ready=dec2['nova_ready'],
                         blink_ready=dec2['blink_ready'],

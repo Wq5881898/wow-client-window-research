@@ -109,6 +109,7 @@ class CombatKiteConfig:
     max_adds_to_fight: int = 2
     second_mob_engage_min_hp_pct: int = 60
     second_mob_engage_min_mana: int = 100
+    second_mob_engage_min_mana_pct: int = 40
     second_mob_kite_skill_min_hp_pct: int = 40
     second_mob_execute_target_hp_pct: int = 35
     second_mob_execute_player_min_hp_pct: int = 30
@@ -128,6 +129,9 @@ class CombatKiteConfig:
         )
         self.second_mob_engage_min_mana = _clamp_int(
             self.second_mob_engage_min_mana, 0, 100000, 'second_mob_engage_min_mana'
+        )
+        self.second_mob_engage_min_mana_pct = _clamp_int(
+            self.second_mob_engage_min_mana_pct, 0, 100, 'second_mob_engage_min_mana_pct'
         )
         self.second_mob_kite_skill_min_hp_pct = _clamp_int(
             self.second_mob_kite_skill_min_hp_pct, 1, 100, 'second_mob_kite_skill_min_hp_pct'
@@ -209,6 +213,7 @@ class PatrolPolicyConfig:
     cautious_scan_alternating: bool = True
     cautious_scan_close_in_s: float = 2.2
     loot_budget_s: float = 2.0
+    loot_screen_points: tuple = ()
 
     def __post_init__(self):
         self.cautious_scan_interval_s = _clamp_float(
@@ -224,9 +229,26 @@ class PatrolPolicyConfig:
         self.loot_budget_s = _clamp_float(
             self.loot_budget_s, 0.5, 15.0, 'loot_budget_s'
         )
+        normalized = []
+        raw_pts = self.loot_screen_points or ()
+        if not isinstance(raw_pts, (list, tuple)):
+            raise ValueError(f'loot_screen_points must be a list/tuple of (x, y) pairs, got {type(raw_pts).__name__}')
+        for idx, pt in enumerate(raw_pts):
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise ValueError(f'loot_screen_points[{idx}] must be a 2-tuple (x, y), got {pt!r}')
+            sx = _clamp_int(pt[0], 0, 1920, f'loot_screen_points[{idx}].x')
+            sy = _clamp_int(pt[1], 0, 1080, f'loot_screen_points[{idx}].y')
+            if 637 <= sy <= 742:
+                raise ValueError(
+                    f'loot_screen_points[{idx}]=({sx}, {sy}) falls inside telemetry strip exclusion band (637 <= y <= 742)'
+                )
+            normalized.append((sx, sy))
+        self.loot_screen_points = tuple(normalized)
 
     def to_dict(self):
-        return asdict(self)
+        data = asdict(self)
+        data['loot_screen_points'] = [list(pt) for pt in self.loot_screen_points]
+        return data
 
     @classmethod
     def from_dict(cls, data):
