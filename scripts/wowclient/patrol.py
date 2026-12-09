@@ -41,18 +41,23 @@ from .constants import (
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTFALL,
+    HASH_ZONE_WETLANDS,
     VK_A,
     VK_D,
     VK_LEFT,
     VK_RIGHT,
     VK_W,
+    WETLANDS_WALK_Y_RATE,
+    WETLANDS_XY_RATIO,
     ZERO_GUID,
+    zone_xy_ratio,
 )
 from .navigation import (
     ClearedTrail,
     _DUSKWOOD_NORTH_EXCLUSIONS,
     _DUSKWOOD_NW_EXCLUSIONS,
     _WESTFALL_SOUTH_EXCLUSIONS,
+    _WETLANDS_GREENBELT_EXCLUSIONS,
     duskwood_north_escape_bounds,
     duskwood_north_escape_heading,
     duskwood_north_safe_start_corridor,
@@ -69,6 +74,9 @@ from .navigation import (
     swim_to_duskwood_east_bank,
     turn_to,
     walk_to_waypoint,
+    wetlands_greenbelt_escape_bounds,
+    wetlands_greenbelt_escape_heading,
+    wetlands_greenbelt_safe_start_corridor,
     world_dist,
     xy,
 )
@@ -412,6 +420,54 @@ DUSKWOOD_NORTH_LOOP = (
     (0.1880, 0.2600),  # P12: NW north-flank Rabid Wolf strip (Rabid 0.189,0.253 / 0.205,0.254 / 0.163,0.272)
     (0.1280, 0.2745),  # P13: NW Hushed Bank north core (Rabid 0.138,0.276 / 0.143,0.272)
     (0.1140, 0.2960),  # P14: West Hushed Bank inland core (x>=0.114 safe inland buffer)
+)
+
+# DB-verified Wetlands East-of-Menethil Dry-Land Greenbelt (16 waypoints, 1,243.4 yd lap).
+# Derived from acore_world.creature + WorldMapArea.dbc (locLeft=-389.58, locRight=-4525.0,
+# locTop=-2147.92, locBottom=-4904.17; WETLANDS_XY_RATIO=0.6665):
+#   - 44 dry-land (Z>=8.0) Lv21-25 pure melee targets within 55 yd (23 Mottled Raptor Lv22-23,
+#     16 Mottled Screecher Lv24-25, 4 Black Ooze Lv23-24, 1 Wetlands Crocolisk Lv23-24;
+#     46 total across the full greenbelt): 0% caster, 0 elites, 0 Lv26+.
+#   - Strict hazard clearances:
+#       >= 57.3 yd east of west crocolisk water pond (Z < 8.0, x <= 0.213)
+#       >= 91.1 yd clear of NW Fen Dweller shallow pond (0.2275, 0.4511, Z = 3.0)
+#       >= 97.3 yd west of east ridge Mottled Scytheclaw (Lv25-26, x >= 0.3058)
+#       >= 108.9 yd south of Mirelow (Lv25 Rare) & Bluegill Murloc marsh (y <= 0.400)
+#       >= 150-1000+ yd west of Razormaw (Lv26-27), Sarltooth (Lv29), Dragonmaw, Grim Batol
+WETLANDS_GREENBELT_BOX = (0.2150, 0.3030, 0.4170, 0.6060)
+WETLANDS_GREENBELT_EXCLUSIONS = _WETLANDS_GREENBELT_EXCLUSIONS
+WETLANDS_GREENBELT_POLYGON = (
+    (0.2180, 0.5940),  # V0:  SW dry bench (east of west water croc at 0.2127,0.5811)
+    (0.2420, 0.6050),  # V1:  South dry turnaround (north of southern cliffs)
+    (0.2440, 0.5580),  # V2:  SE-lower raptor bench
+    (0.2520, 0.5140),  # V3:  Central-east mid bench
+    (0.2740, 0.4940),  # V4:  East-mid transition (west of Scytheclaw cliff)
+    (0.3020, 0.4640),  # V5:  NE-south limit (strictly west of Scytheclaw 0.3058)
+    (0.3020, 0.4300),  # V6:  Far NE corner (strictly west of x>=0.3058 & south of Mirelow)
+    (0.2840, 0.4180),  # V7:  North-east margin (strictly south of north swamp y<=0.400)
+    (0.2580, 0.4260),  # V8:  North-mid margin
+    (0.2420, 0.4620),  # V9:  Inner elbow (strictly east/south of Fen Dweller pond 0.2275,0.4511)
+    (0.2240, 0.4840),  # V10: West-mid dry land
+    (0.2160, 0.5160),  # V11: West dry edge (east of west crocolisk pond)
+    (0.2170, 0.5540),  # V12: SW-west dry edge
+)
+WETLANDS_GREENBELT_LOOP = (
+    (0.2270, 0.5860),  # P0:  SW dry greenbelt entry (57+ yd E of water croc; Mottled Raptor/Ooze cluster)
+    (0.2340, 0.5960),  # P1:  South dry turnaround (Lv22-25 Raptor/Screecher/Ooze highland Z=25-29)
+    (0.2360, 0.5620),  # P2:  South-central Screecher bench (Lv24-25 Screecher cluster)
+    (0.2320, 0.5380),  # P3:  Mid-south Raptor flat
+    (0.2380, 0.5220),  # P4:  Central-south Screecher/Raptor belt
+    (0.2420, 0.5020),  # P5:  Central dry spine
+    (0.2560, 0.4880),  # P6:  Mid-east Screecher/Raptor pocket
+    (0.2740, 0.4660),  # P7:  East-central dry corridor (Raptor/Ooze)
+    (0.2950, 0.4560),  # P8:  NE-south Screecher pocket (97+ yd W of Scytheclaw ridge)
+    (0.2960, 0.4360),  # P9:  Far NE Raptor/Screecher turnaround
+    (0.2820, 0.4260),  # P10: North-east Raptor ridge (108+ yd S of Mirelow/Bluegill)
+    (0.2660, 0.4360),  # P11: North-central dry bench (Raptor/Crocolisk)
+    (0.2500, 0.4660),  # P12: Mid-north return (east of Fen Dweller pond)
+    (0.2340, 0.4860),  # P13: West-central dry return (Raptor/Ooze)
+    (0.2210, 0.5160),  # P14: West-mid Raptor/Ooze edge (dry Z=10-12)
+    (0.2245, 0.5500),  # P15: SW return leg back to P0
 )
 
 
@@ -965,10 +1021,16 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             return True
 
         safe_start_corridor = (
-            cfg.zone_hash == HASH_ZONE_DUSKWOOD
-            and (duskwood_nw_safe_start_corridor(cur_state) or duskwood_north_safe_start_corridor(cur_state))
+            (
+                cfg.zone_hash == HASH_ZONE_DUSKWOOD
+                and (duskwood_nw_safe_start_corridor(cur_state) or duskwood_north_safe_start_corridor(cur_state))
+            )
+            or (
+                cfg.zone_hash == HASH_ZONE_WETLANDS
+                and wetlands_greenbelt_safe_start_corridor(cur_state)
+            )
         )
-        xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        xy_ratio = zone_xy_ratio(cfg.zone_hash)
         effective_return_radius = (
             max(cfg.return_to_field_radius, 0.130)
             if safe_start_corridor and cfg.return_to_field_radius > 0
@@ -1067,10 +1129,16 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             return True
 
         safe_start_corridor = (
-            cfg.zone_hash == HASH_ZONE_DUSKWOOD
-            and (duskwood_nw_safe_start_corridor(cur_state) or duskwood_north_safe_start_corridor(cur_state))
+            (
+                cfg.zone_hash == HASH_ZONE_DUSKWOOD
+                and (duskwood_nw_safe_start_corridor(cur_state) or duskwood_north_safe_start_corridor(cur_state))
+            )
+            or (
+                cfg.zone_hash == HASH_ZONE_WETLANDS
+                and wetlands_greenbelt_safe_start_corridor(cur_state)
+            )
         )
-        xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        xy_ratio = zone_xy_ratio(cfg.zone_hash)
         effective_return_radius = (
             max(cfg.return_to_field_radius, 0.130)
             if safe_start_corridor and cfg.return_to_field_radius > 0
@@ -2175,7 +2243,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 last_stall_pos = cur_xy
             consecutive_stalls += 1
             if consecutive_stalls < cfg.max_consecutive_stalls and runtime.running and not state['combat'] and not state['dead']:
-                patrol_xy_ratio = DUSKWOOD_XY_RATIO if cfg.zone_hash == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+                patrol_xy_ratio = zone_xy_ratio(cfg.zone_hash)
                 unstuck = attempt_detour_unstuck(
                     state,
                     goal=dest,

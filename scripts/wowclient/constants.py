@@ -47,6 +47,7 @@ VK_F12 = 0x7B
 
 VK_A = 0x41
 VK_D = 0x44
+VK_N = 0x4E
 VK_S = 0x53
 VK_W = 0x57
 VK_Z = 0x5A
@@ -243,6 +244,7 @@ HASH_EMPTY = 5381
 HASH_ZONE_ELWYNN_FOREST = 48885
 HASH_ZONE_WESTFALL = 36615
 HASH_ZONE_DUSKWOOD = 16437
+HASH_ZONE_WETLANDS = 27655
 HASH_SUBZONE_TOWER_OF_AZORA = 18920
 HASH_SUBZONE_WESTBROOK_GARRISON = 39946
 HASH_SUBZONE_FURLBROWS_PUMPKIN_FARM = 57564
@@ -250,6 +252,8 @@ HASH_SUBZONE_SALDEANS_FARM = 41309
 HASH_SUBZONE_THE_HUSHED_BANK = 23491
 HASH_SUBZONE_THE_DARKENED_BANK = 34272
 HASH_SUBZONE_DARKSHIRE = 6274
+HASH_SUBZONE_MENETHIL_HARBOR = 40697
+HASH_SUBZONE_DEEPWATER_TAVERN = 41590
 HASH_STATIC_POPUP_BUTTON1 = 45663   # StaticPopup1Button1
 HASH_WORLD_FRAME = 24312            # WorldFrame
 HASH_GRAY_FOREST_WOLF = 3075        # Gray Forest Wolf
@@ -264,6 +268,14 @@ HASH_MORLADIM = 16993               # Mor'Ladim (Lv35 Elite Raven Hill Cemetery)
 HASH_LUPOS = 23032                  # Lupos (Lv23 Rare north Duskwood)
 HASH_MORBENT_FEL = 21875            # Morbent Fel (Lv32 Elite Forlorn Rowe)
 HASH_SKELETAL_MAGE = 22036          # Skeletal Mage (Lv22-23 ranged frost caster)
+HASH_MOTTLED_SCYTHECLAW = 58101     # Mottled Scytheclaw (Lv25-26 Wetlands east ridge)
+HASH_MOTTLED_RAZORMAW = 12305       # Mottled Razormaw (Lv26-27 Wetlands east ridge)
+HASH_SARLTOOTH = 59685              # Sarltooth (Lv29 Wetlands raptor boss)
+HASH_SLUDGINN = 23721               # Sludginn (Lv30 Rare Wetlands south ooze)
+HASH_MIRELOW = 45924                # Mirelow (Lv25 Rare Wetlands north swamp)
+HASH_GNAWBONE = 56374               # Gnawbone (Lv24 Rare Wetlands east swamp)
+HASH_BLUEGILL_MUCKDWELLER = 30356   # Bluegill Muckdweller (Lv23-24 Wetlands murloc caster)
+HASH_BLUEGILL_RAIDER = 7052         # Bluegill Raider (Lv28-29 Wetlands murloc)
 
 # WoW raw UI coordinate space (GetCursorPosition / button:GetCenter()*GetEffectiveScale()).
 UI_BASE_HEIGHT = 768.0
@@ -277,6 +289,29 @@ DEFAULT_GHOST_Y_RATE = 0.00462  # normalized map-y units per second (ghost speed
 DUSKWOOD_XY_RATIO = 0.6667
 DUSKWOOD_WALK_Y_RATE = 0.00389  # 7.0 yd/s / 1800.0 yd (Duskwood WorldMapArea height)
 DUSKWOOD_GHOST_Y_RATE = 0.00583
+# Wetlands WorldMapArea.dbc: locLeft=-389.5833, locRight=-4525.0 (4135.42 yd),
+# locTop=-2147.9165, locBottom=-4904.1665 (2756.25 yd).
+WETLANDS_XY_RATIO = 0.6665
+WETLANDS_WALK_Y_RATE = 0.00254  # 7.0 yd/s / 2756.25 yd (Wetlands WorldMapArea height)
+WETLANDS_GHOST_Y_RATE = 0.00381
+
+
+def zone_xy_ratio(zone_hash):
+    """Return normalized map X/Y aspect ratio for the given zone hash."""
+    if zone_hash == HASH_ZONE_DUSKWOOD:
+        return DUSKWOOD_XY_RATIO
+    if zone_hash == HASH_ZONE_WETLANDS:
+        return WETLANDS_XY_RATIO
+    return ELWYNN_XY_RATIO
+
+
+def zone_yd_scale(zone_hash):
+    """Return WorldMapArea north-south height in yards for the given zone hash."""
+    if zone_hash == HASH_ZONE_DUSKWOOD:
+        return 1800.0
+    if zone_hash == HASH_ZONE_WETLANDS:
+        return 2756.25
+    return 2200.0
 
 # Runtime owner defaults.
 DEFAULT_OWNER_PORT = 18793

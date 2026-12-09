@@ -55,6 +55,8 @@ from .constants import (
     VK_A,
     VK_ESCAPE,
     VK_W,
+    zone_xy_ratio,
+    zone_yd_scale,
 )
 from .navigation import (
     LAND_RUN_SPEED_MIN,
@@ -490,8 +492,8 @@ def try_hotkey_blink(state, *, read, send, allowed, tracker=None,
     with lease_type(lambda down: send(blink_vk, down), tap_s):
         sleep(tap_s)
 
-    xy_ratio = DUSKWOOD_XY_RATIO if before.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
-    yd_scale = 1800.0 if before.get('zone_hash') == HASH_ZONE_DUSKWOOD else 2200.0
+    xy_ratio = zone_xy_ratio(before.get('zone_hash'))
+    yd_scale = zone_yd_scale(before.get('zone_hash'))
     end = clock() + confirm_timeout
     after = before
     succeeded = False
@@ -729,7 +731,7 @@ def _resolve_attacker_count(state, guid, multiple, attacker_count):
 
 def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_bounds=None):
     """Select the safe opposite/cleared-trail heading for 2-mob Nova + turn + Blink kiting."""
-    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    xy_ratio = zone_xy_ratio(state.get('zone_hash'))
     if cleared_trail is not None and hasattr(cleared_trail, 'backtrack_candidate'):
         cand = cleared_trail.backtrack_candidate(
             state,
@@ -908,7 +910,7 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
     Returns `(ok, reason, latest_state, rec)`.
     """
     bar = action_bar or ActionBarConfig()
-    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    xy_ratio = zone_xy_ratio(state.get('zone_hash'))
     combat_pos = xy(state)
     rec = dict(
         steps=[],
@@ -1941,7 +1943,7 @@ def _pick_boundary_slide_heading(state, current_heading, in_bounds, *,
     if in_bounds is None:
         return None, None
     x, y = state['pos_x'], state['pos_y']
-    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    xy_ratio = zone_xy_ratio(state.get('zone_hash'))
     base = current_heading % math.tau
     anchor = (anchor_heading % math.tau) if anchor_heading is not None else None
 
@@ -2117,7 +2119,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             return True
         if _is_corridor_escape_ok(cur_s, heading, in_bounds):
             return True
-        xy_r = DUSKWOOD_XY_RATIO if cur_s.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        xy_r = zone_xy_ratio(cur_s.get('zone_hash'))
         vx, vy = forward_vector(heading, xy_r)
         px, py = cur_s['pos_x'], cur_s['pos_y']
         for d in (0.005, 0.011):
@@ -2309,7 +2311,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                 if state['dead'] or not running():
                     break
                 cur_zone = state.get('zone_hash')
-                xy_ratio = DUSKWOOD_XY_RATIO if cur_zone == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+                xy_ratio = zone_xy_ratio(cur_zone)
                 corridor_ok = _is_corridor_escape_ok(state, current_heading, in_bounds)
                 if ((start_zone_hash == HASH_ZONE_DUSKWOOD and cur_zone == HASH_ZONE_WESTFALL)
                         or (corridor_ok and cur_zone == HASH_ZONE_WESTFALL and state.get('pos_x', 0.0) > westfall_dry_x)):

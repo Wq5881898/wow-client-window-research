@@ -15736,6 +15736,340 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertEqual(rec['trained'][0]['button_cursor'], [205, 285])
         self.assertEqual(rec['trained'][0]['button_steps'], 2)
 
+    def test_frost_talent_tree_validation_json_roundtrip_and_dbc_decode(self):
+        from wowclient.talents import (
+            FROST_LEVELING_TALENT_TREE,
+            TalentAllocationStep,
+            TalentTreePlan,
+            decode_character_talents,
+            total_talent_points_for_level,
+        )
+
+        # Full Lv10-Lv80 Frost leveling tree must spend exactly 71 valid points
+        self.assertEqual(FROST_LEVELING_TALENT_TREE.validate(), 71)
+        self.assertEqual(FROST_LEVELING_TALENT_TREE.total_planned_points(), 71)
+        self.assertEqual(total_talent_points_for_level(9), 0)
+        self.assertEqual(total_talent_points_for_level(10), 1)
+        self.assertEqual(total_talent_points_for_level(24), 15)
+        self.assertEqual(total_talent_points_for_level(80), 71)
+
+        # JSON save/load round-trip
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'frost_plan.json'
+            FROST_LEVELING_TALENT_TREE.save_to_file(p)
+            loaded = TalentTreePlan.load_from_file(p)
+        self.assertEqual(loaded, FROST_LEVELING_TALENT_TREE)
+
+        # Reject invalid tier order (Arctic Reach row=3 requires 15 pts)
+        bad_tier = TalentTreePlan(
+            name='bad-tier', class_name='Mage', spec='Frost', description='',
+            steps=(TalentAllocationStep('Arctic Reach', 1, 3),),
+        )
+        with self.assertRaises(ValueError):
+            bad_tier.validate()
+
+        # Reject missing prerequisite (Ice Barrier requires Cold Snap)
+        bad_prereq = TalentTreePlan(
+            name='bad-prereq', class_name='Mage', spec='Frost', description='',
+            steps=(
+                TalentAllocationStep('Improved Frostbolt', 5, 3),
+                TalentAllocationStep('Frostbite', 3, 3),
+                TalentAllocationStep('Ice Floes', 3, 3),
+                TalentAllocationStep('Ice Shards', 3, 3),
+                TalentAllocationStep('Frost Warding', 2, 3),
+                TalentAllocationStep('Precision', 3, 3),
+                TalentAllocationStep('Permafrost', 3, 3),
+                TalentAllocationStep('Piercing Ice', 3, 3),
+                TalentAllocationStep('Icy Veins', 1, 3),
+                TalentAllocationStep('Improved Blizzard', 3, 3),
+                TalentAllocationStep('Arctic Reach', 1, 3),
+                TalentAllocationStep('Ice Barrier', 1, 3),
+            ),
+        )
+        with self.assertRaises(ValueError):
+            bad_prereq.validate()
+
+        # Exact DB decode for Probehuman Lv24: 4 rows = 5 + 3 + 2 + 1 = 11 spent, 4 unspent!
+        dec = decode_character_talents([12472, 12497, 16766, 29439], level=24)
+        self.assertEqual(dec['spent_points'], 11)
+        self.assertEqual(dec['total_points'], 15)
+        self.assertEqual(dec['unspent_points'], 4)
+        self.assertEqual(dec['ranks'], {
+            'Improved Frostbolt': 5,
+            'Frostbite': 3,
+            'Precision': 2,
+            'Icy Veins': 1,
+        })
+        self.assertEqual(dec['unknown_spell_ids'], [])
+
+    def test_compute_next_talent_allocations_lv24_and_tier4_unlock(self):
+        from wowclient.talents import compute_next_talent_allocations
+
+        # Lv24 with 11 spent -> exact 4 remaining points: Precision 3/3 + Permafrost 3/3
+        alloc24 = compute_next_talent_allocations(
+            current_spell_ids=[12472, 12497, 16766, 29439],
+            level=24,
+        )
+        self.assertEqual(len(alloc24), 4)
+        self.assertEqual(
+            [(a['talent_name'], a['from_rank'], a['to_rank'], a['expected_spell_id']) for a in alloc24],
+            [
+                ('Precision', 2, 3, 29440),
+                ('Permafrost', 0, 1, 11175),
+                ('Permafrost', 1, 2, 12569),
+                ('Permafrost', 2, 3, 12571),
+            ],
+        )
+
+        # max_points bounds batch size
+        alloc_cap = compute_next_talent_allocations(
+            current_spell_ids=[12472, 12497, 16766, 29439],
+            level=24,
+            max_points=2,
+        )
+        self.assertEqual(len(alloc_cap), 2)
+        self.assertEqual([a['talent_name'] for a in alloc_cap], ['Precision', 'Permafrost'])
+
+        # Once 15 pts spent (Precision 3/3 + Permafrost 3/3), Lv25-26 immediately unlocks Arctic Reach 2/2!
+        alloc26 = compute_next_talent_allocations(
+            current_spell_ids=[12472, 12497, 16766, 29440, 12571],
+            level=26,
+        )
+        self.assertEqual(
+            [(a['talent_name'], a['to_rank'], a['button_name']) for a in alloc26],
+            [
+                ('Arctic Reach', 1, 'PlayerTalentFrameTalent11'),
+                ('Arctic Reach', 2, 'PlayerTalentFrameTalent11'),
+            ],
+        )
+
+    def test_apply_talents_live_driver_dry_run_apply_and_combat_abort(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from wowclient import talents as tal_mod
+        from wowclient.constants import VK_N
+
+        pressed = []
+        clicked = []
+        sim = {'seq': 1, 'combat': False}
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.io = SimpleNamespace(
+                    press=lambda vk, dt=0.05: pressed.append(vk),
+                    capture=lambda *_a, **_k: None,
+                )
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+                self.latest = make_state(seq=1, level=24, combat=False)
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return float(sim['seq']) * 0.1
+
+            def sleep(self, _dt):
+                pass
+
+            def read(self, allow_ui_open=True):
+                sim['seq'] += 1
+                self.latest = make_state(seq=sim['seq'], level=24, combat=sim['combat'])
+                return self.latest
+
+        rt = _FakeRT()
+        # 1) Dry-run touches zero inputs
+        dry = tal_mod.apply_talents(
+            rt,
+            current_spell_ids=[12472, 12497, 16766, 29439],
+            dry_run=True,
+        )
+        self.assertEqual(dry['result'], 'dry_run_ok')
+        self.assertEqual(dry['planned_count'], 4)
+        self.assertEqual(pressed, [])
+
+        # 2) Live apply presses N, selects Tab3, clicks Talent6 once + Talent7 3x, closes via CloseButton
+        def fake_click(runtime, pt, bname, **kw):
+            clicked.append(bname)
+            return dict(
+                ok=True, reason='clicked', button_name=bname,
+                expected_hash=name_hash(bname), observed_hash=name_hash(bname),
+                cursor=[100, 200], state=runtime.read(),
+            )
+
+        with patch.object(tal_mod, 'click_named_button', side_effect=fake_click), \
+             patch.object(tal_mod, 'send_chat_command', return_value=dict(ok=True, reason='sent')):
+            res = tal_mod.apply_talents(
+                rt,
+                current_spell_ids=[12472, 12497, 16766, 29439],
+            )
+        self.assertEqual(res['result'], 'applied')
+        self.assertEqual(res['applied_count'], 4)
+        self.assertEqual(pressed, [VK_N])
+        self.assertEqual(clicked, [
+            'PlayerTalentFrameTab3',
+            'PlayerTalentFrameTalent6',
+            'PlayerTalentFrameTalent7',
+            'PlayerTalentFrameTalent7',
+            'PlayerTalentFrameTalent7',
+            'PlayerTalentFrameCloseButton',
+        ])
+
+        # 3) Combat abort refuses immediately
+        sim['combat'] = True
+        aborted = tal_mod.apply_talents(rt, current_spell_ids=[12472, 12497, 16766, 29439])
+        self.assertEqual(aborted['result'], 'dead_or_combat')
+
+    def test_flight_master_profiles_taximask_and_unlock_driver(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from wowclient import town as town_mod
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.navigation import wetlands_menethil_bounds
+
+        self.assertIn('menethil', town_mod.list_flight_master_profiles())
+        spec = town_mod.get_flight_master_profile('menethil')
+        self.assertEqual(spec.npc_name, 'Shellei Brondir')
+        self.assertEqual(spec.taxi_node_id, 7)
+        for wp in spec.approach_route:
+            self.assertTrue(wetlands_menethil_bounds(make_state(map_id=0, zone_hash=HASH_ZONE_WETLANDS, pos_x=wp[0], pos_y=wp[1])))
+
+        # Taximask bit verification: Stormwind=2 (bit 1=2), Sentinel Hill=4 (bit 3=8) => 10; Menethil=7 (bit 6=64) => 74
+        self.assertTrue(town_mod.taxi_node_is_unlocked('10 0 0 8 0 0', 2))
+        self.assertTrue(town_mod.taxi_node_is_unlocked('10 0 0 8 0 0', 4))
+        self.assertFalse(town_mod.taxi_node_is_unlocked('10 0 0 8 0 0', 7))
+        self.assertTrue(town_mod.taxi_node_is_unlocked('74 0 0 8 0 0', 7))
+
+        # Live unlock flow verifies TaxiCloseButton without Esc
+        sim = {'seq': 1}
+        clicked = []
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+                self.latest = make_state(seq=1, zone_hash=HASH_ZONE_WETLANDS)
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return float(sim['seq']) * 0.1
+
+            def sleep(self, _dt):
+                pass
+
+            def read(self, allow_ui_open=True):
+                sim['seq'] += 1
+                self.latest = make_state(seq=sim['seq'], zone_hash=HASH_ZONE_WETLANDS)
+                return self.latest
+
+        def fake_click(runtime, pt, bname, **kw):
+            clicked.append(bname)
+            return dict(
+                ok=(bname == 'TaxiCloseButton'),
+                reason='clicked' if bname == 'TaxiCloseButton' else 'focus_mismatch',
+                button_name=bname,
+                expected_hash=name_hash(bname),
+                observed_hash=name_hash(bname),
+                state=runtime.read(),
+            )
+
+        with patch.object(town_mod, 'interact_with_target_npc', return_value=dict(ok=True, reason='interacted', state=make_state(seq=2))), \
+             patch.object(town_mod, 'send_chat_command', return_value=dict(ok=True, reason='sent')), \
+             patch.object(town_mod, 'click_named_button', side_effect=fake_click):
+            rec = town_mod.unlock_flight_master(_FakeRT(), node='menethil')
+        self.assertEqual(rec['result'], 'unlocked')
+        self.assertTrue(rec['taxi_frame_verified'])
+        self.assertEqual(rec['taxi_node_id'], 7)
+        self.assertEqual(clicked, ['TaxiCloseButton'])
+
+    def test_menethil_innkeeper_profile_registered_in_wetlands_bounds(self):
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.navigation import wetlands_menethil_bounds
+        from wowclient.town import get_innkeeper_profile, list_innkeeper_profiles
+
+        self.assertIn('menethil', list_innkeeper_profiles())
+        spec = get_innkeeper_profile('menethil')
+        self.assertEqual(spec.npc_name, 'Innkeeper Helbrek')
+        self.assertEqual(spec.inn_name, 'Deepwater Tavern')
+        self.assertEqual(spec.zone, 'wetlands')
+        for wp in (*spec.outdoor_approach, *spec.indoor_approach, *spec.walk_out, spec.stand_xy):
+            self.assertTrue(
+                wetlands_menethil_bounds(make_state(map_id=0, zone_hash=HASH_ZONE_WETLANDS, pos_x=wp[0], pos_y=wp[1])),
+                f'Menethil waypoint {wp} out of town bounds',
+            )
+
+    def test_wetlands_greenbelt_route_bounds_hazards_and_cli_wiring(self):
+        from wowclient.cli import _build_patrol_spec, build_parser
+        from wowclient.constants import (
+            HASH_BLUEGILL_MUCKDWELLER,
+            HASH_MOTTLED_RAZORMAW,
+            HASH_MOTTLED_SCYTHECLAW,
+            HASH_SARLTOOTH,
+            HASH_SLUDGINN,
+            HASH_ZONE_WETLANDS,
+            WETLANDS_WALK_Y_RATE,
+            WETLANDS_XY_RATIO,
+            zone_xy_ratio,
+            zone_yd_scale,
+        )
+        from wowclient.navigation import (
+            wetlands_greenbelt_escape_bounds,
+            wetlands_greenbelt_escape_heading,
+        )
+        from wowclient.patrol import WETLANDS_GREENBELT_LOOP
+
+        self.assertEqual(HASH_ZONE_WETLANDS, name_hash('Wetlands'))
+        self.assertAlmostEqual(zone_xy_ratio(HASH_ZONE_WETLANDS), WETLANDS_XY_RATIO, places=4)
+        self.assertAlmostEqual(zone_yd_scale(HASH_ZONE_WETLANDS), 2756.25, places=2)
+
+        # Every patrol waypoint must be strictly inside dry-land greenbelt bounds and not hard danger
+        for idx, (wx, wy) in enumerate(WETLANDS_GREENBELT_LOOP):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WETLANDS, pos_x=wx, pos_y=wy)
+            self.assertTrue(wetlands_greenbelt_escape_bounds(st), f'P{idx} ({wx},{wy}) out of bounds')
+            self.assertFalse(wetlands_greenbelt_escape_bounds.hard_danger_fn(st), f'P{idx} in hard danger')
+            h = wetlands_greenbelt_escape_heading(st)
+            self.assertTrue(0.0 <= h < math.tau)
+
+        # Known Wetlands hazards must be strictly outside bounds & marked hard danger
+        hazards = (
+            ('west_water_croc', 0.2127, 0.5811),
+            ('nw_fen_dweller_pond', 0.2275, 0.4511),
+            ('north_murloc_marsh', 0.2549, 0.4001),
+            ('north_mirelow_rare', 0.2684, 0.3917),
+            ('east_scytheclaw_lv26', 0.3058, 0.4873),
+            ('east_dragonmaw_camp', 0.4200, 0.4800),
+            ('south_sludginn_rare', 0.1260, 0.6750),
+        )
+        for label, hx, hy in hazards:
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WETLANDS, pos_x=hx, pos_y=hy)
+            self.assertFalse(wetlands_greenbelt_escape_bounds(st), f'{label} should be out of bounds')
+            self.assertTrue(wetlands_greenbelt_escape_bounds.hard_danger_fn(st), f'{label} should be hard danger')
+
+        # Patrol profile & CLI parser wiring
+        cfg, esc_h, esc_b, bar = _build_patrol_spec('wetlands-greenbelt')
+        self.assertEqual(cfg.zone_hash, HASH_ZONE_WETLANDS)
+        self.assertEqual(cfg.target_policy.min_level, 21)
+        self.assertEqual(cfg.target_policy.max_level, 25)
+        self.assertTrue(bar.prefer_frostbolt)
+        self.assertAlmostEqual(cfg.walk_y_rate, WETLANDS_WALK_Y_RATE, places=5)
+        for h in (HASH_MOTTLED_SCYTHECLAW, HASH_MOTTLED_RAZORMAW, HASH_SARLTOOTH, HASH_SLUDGINN, HASH_BLUEGILL_MUCKDWELLER):
+            self.assertIn(h, cfg.target_policy.excluded_name_hashes)
+        self.assertIs(esc_b, wetlands_greenbelt_escape_bounds)
+        self.assertIs(esc_h, wetlands_greenbelt_escape_heading)
+
+        parser = build_parser()
+        a_tal = parser.parse_args(['apply-talents', '--dry-run', '--offline-level', '24'])
+        self.assertTrue(a_tal.dry_run)
+        a_fm = parser.parse_args(['unlock-flight-master', '--node', 'menethil'])
+        self.assertEqual(a_fm.node, 'menethil')
+        a_inn = parser.parse_args(['bind-hearthstone', '--inn', 'menethil'])
+        self.assertEqual(a_inn.inn, 'menethil')
+        a_pat = parser.parse_args(['patrol', '--profile', 'wetlands-greenbelt'])
+        self.assertEqual(a_pat.profile, 'wetlands-greenbelt')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -32,13 +32,21 @@ from .constants import (
     DEFAULT_WALK_Y_RATE,
     DUSKWOOD_WALK_Y_RATE,
     HASH_DEFIAS_PILLAGER,
+    HASH_BLUEGILL_MUCKDWELLER,
+    HASH_BLUEGILL_RAIDER,
     HASH_DUST_DEVIL,
     HASH_EMPTY,
     HASH_FOE_REAPER_4000,
+    HASH_GNAWBONE,
     HASH_LUPOS,
+    HASH_MIRELOW,
     HASH_MORBENT_FEL,
     HASH_MORLADIM,
+    HASH_MOTTLED_RAZORMAW,
+    HASH_MOTTLED_SCYTHECLAW,
     HASH_RIVERPAW_MYSTIC,
+    HASH_SARLTOOTH,
+    HASH_SLUDGINN,
     HASH_STITCHES,
     HASH_SUBZONE_TOWER_OF_AZORA,
     HASH_VULTROS,
@@ -46,10 +54,13 @@ from .constants import (
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTFALL,
+    HASH_ZONE_WETLANDS,
     PLAYER_GUID_PROBEHUMAN,
     VK_0,
     VK_OEM_MINUS,
     VK_OEM_PLUS,
+    WETLANDS_WALK_Y_RATE,
+    WETLANDS_XY_RATIO,
     parse_key_spec,
 )
 from .rotation import parse_skill_names
@@ -88,6 +99,9 @@ from .navigation import (
     westfall_plains_escape_heading,
     westfall_south_escape_bounds,
     westfall_south_escape_heading,
+    wetlands_greenbelt_escape_bounds,
+    wetlands_greenbelt_escape_heading,
+    wetlands_menethil_bounds,
     xy,
 )
 from .owner import ClientRuntime
@@ -125,6 +139,10 @@ from .patrol import (
     WESTFALL_CRESCENT_POLYGON,
     WESTFALL_CRESCENT_LOOP,
     WESTFALL_CRESCENT_FAST_LOOP,
+    WETLANDS_GREENBELT_BOX,
+    WETLANDS_GREENBELT_EXCLUSIONS,
+    WETLANDS_GREENBELT_LOOP,
+    WETLANDS_GREENBELT_POLYGON,
     PatrolConfig,
     drill_nova_escape,
     run_patrol,
@@ -141,16 +159,24 @@ from .recovery import (
     walk_route_guarded,
 )
 from .spellbook import bind_spells_to_bar, inspect_spellbook
+from .talents import (
+    FROST_LEVELING_TALENT_TREE,
+    TalentTreePlan,
+    apply_talents,
+)
 from .town import (
     KURRAN_SCAN_POINTS,
     QUARTERMASTER_LEWIS_SCAN_POINTS,
     THARYNN_SCAN_POINTS,
     WILLIAM_MACGREGOR_SCAN_POINTS,
     bind_hearthstone_at_innkeeper,
+    get_flight_master_profile,
     get_innkeeper_profile,
+    list_flight_master_profiles,
     list_innkeeper_profiles,
     repair_and_audit_at_merchant,
     train_at_mage_trainer,
+    unlock_flight_master,
     vendor_sell_junk,
 )
 from .telemetry import (
@@ -616,12 +642,16 @@ def cmd_town(args):
 def cmd_bind_hearthstone(args):
     profile = get_innkeeper_profile(args.inn)
     zone_mode = profile.zone or 'elwynn'
-    bounds_fn = westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds
+    bounds_fn = (
+        wetlands_menethil_bounds if zone_mode == 'wetlands'
+        else (westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds)
+    )
     escape_xy = profile.escape_target_xy or (0.430, 0.650)
+    xy_ratio = WETLANDS_XY_RATIO if zone_mode == 'wetlands' else None
     heading_fn = (
         westfall_plains_escape_heading
         if zone_mode == 'westfall'
-        else (lambda s: heading_to(xy(s), escape_xy))
+        else (lambda s: heading_to(xy(s), escape_xy, xy_ratio=xy_ratio) if xy_ratio else heading_to(xy(s), escape_xy))
     )
     with ClientRuntime.live(
         run_prefix='bind_hearthstone_' + profile.key,
@@ -647,12 +677,19 @@ def cmd_bind_hearthstone(args):
             walk_in_ok = True
             if not args.skip_walk_in and (profile.outdoor_approach or profile.indoor_approach):
                 cur = rt.wait_ready()
-                already_inside_goldshire_inn = (
-                    profile.key == 'goldshire'
-                    and 0.4325 <= cur['pos_x'] <= 0.4390
-                    and 0.6580 <= cur['pos_y'] <= 0.6625
+                already_inside_inn = (
+                    (
+                        profile.key == 'goldshire'
+                        and 0.4325 <= cur['pos_x'] <= 0.4390
+                        and 0.6580 <= cur['pos_y'] <= 0.6625
+                    )
+                    or (
+                        profile.key == 'menethil'
+                        and 0.1045 <= cur['pos_x'] <= 0.1095
+                        and 0.5990 <= cur['pos_y'] <= 0.6140
+                    )
                 )
-                if profile.outdoor_approach and not already_inside_goldshire_inn:
+                if profile.outdoor_approach and not already_inside_inn:
                     rec['walk_in_outdoor'] = walk_route_guarded(
                         rt,
                         profile.outdoor_approach,
@@ -675,7 +712,7 @@ def cmd_bind_hearthstone(args):
                         arrival_radius=0.00042,
                         max_step_s=0.42,
                         detour_strafe=False,
-                        trim_start=already_inside_goldshire_inn,
+                        trim_start=already_inside_inn,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                     )
@@ -726,6 +763,162 @@ def cmd_bind_hearthstone(args):
             rec['safe_finish'] = fin
         _emit(rec, args.out)
         return 0 if rec['result'] == 'completed' else 1
+
+
+def cmd_unlock_flight_master(args):
+    profile = get_flight_master_profile(args.node)
+    zone_mode = profile.zone or 'wetlands'
+    bounds_fn = (
+        wetlands_menethil_bounds if zone_mode == 'wetlands'
+        else (westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds)
+    )
+    escape_xy = profile.escape_target_xy or (0.1010, 0.5962)
+    xy_ratio = WETLANDS_XY_RATIO if zone_mode == 'wetlands' else None
+    heading_fn = (
+        westfall_plains_escape_heading
+        if zone_mode == 'westfall'
+        else (lambda s: heading_to(xy(s), escape_xy, xy_ratio=xy_ratio) if xy_ratio else heading_to(xy(s), escape_xy))
+    )
+    with ClientRuntime.live(
+        run_prefix='unlock_flight_master_' + profile.key,
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(
+            node=profile.key,
+            node_name=profile.node_name,
+            taxi_node_id=profile.taxi_node_id,
+            npc_name=args.npc or profile.npc_name,
+            result='init',
+            walk_in=None,
+            service=None,
+            walk_out=None,
+        )
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            walk_in_ok = True
+            if not args.skip_walk_in and profile.approach_route:
+                rec['walk_in'] = walk_route_guarded(
+                    rt,
+                    profile.approach_route,
+                    cast_armor=False,
+                    arrival_radius=0.00050,
+                    max_step_s=0.55,
+                    detour_strafe=False,
+                    trim_start=True,
+                    timeout=args.walk_timeout,
+                    in_bounds=bounds_fn,
+                )
+                walk_in_ok = rec['walk_in']['result'] == 'completed'
+                if not walk_in_ok:
+                    rec['result'] = 'walk_in_' + rec['walk_in']['result']
+
+            if not walk_in_ok:
+                rt.io.capture(rt.telemetry.capture, 'flight_master_walk_in_stopped.png')
+                rt.report['unlock_flight_master'] = rec
+            else:
+                rec['service'] = unlock_flight_master(
+                    rt,
+                    spec=profile,
+                    npc_name=args.npc or None,
+                    face_heading=args.face_heading,
+                    close_after=not args.keep_open,
+                    audit_taxi=not args.no_audit,
+                )
+                service_ok = rec['service']['result'].startswith('unlocked')
+                if not args.skip_walk_out and profile.walk_out:
+                    rec['walk_out'] = walk_route_guarded(
+                        rt,
+                        profile.walk_out,
+                        cast_armor=False,
+                        arrival_radius=0.00050,
+                        max_step_s=0.55,
+                        detour_strafe=False,
+                        trim_start=False,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                walk_out_ok = args.skip_walk_out or not profile.walk_out or (
+                    rec['walk_out'] and rec['walk_out']['result'] == 'completed'
+                )
+                rec['result'] = 'completed' if (service_ok and walk_out_ok) else (
+                    rec['service']['result'] if not service_ok else ('walk_out_' + rec['walk_out']['result'])
+                )
+                rt.report['unlock_flight_master'] = rec
+                rt.io.capture(rt.telemetry.capture, 'unlock_flight_master_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec['result'] == 'completed' else 1
+
+
+def cmd_apply_talents(args):
+    plan = TalentTreePlan.load_from_file(args.plan_file) if args.plan_file else FROST_LEVELING_TALENT_TREE
+    if args.dump_plan:
+        _emit(plan.to_dict(), args.out)
+        return 0
+    spell_ids = None
+    if args.current_spells:
+        spell_ids = [int(tok.strip()) for tok in args.current_spells.split(',') if tok.strip()]
+    if args.dry_run and args.offline_level is not None:
+        from .talents import compute_next_talent_allocations, decode_character_talents
+        decoded = decode_character_talents(spell_ids or (), level=args.offline_level)
+        planned = compute_next_talent_allocations(
+            current_spell_ids=spell_ids or (),
+            level=args.offline_level,
+            plan=plan,
+            max_points=args.max_points,
+        )
+        rec = dict(
+            result='dry_run_ok',
+            plan_name=plan.name,
+            level=args.offline_level,
+            decoded=decoded,
+            planned=planned,
+            planned_count=len(planned),
+        )
+        _emit(rec, args.out)
+        return 0
+    with ClientRuntime.live(
+        run_prefix='apply_talents',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = apply_talents(
+                rt,
+                plan=plan,
+                current_spell_ids=spell_ids,
+                level=args.offline_level,
+                max_points=args.max_points,
+                dry_run=args.dry_run,
+                close_after=not args.no_close,
+                confirm_preview=args.confirm_preview,
+                audit_chat=not args.no_audit,
+            )
+            rt.report['apply_talents'] = rec
+        finally:
+            fin = _run_safe_finish(rt, args)
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec and rec['result'] in ('applied', 'already_up_to_date', 'dry_run_ok') else 1
 
 
 def cmd_sell_junk(args):
@@ -1104,37 +1297,53 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         'westfall-crescent-fast': (WESTFALL_CRESCENT_FAST_LOOP, WESTFALL_CRESCENT_BOX, WESTFALL_CRESCENT_POLYGON, WESTFALL_CRESCENT_EXCLUSIONS),
         'duskwood-nw': (DUSKWOOD_NW_LOOP, DUSKWOOD_NW_BOX, DUSKWOOD_NW_POLYGON, DUSKWOOD_NW_EXCLUSIONS),
         'duskwood-north': (DUSKWOOD_NORTH_LOOP, DUSKWOOD_NORTH_BOX, DUSKWOOD_NORTH_POLYGON, DUSKWOOD_NORTH_EXCLUSIONS),
+        'wetlands-greenbelt': (
+            WETLANDS_GREENBELT_LOOP,
+            WETLANDS_GREENBELT_BOX,
+            WETLANDS_GREENBELT_POLYGON,
+            WETLANDS_GREENBELT_EXCLUSIONS,
+        ),
     }
     wps, box, poly, excl = profiles[profile]
     is_westfall = profile.startswith('westfall-')
     is_duskwood = profile.startswith('duskwood-')
     is_duskwood_north = profile == 'duskwood-north'
+    is_wetlands = profile.startswith('wetlands-')
     is_crescent = profile in ('westfall-crescent', 'westfall-crescent-fast')
     is_westfall_south = profile == 'westfall-south'
-    zone_hash = HASH_ZONE_DUSKWOOD if is_duskwood else (HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST)
-    allowed_subzones = None if (is_westfall or is_duskwood) else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
+    zone_hash = (
+        HASH_ZONE_WETLANDS if is_wetlands
+        else (HASH_ZONE_DUSKWOOD if is_duskwood else (HASH_ZONE_WESTFALL if is_westfall else HASH_ZONE_ELWYNN_FOREST))
+    )
+    allowed_subzones = None if (is_westfall or is_duskwood or is_wetlands) else (HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)
     esc_bounds = (
-        duskwood_north_escape_bounds if is_duskwood_north
+        wetlands_greenbelt_escape_bounds if is_wetlands
         else (
-            duskwood_nw_escape_bounds if is_duskwood
+            duskwood_north_escape_bounds if is_duskwood_north
             else (
-                westfall_south_escape_bounds if is_westfall_south
+                duskwood_nw_escape_bounds if is_duskwood
                 else (
-                    westfall_crescent_escape_bounds if is_crescent
-                    else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+                    westfall_south_escape_bounds if is_westfall_south
+                    else (
+                        westfall_crescent_escape_bounds if is_crescent
+                        else (westfall_plains_escape_bounds if is_westfall else eastvale_safe_escape_bounds)
+                    )
                 )
             )
         )
     )
     esc_heading = (
-        duskwood_north_escape_heading if is_duskwood_north
+        wetlands_greenbelt_escape_heading if is_wetlands
         else (
-            duskwood_nw_escape_heading if is_duskwood
+            duskwood_north_escape_heading if is_duskwood_north
             else (
-                westfall_south_escape_heading if is_westfall_south
+                duskwood_nw_escape_heading if is_duskwood
                 else (
-                    westfall_crescent_escape_heading if is_crescent
-                    else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+                    westfall_south_escape_heading if is_westfall_south
+                    else (
+                        westfall_crescent_escape_heading if is_crescent
+                        else (westfall_plains_escape_heading if is_westfall else eastvale_safe_escape_heading)
+                    )
                 )
             )
         )
@@ -1142,32 +1351,45 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
     default_bar = ActionBarConfig()
     parsed_combat_skills = parse_skill_names(combat_skills)
     parsed_escape_skills = parse_skill_names(escape_skills)
+    high_zone = is_duskwood or is_wetlands
     bar = ActionBarConfig(
         frost_nova_key=_action_key_vk(nova_key, default=default_bar.frost_nova_key) if nova_key is not None else default_bar.frost_nova_key,
         fire_blast_key=_action_key_vk(fire_blast_key, default=default_bar.fire_blast_key) if fire_blast_key is not None else default_bar.fire_blast_key,
         blink_key=_action_key_vk(blink_key, default=default_bar.blink_key),
         icy_veins_key=_action_key_vk(icy_veins_key, default=default_bar.icy_veins_key),
         evocation_key=_action_key_vk(evocation_key, default=default_bar.evocation_key),
-        fire_blast_after_fireballs=3 if is_duskwood else default_bar.fire_blast_after_fireballs,
+        fire_blast_after_fireballs=3 if high_zone else default_bar.fire_blast_after_fireballs,
         fire_blast_execute_hp_pct=0.25,
-        fire_blast_execute_hp_abs=155 if is_duskwood else 0,
-        fire_blast_execute_min_casts=3 if is_duskwood else default_bar.fire_blast_execute_min_casts,
-        fire_blast_weave_close_casts=4 if is_duskwood else default_bar.fire_blast_weave_close_casts,
-        fire_blast_weave_require_close=True if is_duskwood else default_bar.fire_blast_weave_require_close,
-        prefer_frostbolt=(not fireball_rotation) if (is_crescent or is_westfall_south or is_duskwood or frost_rotation) else False,
+        fire_blast_execute_hp_abs=155 if high_zone else 0,
+        fire_blast_execute_min_casts=3 if high_zone else default_bar.fire_blast_execute_min_casts,
+        fire_blast_weave_close_casts=4 if high_zone else default_bar.fire_blast_weave_close_casts,
+        fire_blast_weave_require_close=True if high_zone else default_bar.fire_blast_weave_require_close,
+        prefer_frostbolt=(not fireball_rotation) if (is_crescent or is_westfall_south or high_zone or frost_rotation) else False,
         combat_skills=parsed_combat_skills,
         escape_skills=parsed_escape_skills if parsed_escape_skills is not None else default_bar.escape_skills,
     )
     min_lvl = min_level if min_level is not None else (
-        19 if is_duskwood_north else (16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7))))
+        21 if is_wetlands else (19 if is_duskwood_north else (16 if is_duskwood else (14 if is_westfall_south else (10 if is_crescent else (9 if is_westfall else 7)))))
     )
     max_lvl = max_level if max_level is not None else (
-        23 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10))
+        25 if is_wetlands else (23 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10)))
     )
     max_hp = max_target_hp if max_target_hp is not None else (
-        620 if is_duskwood else (550 if (is_crescent or is_westfall_south) else (290 if is_westfall else 180))
+        720 if is_wetlands else (620 if is_duskwood else (550 if (is_crescent or is_westfall_south) else (290 if is_westfall else 180)))
     )
-    if is_duskwood:
+    if is_wetlands:
+        excluded_hashes = frozenset({
+            HASH_WILD_TURKEY,
+            HASH_MOTTLED_SCYTHECLAW,
+            HASH_MOTTLED_RAZORMAW,
+            HASH_SARLTOOTH,
+            HASH_SLUDGINN,
+            HASH_MIRELOW,
+            HASH_GNAWBONE,
+            HASH_BLUEGILL_MUCKDWELLER,
+            HASH_BLUEGILL_RAIDER,
+        })
+    elif is_duskwood:
         excluded_hashes = frozenset({HASH_WILD_TURKEY, HASH_STITCHES, HASH_MORLADIM, HASH_LUPOS, HASH_MORBENT_FEL})
     elif is_westfall_south:
         excluded_hashes = frozenset({
@@ -1217,10 +1439,10 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         allowed_subzones=allowed_subzones,
         time_budget_s=budget,
         no_gain_limit_s=no_gain_limit,
-        arrival_radius=0.0028 if is_duskwood else (0.0024 if (is_crescent or is_westfall_south) else PatrolConfig.arrival_radius),
-        cruise_heading_tolerance=0.34 if is_duskwood else PatrolConfig.cruise_heading_tolerance,
-        tab_interval_s=0.42 if is_duskwood else PatrolConfig.tab_interval_s,
-        critter_tab_interval_s=0.22 if is_duskwood else PatrolConfig.critter_tab_interval_s,
+        arrival_radius=0.0028 if is_duskwood else (0.0024 if (is_crescent or is_westfall_south or is_wetlands) else PatrolConfig.arrival_radius),
+        cruise_heading_tolerance=0.34 if high_zone else PatrolConfig.cruise_heading_tolerance,
+        tab_interval_s=0.42 if high_zone else PatrolConfig.tab_interval_s,
+        critter_tab_interval_s=0.22 if high_zone else PatrolConfig.critter_tab_interval_s,
         cautious_scan_interval_s=eff_policy.patrol.cautious_scan_interval_s,
         cautious_scan_angle_rad=eff_policy.patrol.cautious_scan_angle_rad,
         cautious_scan_alternating=eff_policy.patrol.cautious_scan_alternating,
@@ -1234,13 +1456,13 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         policy_config=eff_policy,
         stop_at_level=stop_at_level,
         bag_full_limit=bag_full_limit,
-        return_to_field_radius=0.095 if (is_crescent or is_westfall_south or is_duskwood) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
+        return_to_field_radius=0.095 if (is_crescent or is_westfall_south or high_zone) else (0.075 if is_westfall else PatrolConfig.return_to_field_radius),
         enable_weave=weave,
         enable_chase_rng0=chase_rng0,
         enable_cautious_scan=cautious_scan,
-        skip_arrival_settle=(is_crescent or is_westfall_south or is_duskwood),
-        walk_y_rate=DUSKWOOD_WALK_Y_RATE if is_duskwood else DEFAULT_WALK_Y_RATE,
-        fight_budget_s=32.0 if is_duskwood else PatrolConfig.fight_budget_s,
+        skip_arrival_settle=(is_crescent or is_westfall_south or high_zone),
+        walk_y_rate=WETLANDS_WALK_Y_RATE if is_wetlands else (DUSKWOOD_WALK_Y_RATE if is_duskwood else DEFAULT_WALK_Y_RATE),
+        fight_budget_s=32.0 if high_zone else PatrolConfig.fight_budget_s,
     )
     return cfg, esc_heading, esc_bounds, bar
 
@@ -1507,6 +1729,31 @@ def build_parser():
     p_bind.add_argument('--walk-timeout', type=float, default=120.0)
     p_bind.set_defaults(func=cmd_bind_hearthstone)
 
+    p_fm = sub.add_parser('unlock-flight-master', help='Unlock a registered Flight Master taxi node')
+    p_fm.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_fm.add_argument('--node', choices=list_flight_master_profiles(), default='menethil', help='Registered flight master profile key')
+    p_fm.add_argument('--npc', default='', help='Override flight master NPC exact name')
+    p_fm.add_argument('--face-heading', type=float, default=None, help='Override facing heading before NPC hover scan')
+    p_fm.add_argument('--skip-walk-in', action='store_true')
+    p_fm.add_argument('--skip-walk-out', action='store_true')
+    p_fm.add_argument('--keep-open', action='store_true', help='Do not attempt to close TaxiFrame after unlocking')
+    p_fm.add_argument('--no-audit', action='store_true', help='Skip read-only /run print("TAXI",...) audit')
+    p_fm.add_argument('--walk-timeout', type=float, default=120.0)
+    p_fm.set_defaults(func=cmd_unlock_flight_master)
+
+    p_tal = sub.add_parser('apply-talents', help='Apply Frost leveling talent tree points via external Talent UI clicks')
+    p_tal.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_tal.add_argument('--plan-file', default=None, help='Optional JSON TalentTreePlan file (default: FROST_LEVELING_TALENT_TREE)')
+    p_tal.add_argument('--dump-plan', action='store_true', help='Print JSON talent tree plan and exit')
+    p_tal.add_argument('--dry-run', action='store_true', help='Compute and print planned talent allocations without clicking')
+    p_tal.add_argument('--offline-level', type=int, default=None, help='Character level for offline dry-run or override')
+    p_tal.add_argument('--current-spells', default='', help='Comma-separated current character_talent spell IDs (e.g. 12472,12497,16766,29439)')
+    p_tal.add_argument('--max-points', type=int, default=None, help='Maximum talent points to spend in this run')
+    p_tal.add_argument('--confirm-preview', action='store_true', help='Click PlayerTalentFrameLearnButton + StaticPopup1Button1 after selecting talents')
+    p_tal.add_argument('--no-close', action='store_true', help='Leave PlayerTalentFrame open after applying')
+    p_tal.add_argument('--no-audit', action='store_true', help='Skip read-only /run print("TALENTS",...) audit')
+    p_tal.set_defaults(func=cmd_apply_talents)
+
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom'), default='kurran')
@@ -1579,6 +1826,7 @@ def build_parser():
             'westfall-crescent-fast',
             'duskwood-nw',
             'duskwood-north',
+            'wetlands-greenbelt',
         ),
         default='eastvale-grind',
     )
@@ -1615,7 +1863,7 @@ def build_parser():
     p_auto.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_auto.add_argument(
         '--profile',
-        choices=('auto', 'westfall-south', 'westfall-crescent', 'duskwood-nw', 'duskwood-north'),
+        choices=('auto', 'westfall-south', 'westfall-crescent', 'duskwood-nw', 'duskwood-north', 'wetlands-greenbelt'),
         default='auto',
         help='Grind profile (default: auto selects westfall-south <Lv20, duskwood-nw >=Lv20)',
     )

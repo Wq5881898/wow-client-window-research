@@ -18,6 +18,11 @@ from .navigation import (
     GOLDSHIRE_INN_DOOR_TO_FARLEY,
     GOLDSHIRE_INN_FARLEY_TO_ROAD,
     GOLDSHIRE_ROAD_TO_INN_DOOR,
+    MENETHIL_FLIGHT_MASTER_TO_PLAZA,
+    MENETHIL_INN_DOOR_TO_HELBREK,
+    MENETHIL_INN_HELBREK_TO_PLAZA,
+    MENETHIL_PLAZA_TO_FLIGHT_MASTER,
+    MENETHIL_PLAZA_TO_INN_DOOR,
     turn_to,
 )
 
@@ -778,6 +783,29 @@ class InnkeeperSpec:
     escape_target_xy: tuple = (0.430, 0.650)
 
 
+# Menethil Harbor Deepwater Tavern indoor scan points for Innkeeper Helbrek (all y <= 600).
+INNKEEPER_HELBREK_SCAN_POINTS = (
+    (960, 500), (960, 440), (960, 540), (900, 500), (1020, 500),
+    (900, 440), (1020, 440), (840, 500), (1080, 500), (960, 380),
+    (840, 440), (1080, 440), (960, 580), (760, 500), (1160, 500),
+)
+
+# Outdoor flight master hover scan grid (all screen y <= 600 strictly above telemetry strip).
+DEFAULT_FLIGHT_MASTER_SCAN_POINTS = (
+    (960, 500), (960, 440), (960, 540), (1020, 500), (900, 500),
+    (1020, 440), (900, 440), (1080, 500), (840, 500), (960, 380),
+    (1080, 440), (840, 440), (960, 580), (1160, 500), (760, 500),
+)
+
+# TaxiFrame close button candidates in UIParent space (always mouse_focus_hash verified).
+UIPARENT_TAXI_CLOSE_CANDIDATES = (
+    (340, 127),
+    (343, 133),
+    (333, 127),
+    (350, 125),
+    (346, 138),
+)
+
 INNKEEPER_PROFILES = {
     'goldshire': InnkeeperSpec(
         key='goldshire',
@@ -795,7 +823,208 @@ INNKEEPER_PROFILES = {
         popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
         escape_target_xy=(0.430, 0.650),
     ),
+    'menethil': InnkeeperSpec(
+        key='menethil',
+        npc_name='Innkeeper Helbrek',
+        inn_name='Deepwater Tavern',
+        zone='wetlands',
+        stand_xy=(0.1063, 0.6078),
+        face_heading=3.69,
+        scan_points=INNKEEPER_HELBREK_SCAN_POINTS,
+        outdoor_approach=MENETHIL_PLAZA_TO_INN_DOOR,
+        indoor_approach=MENETHIL_INN_DOOR_TO_HELBREK,
+        walk_out=MENETHIL_INN_HELBREK_TO_PLAZA,
+        gossip_candidates=DEFAULT_INNKEEPER_GOSSIP_CANDIDATES,
+        gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
+        popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
+        escape_target_xy=(0.1010, 0.5962),
+    ),
 }
+
+
+@dataclass(frozen=True)
+class FlightMasterSpec:
+    """Declarative specification for a Flight Master / Taxi node unlock location."""
+    key: str
+    npc_name: str
+    node_name: str
+    taxi_node_id: int
+    zone: str = 'wetlands'
+    world_xyz: tuple = ()
+    npc_xy: tuple = ()
+    stand_xy: tuple = ()
+    face_heading: float = None
+    scan_points: tuple = DEFAULT_FLIGHT_MASTER_SCAN_POINTS
+    approach_route: tuple = ()
+    walk_out: tuple = ()
+    close_candidates: tuple = UIPARENT_TAXI_CLOSE_CANDIDATES
+    escape_target_xy: tuple = (0.1010, 0.5962)
+
+
+FLIGHT_MASTER_PROFILES = {
+    'menethil': FlightMasterSpec(
+        key='menethil',
+        npc_name='Shellei Brondir',
+        node_name='Menethil Harbor, Wetlands',
+        taxi_node_id=7,  # TaxiNodes.dbc ID 7 -> taximask word 0 bit 6 (1 << 6 = 64)
+        zone='wetlands',
+        world_xyz=(-3793.2, -782.052, 9.09773),
+        npc_xy=(0.0949, 0.5969),
+        stand_xy=(0.0958, 0.5960),
+        face_heading=2.16,
+        scan_points=DEFAULT_FLIGHT_MASTER_SCAN_POINTS,
+        approach_route=MENETHIL_PLAZA_TO_FLIGHT_MASTER,
+        walk_out=MENETHIL_FLIGHT_MASTER_TO_PLAZA,
+        close_candidates=UIPARENT_TAXI_CLOSE_CANDIDATES,
+        escape_target_xy=(0.1010, 0.5962),
+    ),
+}
+
+
+def register_flight_master_profile(spec):
+    """Register or override a `FlightMasterSpec` in `FLIGHT_MASTER_PROFILES`."""
+    if not isinstance(spec, FlightMasterSpec) or not spec.key:
+        raise ValueError('spec must be a FlightMasterSpec with a non-empty key')
+    FLIGHT_MASTER_PROFILES[spec.key.lower()] = spec
+    return spec
+
+
+def get_flight_master_profile(key):
+    """Lookup a registered `FlightMasterSpec` by case-insensitive key."""
+    norm = str(key or '').strip().lower()
+    if norm not in FLIGHT_MASTER_PROFILES:
+        known = ', '.join(sorted(FLIGHT_MASTER_PROFILES))
+        raise KeyError(f'unknown flight master profile {key!r}; known: {known}')
+    return FLIGHT_MASTER_PROFILES[norm]
+
+
+def list_flight_master_profiles():
+    """Return sorted registered flight master profile keys."""
+    return tuple(sorted(FLIGHT_MASTER_PROFILES))
+
+
+def taxi_node_is_unlocked(taximask, taxi_node_id):
+    """Return True if `taxi_node_id` (1-based `TaxiNodes.dbc` ID) is set in AzerothCore `taximask`."""
+    node_id = int(taxi_node_id)
+    if node_id < 1:
+        return False
+    if isinstance(taximask, str):
+        words = [int(tok) for tok in taximask.strip().split() if tok]
+    else:
+        words = [int(tok) for tok in (taximask or ())]
+    word_idx = (node_id - 1) // 32
+    bit_idx = (node_id - 1) % 32
+    if word_idx >= len(words):
+        return False
+    return bool(words[word_idx] & (1 << bit_idx))
+
+
+def unlock_flight_master(runtime, *, node='menethil', spec=None,
+                         npc_name=None, face_heading=None,
+                         scan_points=None, close_candidates=None,
+                         close_after=True, audit_taxi=True,
+                         close_budget=2.5,
+                         lease_type=TimedKey):
+    """Interact with a Flight Master to unlock the flight path node and cleanly close `TaxiFrame`.
+
+    In WotLK 3.3.5a, right-clicking a Flight Master opens `TaxiFrame` and immediately unlocks
+    their `TaxiNodes.dbc` node server-side (`characters.taximask`). Never presses `Esc`.
+    """
+    profile = spec
+    if profile is None and node is not None:
+        profile = get_flight_master_profile(node)
+
+    eff_npc = npc_name or (profile.npc_name if profile else 'Shellei Brondir')
+    eff_heading = face_heading if face_heading is not None else (profile.face_heading if profile else None)
+    eff_scan = tuple(scan_points) if scan_points is not None else (
+        profile.scan_points if profile else DEFAULT_FLIGHT_MASTER_SCAN_POINTS
+    )
+    eff_close = tuple(close_candidates) if close_candidates is not None else (
+        profile.close_candidates if profile else UIPARENT_TAXI_CLOSE_CANDIDATES
+    )
+
+    rec = dict(
+        result='init',
+        node_key=profile.key if profile else None,
+        node_name=profile.node_name if profile else None,
+        taxi_node_id=profile.taxi_node_id if profile else None,
+        npc_name=eff_npc,
+        interact=None,
+        gossip_fallback=None,
+        taxi_frame_verified=False,
+        queries=[],
+        close=None,
+        close_attempts=[],
+    )
+
+    inter = rec['interact'] = interact_with_target_npc(
+        runtime,
+        eff_npc,
+        face_heading=eff_heading,
+        scan_points=eff_scan,
+        lease_type=lease_type,
+    )
+    if not inter['ok']:
+        rec['result'] = 'interact_' + inter['reason']
+        rec['final'] = inter.get('state', runtime.latest)
+        return rec
+
+    runtime.sleep(0.55)
+    runtime.io.capture(runtime.telemetry.capture, 'flight_master_taxi.png')
+
+    if audit_taxi:
+        st_audit = _read_advancing(runtime)
+        if not st_audit.get('dead') and not st_audit.get('combat'):
+            q = send_chat_command(
+                runtime,
+                '/run print("TAXI",NumTaxiNodes(),TaxiFrame and TaxiFrame:IsShown() and 1 or 0)',
+                wait_after_s=0.35,
+            )
+            rec['queries'].append(dict(kind='taxi_status', ok=q['ok']))
+            runtime.io.capture(runtime.telemetry.capture, 'flight_master_audit.png')
+
+    # Verify TaxiFrame is open by focusing/clicking TaxiCloseButton (or checking gossip fallback).
+    if close_after:
+        runtime.phase('town_close_taxi_frame')
+        for pt in eff_close:
+            cand = click_named_button(runtime, pt, 'TaxiCloseButton', budget=close_budget)
+            rec['close_attempts'].append(dict(
+                point=list(pt),
+                ok=cand['ok'],
+                reason=cand['reason'],
+                expected_hash=cand['expected_hash'],
+                observed_hash=cand.get('observed_hash'),
+            ))
+            if cand['ok']:
+                rec['close'] = cand
+                rec['taxi_frame_verified'] = True
+                break
+        if not rec['taxi_frame_verified']:
+            # If the NPC opened GossipFrame instead of TaxiFrame directly (e.g. quest gossip),
+            # try clicking GossipTitleButton1 and then closing TaxiFrame.
+            g_res = click_named_button(runtime, UIPARENT_GOSSIP_BTN_1, 'GossipTitleButton1', budget=2.5)
+            rec['gossip_fallback'] = g_res
+            if g_res['ok']:
+                runtime.sleep(0.45)
+                runtime.io.capture(runtime.telemetry.capture, 'flight_master_taxi_after_gossip.png')
+                for pt in eff_close:
+                    cand = click_named_button(runtime, pt, 'TaxiCloseButton', budget=close_budget)
+                    rec['close_attempts'].append(dict(
+                        point=list(pt),
+                        ok=cand['ok'],
+                        reason=cand['reason'],
+                        expected_hash=cand['expected_hash'],
+                        observed_hash=cand.get('observed_hash'),
+                    ))
+                    if cand['ok']:
+                        rec['close'] = cand
+                        rec['taxi_frame_verified'] = True
+                        break
+        runtime.sleep(0.25)
+
+    rec['final'] = _read_advancing(runtime)
+    rec['result'] = 'unlocked' if (rec['taxi_frame_verified'] or not close_after) else 'unlocked_unverified_close'
+    return rec
 
 
 def register_innkeeper_profile(spec):

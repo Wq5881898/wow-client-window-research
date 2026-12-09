@@ -25,10 +25,13 @@ from .constants import (
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTFALL,
+    HASH_ZONE_WETLANDS,
     VK_A,
     VK_D,
     VK_SPACE,
     VK_W,
+    WETLANDS_XY_RATIO,
+    zone_xy_ratio,
 )
 
 
@@ -1015,7 +1018,7 @@ def swim_to_duskwood_east_bank(runtime, state=None, *,
                     anchor_pos = xy(state)
                     anchor_at = runtime.clock()
                 elif (runtime.clock() - anchor_at) >= 1.15:
-                    cur_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+                    cur_ratio = zone_xy_ratio(state.get('zone_hash'))
                     if world_dist(anchor_pos, xy(state), cur_ratio) < 0.00012:
                         stalled = True
                         break
@@ -1131,7 +1134,7 @@ def _ray_hits_hard_danger(state, heading, in_bounds, *, xy_ratio=None, dists=(0.
         return False
     ratio = xy_ratio
     if ratio is None:
-        ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        ratio = zone_xy_ratio(state.get('zone_hash'))
     vx, vy = forward_vector(heading % math.tau, ratio)
     px, py = float(state.get('pos_x', 0.0)), float(state.get('pos_y', 0.0))
     for d in dists:
@@ -1169,7 +1172,7 @@ class ClearedTrail:
         x, y = xy(state)
         zone = state.get('zone_hash')
         map_id = state.get('map_id', 0)
-        ratio = DUSKWOOD_XY_RATIO if zone == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        ratio = zone_xy_ratio(zone)
         if self.points:
             lx, ly, lzone, lmap, _ = self.points[-1]
             if lzone != zone or lmap != map_id:
@@ -1366,7 +1369,7 @@ def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
     eff_avoid_fwd = rc.avoid_forward_facing if avoid_forward_facing is None else bool(avoid_forward_facing)
     eff_max_turn = rc.max_turn_rad if max_turn is None else float(max_turn)
     facing = float(state.get('facing', 0.0) or 0.0) % math.tau
-    xy_ratio = DUSKWOOD_XY_RATIO if state.get('zone_hash') == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+    xy_ratio = zone_xy_ratio(state.get('zone_hash'))
     avoid_f = facing if (eff_avoid_fwd and prev_heading is None) else None
 
     trail_obj = cleared_trail if (rc.prefer_cleared_trail and hasattr(cleared_trail, 'backtrack_candidate')) else None
@@ -1971,3 +1974,168 @@ GOLDSHIRE_THARYNN_TO_ROAD = (
     (0.428, 0.661),
     (0.430, 0.650),
 )
+
+# ---------------------------------------------------------------------------
+# Wetlands: Menethil Harbor town bounds/routes & East Greenbelt escape bounds
+# ---------------------------------------------------------------------------
+# Menethil Harbor NPCs verified from acore_world.creature + WorldMapArea.dbc:
+#   - Shellei Brondir (Gryphon Master, entry 1571): world (-3793.2, -782.052, 9.098) -> map (0.0949, 0.5969)
+#   - Innkeeper Helbrek (Deepwater Tavern, entry 1464): world (-3827.93, -831.901, 10.091) -> map (0.1070, 0.6095)
+#   - Bethaine Flinthammer (Stable Master outside tavern door): world (-3794.3, -824.9, 9.8) -> map (0.1053, 0.5973)
+# Town footprint: x in [0.074, 0.132], y in [0.530, 0.628] (strictly avoids south shore Bluegill Raiders y>=0.635
+# and Sludginn Lv30 Rare at (0.126, 0.675), plus east swamp water x>=0.133).
+
+MENETHIL_PLAZA_TO_FLIGHT_MASTER = (
+    (0.1010, 0.5962),
+    (0.0982, 0.5960),
+    (0.0958, 0.5960),
+)
+
+MENETHIL_FLIGHT_MASTER_TO_PLAZA = (
+    (0.0982, 0.5960),
+    (0.1010, 0.5962),
+)
+
+MENETHIL_PLAZA_TO_INN_DOOR = (
+    (0.1010, 0.5962),
+    (0.1032, 0.5968),
+    (0.1048, 0.5978),
+)
+
+MENETHIL_INN_DOOR_TO_HELBREK = (
+    (0.1053, 0.6000),
+    (0.1056, 0.6030),
+    (0.1060, 0.6056),
+    (0.1063, 0.6078),
+)
+
+MENETHIL_INN_HELBREK_TO_PLAZA = (
+    (0.1060, 0.6056),
+    (0.1056, 0.6030),
+    (0.1053, 0.6000),
+    (0.1048, 0.5978),
+    (0.1032, 0.5968),
+    (0.1010, 0.5962),
+)
+
+
+def wetlands_menethil_bounds(state):
+    """Safe town bounds inside Menethil Harbor (Wetlands, map 0)."""
+    if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_WETLANDS:
+        return False
+    x, y = state['pos_x'], state['pos_y']
+    return 0.0740 <= x <= 0.1320 and 0.5300 <= y <= 0.6280
+
+
+# Wetlands East-of-Menethil Dry-Land Greenbelt (Z >= 8.0, Lv21-25 pure melee raptors/oozes/crocs).
+# Strict exclusion boxes protecting against:
+#   - Western shallow/deep crocolisk pond (x < 0.214, Z down to -31.6)
+#   - NW Fen Dweller shallow pond at (0.2275, 0.4511), Z=3.0
+#   - Northern Bluegill Murloc Marsh & Mirelow Lv25 Rare (y < 0.415)
+#   - Eastern Mottled Scytheclaw (Lv25-26, x>=0.3058), Razormaw (Lv26-27, x>=0.322),
+#     Sarltooth (Lv29), Dragonmaw camp (x>=0.38), and SE Grim Batol (Lv57-62 Elites)
+#   - Southern cliffs & Sludginn Lv30 Rare (y > 0.606)
+_WETLANDS_GREENBELT_EXCLUSIONS = (
+    (0.2180, 0.2360, 0.4400, 0.4640),  # NW Fen Dweller shallow pond (0.2275, 0.4511, Z=3.0)
+    (0.3030, 0.4500, 0.4100, 0.6200),  # East ridge: Mottled Scytheclaw Lv25-26 / Razormaw Lv26-27 / Dragonmaw
+    (0.1300, 0.2140, 0.4100, 0.6200),  # West crocolisk water pond (Z < 8.0)
+    (0.1500, 0.3600, 0.3400, 0.4160),  # North Bluegill Murloc marsh & Mirelow Lv25 Rare
+)
+
+_WETLANDS_GREENBELT_ESCAPE_POLYGON = (
+    (0.2180, 0.5940),  # V0: SW dry bench (east of water croc at 0.2127,0.5811)
+    (0.2420, 0.6050),  # V1: South dry turnaround (north of southern cliffs)
+    (0.2440, 0.5580),  # V2: SE-lower raptor bench
+    (0.2520, 0.5140),  # V3: Central-east mid bench
+    (0.2740, 0.4940),  # V4: East-mid transition (west of Scytheclaw cliff)
+    (0.3020, 0.4640),  # V5: NE-south limit (strictly west of Scytheclaw 0.3058)
+    (0.3020, 0.4300),  # V6: Far NE corner (strictly west of x>=0.3058 & south of Mirelow)
+    (0.2840, 0.4180),  # V7: North-east margin (strictly south of north swamp y<=0.400)
+    (0.2580, 0.4260),  # V8: North-mid margin
+    (0.2420, 0.4620),  # V9: Inner elbow (strictly east/south of Fen Dweller pond 0.2275,0.4511)
+    (0.2240, 0.4840),  # V10: West-mid dry land
+    (0.2160, 0.5160),  # V11: West dry edge (east of west crocolisk pond)
+    (0.2170, 0.5540),  # V12: SW-west dry edge
+)
+
+
+def wetlands_greenbelt_escape_bounds(state):
+    """Dry-land escape bounds for Wetlands Greenbelt (east of Menethil Harbor, Z>=8.0)."""
+    if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_WETLANDS:
+        return False
+    x, y = state['pos_x'], state['pos_y']
+    if not (0.2150 <= x <= 0.3030 and 0.4170 <= y <= 0.6060):
+        return False
+    for ex0, ex1, ey0, ey1 in _WETLANDS_GREENBELT_EXCLUSIONS:
+        if ex0 <= x <= ex1 and ey0 <= y <= ey1:
+            return False
+    return _nav_point_in_polygon((x, y), _WETLANDS_GREENBELT_ESCAPE_POLYGON)
+
+
+def _wetlands_greenbelt_hard_danger(state):
+    """Hard redlines in Wetlands Greenbelt: west water croc pond, north murlocs, east Lv26+/Dragonmaw/Grim Batol."""
+    if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_WETLANDS:
+        return True
+    x, y = state['pos_x'], state['pos_y']
+    if x < 0.2140 or x > 0.3030 or y < 0.4160 or y > 0.6060:
+        return True
+    for ex0, ex1, ey0, ey1 in _WETLANDS_GREENBELT_EXCLUSIONS:
+        if ex0 <= x <= ex1 and ey0 <= y <= ey1:
+            return True
+    return False
+
+
+wetlands_greenbelt_escape_bounds.bounds_box = (0.2150, 0.3030, 0.4170, 0.6060)
+wetlands_greenbelt_escape_bounds.exclusion_boxes = _WETLANDS_GREENBELT_EXCLUSIONS
+wetlands_greenbelt_escape_bounds.hard_danger_fn = _wetlands_greenbelt_hard_danger
+
+
+def wetlands_greenbelt_safe_start_corridor(state):
+    """Safe start corridor for Wetlands Greenbelt patrol entry."""
+    return bool(wetlands_greenbelt_escape_bounds(state))
+
+
+def _wetlands_greenbelt_inland_fallback(state, *, attempt=0, prev_heading=None):
+    """Inland dry-land retreat fallback inside Wetlands Greenbelt toward central spine."""
+    x, y = xy(state)
+    if x > 0.2700 or y < 0.4600:
+        targets = (
+            (0.2520, 0.4840),
+            (0.2420, 0.5040),
+            (0.2640, 0.4700),
+            (0.2360, 0.5220),
+        )
+    elif y > 0.5550:
+        targets = (
+            (0.2340, 0.5320),
+            (0.2380, 0.5140),
+            (0.2280, 0.5480),
+            (0.2420, 0.5020),
+        )
+    else:
+        targets = (
+            (0.2440, 0.4980),
+            (0.2340, 0.5280),
+            (0.2560, 0.4820),
+            (0.2320, 0.5560),
+        )
+    h = heading_to((x, y), targets[attempt % len(targets)], xy_ratio=WETLANDS_XY_RATIO)
+    return clamp_escape_heading(h, prev_heading, max_turn=math.pi / 2)
+
+
+def wetlands_greenbelt_escape_heading(state, *, attempt=0, prev_heading=None,
+                                      cleared_trail=None, avoid_forward_facing=False,
+                                      retreat_config=None):
+    """Safe retreat heading for Wetlands Greenbelt (cleared trail first, inland spine fallback)."""
+    dec = choose_safe_retreat_decision(
+        state,
+        cleared_trail=cleared_trail,
+        in_bounds=wetlands_greenbelt_escape_bounds,
+        fallback_heading_fn=_wetlands_greenbelt_inland_fallback,
+        attempt=attempt,
+        prev_heading=prev_heading,
+        avoid_forward_facing=avoid_forward_facing,
+        retreat_config=retreat_config,
+    )
+    return dec['heading']
+
