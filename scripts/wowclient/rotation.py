@@ -169,6 +169,8 @@ class CombatContext:
     last_target_hp: int = 0
     turns_used: int = 0
     not_ready_retries: int = 0
+    spell_failed_retries: int = 0
+    last_error_reason: int = 0
     multi_harvest_used: bool = False
     two_mob_kite_used: bool = False
     last_fb_oor_primary_casts: int = -999
@@ -199,6 +201,7 @@ class CombatContext:
         second_mob_execute_commits=0,
         kite_blink_attempts=0,
         kite_blink_succeeded=0,
+        cast_spell_failed_retries=0,
         combat_frame_read_retries=0,
         combat_frame_read_recoveries=0,
         combat_frame_read_failures=0,
@@ -550,6 +553,13 @@ class PrimaryCastSkill(CombatSkillModule):
 
         if result != 'started':
             after = read()
+            err_code = int(
+                (observed_state or {}).get('last_error_reason', 0)
+                or after.get('last_error_reason', 0)
+                or 0
+            )
+            if err_code:
+                ctx.last_error_reason = err_code
             if (result == f'error_{REASON_NOT_READY}' and ctx.not_ready_retries < 2
                     and running() and not after['dead']
                     and not below_retreat_health(after)
@@ -559,6 +569,47 @@ class PrimaryCastSkill(CombatSkillModule):
                 ctx.not_ready_retries += 1
                 sleep(0.25)
                 return 'continue', read()
+            if result == 'spell_failed':
+                max_hp = int(after.get('max_health') or 0)
+                hp_safe = (
+                    (max_hp > 0 and int(after.get('health') or 0) * 100 >= max_hp * 50)
+                    or (max_hp <= 0 and not below_retreat_health(after))
+                )
+                if (ctx.spell_failed_retries < 3
+                        and running()
+                        and not after['dead']
+                        and not after.get('chat_open')
+                        and not after.get('game_menu')
+                        and hp_safe
+                        and not below_retreat_health(after)
+                        and not multiple(after, ctx.guid)
+                        and after['target_guid'] == ctx.guid
+                        and not after['target_dead']
+                        and after.get('target_attackable', True)
+                        and after.get('power', 0) >= sp.min_mana
+                        and clock() < (ctx.finish_deadline or ctx.deadline)):
+                    ctx.spell_failed_retries += 1
+                    ctx.skill_counts['cast_spell_failed_retries'] += 1
+                    sleep(0.25)
+                    retry_state = read()
+                    adjust_facing = executors.get('adjust_facing')
+                    if (ctx.spell_failed_retries >= 2
+                            and adjust_facing is not None
+                            and running()
+                            and not retry_state['dead']
+                            and not retry_state.get('speed')
+                            and not retry_state.get('casting')
+                            and retry_state['target_guid'] == ctx.guid
+                            and not retry_state['target_dead']
+                            and not multiple(retry_state, ctx.guid)
+                            and clock() < (ctx.finish_deadline or ctx.deadline)):
+                        deg = 180 if ctx.spell_failed_retries == 2 else 90
+                        turned, turn_rec = adjust_facing(retry_state, deg, ctx)
+                        if turn_rec is not None:
+                            ctx.facing_turns.append(turn_rec)
+                        if turned is not None:
+                            retry_state = turned
+                    return 'continue', retry_state
             if (result == 'error_4' and after['combat']
                     and not below_retreat_health(after) and not multiple(after, ctx.guid)):
                 recheck_end = min(ctx.deadline, clock() + 0.35)
@@ -570,6 +621,7 @@ class PrimaryCastSkill(CombatSkillModule):
             return f'break:cast_{result}', after
 
         ctx.not_ready_retries = 0
+        ctx.spell_failed_retries = 0
         count_key = 'frostbolt_started' if sp.name == 'frostbolt' else 'fireball_started'
         if count_key in ctx.skill_counts:
             ctx.skill_counts[count_key] += 1

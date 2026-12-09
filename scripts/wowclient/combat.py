@@ -664,6 +664,8 @@ class FightResult:
     defense_result: str = None
     skill_stats: dict = field(default_factory=dict)
     rotation_skills: list = field(default_factory=list)
+    last_error_reason: int = 0
+    cast_spell_failed_retries: int = 0
 
 
 _HIGH_THREAT_NAME_HASHES = (
@@ -1800,6 +1802,31 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             )
             return result, attempts, corrections, observed_holder[0]
 
+        def exec_adjust_facing(cur_s, degrees, c_ctx):
+            if not can_act(cur_s):
+                return None, None
+            goal = (cur_s.get('facing', 0.0) - math.radians(degrees)) % math.tau
+            confirmed, pulses = turn_and_confirm(
+                goal,
+                cur_s,
+                read=read,
+                send=send,
+                allowed=lambda s: s['target_guid'] == guid and can_act(s),
+                deadline=min((c_ctx.finish_deadline or c_ctx.deadline), clock() + 1.2),
+                clock=clock,
+                lease_type=lease_type,
+            )
+            rec = dict(
+                degrees=degrees,
+                reason='spell_failed_retry',
+                before=cur_s,
+                goal=goal,
+                pulses=pulses,
+                after=confirmed,
+                confirmed=confirmed is not None,
+            )
+            return confirmed, rec
+
         executors = dict(
             clock=clock,
             sleep=sleep,
@@ -1811,6 +1838,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             fire_blast=exec_fire_blast,
             frost_nova=exec_frost_nova,
             primary_cast=exec_primary_cast,
+            adjust_facing=exec_adjust_facing,
         )
         action, state = rot.step(state, ctx, executors)
         if two_mob_burst_active and _primary_down(state):
@@ -1844,6 +1872,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         defense_result=defense_result,
         skill_stats=dict(ctx.skill_counts),
         rotation_skills=rot.names(),
+        last_error_reason=int(ctx.last_error_reason or after.get('last_error_reason', 0) or 0),
+        cast_spell_failed_retries=int(ctx.skill_counts.get('cast_spell_failed_retries', 0)),
     )
 
 
@@ -2589,6 +2619,7 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                                 max_hp_cap=None,
                                 max_level_delta=None,
                                 target_max_hp=None,
+                                recently_killed_guids=None,
                                 clock=time.monotonic, sleep=time.sleep,
                                 lease_type=TimedKey):
     """Bind a wilderness ambusher for counterattack-first defense, including rear/flank ambushers.
@@ -2642,10 +2673,16 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
             if is_below_retreat_health(state, retreat_low_hp_pct) or state['power'] < 35:
                 return state, None, 'health_or_mana'
 
+            killed_set = (
+                frozenset(recently_killed_guids())
+                if callable(recently_killed_guids)
+                else frozenset(recently_killed_guids or ())
+            )
             bound = attacker_binding(state)
             incoming = state.get('attacker_guid', ZERO)
             recent = (
                 incoming != ZERO
+                and incoming not in killed_set
                 and state.get('attacker_serial')
                 and (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32) <= 2500
             )
@@ -2682,18 +2719,27 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                 state = read()
                 continue
 
-            # Charging-mob fast bind: when in combat at high HP (>= 80%) and player threat
-            # is already locked (2..3, excluding THREAT_UNKNOWN=255) before the mob lands its
-            # first melee swing (so attacker_binding is still None), bind an eligible in-range
-            # target immediately rather than timing out at full HP with `binding_timeout`.
+            # Charging-mob fast bind:
+            #   1. Preferred (`attacker_bound_by_threat`): combat=True, HP >= 80%, threat in 2..3,
+            #      eligible in-range target, no conflicting recent attacker or recently-killed GUID.
+            #   2. Solo WotLK fallback (`attacker_bound_by_range_combat`): when UnitThreatSituation
+            #      reports THREAT_UNKNOWN (255), still bind a single eligible in-range target at
+            #      high HP (>= 80%) once multiple-attackers and recently-killed GUID conflicts are
+            #      explicitly excluded (fixes full-HP `patrol_after_fight` binding_timeout).
+            # Explicit low threat (0 or 1) still NEVER fast-binds.
             t_guid = state.get('target_guid', ZERO)
             threat_val = state.get('threat', 0)
             max_hp = int(state.get('max_health') or 0)
             hp_high = max_hp > 0 and int(state.get('health') or 0) * 100 >= max_hp * 80
+            is_threat_locked = isinstance(threat_val, int) and 2 <= threat_val <= 3
+            is_threat_unknown = isinstance(threat_val, int) and threat_val == 255
             if (hp_high
+                    and state.get('target_exists', True)
                     and t_guid != ZERO
+                    and t_guid not in killed_set
                     and (not recent or incoming == t_guid)
-                    and isinstance(threat_val, int) and 2 <= threat_val <= 3
+                    and state.get('spell_range') == 1
+                    and (is_threat_locked or is_threat_unknown)
                     and wilderness_counterattack_target(
                         state,
                         require_in_range=True,
@@ -2703,23 +2749,33 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                         combat_config=c_cfg,
                     )):
                 if multiple(state, t_guid):
-                    allow_two_mob_bind = bool(
-                        enable_two_mob_kite
-                        and c_cfg.enable_two_mob_kite
-                        and attacker_count is not None
-                        and attacker_count(state, t_guid) <= c_cfg.max_adds_to_fight
+                    if is_threat_locked:
+                        allow_two_mob_bind = bool(
+                            enable_two_mob_kite
+                            and c_cfg.enable_two_mob_kite
+                            and attacker_count is not None
+                            and attacker_count(state, t_guid) <= c_cfg.max_adds_to_fight
+                        )
+                        if not allow_two_mob_bind:
+                            return state, None, 'multiple_attackers'
+                    else:
+                        # For THREAT_UNKNOWN (255) solo fallback, strictly exclude multi-mob.
+                        is_threat_unknown = False
+                if is_threat_locked or is_threat_unknown:
+                    fast_reason = (
+                        'attacker_bound_by_threat'
+                        if is_threat_locked
+                        else 'attacker_bound_by_range_combat'
                     )
-                    if not allow_two_mob_bind:
-                        return state, None, 'multiple_attackers'
-                if not state['speed'] and not state['casting']:
-                    return state, t_guid, 'attacker_bound_by_threat'
-                if bound_grace_deadline is None:
-                    bound_grace_deadline = max(deadline, min(deadline + 1.8, clock() + 1.8))
-                sleep(0.05)
-                if not running() or clock() >= bound_grace_deadline:
-                    break
-                state = read()
-                continue
+                    if not state['speed'] and not state['casting']:
+                        return state, t_guid, fast_reason
+                    if bound_grace_deadline is None:
+                        bound_grace_deadline = max(deadline, min(deadline + 1.8, clock() + 1.8))
+                    sleep(0.05)
+                    if not running() or clock() >= bound_grace_deadline:
+                        break
+                    state = read()
+                    continue
 
             if tab_pending and clock() >= next_select:
                 tab_pending = False
@@ -2791,6 +2847,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   enable_two_mob_kite=False, avoid_forward_facing=None,
                   combat_config=None, retreat_config=None,
                   max_hp_cap=None, max_level_delta=None, target_max_hp=None,
+                  recently_killed_guids=None,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
 
@@ -2833,6 +2890,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             max_hp_cap=max_hp_cap,
             max_level_delta=max_level_delta,
             target_max_hp=target_max_hp,
+            recently_killed_guids=recently_killed_guids,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -2937,6 +2995,17 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
     out['origin'] = origin
     if last_fight[0] is not None:
         out['fight'] = last_fight[0]
+        out['last_error_reason'] = int(
+            getattr(last_fight[0], 'last_error_reason', 0)
+            or (out.get('state') or {}).get('last_error_reason', 0)
+            or 0
+        )
+        out['cast_spell_failed_retries'] = int(
+            getattr(last_fight[0], 'cast_spell_failed_retries', 0) or 0
+        )
+    else:
+        out['last_error_reason'] = int((out.get('state') or {}).get('last_error_reason', 0) or 0)
+        out['cast_spell_failed_retries'] = 0
     if last_retreat[0] is not None:
         out['retreat'] = last_retreat[0]
     return out

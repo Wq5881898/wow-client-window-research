@@ -258,6 +258,7 @@ class ClientRuntime:
         self.last_persist = 0.0
 
         self.attackers = {}
+        self._recently_killed = {}
         self._ignored_attacker_serial = None
         self.observed_max_power = 0
         self.deaths = 0
@@ -476,9 +477,23 @@ class ClientRuntime:
         return len(self.active_attackers(state=state, primary_guid=primary_guid, window_s=window_s))
 
     def remove_attacker(self, guid):
-        """Remove a killed/cleared GUID from the active attacker tracker."""
-        if guid:
+        """Remove a killed/cleared GUID from the active attacker tracker and record it as recently killed."""
+        if guid and guid != ZERO_GUID:
             self.attackers.pop(guid, None)
+            now = self.clock()
+            self._recently_killed[guid] = now
+            # Prune stale killed records older than 20s.
+            stale = [g for g, ts in self._recently_killed.items() if (now - ts) > 20.0]
+            for g in stale:
+                self._recently_killed.pop(g, None)
+
+    def recently_killed_guids(self, window_s=12.0):
+        """Return frozenset of GUIDs explicitly removed/killed within `window_s`."""
+        now = self.clock()
+        return frozenset(
+            g for g, ts in self._recently_killed.items()
+            if g and g != ZERO_GUID and (now - ts) <= window_s
+        )
 
     def multiple_attackers(self, _state, guid, window_s=6.0):
         now = self.clock()

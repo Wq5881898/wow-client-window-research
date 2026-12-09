@@ -178,7 +178,13 @@ local THREAT_UNKNOWN = 255
 
 local function threat_situation()
   if not UnitThreatSituation then return THREAT_UNKNOWN end
-  local ok, value = pcall(UnitThreatSituation, "player")
+  local ok, value
+  if UnitExists and UnitExists("target") then
+    ok, value = pcall(UnitThreatSituation, "player", "target")
+  end
+  if not ok or value == nil then
+    ok, value = pcall(UnitThreatSituation, "player")
+  end
   if not ok or value == nil then return THREAT_UNKNOWN end
   if value < 0 or value > 3 then return THREAT_UNKNOWN end
   return value
@@ -190,7 +196,13 @@ end
 -- threat was really read.
 local function threat_reason()
   if not UnitThreatSituation then return "missing" end
-  local ok, value = pcall(UnitThreatSituation, "player")
+  local ok, value
+  if UnitExists and UnitExists("target") then
+    ok, value = pcall(UnitThreatSituation, "player", "target")
+  end
+  if not ok or value == nil then
+    ok, value = pcall(UnitThreatSituation, "player")
+  end
   if not ok then return "error" end
   if value == nil then return "nil" end
   if value < 0 or value > 3 then return "range" end

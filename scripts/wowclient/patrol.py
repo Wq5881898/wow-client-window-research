@@ -425,9 +425,13 @@ DUSKWOOD_NORTH_LOOP = (
 # DB-verified Wetlands East-of-Menethil Dry-Land Greenbelt (17 waypoints, ~1,260 yd lap).
 # Derived from acore_world.creature + WorldMapArea.dbc (locLeft=-389.5833, locRight=-4525.0,
 # locTop=-2147.9165, locBottom=-4904.1665; WETLANDS_XY_RATIO=0.6665):
-#   - Includes both live-verified high-density raptor nests:
+#   - Includes both live-verified high-density raptor nests and 4 user-reported missed-mob pockets:
 #       Nest 1 (4 raptors): world (-3686, -1317)..(-3688, -1318) -> map (0.2244, 0.5584) [P16, staged via P15]
 #       Nest 2 (3 raptors): world (-3596, -1385)                 -> map (0.2407, 0.5254) [P4]
+#       Missed M1 (2 mobs): world (-3496, -1348)                 -> map (0.2318, 0.4891) [P13]
+#       Missed M2 (1 mob):  world (-3495, -1442)                 -> map (0.2545, 0.4887) [P6]
+#       Missed M3 (1 mob):  world (-3423, -1603)                 -> map (0.2934, 0.4626) [P8]
+#       Missed M4 (1 mob):  world (-3334, -1575)                 -> map (0.2866, 0.4303) [P10]
 #   - 44 dry-land (Z>=8.0) Lv21-25 pure melee targets within 55 yd (23 Mottled Raptor Lv22-23,
 #     16 Mottled Screecher Lv24-25, 4 Black Ooze Lv23-24, 1 Wetlands Crocolisk Lv23-24;
 #     46 total across the full greenbelt): 0% caster, 0 elites, 0 Lv26+.
@@ -461,14 +465,14 @@ WETLANDS_GREENBELT_LOOP = (
     (0.2320, 0.5380),  # P3:  Mid-south Raptor flat (approach into Nest 2)
     (0.2407, 0.5254),  # P4:  High-density Raptor Nest 2 (3 raptors, world -3596,-1385; pause-scan & clear)
     (0.2420, 0.5020),  # P5:  Central dry spine
-    (0.2560, 0.4880),  # P6:  Mid-east Screecher/Raptor pocket
+    (0.2545, 0.4887),  # P6:  Mid-east Screecher/Raptor pocket (covers missed M2 world -3495,-1442)
     (0.2740, 0.4660),  # P7:  East-central dry corridor (Raptor/Ooze)
-    (0.2950, 0.4560),  # P8:  NE-south Screecher pocket (97+ yd W of Scytheclaw ridge)
+    (0.2934, 0.4626),  # P8:  NE-south Screecher/Raptor pocket (covers missed M3 world -3423,-1603; 85+ yd W of Scytheclaw)
     (0.2960, 0.4360),  # P9:  Far NE Raptor/Screecher turnaround
-    (0.2820, 0.4260),  # P10: North-east Raptor ridge (108+ yd S of Mirelow/Bluegill)
+    (0.2866, 0.4303),  # P10: North-east Raptor ridge (covers missed M4 world -3334,-1575; 130+ yd S of Mirelow)
     (0.2660, 0.4360),  # P11: North-central dry bench (Raptor/Crocolisk)
     (0.2500, 0.4660),  # P12: Mid-north return (east of Fen Dweller pond)
-    (0.2340, 0.4860),  # P13: West-central dry return (Raptor/Ooze)
+    (0.2318, 0.4891),  # P13: West-central dry return (covers missed M1 2-mob pocket world -3496,-1348; 106+ yd from Fen pond)
     (0.2210, 0.5160),  # P14: West-mid Raptor/Ooze edge (dry Z=10-12)
     (0.2245, 0.5500),  # P15: North staging pull for Raptor Nest 1 (23 yd N of 4-raptor cluster)
     (0.2244, 0.5584),  # P16: High-density Raptor Nest 1 (4 raptors, world -3686..-3688,-1317..-1318; sweep & clear)
@@ -733,6 +737,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             second_mob_execute_commits=0,
             kite_blink_attempts=0,
             kite_blink_succeeded=0,
+            cast_spell_failed_retries=0,
             combat_frame_read_retries=0,
             combat_frame_read_recoveries=0,
             combat_frame_read_failures=0,
@@ -1531,6 +1536,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             retreat_config=policy_cfg.retreat,
             max_level_delta=cfg.target_policy.max_target_level_delta,
             target_max_hp=cfg.target_policy.max_health,
+            recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -1569,6 +1575,16 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             actions=out.get('actions', []),
             decision=out.get('decision'),
             fight_outcome=getattr(ambush_fight, 'outcome', None),
+            last_error_reason=int(
+                out.get('last_error_reason', 0)
+                or (getattr(ambush_fight, 'last_error_reason', 0) if ambush_fight is not None else 0)
+                or after.get('last_error_reason', 0)
+                or 0
+            ),
+            cast_spell_failed_retries=int(
+                out.get('cast_spell_failed_retries', 0)
+                or (getattr(ambush_fight, 'cast_spell_failed_retries', 0) if ambush_fight is not None else 0)
+            ),
             retreat_mode=ret_info.get('retreat_mode'),
             retreat_reason=ret_info.get('retreat_reason'),
             retreat_river_bank=ret_info.get('retreat_river_bank'),
@@ -1784,6 +1800,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 if c.get('spell') == 'fire_blast' and c.get('result') == 'succeeded'
             ],
             facing_turns=len(res.facing_turns),
+            last_error_reason=int(getattr(res, 'last_error_reason', 0) or after.get('last_error_reason', 0) or 0),
+            cast_spell_failed_retries=int(getattr(res, 'cast_spell_failed_retries', 0) or 0),
             hp_before=cur_state.get('health'),
             hp_after=after.get('health'),
             start_pos=list(xy(cur_state)),

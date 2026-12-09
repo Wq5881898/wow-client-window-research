@@ -16516,10 +16516,32 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
         self.assertEqual(reason, 'attacker_bound_by_threat')
         self.assertLess(now[0], 0.1)
 
-        # 2. THREAT_UNKNOWN (255) must NOT trigger threat fast bind.
+        # 2. Explicit low threat (0 or 1) must NOT trigger threat fast bind or range fallback.
+        for low_t in (0, 1):
+            st_low_t = dict(st_charge, threat=low_t)
+            now_u = [0.0]
+            _s2, bound2, reason2 = acquire_wilderness_attacker(
+                st_low_t,
+                read=lambda s=st_low_t: s,
+                send=lambda _vk, _d: None,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                combat_config=CombatKiteConfig(),
+                target_max_hp=820,
+                budget=0.3,
+                rear_turn=False,
+                clock=lambda: now_u[0],
+                sleep=lambda dt: now_u.__setitem__(0, now_u[0] + dt),
+                lease_type=InstantLease,
+            )
+            self.assertIsNone(bound2)
+            self.assertEqual(reason2, 'binding_timeout')
+
+        # 2b. Solo THREAT_UNKNOWN (255) fallback binds safely as attacker_bound_by_range_combat
+        # when HP >= 80%, combat=True, target_exists, spell_range==1, single mob, not recently killed.
         st_unk = dict(st_charge, threat=255)
-        now_u = [0.0]
-        _s2, bound2, reason2 = acquire_wilderness_attacker(
+        now_fb = [0.0]
+        _sfb, bound_fb, reason_fb = acquire_wilderness_attacker(
             st_unk,
             read=lambda: st_unk,
             send=lambda _vk, _d: None,
@@ -16527,14 +16549,78 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
             multiple=lambda _s, _g: False,
             combat_config=CombatKiteConfig(),
             target_max_hp=820,
-            budget=0.3,
+            budget=0.5,
             rear_turn=False,
-            clock=lambda: now_u[0],
-            sleep=lambda dt: now_u.__setitem__(0, now_u[0] + dt),
+            clock=lambda: now_fb[0],
+            sleep=lambda dt: now_fb.__setitem__(0, now_fb[0] + dt),
             lease_type=InstantLease,
         )
-        self.assertIsNone(bound2)
-        self.assertEqual(reason2, 'binding_timeout')
+        self.assertEqual(bound_fb, '0xCHARGING_RAPTOR')
+        self.assertEqual(reason_fb, 'attacker_bound_by_range_combat')
+
+        # 2c. THREAT_UNKNOWN (255) fallback MUST reject multi-mob, out-of-range, and recently-killed GUIDs.
+        now_m = [0.0]
+        _sm, bound_m, reason_m = acquire_wilderness_attacker(
+            st_unk,
+            read=lambda: st_unk,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            budget=0.3,
+            rear_turn=False,
+            clock=lambda: now_m[0],
+            sleep=lambda dt: now_m.__setitem__(0, now_m[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound_m)
+        self.assertEqual(reason_m, 'binding_timeout')
+
+        now_k = [0.0]
+        _sk, bound_k, reason_k = acquire_wilderness_attacker(
+            st_unk,
+            read=lambda: st_unk,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            recently_killed_guids={'0xCHARGING_RAPTOR'},
+            budget=0.3,
+            rear_turn=False,
+            clock=lambda: now_k[0],
+            sleep=lambda dt: now_k.__setitem__(0, now_k[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound_k)
+        self.assertEqual(reason_k, 'binding_timeout')
+
+        # 2d. Stale attacker_guid from a recently killed mob must NOT block binding the new live mob!
+        st_after_kill = dict(
+            st_unk,
+            attacker_guid='0xDEAD_MOB_1',
+            attacker_serial=9,
+            attacker_at=950,
+        )
+        now_ak = [0.0]
+        _sak, bound_ak, reason_ak = acquire_wilderness_attacker(
+            st_after_kill,
+            read=lambda: st_after_kill,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            recently_killed_guids={'0xDEAD_MOB_1'},
+            budget=0.5,
+            rear_turn=False,
+            clock=lambda: now_ak[0],
+            sleep=lambda dt: now_ak.__setitem__(0, now_ak[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(bound_ak, '0xCHARGING_RAPTOR')
+        self.assertEqual(reason_ak, 'attacker_bound_by_range_combat')
 
         # 3. Low HP (< 80%) must NOT trigger threat fast bind.
         st_low = dict(st_charge, health=750, max_health=998)
@@ -16639,6 +16725,180 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
             self.assertGreaterEqual((wp[0] - 0.2140) * (loc_l - loc_r), 40.0)
             self.assertGreaterEqual((0.3058 - wp[0]) * (loc_l - loc_r), 250.0)
             self.assertGreaterEqual((wp[1] - 0.4001) * (loc_t - loc_b), 340.0)
+
+        # User-reported 4 missed-mob pockets must all be covered smoothly within 1.0 yd & safe bounds:
+        missed_world = (
+            (-3496.0, -1348.0),  # M1 (2 mobs) -> P13
+            (-3495.0, -1442.0),  # M2 (1 mob)  -> P6
+            (-3423.0, -1603.0),  # M3 (1 mob)  -> P8
+            (-3334.0, -1575.0),  # M4 (1 mob)  -> P10
+        )
+        for wx, wy in missed_world:
+            mp = ((loc_l - wy) / (loc_l - loc_r), (loc_t - wx) / (loc_t - loc_b))
+            self.assertLessEqual(min(yd_dist(mp, wp) for wp in WETLANDS_GREENBELT_LOOP), 1.0)
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WETLANDS, pos_x=mp[0], pos_y=mp[1])
+            self.assertTrue(wetlands_greenbelt_escape_bounds(st))
+            self.assertFalse(wetlands_greenbelt_escape_bounds.hard_danger_fn(st))
+            self.assertGreaterEqual((0.3058 - mp[0]) * (loc_l - loc_r), 50.0)
+            self.assertGreaterEqual((mp[1] - 0.4001) * (loc_t - loc_b), 80.0)
+
+    def test_cast_spell_failed_bounded_retry_with_facing_and_error_reason_logging(self):
+        from wowclient.combat import engage_single_target, handle_ambush
+        from wowclient.constants import (
+            EVENT_CAST_FAILED,
+            EVENT_CAST_START,
+            SPELL_FROSTBOLT,
+            VK_3,
+        )
+        from client_ambush_response import AmbushResponse
+
+        bar = ActionBarConfig(prefer_frostbolt=True, fire_blast_key=None, icy_veins_key=None, frost_nova_key=None)
+
+        def run_case(*, fail_times, player_hp=880, max_hp=998, err_reason=7, via_ambush=False):
+            now = [10.0]
+            seq = [1]
+            ev_serial = [10]
+            events = []
+            cast_attempts = [0]
+            mob_hp = [200]
+            facing = [0.0]
+            turns = []
+
+            def send(vk, down):
+                if not down:
+                    return
+                if vk in (0x25, 0x27):
+                    facing[0] = (facing[0] + (math.pi if vk == 0x25 else -math.pi)) % math.tau
+                    turns.append(vk)
+                    return
+                if vk == VK_3:
+                    cast_attempts[0] += 1
+                    ev_serial[0] += 1
+                    if cast_attempts[0] <= fail_times:
+                        events.append(dict(
+                            serial=ev_serial[0],
+                            kind=EVENT_CAST_FAILED,
+                            spell=SPELL_FROSTBOLT,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        ))
+                    else:
+                        events.append(dict(
+                            serial=ev_serial[0],
+                            kind=EVENT_CAST_START,
+                            spell=SPELL_FROSTBOLT,
+                            at=int(now[0] * 1000),
+                            reason=0,
+                        ))
+                        mob_hp[0] = 0
+
+            def read():
+                seq[0] += 1
+                now[0] += 0.03
+                dead_t = mob_hp[0] <= 0
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(now[0] * 1000),
+                    level=24,
+                    health=player_hp,
+                    max_health=max_hp,
+                    power=1500,
+                    max_power=2100,
+                    combat=not dead_t,
+                    facing=facing[0],
+                    target_guid='0xMOB_RETRY',
+                    target_exists=not dead_t,
+                    target_attackable=not dead_t,
+                    target_dead=dead_t,
+                    target_class=1,
+                    target_level=24,
+                    target_health=mob_hp[0],
+                    target_max_health=600,
+                    target_attacking_player=not dead_t,
+                    spell_range=1,
+                    spell_learned=True,
+                    known_spells=[116, 133, 168],
+                    event_serial=ev_serial[0],
+                    events=events[-4:],
+                    last_error_reason=err_reason,
+                    xp=20771 if not dead_t else 20944,
+                )
+
+            if via_ambush:
+                amb = AmbushResponse()
+                out = handle_ambush(
+                    read(),
+                    'patrol_second_add_kite',
+                    ambush_state=amb,
+                    read=read,
+                    send=send,
+                    running=lambda: True,
+                    multiple=lambda _s, _g: False,
+                    action_bar=bar,
+                    kite_mode=True,
+                    target_max_hp=820,
+                    clock=lambda: now[0],
+                    sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                    lease_type=InstantLease,
+                )
+                return out, cast_attempts[0], turns
+
+            res = engage_single_target(
+                read(),
+                '0xMOB_RETRY',
+                read=read,
+                send=send,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                action_bar=bar,
+                error_grace_s=0.05,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+            return res, cast_attempts[0], turns
+
+        # 1. Single cast_spell_failed at safe HP (88%) recovers on retry #1 WITHOUT turning!
+        r1, att1, turns1 = run_case(fail_times=1, player_hp=880, err_reason=7)
+        self.assertEqual(r1.outcome, 'out_of_combat')
+        self.assertEqual(r1.xp_gain, 173)
+        self.assertEqual(r1.cast_spell_failed_retries, 1)
+        self.assertEqual(r1.last_error_reason, 7)
+        self.assertEqual(att1, 2)
+        self.assertEqual(turns1, [])
+
+        # 2. Two consecutive spell_failed at safe HP triggers facing adjust on retry #2 and succeeds!
+        r2, att2, turns2 = run_case(fail_times=2, player_hp=880, err_reason=9)
+        self.assertEqual(r2.outcome, 'out_of_combat')
+        self.assertEqual(r2.cast_spell_failed_retries, 2)
+        self.assertEqual(r2.last_error_reason, 9)
+        self.assertEqual(att2, 3)
+        self.assertGreaterEqual(len(turns2), 1)
+
+        # 3. Persistent spell_failed exhausts bounded 3 retries and exits cleanly as cast_spell_failed.
+        r3, att3, _turns3 = run_case(fail_times=10, player_hp=880, err_reason=11)
+        self.assertEqual(r3.outcome, 'cast_spell_failed')
+        self.assertEqual(r3.cast_spell_failed_retries, 3)
+        self.assertEqual(r3.last_error_reason, 11)
+        self.assertEqual(att3, 4)
+
+        # 4. Unsafe HP (< 50%) must NOT retry spell_failed (zero tolerance retreat).
+        r4, att4, _turns4 = run_case(fail_times=1, player_hp=450, max_hp=998, err_reason=7)
+        self.assertEqual(r4.outcome, 'cast_spell_failed')
+        self.assertEqual(r4.cast_spell_failed_retries, 0)
+        self.assertEqual(att4, 1)
+
+        # 5. Through handle_ambush (patrol_second_add_kite), recovers on retry without retreating & logs metadata.
+        out5, att5, _ = run_case(fail_times=1, player_hp=900, err_reason=6, via_ambush=True)
+        self.assertEqual(out5['actions'], ['fight'])
+        self.assertEqual(out5['cast_spell_failed_retries'], 1)
+        self.assertEqual(out5['last_error_reason'], 6)
+        self.assertEqual(att5, 2)
+
+        # 6. Probe Lua uses UnitThreatSituation("player", "target") with fallback to ("player").
+        lua_text = (Path(__file__).resolve().parent.parent / 'probes' / 'WowProbeWotLK' / 'WowProbeLive.lua').read_text(encoding='utf-8')
+        self.assertIn('pcall(UnitThreatSituation, "player", "target")', lua_text)
+        self.assertIn('pcall(UnitThreatSituation, "player")', lua_text)
 
 
 if __name__ == '__main__':
