@@ -573,7 +573,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
         return rec
 
     runtime.phase('talents_open_frame')
-    runtime.io.press(VK_N, 0.08)
+    runtime.tap_key(VK_N)
     runtime.sleep(0.55)
     runtime.io.capture(runtime.telemetry.capture, 'talents_open.png')
 

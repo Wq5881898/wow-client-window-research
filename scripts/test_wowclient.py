@@ -15857,11 +15857,13 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
             def __init__(self):
                 self.running = True
                 self.io = SimpleNamespace(
-                    press=lambda vk, dt=0.05: pressed.append(vk),
                     capture=lambda *_a, **_k: None,
                 )
                 self.telemetry = SimpleNamespace(capture=lambda: None)
                 self.latest = make_state(seq=1, level=24, combat=False)
+
+            def tap_key(self, vk, **_kw):
+                pressed.append(vk)
 
             def phase(self, _name):
                 pass
