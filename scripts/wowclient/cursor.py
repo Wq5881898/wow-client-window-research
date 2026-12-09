@@ -137,6 +137,17 @@ def reset_cursor_to_viewport(*, read, move_rel, active, max_pulses=10,
 TELEMETRY_STRIP_AVOID_Y = (286.0, 318.0)
 
 
+def _cursor_on_avoid_strip(state, ty, avoid_y_band):
+    """True when target `ty` is safely outside `avoid_y_band` yet cursor `ui_cursor_y` sits inside it."""
+    if avoid_y_band is None:
+        return False
+    lo, hi = avoid_y_band
+    if lo <= ty <= hi:
+        return False
+    cy = state.get('ui_cursor_y')
+    return cy is not None and lo <= cy <= hi
+
+
 def aim_ui_point(target_raw_xy, *, read, move_rel, active,
                  focus_check=None, tolerance=8.0, max_steps=28,
                  budget=4.5, initial_gain=None, strip_nudge=None,
@@ -156,8 +167,9 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
     if state.get('protocol', 0) < 15 or 'ui_cursor_x' not in state:
         return CursorResult(False, 'cursor_telemetry_unavailable', state, target_raw=target_raw_xy)
 
+    tx, ty = float(target_raw_xy[0]), float(target_raw_xy[1])
     trace = []
-    if focus_check is not None and focus_check(state):
+    if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
         return CursorResult(True, 'already_focused', state, steps=0, target_raw=target_raw_xy, trace=trace)
 
     # Step 1: recover out-of-bounds internal cursor (e.g. 8192, -5596 or -17060).
@@ -170,7 +182,7 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
         if not ok:
             return CursorResult(False, 'cursor_out_of_bounds_unrecovered', state,
                                 steps=len(trace), target_raw=target_raw_xy, trace=trace)
-        if focus_check is not None and focus_check(state):
+        if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
             return CursorResult(True, 'focused_after_reset', state,
                                 steps=len(trace), target_raw=target_raw_xy, trace=trace)
 
@@ -182,7 +194,6 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
         gain_x, gain_y = 1.0, -1.0
         cal_x, cal_y = False, False
 
-    tx, ty = float(target_raw_xy[0]), float(target_raw_xy[1])
     steps = 0
     zero_motion_streak = 0
 
@@ -194,10 +205,10 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
         cx, cy = state['ui_cursor_x'], state['ui_cursor_y']
         ex, ey = tx - cx, ty - cy
 
-        if focus_check is not None and focus_check(state):
+        if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
             return CursorResult(True, 'focused', state, steps=steps, target_raw=target_raw_xy, trace=trace)
 
-        min_step = 1 + zero_motion_streak
+        min_step = 1 if zero_motion_streak == 0 else min(16, 1 << zero_motion_streak)
         if abs(ex) <= tolerance and abs(ey) <= tolerance:
             if focus_check is None:
                 return CursorResult(True, 'aligned', state, steps=steps, target_raw=target_raw_xy, trace=trace)
@@ -299,11 +310,11 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
                                     steps=steps, target_raw=target_raw_xy, trace=trace)
             continue
 
-        if zero_motion_streak >= 4:
+        if zero_motion_streak >= 5:
             return CursorResult(False, 'cursor_unresponsive', state,
                                 steps=steps, target_raw=target_raw_xy, trace=trace)
 
-    if focus_check is not None and focus_check(state):
+    if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
         return CursorResult(True, 'focused', state, steps=steps, target_raw=target_raw_xy, trace=trace)
     return CursorResult(False, 'step_budget_exhausted', state,
                         steps=steps, target_raw=target_raw_xy, trace=trace)
@@ -332,9 +343,10 @@ def aim_and_click(target_raw_xy, *, read, move_rel, click, active,
     # Confirm focus still holds on a fresh advancing frame before submitting click.
     state = aim_res.state
     token = (state['sequence'], state['game_ms'])
+    confirm_nudge_dy = 40 if float(target_raw_xy[1]) < TELEMETRY_STRIP_AVOID_Y[0] else -40
     confirmed, _ = _wait_next_frame(
         read, token, active, clock() + 0.75, clock, sleep,
-        strip_nudge=strip_nudge,
+        strip_nudge=strip_nudge, strip_nudge_dy=confirm_nudge_dy,
     )
     if confirmed is None or not active() or not focus_check(confirmed):
         return CursorResult(

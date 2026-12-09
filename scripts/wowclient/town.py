@@ -61,7 +61,12 @@ DEFAULT_TRAINER_SKILL_2_CANDIDATES = (
     (132, 214),
     (132, 232),
 )
-UIPARENT_TRAINER_TRAIN_BTN = (226, 532)
+UIPARENT_TRAINER_TRAIN_BTN = (226, 530)
+DEFAULT_TRAINER_TRAIN_BTN_CANDIDATES = (
+    UIPARENT_TRAINER_TRAIN_BTN,
+    (226, 531),
+    (226, 532),
+)
 UIPARENT_TRAINER_CLOSE = (340, 127)
 
 # Safe world scan grids (all y <= 600 so cursor stays strictly above telemetry strip raw_y 286..318).
@@ -515,7 +520,16 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
 
         before_st = _read_advancing(runtime)
         before_money = before_st.get('money', 0)
-        btn = click_named_button(runtime, UIPARENT_TRAINER_TRAIN_BTN, 'ClassTrainerTrainButton', budget=4.5)
+        btn = None
+        for train_xy in DEFAULT_TRAINER_TRAIN_BTN_CANDIDATES:
+            btn = click_named_button(runtime, train_xy, 'ClassTrainerTrainButton', budget=4.5)
+            if btn['ok'] or btn['reason'] not in (
+                'focus_lost_before_click',
+                'frame_timeout_during_aim',
+                'focus_mismatch_at_target',
+            ):
+                break
+            runtime.sleep(0.15)
         if btn['ok']:
             runtime.sleep(interval_s)
         after_st = _read_advancing(runtime)
@@ -530,6 +544,9 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
             reselected=just_selected,
             button_ok=bool(btn['ok']),
             button_reason=btn['reason'],
+            button_cursor=btn.get('cursor'),
+            button_observed_hash=btn.get('observed_hash'),
+            button_steps=btn.get('steps'),
             money_before=before_money,
             money_after=after_money,
             spent=spent,

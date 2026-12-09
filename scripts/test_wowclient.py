@@ -15590,6 +15590,152 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertEqual(rec['logout_fallback'], 'chat_logout')
         self.assertEqual(rec['menu_button_error'], 'menu_button_budget_exhausted')
 
+    def test_aim_ui_point_skips_early_focus_inside_avoid_y_band_and_escalates_zero_motion(self):
+        from wowclient.cursor import aim_ui_point
+
+        pos = [206.0, 294.0]  # Starts inside TELEMETRY_STRIP_AVOID_Y (286..318)
+        seq = [1]
+        now = [0.0]
+        moves = []
+
+        def read():
+            seq[0] += 1
+            now[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=10000 + seq[0] * 50,
+                ui_cursor_x=int(round(pos[0])),
+                ui_cursor_y=int(round(pos[1])),
+                mouse_focus_hash=26794 if 283.0 <= pos[1] <= 298.0 else 24312,
+            )
+
+        def move_rel(dx, dy):
+            moves.append((dx, dy))
+            # Simulate Windows pointer deadzone: |dy| < 4 produces zero UI displacement.
+            if abs(dx) >= 4:
+                pos[0] += dx * 0.75
+            if abs(dy) >= 4:
+                pos[1] -= dy * 0.75
+
+        res = aim_ui_point(
+            (205.89, 285.15),
+            read=read,
+            move_rel=move_rel,
+            active=lambda: True,
+            focus_check=lambda s: s.get('mouse_focus_hash') == 26794,
+            tolerance=3.5,
+            max_steps=16,
+            budget=5.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        )
+        self.assertTrue(res.ok, res)
+        self.assertLess(res.state['ui_cursor_y'], 286.0)
+        # Verify exponential escalation broke through the <4 deadzone without cursor_unresponsive.
+        self.assertTrue(any(abs(dy) >= 4 for _, dy in moves), moves)
+
+    def test_aim_and_click_confirm_strip_nudge_directs_toward_below_strip_target(self):
+        from wowclient.cursor import aim_and_click
+
+        seq = [1]
+        now = [0.0]
+        reads = [0]
+        nudges = []
+        clicked = []
+
+        def read():
+            reads[0] += 1
+            seq[0] += 1
+            now[0] += 0.05
+            # Second read (confirm frame) simulates brief strip occlusion.
+            if reads[0] == 2:
+                raise RuntimeError('capture interrupted')
+            return make_state(
+                seq=seq[0],
+                game_ms=20000 + seq[0] * 50,
+                ui_cursor_x=206,
+                ui_cursor_y=285,
+                mouse_focus_hash=26794,
+            )
+
+        res = aim_and_click(
+            (205.89, 285.15),
+            read=read,
+            move_rel=lambda dx, dy: None,
+            click=lambda: clicked.append(True),
+            active=lambda: True,
+            focus_check=lambda s: s.get('mouse_focus_hash') == 26794,
+            strip_nudge=lambda dx, dy: nudges.append((dx, dy)),
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        )
+        self.assertTrue(res.ok, res)
+        self.assertEqual(clicked, [True])
+        self.assertEqual(nudges, [(0, 40)])
+
+    def test_train_at_mage_trainer_retries_transient_train_button_focus_loss(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from client_live_state import name_hash
+        import wowclient.town as town_mod
+
+        sim = {'money': 10000, 'seq': 1, 'train_attempts': 0, 'trained_once': False}
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+                self.latest = make_state(seq=1, money=sim['money'])
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return float(sim['seq']) * 0.1
+
+            def sleep(self, _dt):
+                pass
+
+            def read(self, allow_ui_open=True):
+                sim['seq'] += 1
+                self.latest = make_state(seq=sim['seq'], money=sim['money'])
+                return self.latest
+
+        def fake_click(runtime, target_xy, button_name, **kwargs):
+            st = runtime.read()
+            base = dict(
+                button_name=button_name,
+                expected_hash=name_hash(button_name),
+                observed_hash=name_hash(button_name),
+                cursor=[205, 285],
+                target_raw=[205.89, 285.15],
+                steps=2,
+                state=st,
+            )
+            if button_name == 'ClassTrainerSkill2':
+                return dict(base, ok=not sim['trained_once'], reason='clicked' if not sim['trained_once'] else 'focus_mismatch_at_target', clicked=not sim['trained_once'])
+            if button_name == 'ClassTrainerTrainButton':
+                sim['train_attempts'] += 1
+                if sim['train_attempts'] == 1:
+                    return dict(base, ok=False, reason='focus_lost_before_click', clicked=False, observed_hash=24312)
+                if not sim['trained_once']:
+                    sim['trained_once'] = True
+                    sim['money'] -= 3800
+                return dict(base, ok=True, reason='clicked', clicked=True)
+            return dict(base, ok=True, reason='clicked', clicked=True)
+
+        with patch.object(town_mod, 'interact_with_target_npc', side_effect=lambda rt, npc, **kw: dict(ok=True, reason='interacted', npc_name=npc, state=rt.read())), \
+             patch.object(town_mod, 'send_chat_command', side_effect=lambda rt, txt, **kw: dict(ok=True, reason='sent', state=rt.read())), \
+             patch.object(town_mod, 'click_named_button', side_effect=fake_click):
+            rec = town_mod.train_at_mage_trainer(_FakeRT(), max_trains=5, train_interval_s=1.35)
+
+        self.assertEqual(rec['result'], 'trained')
+        self.assertEqual(rec['spells_trained'], 1)
+        self.assertEqual(rec['total_spent'], 3800)
+        self.assertEqual(rec['trained'][0]['button_cursor'], [205, 285])
+        self.assertEqual(rec['trained'][0]['button_steps'], 2)
+
 
 if __name__ == '__main__':
     unittest.main()
