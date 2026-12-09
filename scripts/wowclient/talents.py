@@ -56,7 +56,9 @@ UIPARENT_TALENT_CLOSE_CANDIDATES = (
 TALENT_TAB_CANDIDATES = {
     1: ((55, 540), (60, 532), (60, 548), (70, 540), (60, 162)),
     2: ((130, 540), (135, 532), (135, 548), (120, 540), (140, 162)),
-    3: ((205, 540), (210, 532), (210, 548), (190, 540), (220, 540), (220, 162)),
+    # Observed Tab3 focus at raw (140, 271) on the current 843-unit UI;
+    # the wider fallback points can land on Tab4 instead.
+    3: ((154, 546), (205, 540), (210, 532), (210, 548), (190, 540), (220, 540), (220, 162)),
 }
 
 UIPARENT_TALENT_LEARN_CANDIDATES = (
