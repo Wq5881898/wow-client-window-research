@@ -16900,6 +16900,173 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
         self.assertIn('pcall(UnitThreatSituation, "player", "target")', lua_text)
         self.assertIn('pcall(UnitThreatSituation, "player")', lua_text)
 
+    def test_active_attackers_filters_recently_killed_within_2200ms(self):
+        """Regression for 15:02:10 dead-mob resurrection count -> false too_many_remaining_adds."""
+        from wowclient.owner import ClientRuntime
+
+        now = [100.0]
+        rt = ClientRuntime.__new__(ClientRuntime)
+        rt.clock = lambda: now[0]
+        rt.attackers = {'0xDEAD_MOB_1': 99.5, '0xALIVE_MOB_2': 99.8}
+        rt._recently_killed = {}
+        rt._ignored_attacker_serial = None
+
+        # Kill Mob 1 and remove it from active tracker; state still carries Mob 1's attacker_guid
+        # from a melee hit 500ms (< 2200ms) prior to death.
+        rt.remove_attacker('0xDEAD_MOB_1')
+        after_state = make_state(
+            combat=True,
+            game_ms=50_500,
+            attacker_guid='0xDEAD_MOB_1',
+            attacker_at=50_000,
+            attacker_serial=42,
+            target_guid='0x0000000000000000',
+            target_dead=False,
+        )
+
+        active = rt.active_attackers(state=after_state, primary_guid=None)
+        self.assertEqual(active, {'0xALIVE_MOB_2'})
+        self.assertEqual(rt.attacker_count(state=after_state, primary_guid=None), 1)
+        self.assertFalse(rt.multiple_attackers(after_state, '0xALIVE_MOB_2'))
+
+        # Even if attacker_guid stays dead mob on subsequent frames, active_attackers never resurrects it,
+        # while a genuinely live 3rd mob (not killed) is still counted.
+        rt.attackers['0xALIVE_MOB_3'] = 99.9
+        self.assertEqual(rt.active_attackers(state=after_state, primary_guid=None), {'0xALIVE_MOB_2', '0xALIVE_MOB_3'})
+        self.assertEqual(rt.attacker_count(state=after_state, primary_guid=None), 2)
+
+    def test_engage_single_target_recovers_from_post_first_cast_out_of_range(self):
+        """Regression for 15:06:00: first Frostbolt in flight/slowing mob at 30-33yd edge -> spell_range=0."""
+        from wowclient.constants import EVENT_CAST_START, SPELL_FROSTBOLT, VK_3
+
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            fire_blast_key=None,
+            icy_veins_key=None,
+            frost_nova_key=None,
+            blink_key=None,
+        )
+
+        def run_oor_case(*, recover_at_s, combat_during_flight=False, drop_hp_during_wait=False):
+            now = [10.0]
+            casts = [0]
+            seq = [1]
+            ev_serial = [10]
+            events = []
+            w_presses = []
+            cast_started_at = [None]
+            oor_started_at = [None]
+            target_hp = [600]
+
+            def send(vk, down):
+                if not down:
+                    return
+                if vk == VK_W:
+                    w_presses.append(now[0])
+                if vk == VK_3:
+                    casts[0] += 1
+                    ev_serial[0] += 1
+                    cast_started_at[0] = now[0]
+                    events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
+                    if casts[0] == 1:
+                        oor_started_at[0] = now[0] + 0.25
+                    else:
+                        target_hp[0] = 0
+
+            def read():
+                seq[0] += 1
+                casting_now = (
+                    cast_started_at[0] is not None
+                    and casts[0] == 1
+                    and (now[0] - cast_started_at[0]) < 0.25
+                )
+                dead_t = target_hp[0] <= 0
+                in_oor = (
+                    oor_started_at[0] is not None
+                    and casts[0] == 1
+                    and not casting_now
+                    and not dead_t
+                    and (now[0] - oor_started_at[0]) < recover_at_s
+                )
+                in_combat = (
+                    not dead_t
+                    and casts[0] >= 1
+                    and not casting_now
+                    and (combat_during_flight or (oor_started_at[0] is not None and (now[0] - oor_started_at[0]) >= 0.45))
+                )
+                hp = 200 if (drop_hp_during_wait and in_oor and (now[0] - oor_started_at[0]) >= 0.3) else 980
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(now[0] * 1000) + 1000,
+                    level=25,
+                    health=hp,
+                    max_health=1015,
+                    power=1800,
+                    max_power=2200,
+                    combat=in_combat,
+                    dead=False,
+                    casting=casting_now,
+                    speed=0.0,
+                    spell_range=(0 if in_oor else 1),
+                    spell_learned=True,
+                    target_guid='0xMOB_EDGE',
+                    target_exists=not dead_t,
+                    target_dead=dead_t,
+                    target_attackable=not dead_t,
+                    target_health=target_hp[0],
+                    target_max_health=600,
+                    target_level=24,
+                    known_spells=[116, 133, 168],
+                    event_serial=ev_serial[0],
+                    events=events[-4:],
+                    xp=20 if not dead_t else 185,
+                )
+
+            res = engage_single_target(
+                read(),
+                '0xMOB_EDGE',
+                read=read,
+                send=send,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                action_bar=bar,
+                error_grace_s=0.05,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+            return res, casts[0], w_presses
+
+        # 1. Bolt in flight (combat=False initially), mob steps outside 33yd for 1.8s then chilled
+        #    mob walks back into range (with bounded forward step at >=1.0s) -> resumes & kills!
+        r1, c1, w1 = run_oor_case(recover_at_s=1.8, combat_during_flight=False)
+        self.assertEqual(r1.outcome, 'out_of_combat')
+        self.assertEqual(r1.xp_gain, 165)
+        self.assertEqual(c1, 2)
+        self.assertEqual(r1.skill_stats['out_of_range_recoveries'], 1)
+        self.assertEqual(r1.skill_stats['out_of_range_close_steps'], 1)
+        self.assertEqual(len(w1), 1)
+
+        # 2. Fast recovery (<1.0s) recovers passively WITHOUT needing VK_W step.
+        r2, c2, w2 = run_oor_case(recover_at_s=0.6, combat_during_flight=True)
+        self.assertEqual(r2.outcome, 'out_of_combat')
+        self.assertEqual(r2.xp_gain, 165)
+        self.assertEqual(c2, 2)
+        self.assertEqual(r2.skill_stats['out_of_range_recoveries'], 1)
+        self.assertEqual(w2, [])
+
+        # 3. Persistent out_of_range (>3.5s) still exits cleanly as out_of_range.
+        r3, c3, w3 = run_oor_case(recover_at_s=10.0, combat_during_flight=True)
+        self.assertEqual(r3.outcome, 'out_of_range')
+        self.assertEqual(c3, 1)
+        self.assertEqual(len(w3), 1)
+
+        # 4. Low HP safety guardrail during OOR wait aborts immediately instead of waiting/stepping.
+        r4, c4, w4 = run_oor_case(recover_at_s=2.0, combat_during_flight=True, drop_hp_during_wait=True)
+        self.assertEqual(r4.outcome, 'low_health_or_budget')
+        self.assertEqual(c4, 1)
+        self.assertEqual(w4, [])
+
 
 if __name__ == '__main__':
     unittest.main()

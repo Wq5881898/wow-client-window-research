@@ -404,8 +404,9 @@ class ClientRuntime:
         att_serial = state.get('attacker_serial')
         if att_serial and state.get('combat') and att_serial != self._ignored_attacker_serial:
             age_ms = (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32)
-            if age_ms < 2200 and state.get('attacker_guid', ZERO_GUID) != ZERO_GUID:
-                self.attackers[state['attacker_guid']] = self.clock()
+            att_guid = state.get('attacker_guid', ZERO_GUID)
+            if age_ms < 2200 and att_guid != ZERO_GUID and att_guid not in self.recently_killed_guids():
+                self.attackers[att_guid] = self.clock()
         if self.was_dead is not None and state.get('dead') and not self.was_dead:
             self.deaths += 1
             self.report['deaths'] = self.deaths
@@ -470,6 +471,9 @@ class ClientRuntime:
                     active.add(primary_guid)
         elif primary_guid and primary_guid != ZERO_GUID and active:
             active.add(primary_guid)
+        killed = self.recently_killed_guids()
+        if killed:
+            active -= killed
         return active
 
     def attacker_count(self, state=None, primary_guid=None, window_s=6.0):
@@ -497,7 +501,11 @@ class ClientRuntime:
 
     def multiple_attackers(self, _state, guid, window_s=6.0):
         now = self.clock()
-        return any(other != guid and (now - seen_at) < window_s for other, seen_at in self.attackers.items())
+        killed = self.recently_killed_guids()
+        return any(
+            other != guid and other not in killed and (now - seen_at) < window_s
+            for other, seen_at in self.attackers.items()
+        )
 
     def clear_attackers(self):
         self.attackers.clear()

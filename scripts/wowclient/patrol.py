@@ -738,6 +738,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             kite_blink_attempts=0,
             kite_blink_succeeded=0,
             cast_spell_failed_retries=0,
+            out_of_range_recoveries=0,
+            out_of_range_close_steps=0,
             combat_frame_read_retries=0,
             combat_frame_read_recoveries=0,
             combat_frame_read_failures=0,
@@ -1644,6 +1646,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 if hasattr(runtime, 'attacker_count')
                 else 1
             )
+            rem_guids = (
+                sorted(runtime.active_attackers(after, None))
+                if hasattr(runtime, 'active_attackers')
+                else []
+            )
             dec2 = decide_second_mob_action(
                 after,
                 remaining_attackers=rem_count,
@@ -1667,6 +1674,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     max_power=dec2.get('max_power'),
                     mana_pct=dec2.get('mana_pct'),
                     remaining_attackers=dec2['remaining_attackers'],
+                    remaining_attacker_guids=rem_guids,
                     nova_ready=dec2['nova_ready'],
                     blink_ready=dec2['blink_ready'],
                     target_in_execute=dec2['target_in_execute'],
@@ -1687,6 +1695,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 max_power=dec2.get('max_power'),
                 mana_pct=dec2.get('mana_pct'),
                 remaining_attackers=dec2['remaining_attackers'],
+                remaining_attacker_guids=rem_guids,
                 nova_ready=dec2['nova_ready'],
                 blink_ready=dec2['blink_ready'],
                 target_in_execute=dec2['target_in_execute'],
@@ -1854,6 +1863,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     if hasattr(runtime, 'attacker_count')
                     else 1
                 )
+                rem_guids = (
+                    sorted(runtime.active_attackers(after, None))
+                    if hasattr(runtime, 'active_attackers')
+                    else []
+                )
                 dec2 = decide_second_mob_action(
                     after,
                     remaining_attackers=rem_count,
@@ -1876,6 +1890,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         max_power=dec2.get('max_power'),
                         mana_pct=dec2.get('mana_pct'),
                         remaining_attackers=dec2['remaining_attackers'],
+                        remaining_attacker_guids=rem_guids,
                         nova_ready=dec2['nova_ready'],
                         blink_ready=dec2['blink_ready'],
                         target_in_execute=dec2['target_in_execute'],
@@ -1894,6 +1909,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         max_power=dec2.get('max_power'),
                         mana_pct=dec2.get('mana_pct'),
                         remaining_attackers=dec2['remaining_attackers'],
+                        remaining_attacker_guids=rem_guids,
                         nova_ready=dec2['nova_ready'],
                         blink_ready=dec2['blink_ready'],
                         target_in_execute=dec2['target_in_execute'],

@@ -1514,20 +1514,79 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 state = read()
                 if state['spell_range'] == 1 or _primary_down(state):
                     continue
-            already_pulled = state['combat'] and any(c.get('result') == 'started' for c in ctx.casts)
+            already_pulled = (
+                any(c.get('result') == 'started' for c in ctx.casts)
+                and state['target_guid'] == guid
+                and not state['target_dead']
+                and state['target_attackable']
+            )
             if already_pulled and not _effective_below_retreat(state):
-                close_deadline = min(ctx.deadline, clock() + 2.5)
+                wait_start = clock()
+                close_deadline = min(ctx.deadline, wait_start + 3.5)
+                saw_combat = bool(state['combat'])
+                stepped_forward = bool(two_mob_burst_active or kite_mode)
                 while running() and clock() < close_deadline:
+                    if (not stepped_forward
+                            and (clock() - wait_start) >= 1.0
+                            and not state['speed']
+                            and not state['casting']
+                            and state['spell_range'] != 1
+                            and state['target_guid'] == guid
+                            and not state['target_dead']
+                            and state['target_attackable']
+                            and not _effective_below_retreat(state)
+                            and (two_mob_burst_active or not multiple(state, guid))):
+                        stepped_forward = True
+                        ctx.skill_counts['out_of_range_close_steps'] += 1
+                        with lease_type(lambda down: send(VK_W, down), 0.35) as step_lease:
+                            while not step_lease.expired.wait(0.04):
+                                state = read()
+                                if (state['dead'] or not running()
+                                        or _primary_down(state) or state['spell_range'] == 1
+                                        or _effective_below_retreat(state)
+                                        or (not two_mob_burst_active and multiple(state, guid))
+                                        or (not two_mob_burst_active and state['combat'] and attacker_binding(state) not in (guid, None))):
+                                    break
+                        state = read()
+                        settle_end = min(close_deadline, clock() + 0.35)
+                        while running() and clock() < settle_end and state.get('speed'):
+                            sleep(0.03)
+                            state = read()
+                        if state['combat']:
+                            saw_combat = True
+                        if (state['dead'] or not running()
+                                or (saw_combat and not state['combat'])
+                                or (not two_mob_burst_active and multiple(state, guid))
+                                or _primary_down(state)
+                                or not state['target_attackable']
+                                or _effective_below_retreat(state)
+                                or (not two_mob_burst_active and state['combat'] and attacker_binding(state) not in (guid, None))
+                                or state['spell_range'] == 1):
+                            break
+                        continue
                     sleep(0.06)
                     state = read()
-                    if (state['dead'] or not state['combat']
+                    if state['combat']:
+                        saw_combat = True
+                    if (state['dead'] or not running()
+                            or (saw_combat and not state['combat'])
                             or (not two_mob_burst_active and multiple(state, guid))
-                            or state['target_guid'] != guid or state['target_dead']
+                            or _primary_down(state)
+                            or not state['target_attackable']
                             or _effective_below_retreat(state)
-                            or (not two_mob_burst_active and attacker_binding(state) not in (guid, None))
+                            or (not two_mob_burst_active and state['combat'] and attacker_binding(state) not in (guid, None))
                             or state['spell_range'] == 1):
                         break
                 if state['spell_range'] == 1:
+                    ctx.skill_counts['out_of_range_recoveries'] += 1
+                    continue
+                if _effective_below_retreat(state):
+                    outcome = defense_result = 'low_health_or_budget'
+                    break
+                if (state['dead'] or not running()
+                        or _primary_down(state)
+                        or (saw_combat and not state['combat'])
+                        or (not two_mob_burst_active and multiple(state, guid))):
                     continue
             outcome = defense_result = 'out_of_range'
             break

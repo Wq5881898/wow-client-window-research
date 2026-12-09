@@ -202,6 +202,8 @@ class CombatContext:
         kite_blink_attempts=0,
         kite_blink_succeeded=0,
         cast_spell_failed_retries=0,
+        out_of_range_recoveries=0,
+        out_of_range_close_steps=0,
         combat_frame_read_retries=0,
         combat_frame_read_recoveries=0,
         combat_frame_read_failures=0,
