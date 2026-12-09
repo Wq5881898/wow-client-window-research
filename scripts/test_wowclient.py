@@ -1845,9 +1845,13 @@ class WildernessGuardianAndSafeFinishTests(unittest.TestCase):
         elite = make_state(level=12, combat=True, target_exists=True, target_attackable=True,
                            target_class=2, target_level=9, target_health=180, target_max_health=180, spell_range=1)
         high_lvl = make_state(level=12, combat=True, target_exists=True, target_attackable=True,
-                              target_class=1, target_level=13, target_health=200, target_max_health=200, spell_range=1)
+                              target_class=1, target_level=15, target_health=200, target_max_health=200, spell_range=1)
+        plus2_lvl = make_state(level=12, combat=True, target_exists=True, target_attackable=True,
+                               target_class=1, target_level=14, target_health=200, target_max_health=200, spell_range=1)
         self.assertTrue(wilderness_counterattack_target(wolf6))
         self.assertTrue(wilderness_counterattack_target(bear9))
+        self.assertTrue(wilderness_counterattack_target(plus2_lvl))
+        self.assertFalse(wilderness_counterattack_target(plus2_lvl, max_level_delta=1))
         self.assertFalse(wilderness_counterattack_target(elite))
         self.assertFalse(wilderness_counterattack_target(high_lvl))
 
@@ -5482,16 +5486,20 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         from wowclient.constants import ActionBarConfig, HASH_DUST_DEVIL, SPELL_FIRE_BLAST, SPELL_FROSTBOLT, VK_3, VK_8
         from wowclient.navigation import forward_vector, westfall_crescent_escape_heading
 
-        # 1. Mage no-overlevel iron law (`<= player_level + 1`):
-        #    Lv17 player counterattacks single Lv18 (+1) Dust Devil, while Lv16 refuses Lv18 (+2) and elites.
+        # 1. Configurable single-mob level delta (default `<= player_level + 2`):
+        #    Lv17 (+1) and Lv16 (+2) counterattack single Lv18 Dust Devil by default,
+        #    while Lv15 (+3), explicit `max_level_delta=1` at Lv16, and elites are refused.
         dd_lv17 = make_state(
             level=17, target_exists=True, target_attackable=True, target_dead=False,
             target_class=1, target_level=18, target_health=460, target_max_health=460,
             target_name_hash=HASH_DUST_DEVIL, spell_range=1,
         )
         self.assertTrue(wilderness_counterattack_target(dd_lv17))
-        dd_lv16_over = dict(dd_lv17, level=16)
-        self.assertFalse(wilderness_counterattack_target(dd_lv16_over))
+        dd_lv16_plus2 = dict(dd_lv17, level=16)
+        self.assertTrue(wilderness_counterattack_target(dd_lv16_plus2))
+        self.assertFalse(wilderness_counterattack_target(dd_lv16_plus2, max_level_delta=1))
+        dd_lv15_over = dict(dd_lv17, level=15)
+        self.assertFalse(wilderness_counterattack_target(dd_lv15_over))
         elite = dict(dd_lv17, target_class=2)
         self.assertFalse(wilderness_counterattack_target(elite))
 
@@ -7888,16 +7896,27 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
         from wowclient.combat import wilderness_counterattack_target
         from wowclient.targeting import TargetPolicy, effective_max_target_level, is_eligible_target
 
-        # 1. Helper enforces `min(policy_max, player_level + 1)` whenever `player_level > 0`.
-        self.assertEqual(effective_max_target_level(21, 18), 19)
-        self.assertEqual(effective_max_target_level(21, 19), 20)
+        # 1. Helper enforces configurable `min(policy_max, player_level + max_level_delta)` (default +2).
+        self.assertEqual(effective_max_target_level(21, 18), 20)
+        self.assertEqual(effective_max_target_level(21, 19), 21)
         self.assertEqual(effective_max_target_level(21, 20), 21)
         self.assertEqual(effective_max_target_level(13, 18), 13)
         self.assertEqual(effective_max_target_level(21, 0), 21)
+        # Explicit max_level_delta=1 preserves the strict +1 bound when configured.
+        self.assertEqual(effective_max_target_level(21, 18, max_level_delta=1), 19)
+        self.assertEqual(effective_max_target_level(21, 19, max_level_delta=1), 20)
+        self.assertEqual(effective_max_target_level(21, 20, max_level_delta=1), 21)
 
-        # 2. Target eligibility strictly rejects Lv20-22 mobs for a Lv18 mage even when policy.max_level=21.
+        # 2. Target eligibility allows up to +2 by default, and +1 when max_target_level_delta=1.
         duskwood_policy = TargetPolicy(min_level=16, max_level=21, max_health=550)
-        for mob_lvl, expected in ((18, True), (19, True), (20, False), (21, False), (22, False)):
+        duskwood_strict = TargetPolicy(min_level=16, max_level=21, max_health=550, max_target_level_delta=1)
+        for mob_lvl, exp_default, exp_strict in (
+            (18, True, True),
+            (19, True, True),
+            (20, True, False),
+            (21, False, False),
+            (22, False, False),
+        ):
             st = make_state(
                 level=18,
                 target_guid='0xF130000100001234',
@@ -7910,19 +7929,22 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 target_max_health=450,
                 spell_range=1,
             )
-            self.assertEqual(is_eligible_target(st, duskwood_policy), expected, (mob_lvl, expected))
+            self.assertEqual(is_eligible_target(st, duskwood_policy), exp_default, (mob_lvl, exp_default))
+            self.assertEqual(is_eligible_target(st, duskwood_strict), exp_strict, (mob_lvl, exp_strict))
 
-        # 3. Wilderness counterattack also strictly obeys `<= player_level + 1`.
-        for player_lvl, mob_lvl, expected in (
-            (18, 18, True),
-            (18, 19, True),
-            (18, 20, False),
-            (18, 21, False),
-            (18, 22, False),
-            (19, 20, True),
-            (19, 21, False),
-            (20, 21, True),
-            (20, 22, False),
+        # 3. Wilderness counterattack obeys configurable `<= player_level + max_level_delta` (default +2).
+        for player_lvl, mob_lvl, exp_default, exp_strict in (
+            (18, 18, True, True),
+            (18, 19, True, True),
+            (18, 20, True, False),
+            (18, 21, False, False),
+            (18, 22, False, False),
+            (19, 20, True, True),
+            (19, 21, True, False),
+            (19, 22, False, False),
+            (20, 21, True, True),
+            (20, 22, True, False),
+            (20, 23, False, False),
         ):
             st = make_state(
                 level=player_lvl,
@@ -7936,7 +7958,12 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 target_max_health=450,
                 spell_range=1,
             )
-            self.assertEqual(wilderness_counterattack_target(st), expected, (player_lvl, mob_lvl, expected))
+            self.assertEqual(wilderness_counterattack_target(st), exp_default, (player_lvl, mob_lvl, exp_default))
+            self.assertEqual(
+                wilderness_counterattack_target(st, max_level_delta=1),
+                exp_strict,
+                (player_lvl, mob_lvl, exp_strict),
+            )
 
     def test_westfall_south_polygon_exclusions_escape_and_cli_wiring(self):
         import math
@@ -12478,7 +12505,8 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
         self.assertAlmostEqual(cfg.cautious_scan_interval_s, 5.0, places=3)
         self.assertEqual(cfg.target_policy.max_level, 23)
         self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 22), 23)
-        self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 20), 21)
+        self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 20), 22)
+        self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 20, max_level_delta=1), 21)
 
 
 class DuskwoodExpandedNorthLoopTests(unittest.TestCase):
@@ -16071,6 +16099,203 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertEqual(a_inn.inn, 'menethil')
         a_pat = parser.parse_args(['patrol', '--profile', 'wetlands-greenbelt'])
         self.assertEqual(a_pat.profile, 'wetlands-greenbelt')
+
+
+class ConfigurableLevelDeltaAndCounterattackHpTests(unittest.TestCase):
+    def test_estimated_ordinary_mob_max_hp_scales_smoothly_lv1_to_lv80(self):
+        from wowclient.config import estimated_ordinary_mob_max_hp, resolve_counterattack_max_hp
+
+        self.assertGreaterEqual(estimated_ordinary_mob_max_hp(24), 820)
+        self.assertGreaterEqual(estimated_ordinary_mob_max_hp(30), 1150)
+        self.assertGreaterEqual(estimated_ordinary_mob_max_hp(40), 1800)
+        prev = 0
+        for lvl in range(1, 81):
+            cur = estimated_ordinary_mob_max_hp(lvl)
+            self.assertGreater(cur, prev, f'HP cap must increase monotonically at Lv{lvl}')
+            prev = cur
+        # Automatic resolution inherits max(target_max_hp, scaled) when counterattack_max_hp is None.
+        self.assertEqual(resolve_counterattack_max_hp(24, target_max_hp=820), estimated_ordinary_mob_max_hp(24))
+        self.assertEqual(resolve_counterattack_max_hp(24, target_max_hp=950), 950)
+        self.assertEqual(resolve_counterattack_max_hp(24, max_hp_cap=700, target_max_hp=950), 700)
+
+    def test_wetlands_650_to_780hp_ordinary_ambush_counterattacks_and_refuses_elites_and_plus3(self):
+        from unittest import mock
+        from wowclient.combat import (
+            acquire_wilderness_attacker,
+            handle_ambush,
+            wilderness_actionable_attacker,
+            wilderness_counterattack_target,
+        )
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig
+
+        # Real Wetlands Lv22..26 ordinary mobs (574..780 HP) MUST counterattack, not flee as >550 HP!
+        for mob_lvl, mob_hp in ((22, 574), (23, 618), (24, 665), (25, 713), (26, 780)):
+            st = make_state(
+                level=24,
+                combat=True,
+                health=998,
+                max_health=998,
+                power=1800,
+                target_guid='0xF1300003FD006876',
+                attacker_guid='0xF1300003FD006876',
+                attacker_at=1000,
+                attacker_serial=5,
+                target_attacking_player=True,
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_class=1,
+                target_level=mob_lvl,
+                target_health=mob_hp,
+                target_max_health=mob_hp,
+                spell_range=1,
+                spell_learned=True,
+            )
+            self.assertTrue(wilderness_counterattack_target(st), (mob_lvl, mob_hp))
+            self.assertEqual(
+                wilderness_actionable_attacker(st, lambda _s, _g: False),
+                '0xF1300003FD006876',
+            )
+
+        # Acquire binds a Lv25 713 HP Wetlands ambusher cleanly instead of returning attacker_not_eligible.
+        now = [0.0]
+        lv25_ambush = make_state(
+            sequence=1,
+            game_ms=1000,
+            level=24,
+            combat=True,
+            health=960,
+            max_health=998,
+            power=1800,
+            target_guid='0xF1300003FD006876',
+            attacker_guid='0xF1300003FD006876',
+            attacker_at=1000,
+            attacker_serial=5,
+            target_attacking_player=True,
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_class=1,
+            target_level=25,
+            target_health=713,
+            target_max_health=713,
+            spell_range=1,
+            spell_learned=True,
+        )
+        _st, bound, reason = acquire_wilderness_attacker(
+            lv25_ambush,
+            read=lambda: lv25_ambush,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(bound, '0xF1300003FD006876')
+        self.assertEqual(reason, 'attacker_bound')
+
+        # Elite (target_class != 1), Boss/huge HP, and +3 overlevel (Lv27 vs Lv24) are still strictly refused!
+        for bad_name, overrides in (
+            ('elite_class2', dict(target_class=2, target_level=24, target_health=665, target_max_health=665)),
+            ('rare_elite_class3', dict(target_class=3, target_level=24, target_health=665, target_max_health=665)),
+            ('world_boss_class4', dict(target_class=4, target_level=24, target_health=665, target_max_health=665)),
+            ('overlevel_plus3', dict(target_class=1, target_level=27, target_health=750, target_max_health=750)),
+            ('high_hp_boss', dict(target_class=1, target_level=25, target_health=2400, target_max_health=2400)),
+        ):
+            bad_st = dict(lv25_ambush, **overrides)
+            self.assertFalse(wilderness_counterattack_target(bad_st, target_max_hp=820), bad_name)
+
+        # Explicit counterattack_max_hp override in CombatKiteConfig is respected end-to-end in handle_ambush.
+        strict_cfg = BotPolicyConfig(combat=CombatKiteConfig(max_target_level_delta=1, counterattack_max_hp=650))
+        self.assertFalse(wilderness_counterattack_target(lv25_ambush, combat_config=strict_cfg.combat))
+        lv26_st = dict(lv25_ambush, target_level=26, target_health=600, target_max_health=600)
+        self.assertFalse(wilderness_counterattack_target(lv26_st, combat_config=strict_cfg.combat))
+        self.assertTrue(wilderness_counterattack_target(lv26_st, max_level_delta=2, max_hp_cap=780))
+
+        # Full handle_ambush on Lv25 713 HP Wetlands mob chooses counterattack (never attacker_not_eligible).
+        ambush_state = AmbushResponse()
+        seq = [1]
+        combat_flag = [True]
+
+        def _read():
+            seq[0] += 1
+            return dict(lv25_ambush, sequence=seq[0], game_ms=1000 + seq[0] * 50, combat=combat_flag[0])
+
+        def _fake_engage(*_a, **_kw):
+            from types import SimpleNamespace
+            combat_flag[0] = False
+            return SimpleNamespace(
+                guid='0xF1300003FD006876',
+                outcome='out_of_combat',
+                xp_gain=173,
+                after=dict(lv25_ambush, sequence=seq[0] + 1, combat=False, target_dead=True, xp=5243),
+            )
+
+        with mock.patch('wowclient.combat.engage_single_target', side_effect=_fake_engage):
+            out = handle_ambush(
+                lv25_ambush,
+                'wetlands_test',
+                ambush_state=ambush_state,
+                read=_read,
+                send=lambda _vk, _d: None,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                combat_config=CombatKiteConfig(),
+                target_max_hp=820,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=InstantLease,
+            )
+        self.assertEqual(out['actions'], ['fight'])
+        self.assertNotEqual(out.get('decision'), 'attacker_not_eligible')
+
+    def test_policy_config_json_roundtrip_and_cli_max_level_delta_and_wetlands_hp_calibration(self):
+        from wowclient.cli import _build_patrol_spec, _resolve_policy_config_from_args, build_parser
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig
+
+        # 1. BotPolicyConfig JSON round-trip (default None + explicit int)
+        default_cfg = BotPolicyConfig()
+        self.assertEqual(default_cfg.combat.max_target_level_delta, 2)
+        self.assertEqual(default_cfg.max_target_level_delta, 2)
+        self.assertIsNone(default_cfg.combat.counterattack_max_hp)
+        self.assertIsNone(default_cfg.counterattack_max_hp)
+        rt_default = BotPolicyConfig.from_json(default_cfg.to_json())
+        self.assertEqual(rt_default.combat.max_target_level_delta, 2)
+        self.assertIsNone(rt_default.combat.counterattack_max_hp)
+
+        custom_cfg = BotPolicyConfig(combat=CombatKiteConfig(max_target_level_delta=3, counterattack_max_hp=950))
+        rt_custom = BotPolicyConfig.from_json(custom_cfg.to_json())
+        self.assertEqual(rt_custom.combat.max_target_level_delta, 3)
+        self.assertEqual(rt_custom.combat.counterattack_max_hp, 950)
+
+        # Flat dict override support
+        flat_cfg = BotPolicyConfig.from_dict({'max_target_level_delta': 1, 'counterattack_max_hp': 880})
+        self.assertEqual(flat_cfg.combat.max_target_level_delta, 1)
+        self.assertEqual(flat_cfg.combat.counterattack_max_hp, 880)
+
+        # 2. CLI --max-level-delta and --counterattack-max-hp parsing & resolution
+        parser = build_parser()
+        args_pat = parser.parse_args([
+            'patrol', '--profile', 'wetlands-greenbelt',
+            '--max-level-delta', '3', '--counterattack-max-hp', '920',
+        ])
+        pol = _resolve_policy_config_from_args(args_pat)
+        self.assertEqual(pol.combat.max_target_level_delta, 3)
+        self.assertEqual(pol.combat.counterattack_max_hp, 920)
+
+        args_auto = parser.parse_args(['auto', '--profile', 'wetlands-greenbelt', '--max-level-delta', '1'])
+        pol_auto = _resolve_policy_config_from_args(args_auto)
+        self.assertEqual(pol_auto.combat.max_target_level_delta, 1)
+
+        # 3. Wetlands greenbelt default max_target_hp calibrated to >= 820 (820) and delta propagated to TargetPolicy
+        cfg, _, _, _ = _build_patrol_spec('wetlands-greenbelt', policy_config=pol)
+        self.assertEqual(cfg.target_policy.max_health, 820)
+        self.assertEqual(cfg.target_policy.max_target_level_delta, 3)
+        self.assertEqual(cfg.policy_config.combat.max_target_level_delta, 3)
+        self.assertEqual(cfg.policy_config.combat.counterattack_max_hp, 920)
 
 
 if __name__ == '__main__':

@@ -29,8 +29,11 @@ from client_timed_key import TimedKey
 
 from .config import (
     CombatKiteConfig,
+    DEFAULT_MAX_TARGET_LEVEL_DELTA,
     RetreatPolicyConfig,
+    estimated_ordinary_mob_max_hp,
     is_below_retreat_health,
+    resolve_counterattack_max_hp,
 )
 from .constants import (
     ActionBarConfig,
@@ -2522,42 +2525,55 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     return rec
 
 
-def wilderness_counterattack_target(state, *, require_in_range=True):
+def wilderness_counterattack_target(state, *, require_in_range=True,
+                                    max_hp_cap=None, max_level_delta=None,
+                                    target_max_hp=None, combat_config=None):
     """Return True if the currently targeted unit is a single ordinary mob safe to counterattack.
 
-    Enforces the mage no-overlevel iron law (`target_level <= player_level + 1` whenever
-    `player_level > 0`), while refusing elites, high-HP bosses, and (when `require_in_range`
-    is True) out-of-range units so those go straight to Frost Nova + retreat.
+    Uses configurable `max_level_delta` (default `2`, or `combat_config.max_target_level_delta`)
+    and dynamic level-scaled / policy-inherited `max_hp_cap` (via `resolve_counterattack_max_hp`,
+    eliminating legacy 550 HP hardcodes), while strictly refusing elites (`target_class != 1`),
+    high-HP bosses, and (when `require_in_range` is True) out-of-range units.
     """
     player_lvl = int(state.get('level', 12) or 12)
-    if player_lvl >= 16:
-        max_lvl = player_lvl + 1
-        max_hp_cap = 550
-    elif player_lvl >= 13:
-        max_lvl = max(10, player_lvl - 1)
-        max_hp_cap = 360
+    if max_level_delta is not None:
+        eff_delta = max(0, int(max_level_delta))
+    elif combat_config is not None:
+        eff_delta = max(0, int(combat_config.max_target_level_delta))
     else:
-        max_lvl = max(10, player_lvl - 1)
-        max_hp_cap = 210
-    if player_lvl > 0:
-        max_lvl = min(max_lvl, player_lvl + 1)
+        eff_delta = DEFAULT_MAX_TARGET_LEVEL_DELTA
+    max_lvl = player_lvl + eff_delta
+    eff_max_hp_cap = resolve_counterattack_max_hp(
+        player_lvl,
+        max_hp_cap=max_hp_cap,
+        target_max_hp=target_max_hp,
+        combat_config=combat_config,
+    )
     return bool(
         state.get('target_exists')
         and state.get('target_attackable')
         and not state.get('target_dead')
         and state.get('target_class') == 1
         and 1 <= state.get('target_level', 0) <= max_lvl
-        and 0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= max_hp_cap
+        and 0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= eff_max_hp_cap
         and (not require_in_range or state.get('spell_range') == 1)
     )
 
 
-def wilderness_actionable_attacker(state, multiple, *, retreat_low_hp_pct=30):
+def wilderness_actionable_attacker(state, multiple, *, retreat_low_hp_pct=30,
+                                   max_hp_cap=None, max_level_delta=None,
+                                   target_max_hp=None, combat_config=None):
     """Frame-only check for counterattacking a bound single wilderness ambusher."""
     if (state.get('speed') or state.get('casting') or state.get('chat_open')
             or state.get('game_menu') or is_below_retreat_health(state, retreat_low_hp_pct)
             or state.get('power', 0) < 35 or not state.get('spell_learned')
-            or not wilderness_counterattack_target(state)):
+            or not wilderness_counterattack_target(
+                state,
+                max_hp_cap=max_hp_cap,
+                max_level_delta=max_level_delta,
+                target_max_hp=target_max_hp,
+                combat_config=combat_config,
+            )):
         return None
     guid = attacker_binding(state)
     return guid if guid and not multiple(state, guid) else None
@@ -2570,6 +2586,9 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                                 attacker_count=None,
                                 enable_two_mob_kite=False,
                                 combat_config=None,
+                                max_hp_cap=None,
+                                max_level_delta=None,
+                                target_max_hp=None,
                                 clock=time.monotonic, sleep=time.sleep,
                                 lease_type=TimedKey):
     """Bind a wilderness ambusher for counterattack-first defense, including rear/flank ambushers.
@@ -2641,7 +2660,14 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                 if not allow_two_mob_bind:
                     return state, None, 'multiple_attackers'
             if bound:
-                if not wilderness_counterattack_target(state, require_in_range=False):
+                if not wilderness_counterattack_target(
+                    state,
+                    require_in_range=False,
+                    max_hp_cap=max_hp_cap,
+                    max_level_delta=max_level_delta,
+                    target_max_hp=target_max_hp,
+                    combat_config=c_cfg,
+                ):
                     return state, None, 'attacker_not_eligible'
                 if state.get('spell_range') == 1 and not state['speed'] and not state['casting']:
                     return state, bound, bound_reason
@@ -2725,6 +2751,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   kite_mode=False, attacker_count=None,
                   enable_two_mob_kite=False, avoid_forward_facing=None,
                   combat_config=None, retreat_config=None,
+                  max_hp_cap=None, max_level_delta=None, target_max_hp=None,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
 
@@ -2764,6 +2791,9 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             attacker_count=attacker_count,
             enable_two_mob_kite=enable_two_mob_kite,
             combat_config=c_cfg,
+            max_hp_cap=max_hp_cap,
+            max_level_delta=max_level_delta,
+            target_max_hp=target_max_hp,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -2849,7 +2879,15 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
         fight=fight_fn,
         retreat=retreat_fn,
         running=running,
-        recheck=lambda s: wilderness_actionable_attacker(s, multiple, retreat_low_hp_pct=eff_acq_hp_pct),
+        recheck=lambda s: wilderness_actionable_attacker(
+            s,
+            multiple,
+            retreat_low_hp_pct=eff_acq_hp_pct,
+            max_hp_cap=max_hp_cap,
+            max_level_delta=max_level_delta,
+            target_max_hp=target_max_hp,
+            combat_config=c_cfg,
+        ),
         defer_retreat=lambda _s: bool(
             enable_two_mob_kite
             and not kite_mode

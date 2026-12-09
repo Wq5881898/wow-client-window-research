@@ -8,8 +8,73 @@ from dataclasses import asdict, dataclass, field, fields, replace
 import json
 import math
 from pathlib import Path
+from typing import Optional
 
 VALID_REST_SYNC_MODES = ('decoupled', 'sync_both', 'any_floor')
+DEFAULT_MAX_TARGET_LEVEL_DELTA = 2
+
+# Smooth piecewise-linear ordinary mob max HP ceiling indexed by player level (Lv1..Lv80),
+# providing headroom for single ordinary mobs up to `player_level + 2` in WoW 3.3.5a WotLK
+# while still filtering out high-HP elites/bosses even if classification telemetry lags.
+_ORDINARY_MOB_MAX_HP_ANCHORS = (
+    (1, 80),
+    (10, 260),
+    (15, 440),
+    (20, 640),
+    (24, 840),
+    (30, 1200),
+    (40, 1900),
+    (50, 3000),
+    (60, 4800),
+    (70, 8600),
+    (80, 15000),
+)
+
+
+def estimated_ordinary_mob_max_hp(player_lvl: int) -> int:
+    """Return a smooth level-scaled ordinary mob HP cap for `player_lvl` (Lv1..Lv80+).
+
+    Anchor guarantees:
+      - Lv24 -> >= 820 (840, covering Wetlands Lv22..26 ordinary mobs 574..780 HP)
+      - Lv30 -> >= 1,150 (1,200)
+      - Lv40 -> >= 1,800 (1,900)
+      - Smoothly monotonically increasing up through Lv80 (15,000).
+    """
+    lvl = int(player_lvl or 0)
+    if lvl <= _ORDINARY_MOB_MAX_HP_ANCHORS[0][0]:
+        return _ORDINARY_MOB_MAX_HP_ANCHORS[0][1]
+    last_lvl, last_hp = _ORDINARY_MOB_MAX_HP_ANCHORS[-1]
+    if lvl >= last_lvl:
+        return last_hp + (lvl - last_lvl) * 600
+    for (l0, h0), (l1, h1) in zip(_ORDINARY_MOB_MAX_HP_ANCHORS, _ORDINARY_MOB_MAX_HP_ANCHORS[1:]):
+        if l0 <= lvl <= l1:
+            t = (lvl - l0) / float(l1 - l0)
+            return int(round(h0 + t * (h1 - h0)))
+    return last_hp
+
+
+def resolve_counterattack_max_hp(
+    player_lvl: int,
+    *,
+    max_hp_cap: Optional[int] = None,
+    target_max_hp: Optional[int] = None,
+    combat_config: Optional['CombatKiteConfig'] = None,
+) -> int:
+    """Resolve effective counterattack HP cap from explicit override, config, TargetPolicy, and level scaling.
+
+    Precedence:
+      1. Explicit `max_hp_cap` argument (if not None)
+      2. `combat_config.counterattack_max_hp` (if configured and not None)
+      3. Automatic inheritance: `max(target_max_hp or 0, estimated_ordinary_mob_max_hp(player_lvl))`
+    """
+    if max_hp_cap is not None:
+        return max(1, int(max_hp_cap))
+    if combat_config is not None and combat_config.counterattack_max_hp is not None:
+        return max(1, int(combat_config.counterattack_max_hp))
+    scaled = estimated_ordinary_mob_max_hp(player_lvl)
+    if target_max_hp is not None and int(target_max_hp) > 0:
+        return max(int(target_max_hp), scaled)
+    return scaled
 
 
 def _clamp_int(val, lo, hi, name):
@@ -105,7 +170,7 @@ class RestPolicyConfig:
 
 @dataclass
 class CombatKiteConfig:
-    """ADD handling, 2-mob Nova+Blink kiting, and second-mob execute thresholds."""
+    """ADD handling, 2-mob Nova+Blink kiting, second-mob execute, and counterattack/level-delta thresholds."""
     max_adds_to_fight: int = 2
     second_mob_engage_min_hp_pct: int = 60
     second_mob_engage_min_mana: int = 100
@@ -121,6 +186,8 @@ class CombatKiteConfig:
     kite_fallback_run_s: float = 1.35
     two_mob_burst_extend_s: float = 12.0
     min_cast_mana: int = 25
+    max_target_level_delta: int = DEFAULT_MAX_TARGET_LEVEL_DELTA
+    counterattack_max_hp: Optional[int] = None
 
     def __post_init__(self):
         self.max_adds_to_fight = _clamp_int(self.max_adds_to_fight, 1, 5, 'max_adds_to_fight')
@@ -154,6 +221,13 @@ class CombatKiteConfig:
             self.two_mob_burst_extend_s, 0.0, 60.0, 'two_mob_burst_extend_s'
         )
         self.min_cast_mana = _clamp_int(self.min_cast_mana, 0, 10000, 'min_cast_mana')
+        self.max_target_level_delta = _clamp_int(
+            self.max_target_level_delta, 0, 10, 'max_target_level_delta'
+        )
+        if self.counterattack_max_hp is not None:
+            self.counterattack_max_hp = _clamp_int(
+                self.counterattack_max_hp, 1, 1000000, 'counterattack_max_hp'
+            )
 
     def to_dict(self):
         return asdict(self)
@@ -262,6 +336,14 @@ class BotPolicyConfig:
     combat: CombatKiteConfig = field(default_factory=CombatKiteConfig)
     retreat: RetreatPolicyConfig = field(default_factory=RetreatPolicyConfig)
     patrol: PatrolPolicyConfig = field(default_factory=PatrolPolicyConfig)
+
+    @property
+    def max_target_level_delta(self) -> int:
+        return self.combat.max_target_level_delta
+
+    @property
+    def counterattack_max_hp(self) -> Optional[int]:
+        return self.combat.counterattack_max_hp
 
     def to_dict(self):
         return {

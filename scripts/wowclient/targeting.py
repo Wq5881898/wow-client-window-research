@@ -6,7 +6,12 @@ from client_frame_guard import FrameGuard
 from client_timed_key import TimedKey
 
 from .combat import ensure_arcane_intellect, ensure_frost_armor
-from .config import RestPolicyConfig, VALID_REST_SYNC_MODES
+from .config import (
+    DEFAULT_MAX_TARGET_LEVEL_DELTA,
+    RestPolicyConfig,
+    VALID_REST_SYNC_MODES,
+    estimated_ordinary_mob_max_hp,
+)
 from .constants import (
     ActionBarConfig,
     EVENT_CAST_START,
@@ -61,16 +66,19 @@ class TargetPolicy:
     rest_sync_mode: str = 'decoupled'
     any_floor_pct: int = 85
     any_floor_min_hp_pct: int = 40
+    max_target_level_delta: int = DEFAULT_MAX_TARGET_LEVEL_DELTA
 
 
-def effective_max_target_level(policy_max, player_level):
-    """Mage no-overlevel invariant: when `player_level > 0`, cap target level at `player_level + 1`."""
+def effective_max_target_level(policy_max, player_level, max_level_delta=DEFAULT_MAX_TARGET_LEVEL_DELTA):
+    """Configurable target level cap: when `player_level > 0`, cap at `min(policy_max, player_level + max_level_delta)`."""
     if player_level and player_level > 0:
-        return min(int(policy_max), int(player_level) + 1)
+        delta = max(0, int(max_level_delta))
+        return min(int(policy_max), int(player_level) + delta)
     return int(policy_max)
 
 
-def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_in_range=None):
+def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_in_range=None,
+                       max_level_delta=None):
     """True when `state`'s currently selected unit satisfies `policy` and is not blacklisted."""
     p = policy or TargetPolicy()
     guid = state.get('target_guid', ZERO_GUID)
@@ -85,7 +93,8 @@ def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_
     if p.require_ordinary and state.get('target_class') != 1:
         return False
     player_lvl = int(state.get('level') or 0)
-    eff_max_level = effective_max_target_level(p.max_level, player_lvl)
+    eff_delta = p.max_target_level_delta if max_level_delta is None else max(0, int(max_level_delta))
+    eff_max_level = effective_max_target_level(p.max_level, player_lvl, max_level_delta=eff_delta)
     if not (p.min_level <= state.get('target_level', 0) <= eff_max_level):
         return False
     if not (0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= p.max_health):

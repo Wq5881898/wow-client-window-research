@@ -4,7 +4,7 @@ Separates patrol geometry (`PatrolConfig`) from targeting (`TargetPolicy`), comb
 (`engage_single_target` / `handle_ambush`), looting (`loot_corpse_by_guid`), and
 recovery (`logout_via_menu`) — eliminating flag-soup monkey patching.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import time
 
@@ -614,6 +614,16 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
     cfg = config or PatrolConfig()
     policy_cfg = cfg.policy_config or BotPolicyConfig()
     default_tp = TargetPolicy()
+    eff_max_level_delta = (
+        cfg.target_policy.max_target_level_delta
+        if cfg.target_policy.max_target_level_delta != default_tp.max_target_level_delta
+        else policy_cfg.combat.max_target_level_delta
+    )
+    if cfg.target_policy.max_target_level_delta != eff_max_level_delta:
+        cfg = replace(
+            cfg,
+            target_policy=replace(cfg.target_policy, max_target_level_delta=eff_max_level_delta),
+        )
     eff_rest_cfg = RestPolicyConfig(
         min_hp_pct=(
             cfg.target_policy.min_player_hp_pct
@@ -1515,6 +1525,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             enable_two_mob_kite=allow_ambush_two_mob,
             combat_config=policy_cfg.combat,
             retreat_config=policy_cfg.retreat,
+            max_level_delta=cfg.target_policy.max_target_level_delta,
+            target_max_hp=cfg.target_policy.max_health,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -1657,8 +1669,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             if hasattr(runtime, 'clear_attackers'):
                 runtime.clear_attackers()
             # Record high-threat hazard escape (e.g. roaming Dust Devil, skull mob, or any
-            # overleveled mob > player_level + 1) so `ensure_in_field` cools down and skips
-            # waypoints near hazard_pos.
+            # overleveled mob > player_level + max_target_level_delta) so `ensure_in_field`
+            # cools down and skips waypoints near hazard_pos.
             cur_player_lvl = int(cur_state.get('level') or 0)
             high_threat_hashes = (
                 HASH_DUST_DEVIL,
@@ -1670,7 +1682,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             is_elite_or_overlevel = (
                 cur_state.get('target_name_hash') in high_threat_hashes
                 or after.get('target_name_hash') in high_threat_hashes
-                or (cur_player_lvl > 0 and cur_state.get('target_level', 0) > cur_player_lvl + 1)
+                or (cur_player_lvl > 0 and cur_state.get('target_level', 0) > cur_player_lvl + cfg.target_policy.max_target_level_delta)
             )
             is_retreat_escape = (
                 xp_gain == 0 and any('retreat' in str(a) for a in out.get('actions', []))
@@ -2495,6 +2507,8 @@ def drill_nova_escape(runtime, config=None, *, escape_goal=(0.690, 0.704),
             multiple=runtime.multiple_attackers, nova_tracker=nova,
             heading_fn=lambda s: heading_to(xy(s), escape_goal, ELWYNN_XY_RATIO),
             action_bar=cfg.action_bar, facing_offsets=cfg.facing_offsets,
+            combat_config=(cfg.policy_config.combat if cfg.policy_config else None),
+            target_max_hp=cfg.target_policy.max_health,
             clock=runtime.clock, sleep=runtime.sleep, lease_type=lease_type,
         )
         state = rec['fallback']['state']

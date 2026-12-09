@@ -1210,6 +1210,8 @@ def _resolve_policy_config_from_args(args):
         ('second_mob_min_mana_pct', 'second_mob_engage_min_mana_pct'),
         ('second_mob_execute_hp_pct', 'second_mob_execute_target_hp_pct'),
         ('second_mob_execute_player_min_hp_pct', 'second_mob_execute_player_min_hp_pct'),
+        ('max_level_delta', 'max_target_level_delta'),
+        ('counterattack_max_hp', 'counterattack_max_hp'),
     ):
         val = getattr(args, arg_name, None)
         if val is not None:
@@ -1261,6 +1263,8 @@ def _add_policy_args(subparser):
     subparser.add_argument('--second-mob-min-mana-pct', type=int, default=None, help='Player mana%% floor to engage Mob #2 after ADD (default: 40)')
     subparser.add_argument('--second-mob-execute-hp-pct', type=int, default=None, help='Mob #2 HP%% execute commit threshold (default: 35)')
     subparser.add_argument('--second-mob-execute-player-min-hp-pct', type=int, default=None, help='Minimum player HP%% to commit finishing Mob #2 in execute range (default: 30)')
+    subparser.add_argument('--max-level-delta', type=int, default=None, help='Max levels above player_level allowed for single ordinary pull/counterattack (default: 2)')
+    subparser.add_argument('--counterattack-max-hp', type=int, default=None, help='Explicit max HP cap for wilderness ambush counterattack (default: auto from TargetPolicy.max_health & level scaling)')
     subparser.add_argument('--retreat-low-hp-pct', type=int, default=None, help='Low-HP emergency retreat threshold %% (default: 30)')
     subparser.add_argument('--no-kite-nova', action='store_true', help='Disable Frost Nova during 2-mob / second-mob kiting')
     subparser.add_argument('--no-kite-blink', action='store_true', help='Disable Blink during 2-mob / second-mob kiting')
@@ -1272,6 +1276,7 @@ def _add_policy_args(subparser):
 def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
                        stop_at_level=None, bag_full_limit=0,
                        min_level=None, max_level=None, max_target_hp=None,
+                       max_level_delta=None, counterattack_max_hp=None,
                        min_hp_pct=None, min_mana=None, min_mana_pct=None,
                        policy_config=None,
                        no_loot=False, auto_loot=False, no_consumables=False,
@@ -1375,7 +1380,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         25 if is_wetlands else (23 if is_duskwood else (19 if (is_crescent or is_westfall_south) else (13 if is_westfall else 10)))
     )
     max_hp = max_target_hp if max_target_hp is not None else (
-        720 if is_wetlands else (620 if is_duskwood else (550 if (is_crescent or is_westfall_south) else (290 if is_westfall else 180)))
+        820 if is_wetlands else (620 if is_duskwood else (550 if (is_crescent or is_westfall_south) else (290 if is_westfall else 180)))
     )
     if is_wetlands:
         excluded_hashes = frozenset({
@@ -1417,7 +1422,15 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         rest_overrides['min_mana'] = int(min_mana)
     if min_mana_pct is not None:
         rest_overrides['min_mana_pct'] = int(min_mana_pct)
-    eff_policy = base_policy.with_overrides(rest=rest_overrides or None)
+    combat_overrides = {}
+    if max_level_delta is not None:
+        combat_overrides['max_target_level_delta'] = int(max_level_delta)
+    if counterattack_max_hp is not None:
+        combat_overrides['counterattack_max_hp'] = int(counterattack_max_hp)
+    eff_policy = base_policy.with_overrides(
+        rest=rest_overrides or None,
+        combat=combat_overrides or None,
+    )
     policy = TargetPolicy(
         min_level=min_lvl,
         max_level=max_lvl,
@@ -1429,6 +1442,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         rest_sync_mode=eff_policy.rest.rest_sync_mode,
         any_floor_pct=eff_policy.rest.any_floor_pct,
         any_floor_min_hp_pct=eff_policy.rest.any_floor_min_hp_pct,
+        max_target_level_delta=eff_policy.combat.max_target_level_delta,
     )
     cfg = PatrolConfig(
         waypoints=wps,

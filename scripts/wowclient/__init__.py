@@ -15,11 +15,14 @@ from . import auto, combat, config, constants, cursor, detour, navigation, owner
 from .config import (
     BotPolicyConfig,
     CombatKiteConfig,
+    DEFAULT_MAX_TARGET_LEVEL_DELTA,
     PatrolPolicyConfig,
     RestPolicyConfig,
     RetreatPolicyConfig,
     VALID_REST_SYNC_MODES,
+    estimated_ordinary_mob_max_hp,
     is_below_retreat_health,
+    resolve_counterattack_max_hp,
 )
 from .auto import (
     AutoConfig,
@@ -335,6 +338,7 @@ __all__ = [
     'eastvale_safe_escape_bounds',
     'eastvale_safe_escape_heading',
     'effective_max_target_level',
+    'estimated_ordinary_mob_max_hp',
     'elwynn_open_road_bounds',
     'encode_town_strip_bytes',
     'engage_single_target',
@@ -374,6 +378,7 @@ __all__ = [
     'release_spirit_servo',
     'repair_and_audit_at_merchant',
     'reset_cursor_to_viewport',
+    'resolve_counterattack_max_hp',
     'rest_until_ready',
     'retreat_with_nova',
     'run_patrol',
