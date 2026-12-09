@@ -253,9 +253,12 @@ class CombatSkillModule:
 class IcyVeinsCombatSkill(CombatSkillModule):
     """Instant 0-GCD +20% spell haste buff (spell 12472, 180s CD, 20s duration).
 
-    Triggers before the primary cast when target HP is high enough (`>= min_target_hp_pct`
-    and `>= min_target_hp_abs`) and mana/level/known-spell gates pass, then returns
-    `'fallthrough'` so the same `CombatRotation.step()` tick immediately casts Frostbolt.
+    Only triggers after at least one primary cast has started (`casts_started >= 1`),
+    combat is confirmed (`state['combat'] == True`), and the live target still has
+    `>= 50%` HP (`>= max(0.50, min_target_hp_pct)` and `>= min_target_hp_abs`),
+    preventing wasted 3-minute cooldowns on `cast_precast_gate` / out-of-range pulls.
+    Returns `'fallthrough'` so the same `CombatRotation.step()` tick immediately casts
+    the next Frostbolt with +20% haste.
     """
 
     def can_trigger(self, state, ctx, now):
@@ -263,6 +266,13 @@ class IcyVeinsCombatSkill(CombatSkillModule):
         if not sp.enabled or sp.key is None:
             return False
         if state.get('icy_veins'):
+            return False
+        min_casts = max(1, int(sp.min_primary_casts or 0))
+        if ctx.primary_casts_started() < min_casts:
+            return False
+        if not state.get('combat'):
+            return False
+        if not state.get('target_exists') or state.get('target_dead'):
             return False
         tr = ctx.tracker_for(
             sp.name,
@@ -287,9 +297,9 @@ class IcyVeinsCombatSkill(CombatSkillModule):
             return False
         if sp.min_target_hp_abs > 0 and t_hp < int(sp.min_target_hp_abs):
             return False
-        if sp.min_target_hp_pct > 0 and t_max > 0:
-            if (float(t_hp) / float(t_max)) < float(sp.min_target_hp_pct):
-                return False
+        min_hp_pct = max(0.50, float(sp.min_target_hp_pct or 0.0))
+        if t_max > 0 and (float(t_hp) / float(t_max)) < min_hp_pct:
+            return False
         return True
 
     def execute(self, state, ctx, executors):
@@ -687,6 +697,7 @@ def _default_combat_specs(bar):
             gcd_s=0.0,
             min_mana=bar.icy_veins_min_mana,
             min_level=bar.icy_veins_min_level,
+            min_primary_casts=1,
             min_target_hp_pct=bar.icy_veins_min_target_hp_pct,
             min_target_hp_abs=bar.icy_veins_min_target_hp_abs,
             require_known_spell=True,

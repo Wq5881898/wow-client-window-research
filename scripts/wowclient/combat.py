@@ -2682,6 +2682,45 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                 state = read()
                 continue
 
+            # Charging-mob fast bind: when in combat at high HP (>= 80%) and player threat
+            # is already locked (2..3, excluding THREAT_UNKNOWN=255) before the mob lands its
+            # first melee swing (so attacker_binding is still None), bind an eligible in-range
+            # target immediately rather than timing out at full HP with `binding_timeout`.
+            t_guid = state.get('target_guid', ZERO)
+            threat_val = state.get('threat', 0)
+            max_hp = int(state.get('max_health') or 0)
+            hp_high = max_hp > 0 and int(state.get('health') or 0) * 100 >= max_hp * 80
+            if (hp_high
+                    and t_guid != ZERO
+                    and (not recent or incoming == t_guid)
+                    and isinstance(threat_val, int) and 2 <= threat_val <= 3
+                    and wilderness_counterattack_target(
+                        state,
+                        require_in_range=True,
+                        max_hp_cap=max_hp_cap,
+                        max_level_delta=max_level_delta,
+                        target_max_hp=target_max_hp,
+                        combat_config=c_cfg,
+                    )):
+                if multiple(state, t_guid):
+                    allow_two_mob_bind = bool(
+                        enable_two_mob_kite
+                        and c_cfg.enable_two_mob_kite
+                        and attacker_count is not None
+                        and attacker_count(state, t_guid) <= c_cfg.max_adds_to_fight
+                    )
+                    if not allow_two_mob_bind:
+                        return state, None, 'multiple_attackers'
+                if not state['speed'] and not state['casting']:
+                    return state, t_guid, 'attacker_bound_by_threat'
+                if bound_grace_deadline is None:
+                    bound_grace_deadline = max(deadline, min(deadline + 1.8, clock() + 1.8))
+                sleep(0.05)
+                if not running() or clock() >= bound_grace_deadline:
+                    break
+                state = read()
+                continue
+
             if tab_pending and clock() >= next_select:
                 tab_pending = False
                 # If Tab failed to switch to any new target in this cone (still empty or

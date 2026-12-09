@@ -10747,11 +10747,12 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
                 lease_type=InstantLease,
             )
 
-        # Fight 1: Icy Veins pops first (0-GCD fallthrough) -> Frostbolt starts in the same tick!
+        # Fight 1: Frostbolt #1 confirms combat & castability first, then Icy Veins pops 0-GCD
+        # (fallthrough) -> Frostbolt #2 starts in the same tick!
         r1 = run_one_fight('0xMOB1', 480)
         self.assertEqual(r1.skill_stats['icy_veins_succeeded'], 1)
         f1_keys = [vk for g, vk, _t in keys if g == '0xMOB1']
-        self.assertEqual(f1_keys[:2], [VK_OEM_PLUS, VK_3], f1_keys)
+        self.assertEqual(f1_keys[:3], [VK_3, VK_OEM_PLUS, VK_3], f1_keys)
         self.assertTrue(session_cd['icy_veins'].is_active({}, now[0]))
 
         # Fight 2 (30s later, well inside 180s CD): must NOT press VK_OEM_PLUS again!
@@ -16296,6 +16297,348 @@ class ConfigurableLevelDeltaAndCounterattackHpTests(unittest.TestCase):
         self.assertEqual(cfg.target_policy.max_target_level_delta, 3)
         self.assertEqual(cfg.policy_config.combat.max_target_level_delta, 3)
         self.assertEqual(cfg.policy_config.combat.counterattack_max_hp, 920)
+
+
+class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
+    def test_dead_mob_guid_purged_and_chains_second_mob_kite_for_target_lost_and_target_dead(self):
+        from unittest.mock import patch
+        from wowclient.combat import FightResult
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.navigation import wetlands_greenbelt_escape_bounds
+        from wowclient.patrol import (
+            WETLANDS_GREENBELT_BOX,
+            WETLANDS_GREENBELT_EXCLUSIONS,
+            WETLANDS_GREENBELT_LOOP,
+            WETLANDS_GREENBELT_POLYGON,
+            PatrolConfig,
+            run_patrol,
+        )
+
+        # Case A: res.outcome == 'target_lost_in_combat' with res.xp_gain > 0
+        # Case B: res.outcome == 'out_of_combat' with res.xp_gain == 0 but after['target_dead'] == True
+        for label, outcome, xp_gain, target_dead in (
+            ('target_lost_in_combat_with_xp', 'target_lost_in_combat', 150, False),
+            ('target_dead_without_xp_event', 'out_of_combat', 0, True),
+        ):
+            p_now = [100.0]
+            seq = [1]
+            ambush_calls = []
+            removed_guids = []
+
+            class _DeadGuidRT:
+                def __init__(self):
+                    self.running = True
+                    self.latest = None
+                    self.last_gain = None
+                    self.attackers = {}
+                    self.max_power_seen = 1900
+
+                def clock(self):
+                    return p_now[0]
+
+                def sleep(self, dt):
+                    p_now[0] += dt
+
+                def send_key(self, *_a):
+                    pass
+
+                def tap_key(self, *_a, **_kw):
+                    pass
+
+                def clear_attackers(self):
+                    self.attackers.clear()
+
+                def remove_attacker(self, g):
+                    removed_guids.append(g)
+                    self.attackers.pop(g, None)
+
+                def attacker_count(self, state, _known):
+                    ids = set(self.attackers.keys())
+                    att = state.get('attacker_guid')
+                    if att and att != ZERO_GUID:
+                        ids.add(att)
+                    return len(ids)
+
+                def multiple_attackers(self, state, known):
+                    return self.attacker_count(state, known) >= 2
+
+                def hover_guid(self, _st):
+                    return None
+
+                def select_hovered(self, _st):
+                    return False
+
+                def persist(self, force=False):
+                    pass
+
+                def phase(self, _name):
+                    pass
+
+                def wait_ready(self, **_kw):
+                    return self.read()
+
+                def read(self):
+                    seq[0] += 1
+                    p_now[0] += 0.05
+                    st = make_state(
+                        seq=seq[0],
+                        game_ms=int(p_now[0] * 1000),
+                        map_id=0,
+                        zone_hash=HASH_ZONE_WETLANDS,
+                        level=24,
+                        xp=13388,
+                        xp_max=27200,
+                        health=998,
+                        max_health=998,
+                        power=1600,
+                        max_power=1900,
+                        combat=False,
+                        pos_x=WETLANDS_GREENBELT_LOOP[0][0],
+                        pos_y=WETLANDS_GREENBELT_LOOP[0][1],
+                        frost_armor=True,
+                        arcane_intellect=True,
+                        has_water=True,
+                        has_food=True,
+                        consumables_telemetry=True,
+                        target_guid='0xMOB1_DEAD',
+                        target_exists=True,
+                        target_attackable=True,
+                        target_dead=False,
+                        target_class=1,
+                        target_level=24,
+                        target_health=665,
+                        target_max_health=665,
+                        spell_range=1,
+                    )
+                    self.latest = st
+                    return st
+
+            rt = _DeadGuidRT()
+            after_primary_st = make_state(
+                seq=50,
+                game_ms=5000,
+                map_id=0,
+                zone_hash=HASH_ZONE_WETLANDS,
+                level=24,
+                xp=13388 + xp_gain,
+                xp_max=27200,
+                health=860,
+                max_health=998,
+                power=1250,
+                max_power=1900,
+                combat=True,
+                pos_x=WETLANDS_GREENBELT_LOOP[0][0],
+                pos_y=WETLANDS_GREENBELT_LOOP[0][1],
+                target_guid='0xMOB1_DEAD' if target_dead else ZERO_GUID,
+                target_exists=target_dead,
+                target_dead=target_dead,
+                attacker_guid='0xMOB2_LIVE',
+            )
+
+            def fake_engage(st, guid, **_kw):
+                rt.attackers = {'0xMOB1_DEAD': p_now[0], '0xMOB2_LIVE': p_now[0]}
+                return FightResult(outcome, guid, xp_gain, st, after_primary_st)
+
+            def fake_ambush(st, source, **kw):
+                ambush_calls.append(dict(
+                    source=source,
+                    force_retreat=kw.get('force_retreat'),
+                    kite_mode=kw.get('kite_mode'),
+                    remaining=rt.attacker_count(st, None),
+                ))
+                rt.running = False
+                return dict(state=dict(st, combat=False), actions=['fight'], decision='mocked')
+
+            cfg = PatrolConfig(
+                waypoints=(WETLANDS_GREENBELT_LOOP[0], WETLANDS_GREENBELT_LOOP[1]),
+                bounds_box=WETLANDS_GREENBELT_BOX,
+                bounds_polygon=WETLANDS_GREENBELT_POLYGON,
+                bounds_exclusions=WETLANDS_GREENBELT_EXCLUSIONS,
+                zone_hash=HASH_ZONE_WETLANDS,
+                allowed_subzones=None,
+                time_budget_s=10.0,
+                enable_loot=False,
+                target_policy=TargetPolicy(min_level=21, max_level=25, max_health=820, min_player_hp_pct=85, min_player_mana_pct=70),
+                policy_config=BotPolicyConfig(combat=CombatKiteConfig(enable_two_mob_kite=True)),
+            )
+            with patch('wowclient.patrol.engage_single_target', side_effect=fake_engage), \
+                 patch('wowclient.patrol.handle_ambush', side_effect=fake_ambush):
+                run_patrol(rt, cfg, escape_bounds_fn=wetlands_greenbelt_escape_bounds, lease_type=InstantLease)
+
+            self.assertIn('0xMOB1_DEAD', removed_guids, label)
+            self.assertEqual(len(ambush_calls), 1, label)
+            self.assertEqual(ambush_calls[0]['remaining'], 1, label)
+            self.assertTrue(ambush_calls[0]['kite_mode'], label)
+            self.assertFalse(ambush_calls[0]['force_retreat'], label)
+
+    def test_acquire_wilderness_attacker_threat_fast_bind_for_charging_mob_and_guards(self):
+        from wowclient.combat import acquire_wilderness_attacker
+        from wowclient.config import CombatKiteConfig
+
+        # 1. Charging mob: combat=True, HP >= 80%, threat=3, attacker_binding=None -> binds immediately!
+        st_charge = make_state(
+            seq=1,
+            game_ms=1000,
+            level=24,
+            health=960,
+            max_health=998,
+            power=1600,
+            combat=True,
+            threat=3,
+            target_guid='0xCHARGING_RAPTOR',
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_class=1,
+            target_level=24,
+            target_health=665,
+            target_max_health=665,
+            target_attacking_player=False,
+            spell_range=1,
+            spell_learned=True,
+        )
+        now = [0.0]
+        _s, bound, reason = acquire_wilderness_attacker(
+            st_charge,
+            read=lambda: st_charge,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            budget=1.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertEqual(bound, '0xCHARGING_RAPTOR')
+        self.assertEqual(reason, 'attacker_bound_by_threat')
+        self.assertLess(now[0], 0.1)
+
+        # 2. THREAT_UNKNOWN (255) must NOT trigger threat fast bind.
+        st_unk = dict(st_charge, threat=255)
+        now_u = [0.0]
+        _s2, bound2, reason2 = acquire_wilderness_attacker(
+            st_unk,
+            read=lambda: st_unk,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            budget=0.3,
+            rear_turn=False,
+            clock=lambda: now_u[0],
+            sleep=lambda dt: now_u.__setitem__(0, now_u[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound2)
+        self.assertEqual(reason2, 'binding_timeout')
+
+        # 3. Low HP (< 80%) must NOT trigger threat fast bind.
+        st_low = dict(st_charge, health=750, max_health=998)
+        now_l = [0.0]
+        _s3, bound3, reason3 = acquire_wilderness_attacker(
+            st_low,
+            read=lambda: st_low,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            budget=0.3,
+            rear_turn=False,
+            clock=lambda: now_l[0],
+            sleep=lambda dt: now_l.__setitem__(0, now_l[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound3)
+        self.assertEqual(reason3, 'binding_timeout')
+
+        # 4. Known recent attacker_guid != target_guid must NOT bind wrong passive target.
+        st_other = dict(st_charge, attacker_guid='0xREAL_ATTACKER', attacker_serial=7, attacker_at=950)
+        now_o = [0.0]
+        _s4, bound4, reason4 = acquire_wilderness_attacker(
+            st_other,
+            read=lambda: st_other,
+            send=lambda _vk, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            combat_config=CombatKiteConfig(),
+            target_max_hp=820,
+            budget=0.3,
+            rear_turn=False,
+            clock=lambda: now_o[0],
+            sleep=lambda dt: now_o.__setitem__(0, now_o[0] + dt),
+            lease_type=InstantLease,
+        )
+        self.assertIsNone(bound4)
+        self.assertEqual(reason4, 'binding_timeout')
+
+    def test_icy_veins_blocks_pre_pull_out_of_combat_and_sub_50pct_target(self):
+        from wowclient.constants import SPELL_ICY_VEINS, VK_OEM_PLUS
+        from wowclient.rotation import CombatContext, IcyVeinsCombatSkill, _default_combat_specs
+
+        bar = ActionBarConfig(prefer_frostbolt=True)
+        iv_mod = IcyVeinsCombatSkill(_default_combat_specs(bar)['icy_veins'])
+        base_st = make_state(
+            level=24,
+            health=998,
+            max_health=998,
+            power=1600,
+            max_power=1900,
+            combat=True,
+            icy_veins=False,
+            target_guid='0xRAPTOR',
+            target_exists=True,
+            target_attackable=True,
+            target_dead=False,
+            target_health=665,
+            target_max_health=665,
+            known_spells=[116, 122, 133, 168, 1459, 2136, SPELL_ICY_VEINS],
+        )
+
+        # casts_started == 0 -> MUST NOT trigger even if combat=True & target 100% HP
+        ctx0 = CombatContext(guid='0xRAPTOR', start_hp=998, deadline=200.0)
+        self.assertFalse(iv_mod.can_trigger(base_st, ctx0, 100.0))
+
+        # casts_started == 1, combat=False -> MUST NOT trigger
+        ctx1 = CombatContext(guid='0xRAPTOR', start_hp=998, deadline=200.0)
+        ctx1.casts.append(dict(spell='frostbolt', result='started'))
+        self.assertFalse(iv_mod.can_trigger(dict(base_st, combat=False), ctx1, 100.0))
+
+        # casts_started == 1, combat=True, target dead or < 50% HP -> MUST NOT trigger
+        self.assertFalse(iv_mod.can_trigger(dict(base_st, target_dead=True), ctx1, 100.0))
+        self.assertFalse(iv_mod.can_trigger(dict(base_st, target_health=330, target_max_health=665), ctx1, 100.0))
+
+        # casts_started == 1, combat=True, target alive & >= 50% HP -> triggers cleanly!
+        self.assertTrue(iv_mod.can_trigger(dict(base_st, target_health=480, target_max_health=665), ctx1, 100.0))
+        self.assertEqual(iv_mod.spec.key, VK_OEM_PLUS)
+
+    def test_wetlands_greenbelt_loop_covers_both_high_density_raptor_nests_safely(self):
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.navigation import wetlands_greenbelt_escape_bounds
+        from wowclient.patrol import WETLANDS_GREENBELT_LOOP
+
+        # WorldMapArea.dbc Wetlands: locLeft=-389.5833, locRight=-4525.0, locTop=-2147.9165, locBottom=-4904.1665
+        loc_l, loc_r, loc_t, loc_b = -389.5833, -4525.0, -2147.9165, -4904.1665
+        nest1 = ((loc_l - (-1317.5)) / (loc_l - loc_r), (loc_t - (-3687.0)) / (loc_t - loc_b))  # (0.2244, 0.5584)
+        nest2 = ((loc_l - (-1385.0)) / (loc_l - loc_r), (loc_t - (-3596.0)) / (loc_t - loc_b))  # (0.2407, 0.5254)
+
+        def yd_dist(a, b):
+            return math.hypot((a[0] - b[0]) * (loc_l - loc_r), (a[1] - b[1]) * (loc_t - loc_b))
+
+        self.assertLessEqual(min(yd_dist(nest1, wp) for wp in WETLANDS_GREENBELT_LOOP), 1.0)
+        self.assertLessEqual(min(yd_dist(nest2, wp) for wp in WETLANDS_GREENBELT_LOOP), 1.0)
+        for wp in (nest1, nest2):
+            st = make_state(map_id=0, zone_hash=HASH_ZONE_WETLANDS, pos_x=wp[0], pos_y=wp[1])
+            self.assertTrue(wetlands_greenbelt_escape_bounds(st))
+            self.assertFalse(wetlands_greenbelt_escape_bounds.hard_danger_fn(st))
+            # Strict clearance from west crocolisk water edge (x<=0.214), east Scytheclaw ridge (x>=0.3058), north marsh (y<=0.400)
+            self.assertGreaterEqual((wp[0] - 0.2140) * (loc_l - loc_r), 40.0)
+            self.assertGreaterEqual((0.3058 - wp[0]) * (loc_l - loc_r), 250.0)
+            self.assertGreaterEqual((wp[1] - 0.4001) * (loc_t - loc_b), 340.0)
 
 
 if __name__ == '__main__':

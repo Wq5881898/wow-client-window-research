@@ -422,14 +422,17 @@ DUSKWOOD_NORTH_LOOP = (
     (0.1140, 0.2960),  # P14: West Hushed Bank inland core (x>=0.114 safe inland buffer)
 )
 
-# DB-verified Wetlands East-of-Menethil Dry-Land Greenbelt (16 waypoints, 1,243.4 yd lap).
-# Derived from acore_world.creature + WorldMapArea.dbc (locLeft=-389.58, locRight=-4525.0,
-# locTop=-2147.92, locBottom=-4904.17; WETLANDS_XY_RATIO=0.6665):
+# DB-verified Wetlands East-of-Menethil Dry-Land Greenbelt (17 waypoints, ~1,260 yd lap).
+# Derived from acore_world.creature + WorldMapArea.dbc (locLeft=-389.5833, locRight=-4525.0,
+# locTop=-2147.9165, locBottom=-4904.1665; WETLANDS_XY_RATIO=0.6665):
+#   - Includes both live-verified high-density raptor nests:
+#       Nest 1 (4 raptors): world (-3686, -1317)..(-3688, -1318) -> map (0.2244, 0.5584) [P16, staged via P15]
+#       Nest 2 (3 raptors): world (-3596, -1385)                 -> map (0.2407, 0.5254) [P4]
 #   - 44 dry-land (Z>=8.0) Lv21-25 pure melee targets within 55 yd (23 Mottled Raptor Lv22-23,
 #     16 Mottled Screecher Lv24-25, 4 Black Ooze Lv23-24, 1 Wetlands Crocolisk Lv23-24;
 #     46 total across the full greenbelt): 0% caster, 0 elites, 0 Lv26+.
 #   - Strict hazard clearances:
-#       >= 57.3 yd east of west crocolisk water pond (Z < 8.0, x <= 0.213)
+#       >= 42.9 yd east of west crocolisk water edge (x <= 0.214; >= 79.1 yd from west croc 0.2127,0.5811)
 #       >= 91.1 yd clear of NW Fen Dweller shallow pond (0.2275, 0.4511, Z = 3.0)
 #       >= 97.3 yd west of east ridge Mottled Scytheclaw (Lv25-26, x >= 0.3058)
 #       >= 108.9 yd south of Mirelow (Lv25 Rare) & Bluegill Murloc marsh (y <= 0.400)
@@ -455,8 +458,8 @@ WETLANDS_GREENBELT_LOOP = (
     (0.2270, 0.5860),  # P0:  SW dry greenbelt entry (57+ yd E of water croc; Mottled Raptor/Ooze cluster)
     (0.2340, 0.5960),  # P1:  South dry turnaround (Lv22-25 Raptor/Screecher/Ooze highland Z=25-29)
     (0.2360, 0.5620),  # P2:  South-central Screecher bench (Lv24-25 Screecher cluster)
-    (0.2320, 0.5380),  # P3:  Mid-south Raptor flat
-    (0.2380, 0.5220),  # P4:  Central-south Screecher/Raptor belt
+    (0.2320, 0.5380),  # P3:  Mid-south Raptor flat (approach into Nest 2)
+    (0.2407, 0.5254),  # P4:  High-density Raptor Nest 2 (3 raptors, world -3596,-1385; pause-scan & clear)
     (0.2420, 0.5020),  # P5:  Central dry spine
     (0.2560, 0.4880),  # P6:  Mid-east Screecher/Raptor pocket
     (0.2740, 0.4660),  # P7:  East-central dry corridor (Raptor/Ooze)
@@ -467,7 +470,8 @@ WETLANDS_GREENBELT_LOOP = (
     (0.2500, 0.4660),  # P12: Mid-north return (east of Fen Dweller pond)
     (0.2340, 0.4860),  # P13: West-central dry return (Raptor/Ooze)
     (0.2210, 0.5160),  # P14: West-mid Raptor/Ooze edge (dry Z=10-12)
-    (0.2245, 0.5500),  # P15: SW return leg back to P0
+    (0.2245, 0.5500),  # P15: North staging pull for Raptor Nest 1 (23 yd N of 4-raptor cluster)
+    (0.2244, 0.5584),  # P16: High-density Raptor Nest 1 (4 raptors, world -3686..-3688,-1317..-1318; sweep & clear)
 )
 
 
@@ -1593,13 +1597,25 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=guid)
             if cfg.enable_loot and guid != ZERO_GUID and not after['combat'] and not after['dead'] and runtime.running:
                 entry['loot'], after = safe_loot_after_kill(guid, after)
+        ambush_primary_killed = bool(xp_gain > 0 or after.get('target_dead'))
+        ambush_outcome = getattr(ambush_fight, 'outcome', None) if ambush_fight is not None else None
+        if ambush_primary_killed:
+            killed_guid = (
+                (getattr(ambush_fight, 'guid', None) if ambush_fight is not None else None)
+                or cur_state.get('target_guid')
+                or cur_state.get('attacker_guid')
+            )
+            if killed_guid and killed_guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
+                runtime.remove_attacker(killed_guid)
         if (not kite_mode
                 and not force_retreat
                 and after['combat']
                 and not after['dead']
                 and runtime.running
                 and ambush_fight is not None
-                and getattr(ambush_fight, 'outcome', None) in ('two_mob_primary_killed', 'multi_harvest_kill')):
+                and ambush_outcome != 'multiple_attackers_3plus'
+                and (ambush_primary_killed
+                     or ambush_outcome in ('two_mob_primary_killed', 'multi_harvest_kill'))):
             killed_guid = (
                 getattr(ambush_fight, 'guid', None)
                 or cur_state.get('target_guid')
@@ -1806,9 +1822,14 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 loot_status, after = safe_loot_after_kill(guid, after)
                 entry['loot'] = loot_status
                 fight_rec['loot'] = loot_status
+        primary_killed = bool(res.xp_gain > 0 or after.get('target_dead'))
+        if primary_killed and guid and guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
+            runtime.remove_attacker(guid)
         if after['combat'] and not after['dead'] and runtime.running:
-            if res.outcome in ('two_mob_primary_killed', 'multi_harvest_kill'):
-                if hasattr(runtime, 'remove_attacker'):
+            if res.outcome == 'multiple_attackers_3plus':
+                after = handle_combat(after, 'patrol_3plus_add_retreat', force_retreat=True)
+            elif primary_killed or res.outcome in ('two_mob_primary_killed', 'multi_harvest_kill'):
+                if guid and guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
                     runtime.remove_attacker(guid)
                 rem_count = (
                     runtime.attacker_count(after, None)
@@ -1861,8 +1882,6 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         at_elapsed_s=round(runtime.clock() - started, 2),
                     ))
                     after = handle_combat(after, 'patrol_after_primary_retreat', force_retreat=True)
-            elif res.outcome == 'multiple_attackers_3plus':
-                after = handle_combat(after, 'patrol_3plus_add_retreat', force_retreat=True)
             else:
                 after = handle_combat(after, 'patrol_after_fight')
         elif not after['combat'] and not after['dead']:
