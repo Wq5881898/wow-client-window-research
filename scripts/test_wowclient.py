@@ -17073,7 +17073,7 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
         r3, c3, w3 = run_oor_case(recover_at_s=10.0, combat_during_flight=True)
         self.assertEqual(r3.outcome, 'out_of_range')
         self.assertEqual(c3, 1)
-        self.assertEqual(len(w3), 1)
+        self.assertEqual(len(w3), 2)
 
         # 4. Low HP safety guardrail during OOR wait aborts immediately instead of waiting/stepping.
         r4, c4, w4 = run_oor_case(recover_at_s=2.0, combat_during_flight=True, drop_hp_during_wait=True)

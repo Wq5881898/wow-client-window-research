@@ -1524,10 +1524,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 wait_start = clock()
                 close_deadline = min(ctx.deadline, wait_start + 3.5)
                 saw_combat = bool(state['combat'])
-                stepped_forward = bool(two_mob_burst_active or kite_mode)
+                close_steps = 0
+                next_close_step = wait_start + 1.0
                 while running() and clock() < close_deadline:
-                    if (not stepped_forward
-                            and (clock() - wait_start) >= 1.0
+                    if (close_steps < 2
+                            and not two_mob_burst_active and not kite_mode
+                            and clock() + 0.35 <= close_deadline
+                            and clock() >= next_close_step
                             and not state['speed']
                             and not state['casting']
                             and state['spell_range'] != 1
@@ -1536,7 +1539,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                             and state['target_attackable']
                             and not _effective_below_retreat(state)
                             and (two_mob_burst_active or not multiple(state, guid))):
-                        stepped_forward = True
+                        close_steps += 1
                         ctx.skill_counts['out_of_range_close_steps'] += 1
                         with lease_type(lambda down: send(VK_W, down), 0.35) as step_lease:
                             while not step_lease.expired.wait(0.04):
@@ -1552,6 +1555,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         while running() and clock() < settle_end and state.get('speed'):
                             sleep(0.03)
                             state = read()
+                        next_close_step = clock() + 0.85
                         if state['combat']:
                             saw_combat = True
                         if (state['dead'] or not running()
@@ -2931,8 +2935,10 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
     if state.get('chat_open') or state.get('game_menu'):
         return dict(state=state, actions=[], origin=origin, decision='ui_busy')
 
+    fast_binding = [None]
+
     def acquire(s):
-        return acquire_wilderness_attacker(
+        acquired = acquire_wilderness_attacker(
             s,
             read=read,
             send=send,
@@ -2954,6 +2960,10 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             sleep=sleep,
             lease_type=lease_type,
         )
+        _, guid, reason = acquired
+        fast_binding[0] = guid if reason in (
+            'attacker_bound_by_threat', 'attacker_bound_by_range_combat') else None
+        return acquired
 
     last_fight = [None]
 
@@ -2966,7 +2976,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             running=running,
             multiple=multiple,
             action_bar=bar,
-            require_attacker=True,
+            require_attacker=guid != fast_binding[0],
             compact_defense=True,
             facing_offsets=facing_offsets,
             rotation=combat_rotation,
