@@ -2047,6 +2047,25 @@ MENETHIL_PLAZA_TO_WETLANDS_GREENBELT = (
 )
 
 
+MENETHIL_FLIGHT_MASTER_TO_GREENBELT = (
+    (0.0952, 0.5967),
+    *MENETHIL_FLIGHT_MASTER_TO_PLAZA,
+    *MENETHIL_PLAZA_TO_WETLANDS_GREENBELT,
+)
+
+
+def wetlands_greenbelt_transit_bounds(state):
+    if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_WETLANDS:
+        return False
+    point = state['pos_x'], state['pos_y']
+    route = MENETHIL_FLIGHT_MASTER_TO_GREENBELT
+    for a, b in zip(route, route[1:]):
+        along, cross, length = project_segment(point, a, b)
+        if math.hypot(cross, max(0.0, -along, along - length)) <= 0.002:
+            return True
+    return False
+
+
 def wetlands_menethil_bounds(state):
     """Safe town bounds inside Menethil Harbor (Wetlands, map 0)."""
     if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_WETLANDS:

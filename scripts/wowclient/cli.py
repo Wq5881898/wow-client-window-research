@@ -102,6 +102,8 @@ from .navigation import (
     wetlands_greenbelt_escape_bounds,
     wetlands_greenbelt_escape_heading,
     wetlands_menethil_bounds,
+    wetlands_greenbelt_transit_bounds,
+    MENETHIL_FLIGHT_MASTER_TO_GREENBELT,
     xy,
 )
 from .owner import ClientRuntime
@@ -430,6 +432,7 @@ def cmd_walk(args):
         'innkeeper-road': GOLDSHIRE_INN_FARLEY_TO_ROAD,
         'goldshire-tharynn': GOLDSHIRE_ROAD_TO_THARYNN,
         'tharynn-road': GOLDSHIRE_THARYNN_TO_ROAD,
+        'menethil-greenbelt': MENETHIL_FLIGHT_MASTER_TO_GREENBELT,
     }
     indoor_routes = {
         'goldshire-blacksmith', 'blacksmith-road',
@@ -454,6 +457,11 @@ def cmd_walk(args):
         is_indoor = args.route in indoor_routes
     bounds_fn = elwynn_or_westfall_bounds if is_road_transit else eastvale_safe_escape_bounds
     heading_fn = (lambda s: heading_to(xy(s), route_pts[-1])) if is_road_transit else eastvale_safe_escape_heading
+    wetlands_transit = not args.waypoints and args.route == 'menethil-greenbelt'
+    if wetlands_transit:
+        bounds_fn = wetlands_greenbelt_transit_bounds
+        heading_fn = lambda s: heading_to(xy(s), min(route_pts, key=lambda p: (
+            (p[0] - s['pos_x']) ** 2 + (p[1] - s['pos_y']) ** 2)), xy_ratio=WETLANDS_XY_RATIO)
     stop_if = (lambda s: s.get('zone_hash') == args.stop_zone) if args.stop_zone is not None else None
     with ClientRuntime.live(
         run_prefix='walk_' + route_tag,
@@ -467,14 +475,21 @@ def cmd_walk(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
+            if wetlands_transit:
+                start = rt.read()
+                if not bounds_fn(start) or max(abs(a - b) for a, b in zip(xy(start), route_pts[0])) > 0.002:
+                    rec = dict(result='wrong_transit_start', final=start)
+                    rt.report['walk'] = rec
+                    _emit(rec, args.out)
+                    return 1
             rec = walk_route_guarded(
                 rt,
                 route_pts,
                 cast_armor=not is_indoor,
                 arrival_radius=0.00042 if is_indoor else 0.00095,
                 max_step_s=0.42 if is_indoor else 0.85,
-                detour_strafe=not is_indoor,
-                trim_start=not args.no_trim,
+                detour_strafe=not is_indoor and not wetlands_transit,
+                trim_start=not args.no_trim and not wetlands_transit,
                 stop_if=stop_if,
                 snap_every=args.snap_every,
                 timeout=args.timeout,
@@ -1727,6 +1742,7 @@ def build_parser():
             'innkeeper-road',
             'goldshire-tharynn',
             'tharynn-road',
+            'menethil-greenbelt',
         ),
         default='',
     )

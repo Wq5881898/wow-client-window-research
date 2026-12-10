@@ -1060,6 +1060,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
     runtime.phase('walk_route_guarded')
 
     for idx, goal in enumerate(route, start=1):
+        arrived = False
         while runtime.running and runtime.clock() < deadline and not state['dead']:
             if stop_if is not None and stop_if(state):
                 rec.update(result='stop_condition', final=state)
@@ -1141,7 +1142,12 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 rec.update(result='stop_condition', final=state)
                 return rec
             reset_ambush_if_peaceful(state)
+            if leg.reason == 'stop_condition':
+                # Combat can clear between the stop predicate and the final sample.
+                # Resume this leg rather than treating that stop as arrival.
+                continue
             if leg.reached:
+                arrived = True
                 if snap_every and (idx % snap_every == 0):
                     runtime.io.capture(runtime.telemetry.capture, f'wp_{idx:02d}.png')
                 break
@@ -1149,6 +1155,9 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
             return rec
         if state['dead']:
             rec.update(result='died_on_route', final=state)
+            return rec
+        if not runtime.running or not arrived:
+            rec.update(result='interrupted' if not runtime.running else 'route_timeout', final=state)
             return rec
 
     rec.update(result='completed' if runtime.running else 'interrupted', final=state)
