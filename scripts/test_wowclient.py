@@ -17082,5 +17082,64 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
         self.assertEqual(w4, [])
 
 
+class TaxiFlightTests(unittest.TestCase):
+    def test_flight_evidence_and_click_gate(self):
+        from unittest.mock import Mock, patch
+        from wowclient import town
+
+        origin = dict(player_guid='player', dead=False, combat=False, speed=0,
+                      zone_hash=61712, money=1000)
+        landed = dict(origin, zone_hash=123, money=670)
+        for gossip, clicked, motion, wait, expected in (
+            (True, True, dict(origin, money=670), True, 'arrival_confirmed'),
+            (False, True, dict(origin, speed=16), False, 'takeoff_confirmed'),
+            (False, False, origin, False, 'destination_click_failed'),
+            (False, True, origin, False, 'takeoff_unconfirmed'),
+        ):
+            with self.subTest(expected=expected):
+                runtime = Mock(running=True)
+                elapsed = [0.0]
+                runtime.clock.side_effect = lambda: elapsed[0]
+
+                def sleep(seconds):
+                    elapsed[0] += seconds
+
+                runtime.sleep.side_effect = sleep
+                frames = [origin, origin, motion] + [landed if wait else motion] * 8
+                controls = [(2, 3, (75, 600))] if gossip else []
+                controls += [(1, 4, (138, 440))]
+                with patch.object(town, '_read_advancing', side_effect=frames), \
+                     patch.object(town, 'unlock_flight_master', return_value={'result': 'unlocked'}), \
+                     patch.object(town, '_TaxiControlProbe') as probe, \
+                     patch.object(town, 'click_named_button') as click:
+                    probe.return_value.setup.return_value = {'ok': True}
+                    probe.return_value.control.side_effect = controls
+                    click.side_effect = ([{'ok': True}] if gossip else []) + [{'ok': clicked}]
+                    result = town.fly_to_taxi_node(runtime, from_node='ironforge',
+                                                   dest_name='Menethil Harbor, Wetlands',
+                                                   wait_for_arrival=wait, takeoff_timeout=0.5)
+                self.assertEqual(result['result'], expected)
+                self.assertEqual([c.args[2] for c in click.call_args_list],
+                                 (['GossipTitleButton3'] if gossip else []) + ['TaxiButton4'])
+                self.assertEqual(click.call_args.args[1], (138, 440))
+                self.assertEqual(click.call_args.kwargs['coord_space'], 'raw')
+                self.assertFalse(click.call_args.kwargs['state_guard'](dict(origin, player_guid='other')))
+
+    def test_probe_payload_and_chat_limits(self):
+        from unittest.mock import Mock, patch
+        from wowclient import town
+
+        profile = town.get_flight_master_profile('ironforge')
+        self.assertEqual((profile.taxi_node_id, profile.npc_name, profile.npc_xy),
+                         (6, 'Gryth Thurden', (0.5550, 0.4774)))
+        probe = town._TaxiControlProbe(Mock(), scanner_mode='chat_run')
+        self.assertTrue(all(len(cmd) <= 255 for cmd in probe.SETUP_COMMANDS))
+        with patch.object(town, 'send_chat_command', return_value={'ok': True}), \
+             patch.object(probe, '_query_strip', side_effect=[b'\x01\x04\x8a\x00\xb8\x01', bytes(6)]) as query:
+            self.assertEqual(probe.control(profile.node_name, 'Menethil Harbor, Wetlands'), (1, 4, (138, 440)))
+            self.assertEqual(probe.control(profile.node_name, 'Menethil Harbor, Wetlands'), (0, 0, None))
+        self.assertNotEqual(query.call_args_list[0].args[2], query.call_args_list[1].args[2])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -177,6 +177,7 @@ from .town import (
     repair_and_audit_at_merchant,
     train_at_mage_trainer,
     unlock_flight_master,
+    fly_to_taxi_node,
     vendor_sell_junk,
 )
 from .telemetry import (
@@ -860,6 +861,20 @@ def cmd_unlock_flight_master(args):
             rec['safe_finish'] = fin
         _emit(rec, args.out)
         return 0 if rec['result'] == 'completed' else 1
+
+
+def cmd_fly(args):
+    with ClientRuntime.live(
+        run_prefix='fly_' + args.from_node,
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = fly_to_taxi_node(rt, from_node=args.from_node, dest_name=args.dest_name,
+                               wait_for_arrival=args.wait_for_arrival)
+        rt.report['fly'] = rec
+        _emit(rec, args.out)
+        return 0 if rec['result'] in ('takeoff_confirmed', 'arrival_confirmed') else 1
 
 
 def cmd_apply_talents(args):
@@ -1754,6 +1769,13 @@ def build_parser():
     p_fm.add_argument('--no-audit', action='store_true', help='Skip read-only /run print("TAXI",...) audit')
     p_fm.add_argument('--walk-timeout', type=float, default=120.0)
     p_fm.set_defaults(func=cmd_unlock_flight_master)
+
+    p_fly = sub.add_parser('fly', help='Board a taxi from beside a registered flight master')
+    p_fly.add_argument('--from-node', required=True, choices=list_flight_master_profiles())
+    p_fly.add_argument('--dest-name', required=True, help='Exact destination label from the taxi map')
+    p_fly.add_argument('--wait-for-arrival', action='store_true',
+                       help='Wait for a zone change and sustained stop')
+    p_fly.set_defaults(func=cmd_fly)
 
     p_tal = sub.add_parser('apply-talents', help='Apply Frost leveling talent tree points via external Talent UI clicks')
     p_tal.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

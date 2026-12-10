@@ -227,7 +227,7 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active
 
 def click_named_button(runtime, target_xy, button_name, *, button='left',
                        coord_space='uiparent', budget=5.0, max_steps=38,
-                       tolerance=3.5, inspect=False):
+                       tolerance=3.5, inspect=False, state_guard=None):
     """Aim via closed-loop relative cursor servo, verify `mouse_focus_hash`, and click once."""
     expected_hash = name_hash(button_name)
     cur_state = _read_advancing(runtime)
@@ -243,7 +243,8 @@ def click_named_button(runtime, target_xy, button_name, *, button='left',
         move_rel=runtime.move_mouse_rel,
         click=lambda: runtime.click_mouse(button, hold_s=0.05),
         active=_active_ui(runtime),
-        focus_check=lambda s: s.get('mouse_focus_hash') == expected_hash and not s['combat'] and not s['dead'],
+        focus_check=lambda s: (s.get('mouse_focus_hash') == expected_hash and not s['combat']
+                               and not s['dead'] and (state_guard is None or state_guard(s))),
         inspect=inspect,
         tolerance=tolerance,
         max_steps=max_steps,
@@ -862,6 +863,11 @@ class FlightMasterSpec:
 
 
 FLIGHT_MASTER_PROFILES = {
+    'ironforge': FlightMasterSpec(
+        key='ironforge', npc_name='Gryth Thurden', node_name='Ironforge, Dun Morogh',
+        taxi_node_id=6, zone='ironforge', world_xyz=(-4821.1, -1152.4, 502.3),
+        npc_xy=(0.5550, 0.4774), escape_target_xy=(),
+    ),
     'menethil': FlightMasterSpec(
         key='menethil',
         npc_name='Shellei Brondir',
@@ -1025,6 +1031,104 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
     rec['final'] = _read_advancing(runtime)
     rec['result'] = 'unlocked' if (rec['taxi_frame_verified'] or not close_after) else 'unlocked_unverified_close'
     return rec
+
+
+def fly_to_taxi_node(runtime, *, from_node, dest_name, wait_for_arrival=False,
+                     takeoff_timeout=8.0, arrival_timeout=240.0):
+    """Board from beside a registered flight master using observed UI controls."""
+    profile = get_flight_master_profile(from_node)
+    dest_name = dest_name.strip()
+    _taxi_lua_name(dest_name)  # Validate before any client interaction.
+    rec = dict(result='preflight_rejected', from_node=profile.key, dest_name=dest_name)
+    start = _read_advancing(runtime)
+    guid = start.get('player_guid')
+
+    def safe(state):
+        return (guid and state.get('player_guid') == guid
+                and not state.get('combat') and not state.get('dead'))
+
+    def stationary(state):
+        return (safe(state) and state.get('speed') == 0
+                and state.get('zone_hash') == start.get('zone_hash'))
+
+    if not stationary(start) or not start.get('zone_hash'):
+        return rec
+    inter = rec['interact'] = unlock_flight_master(
+        runtime, spec=profile, close_after=False, audit_taxi=False)
+    if inter['result'] != 'unlocked':
+        rec['result'] = inter['result']
+        return rec
+
+    probe = _TaxiControlProbe(runtime, scanner_mode='chat_run')
+    try:
+        setup = probe.setup()
+        if not setup['ok']:
+            rec.update(result='taxi_probe_failed', reason=setup['reason'])
+            return rec
+        kind, index, point = probe.control(profile.node_name, dest_name)
+        if kind == 2:
+            rec['gossip'] = click_named_button(runtime, point, f'GossipTitleButton{index}',
+                                               coord_space='raw', state_guard=stationary)
+            if not rec['gossip']['ok']:
+                rec['result'] = 'taxi_gossip_click_failed'
+                return rec
+            runtime.sleep(0.45)
+            kind, index, point = probe.control(profile.node_name, dest_name)
+    except (RuntimeError, ValueError) as exc:
+        rec.update(result='taxi_probe_failed', reason=str(exc))
+        return rec
+    finally:
+        probe.teardown()
+
+    if kind != 1:
+        rec['result'] = 'destination_not_verified'
+        return rec
+    before = _read_advancing(runtime)
+    if not stationary(before):
+        return rec
+    rec['click'] = click_named_button(runtime, point, f'TaxiButton{index}', coord_space='raw',
+                                      state_guard=stationary)
+    if not rec['click']['ok']:
+        rec['result'] = 'destination_click_failed'
+        return rec
+
+    deadline = runtime.clock() + takeoff_timeout
+    rec['result'] = 'takeoff_unconfirmed'
+    while runtime.running and runtime.clock() < deadline:
+        state = rec['final'] = _read_advancing(runtime)
+        if not safe(state):
+            rec['result'] = 'flight_guard_stopped'
+            return rec
+        paid = before.get('money') is not None and state.get('money') is not None and state['money'] < before['money']
+        if paid or (state.get('speed') or 0) > 15:
+            rec.update(result='takeoff_confirmed', takeoff=state,
+                       takeoff_evidence='fare' if paid else 'speed')
+            break
+        runtime.sleep(0.15)
+    if rec['result'] != 'takeoff_confirmed' or not wait_for_arrival:
+        return rec
+    deadline = runtime.clock() + arrival_timeout
+    rec['result'] = 'arrival_unconfirmed'
+    stopped = 0
+    while runtime.running and runtime.clock() < deadline:
+        state = rec['final'] = _read_advancing(runtime)
+        if not safe(state):
+            rec['result'] = 'flight_guard_stopped'
+            break
+        changed = state.get('zone_hash') and state['zone_hash'] != before.get('zone_hash')
+        stopped = stopped + 1 if changed and state.get('speed') == 0 else 0
+        if stopped == 3:
+            rec['result'] = 'arrival_confirmed'
+            break
+        runtime.sleep(0.2)
+    return rec
+
+
+def _taxi_lua_name(name):
+    # Decimal byte escapes preserve localized names and never interpolate Lua syntax.
+    if not name or len(name.encode('utf-8')) > 48:
+        raise ValueError('taxi node name must be 1–48 UTF-8 bytes')
+    return '"' + ''.join(f'\\{byte:03d}' for byte in name.encode('utf-8')) + '"'
 
 
 def register_innkeeper_profile(spec):
@@ -1808,6 +1912,42 @@ class ReadOnlyLuaMerchantScanner:
             non_grey_count=non_grey_count,
             items=items,
         )
+
+
+class _TaxiControlProbe(ReadOnlyLuaMerchantScanner):
+    """Return a checksummed, fresh observation of one unambiguous control."""
+
+    SETUP_COMMANDS = ReadOnlyLuaMerchantScanner.SETUP_COMMANDS[:4] + (
+        next(cmd for cmd in ReadOnlyLuaMerchantScanner.SETUP_COMMANDS
+             if cmd.startswith('/run function _WC(')),
+        '/run function _WTF(t) for _,r in ipairs({t:GetRegions()})do if r:GetObjectType()=="Texture"and r:IsVisible()and tostring(r:GetTexture()):lower():find("taxigossipicon",1,true)then return true end end end',
+        '/run function _WTB(prefix,i) local b=_G[prefix..i]if b and b:IsVisible()then return b end end',
+        '/run function _WTN(k,n,i,b) if n~=0 then return -1,0,0,0 end local x,y=_WC(b)return k,i,x,y end',
+        '/run function _WTT() local n=0 for i=1,NumTaxiNodes()do if TaxiNodeGetType(i)=="CURRENT"and TaxiNodeName(i)==_WTS then n=n+1 end end return n end',
+        '/run function _WTR() local n,j,x,y=0,0,0,0 for i=1,NumTaxiNodes()do local b=_WTB("TaxiButton",i)if b and TaxiNodeGetType(i)=="REACHABLE"and TaxiNodeName(i)==_WTD then n,j,x,y=_WTN(1,n,i,b)end end return n,j,x,y end',
+        '/run function _WTG() local n,j,x,y=0,0,0,0 for i=1,32 do local b=_WTB("GossipTitleButton",i)if b and _WTF(b)then n,j,x,y=_WTN(2,n,i,b)end end return n,j,x,y end',
+        '/run function _WTO() if TaxiFrame and TaxiFrame:IsVisible()then if _WTT()==1 then return _WTR()end elseif GossipFrame and GossipFrame:IsVisible()then return _WTG()end return 0,0,0,0 end',
+        '/run function _WTQ(q) local n,i,x,y=_WTO()local p={math.max(0,n),i}_WP(p,x,2)_WP(p,y,2)_WD(4,q,p)end',
+    )
+
+    def control(self, source, destination):
+        seq = self._next_seq()
+        commands = (
+            '/run _WTS=' + _taxi_lua_name(source),
+            '/run _WTD=' + _taxi_lua_name(destination),
+        )
+        for cmd in commands:
+            result = send_chat_command(self.runtime, cmd, wait_after_s=0.08)
+            if not result['ok']:
+                raise RuntimeError('taxi_name_query_' + result['reason'])
+        payload = self._query_strip(f'/run _WTQ({seq})', 4, seq)
+        if len(payload) != 6:
+            raise ValueError('invalid taxi control payload')
+        kind, index = payload[:2]
+        point = (int.from_bytes(payload[2:4], 'little'), int.from_bytes(payload[4:6], 'little'))
+        if kind not in (1, 2) or not index or not all(point):
+            return 0, 0, None
+        return kind, index, point
 
 
 def _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, *, budget=4.5, max_attempts=2):
