@@ -17083,6 +17083,26 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
 
 
 class TaxiFlightTests(unittest.TestCase):
+    def test_taxi_map_background_is_not_a_destination_even_at_target_coords(self):
+        from itertools import count
+        from unittest.mock import Mock, patch
+        from wowclient import town
+
+        rt = Mock()
+        seq = count(1)
+        def frame(_):
+            i = next(seq)
+            return dict(sequence=i, game_ms=i*20, ui_width=1500, ui_height=843,
+                        ui_cursor_x=194, ui_cursor_y=462, combat=False, dead=False,
+                        mouse_focus_hash=town.name_hash('TaxiFrame'))
+        with patch.object(town, '_read_advancing', side_effect=frame), \
+             patch.object(town, '_active_ui', return_value=lambda: True):
+            rt.clock.return_value = 0.0
+            result = town.click_named_button(rt, (194, 462), 'TaxiButton4', coord_space='raw')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['observed_hash'], town.name_hash('TaxiFrame'))
+        rt.click_mouse.assert_not_called()
+
     def test_flight_evidence_and_click_gate(self):
         from unittest.mock import Mock, patch
         from wowclient import town
