@@ -17083,6 +17083,18 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
 
 
 class TaxiFlightTests(unittest.TestCase):
+    def test_ironforge_routes_and_training_option(self):
+        from wowclient import cli, navigation, town
+        for key, points in (('ironforge-fm-to-trainer', navigation.IRONFORGE_FM_TO_TRAINER),
+                            ('ironforge-trainer-to-fm', navigation.IRONFORGE_TRAINER_TO_FM)):
+            self.assertEqual(cli.build_parser().parse_args(['walk', '--route', key]).route, key)
+            for (x, y), dest in zip(points, points[1:]):
+                state = dict(map_id=0, zone_hash=61712, pos_x=x, pos_y=y)
+                self.assertTrue(navigation.ironforge_street_leg_avoids_nw_grate(state, dest))
+            self.assertFalse(navigation.ironforge_street_leg_avoids_nw_grate(
+                dict(map_id=0, zone_hash=61712, pos_x=.22, pos_y=.40), (.26,.40)))
+        self.assertEqual({button for _, button in town.IRONFORGE_TRAINER_GOSSIP}, {'GossipTitleButton1'})
+
     def test_taxi_map_background_is_not_a_destination_even_at_target_coords(self):
         from itertools import count
         from unittest.mock import Mock, patch

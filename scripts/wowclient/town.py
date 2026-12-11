@@ -592,6 +592,11 @@ def _trainer_frame_has_red_unavailable(img):
         return None
 
 
+IRONFORGE_TRAINER = 'Juli Stormkettle'
+IRONFORGE_TRAINER_GOSSIP = tuple(((101, y), 'GossipTitleButton1') for y in (248, 240, 255, 232, 261))
+IRONFORGE_REPAIR_MERCHANT = ('Bingus', ((1025, 580), (1015, 548), (1033, 624)))
+
+
 def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
                           face_heading=1.60,
                           scan_points=ZALDIMAR_SCAN_POINTS,
@@ -600,6 +605,8 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
                           gossip_candidates=None,
                           lease_type=TimedKey):
     """Interact with Mage Trainer, open training list, train available spells, and audit action bar 1..8."""
+    if npc_name.casefold() == IRONFORGE_TRAINER.casefold():
+        gossip_candidates = IRONFORGE_TRAINER_GOSSIP
     rec = dict(result='init', npc_name=npc_name, interact=None, gossip=None, trained=[], queries=[], close=None)
     inter = rec['interact'] = interact_with_target_npc(
         runtime,

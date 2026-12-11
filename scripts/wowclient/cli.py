@@ -74,6 +74,8 @@ from .navigation import (
     GOLDSHIRE_INN_LANDING_TO_TRAINER,
     GOLDSHIRE_INN_STAIRS_UP,
     GOLDSHIRE_INN_TRAINER_TO_ROAD,
+    IRONFORGE_FM_TO_TRAINER, IRONFORGE_TRAINER_TO_FM, IRONFORGE_XY_RATIO,
+    ironforge_street_leg_avoids_nw_grate,
     DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS,
     DUSKWOOD_RAVEN_HILL_GY_TO_WEST_BANK,
     GOLDSHIRE_ROAD_TO_BLACKSMITH,
@@ -178,6 +180,7 @@ from .town import (
     list_innkeeper_profiles,
     repair_and_audit_at_merchant,
     train_at_mage_trainer,
+    IRONFORGE_TRAINER, IRONFORGE_REPAIR_MERCHANT,
     unlock_flight_master,
     fly_to_taxi_node,
     vendor_sell_junk,
@@ -428,6 +431,8 @@ def cmd_walk(args):
         'blacksmith-road': GOLDSHIRE_BLACKSMITH_TO_ROAD,
         'goldshire-trainer': GOLDSHIRE_ROAD_TO_INN_TRAINER,
         'trainer-road': GOLDSHIRE_INN_TRAINER_TO_ROAD,
+        'ironforge-fm-to-trainer': IRONFORGE_FM_TO_TRAINER,
+        'ironforge-trainer-to-fm': IRONFORGE_TRAINER_TO_FM,
         'goldshire-innkeeper': GOLDSHIRE_ROAD_TO_INN_FARLEY,
         'innkeeper-road': GOLDSHIRE_INN_FARLEY_TO_ROAD,
         'goldshire-tharynn': GOLDSHIRE_ROAD_TO_THARYNN,
@@ -462,6 +467,10 @@ def cmd_walk(args):
         bounds_fn = wetlands_greenbelt_transit_bounds
         heading_fn = lambda s: heading_to(xy(s), min(route_pts, key=lambda p: (
             (p[0] - s['pos_x']) ** 2 + (p[1] - s['pos_y']) ** 2)), xy_ratio=WETLANDS_XY_RATIO)
+    ironforge = not args.waypoints and args.route.startswith('ironforge-')
+    if ironforge:
+        bounds_fn = lambda s: ironforge_street_leg_avoids_nw_grate(s, xy(s))
+        heading_fn = None
     stop_if = (lambda s: s.get('zone_hash') == args.stop_zone) if args.stop_zone is not None else None
     with ClientRuntime.live(
         run_prefix='walk_' + route_tag,
@@ -475,9 +484,9 @@ def cmd_walk(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-            if wetlands_transit:
-                start = rt.read()
-                if not bounds_fn(start) or max(abs(a - b) for a, b in zip(xy(start), route_pts[0])) > 0.002:
+            if wetlands_transit or ironforge:
+                start = rt.wait_ready()
+                if not bounds_fn(start) or max(abs(a - b) for a, b in zip(xy(start), route_pts[0])) > (0.004 if ironforge else 0.002):
                     rec = dict(result='wrong_transit_start', final=start)
                     rt.report['walk'] = rec
                     _emit(rec, args.out)
@@ -485,11 +494,12 @@ def cmd_walk(args):
             rec = walk_route_guarded(
                 rt,
                 route_pts,
-                cast_armor=not is_indoor,
-                arrival_radius=0.00042 if is_indoor else 0.00095,
+                cast_armor=not is_indoor and not ironforge,
+                arrival_radius=0.0025 if ironforge else (0.00042 if is_indoor else 0.00095),
                 max_step_s=0.42 if is_indoor else 0.85,
-                detour_strafe=not is_indoor and not wetlands_transit,
-                trim_start=not args.no_trim and not wetlands_transit,
+                detour_strafe=not is_indoor and not wetlands_transit and not ironforge,
+                trim_start=not args.no_trim and not wetlands_transit and not ironforge,
+                **(dict(leg_guard=ironforge_street_leg_avoids_nw_grate, xy_ratio=IRONFORGE_XY_RATIO, max_stalls=0) if ironforge else {}),
                 stop_if=stop_if,
                 snap_every=args.snap_every,
                 timeout=args.timeout,
@@ -512,6 +522,23 @@ def cmd_walk(args):
 
 
 def cmd_town(args):
+    if args.ironforge:
+        with ClientRuntime.live(run_prefix='ironforge_training', expected_player_guid=args.player_guid,
+                                port=args.port, restore_foreground=args.restore_foreground) as rt:
+            rec = dict(result='wrong_trainer_start')
+            try:
+                _maybe_enter_first(rt, args, expect_ghost=False)
+                s = rt.wait_ready()
+                if (args.action == 'train-mage' and ironforge_street_leg_avoids_nw_grate(s, xy(s))
+                        and max(abs(a-b) for a,b in zip(xy(s), IRONFORGE_FM_TO_TRAINER[-1])) < .005):
+                    rec = train_at_mage_trainer(rt, npc_name=IRONFORGE_TRAINER,
+                        face_heading=heading_to(xy(s), (.2630,.0676), xy_ratio=IRONFORGE_XY_RATIO),
+                        max_trains=args.max_trains)
+            finally:
+                rec['safe_finish'] = _run_safe_finish(rt, args)
+                rt.report['training'] = rec
+            _emit(rec, args.out)
+            return 0 if rec['result'] in ('trained', 'no_available_spells') else 1
     action_map = {
         'repair-audit': (GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH, GOLDSHIRE_BLACKSMITH_DOOR_IN, GOLDSHIRE_BLACKSMITH_TO_ROAD),
         'train-mage': (GOLDSHIRE_ROAD_TO_INN_DOOR, GOLDSHIRE_INN_STAIRS_UP, GOLDSHIRE_INN_TRAINER_TO_ROAD),
@@ -958,6 +985,7 @@ def cmd_sell_junk(args):
         'macgregor': ('William MacGregor', None, WILLIAM_MACGREGOR_SCAN_POINTS, 'westfall'),
         'tharynn': ('Tharynn Bouden', None, THARYNN_SCAN_POINTS, 'elwynn'),
         'custom': (args.npc or 'Kurran Steele', None, WILLIAM_MACGREGOR_SCAN_POINTS, 'westfall'),
+        'bingus': (IRONFORGE_REPAIR_MERCHANT[0], None, IRONFORGE_REPAIR_MERCHANT[1], 'ironforge'),
     }
     npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
     if args.npc:
@@ -1738,6 +1766,8 @@ def build_parser():
             'blacksmith-road',
             'goldshire-trainer',
             'trainer-road',
+            'ironforge-fm-to-trainer',
+            'ironforge-trainer-to-fm',
             'goldshire-innkeeper',
             'innkeeper-road',
             'goldshire-tharynn',
@@ -1760,6 +1790,7 @@ def build_parser():
     p_town.add_argument('--skip-walk-out', action='store_true')
     p_town.add_argument('--walk-timeout', type=float, default=120.0)
     p_town.add_argument('--max-trains', type=int, default=10)
+    p_town.add_argument('--ironforge', action='store_true', help='Train at Juli in the Hall of Mysteries')
     p_town.set_defaults(func=cmd_town)
 
     p_bind = sub.add_parser('bind-hearthstone', help='Bind Hearthstone at a registered innkeeper profile')
@@ -1808,7 +1839,7 @@ def build_parser():
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom'), default='kurran')
+    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus'), default='kurran')
     p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
     p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
     p_sell.add_argument('--zone', choices=('elwynn', 'westfall'), default='', help='Zone context for safe finish')

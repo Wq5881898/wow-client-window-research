@@ -1000,7 +1000,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                        stop_if=None, snap_every=0,
                        max_stalls=3, detour_strafe=True, max_step_s=0.85,
                        trim_start=True, rest_after_ambush=True,
-                       lease_type=TimedKey):
+                       lease_type=TimedKey, leg_guard=None, xy_ratio=None):
     """Walk a verified live route with automatic Frost Armor buff and ambush defense.
 
     Resets `AmbushResponse` budgets after 10s of continuous peaceful travel so multi-minute
@@ -1121,7 +1121,8 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 state,
                 read=runtime.read,
                 send=runtime.send_key,
-                allowed=lambda s: runtime.running and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                allowed=lambda s: (runtime.running and not s['dead'] and not s['chat_open'] and not s['game_menu']
+                                   and (leg_guard is None or leg_guard(s, goal))),
                 arrival_radius=arrival_radius,
                 heading_tolerance=0.14,
                 stop_if=lambda s: bool(s['combat']) or (stop_if is not None and bool(stop_if(s))),
@@ -1133,6 +1134,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 clock=runtime.clock,
                 sleep=runtime.sleep,
                 lease_type=lease_type,
+                **({'xy_ratio': xy_ratio} if xy_ratio is not None else {}),
             )
             state = leg.state
             rec['legs'].append(dict(goal=list(goal), reached=leg.reached, reason=leg.reason, pos=list(xy(state)), zone_hash=state.get('zone_hash'), subzone_hash=state.get('subzone_hash')))
