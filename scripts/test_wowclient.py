@@ -17141,5 +17141,25 @@ class TaxiFlightTests(unittest.TestCase):
         self.assertNotEqual(query.call_args_list[0].args[2], query.call_args_list[1].args[2])
 
 
+class OwnerReportSerializationTests(unittest.TestCase):
+    def test_write_walk_report_with_ambush_fight(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from wowclient.combat import FightResult
+        from wowclient.owner import OwnerIO
+
+        fight = FightResult('out_of_combat', 'mob', 120, {'health': 900}, {'health': 850})
+        with TemporaryDirectory() as directory:
+            writer = OwnerIO(directory)
+            self.assertTrue(writer.write('report.json', {'result': 'route_timeout', 'ambushes': [{'fight': fight}]}))
+            report = json.loads((Path(directory) / 'report.json').read_text(encoding='utf-8'))
+            self.assertEqual(report['result'], 'route_timeout')
+            self.assertEqual(report['ambushes'][0]['fight']['xp_gain'], 120)
+            self.assertEqual(report['ambushes'][0]['fight']['after'], {'health': 850})
+            self.assertFalse(writer.errors)
+
+
 if __name__ == '__main__':
     unittest.main()

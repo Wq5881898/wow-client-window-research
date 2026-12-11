@@ -7,6 +7,7 @@ injected cleanly for deterministic offline tests.
 import collections
 import ctypes
 from ctypes import wintypes
+from dataclasses import asdict, is_dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -34,6 +35,12 @@ from .constants import (
 from .telemetry import TelemetryReader, check_display_ready, decode_live_frame, wait_advancing_frames
 
 
+def _report_json_default(value):
+    if is_dataclass(value) and not isinstance(value, type):
+        return asdict(value)
+    raise TypeError(f'Object of type {type(value).__name__} is not JSON serializable')
+
+
 class OwnerIO:
     """Atomic JSON/image evidence writer. IO errors are logged and never kill control."""
 
@@ -53,7 +60,7 @@ class OwnerIO:
     def write(self, name, value):
         tmp = self.directory / f'{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp'
         try:
-            tmp.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+            tmp.write_text(json.dumps(value, ensure_ascii=False, default=_report_json_default), encoding='utf-8')
             self.replace(tmp, self.directory / name)
             return True
         except Exception as exc:
