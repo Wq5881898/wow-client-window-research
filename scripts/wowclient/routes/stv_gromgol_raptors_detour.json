@@ -1,0 +1,157 @@
+{
+  "name": "stv_gromgol_raptors_detour",
+  "map_id": 0,
+  "zone": "Stranglethorn Vale",
+  "anchor_count": 11,
+  "baked_waypoint_count": 16,
+  "segments": [
+    {
+      "seg": "0->1",
+      "raw_count": 15,
+      "simplified_count": 4,
+      "max_deviation_yd": 10.95
+    },
+    {
+      "seg": "1->2",
+      "raw_count": 6,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "2->3",
+      "raw_count": 6,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.01
+    },
+    {
+      "seg": "3->4",
+      "raw_count": 5,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "4->5",
+      "raw_count": 8,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "5->6",
+      "raw_count": 18,
+      "simplified_count": 4,
+      "max_deviation_yd": 10.68
+    },
+    {
+      "seg": "6->7",
+      "raw_count": 5,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "7->8",
+      "raw_count": 7,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.01
+    },
+    {
+      "seg": "8->9",
+      "raw_count": 6,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "9->10",
+      "raw_count": 11,
+      "simplified_count": 3,
+      "max_deviation_yd": 2.09
+    },
+    {
+      "seg": "10->0",
+      "raw_count": 10,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    }
+  ],
+  "waypoints_world": [
+    [
+      -12019.9,
+      147.2,
+      18.77
+    ],
+    [
+      -11998.13,
+      146.4,
+      20.68
+    ],
+    [
+      -11988.0,
+      137.33,
+      18.82
+    ],
+    [
+      -11978.1,
+      120.8,
+      11.73
+    ],
+    [
+      -11953.4,
+      151.7,
+      21.61
+    ],
+    [
+      -11976.5,
+      173.1,
+      16.05
+    ],
+    [
+      -12025.4,
+      209.9,
+      15.52
+    ],
+    [
+      -12048.7,
+      180.7,
+      18.27
+    ],
+    [
+      -12074.67,
+      170.67,
+      18.82
+    ],
+    [
+      -12100.8,
+      156.27,
+      21.75
+    ],
+    [
+      -12154.4,
+      153.5,
+      18.33
+    ],
+    [
+      -12180.8,
+      174.7,
+      17.66
+    ],
+    [
+      -12214.7,
+      153.5,
+      16.72
+    ],
+    [
+      -12184.9,
+      117.1,
+      14.73
+    ],
+    [
+      -12138.67,
+      128.0,
+      17.48
+    ],
+    [
+      -12079.9,
+      146.8,
+      17.95
+    ]
+  ]
+}
