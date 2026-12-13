@@ -143,7 +143,7 @@ class WalkResult:
 def walk_to_waypoint(goal, state, *, read, send, allowed,
                      arrival_radius=0.00050, heading_tolerance=0.12,
                      stop_if=None, max_stalls=2, detour_strafe=True,
-                     wide_detour=False,
+                     wide_detour=False, continuous_run=False,
                      in_bounds=None, exclusion_boxes=(),
                      max_step_s=1.4, timeout=35.0, xy_ratio=ELWYNN_XY_RATIO,
                      ghost=False, clock=time.monotonic, sleep=time.sleep,
@@ -211,7 +211,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
 
         start_pos = xy(state)
         dist_now = world_dist(start_pos, goal, xy_ratio)
-        step_s = min(max_step_s, max(0.16, (dist_now - arrival_radius * 0.4) / rate), max(0.05, deadline - clock()))
+        eff_max_step = max(max_step_s, 2.5) if continuous_run else max_step_s
+        step_s = min(eff_max_step, max(0.16, (dist_now - arrival_radius * 0.4) / rate), max(0.05, deadline - clock()))
         with lease_type(lambda down: send(VK_W, down), step_s) as lease:
             while not lease.expired.wait(0.035):
                 cur = read()
@@ -225,7 +226,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                         or world_dist(xy(cur), goal, xy_ratio) <= arrival_radius):
                     break
 
-        sleep(0.08)
+        if not continuous_run:
+            sleep(0.08)
         state = read()
         result.steps.append(state)
         result.state = state
@@ -295,7 +297,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                 if det['ok']:
                     stalls = 0
                     continue
-                if det.get('stage') in ('layer2_failed', 'layer2_bounds_blocked'):
+                if det.get('stage') in ('layer2_failed', 'layer2_bounds_blocked', 'layer3_failed'):
                     result.reason = 'no_progress'
                     return result
                 continue
@@ -304,6 +306,159 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
         stalls = 0
 
     result.state = state
+    return result
+
+
+def corridor_lookahead_point(pos, entry, exit_pt, *, lookahead=0.0025, xy_ratio=ELWYNN_XY_RATIO):
+    """Project `pos` onto centerline segment `(entry -> exit_pt)` and return `(lookahead_xy, cross_dist)`.
+
+    Uses aspect-corrected coordinates (`x / xy_ratio, y`) so bridge/corridor steering
+    smoothly pulls the character back onto the deck centerline without cutting corners
+    into bridgehead pillars or swinging into opposite railings.
+    """
+    sx, sy = entry[0] / xy_ratio, entry[1]
+    ex, ey = exit_pt[0] / xy_ratio, exit_pt[1]
+    px, py = pos[0] / xy_ratio, pos[1]
+    dx, dy = ex - sx, ey - sy
+    seg_len = math.hypot(dx, dy)
+    if seg_len < 1e-9:
+        return (float(exit_pt[0]), float(exit_pt[1])), world_dist(pos, exit_pt, xy_ratio)
+    ux, uy = dx / seg_len, dy / seg_len
+    along = (px - sx) * ux + (py - sy) * uy
+    cross = abs((px - sx) * (-uy) + (py - sy) * ux)
+    target_along = min(seg_len, max(0.0, along) + max(0.0003, float(lookahead)))
+    lx = (sx + ux * target_along) * xy_ratio
+    ly = sy + uy * target_along
+    return (lx, ly), cross
+
+
+def walk_corridor_segment(entry, exit_pt, state, *, read, send, allowed,
+                          arrival_radius=0.00045, lookahead=0.0025,
+                          heading_tolerance=0.14, stop_if=None,
+                          max_stalls=3, backoff_s=0.35, max_step_s=2.4,
+                          timeout=35.0, xy_ratio=ELWYNN_XY_RATIO, ghost=False,
+                          clock=time.monotonic, sleep=time.sleep,
+                          lease_type=TimedKey):
+    """Bridge / narrow-corridor centerline follower with axial backoff recovery.
+
+    Instead of Layer 2 `+-78 deg` lateral strafes (which bounce between bridge railings),
+    continuously steers toward `corridor_lookahead_point(pos, entry, exit_pt)`. On a stall
+    against a bridgehead pillar or rail, executes a brief axial `VK_S` backoff and re-aligns
+    onto the centerline lookahead point.
+    """
+    from .constants import VK_S
+
+    deadline = clock() + timeout
+    rate = DEFAULT_GHOST_Y_RATE if ghost else DEFAULT_WALK_Y_RATE
+    origin = xy(state)
+    result = WalkResult(reached=False, reason='timeout', state=state)
+    stalls = 0
+
+    while clock() < deadline:
+        if stop_if is not None and stop_if(state):
+            result.reached = True
+            result.reason = 'stop_condition'
+            result.state = state
+            return result
+        if not allowed(state):
+            result.reason = 'gate_closed'
+            result.state = state
+            return result
+        dist_exit = world_dist(xy(state), exit_pt, xy_ratio)
+        if dist_exit <= arrival_radius:
+            result.reached = True
+            result.reason = 'arrived'
+            result.state = state
+            return result
+
+        aim_pt, _cross = corridor_lookahead_point(
+            xy(state), entry, exit_pt, lookahead=lookahead, xy_ratio=xy_ratio
+        )
+        target_angle = heading_to(xy(state), aim_pt, xy_ratio)
+        err = angle_error(target_angle, state['facing'])
+        if abs(err) > heading_tolerance:
+            confirmed, _ = turn_to(
+                target_angle,
+                state,
+                read=read,
+                send=send,
+                allowed=lambda s: allowed(s) and not (stop_if and stop_if(s)),
+                tolerance=heading_tolerance,
+                timeout=min(1.8, max(0.25, deadline - clock())),
+                clock=clock,
+                lease_type=lease_type,
+            )
+            state = read()
+            result.steps.append(state)
+            result.state = state
+            if stop_if is not None and stop_if(state):
+                result.reached = True
+                result.reason = 'stop_condition'
+                return result
+            if confirmed is None:
+                if not allowed(state):
+                    result.reason = 'gate_closed'
+                    return result
+                continue
+
+        start_pos = xy(state)
+        dist_exit = world_dist(start_pos, exit_pt, xy_ratio)
+        step_s = min(max_step_s, max(0.18, (dist_exit - arrival_radius * 0.3) / rate), max(0.05, deadline - clock()))
+        with lease_type(lambda down: send(VK_W, down), step_s) as lease:
+            while not lease.expired.wait(0.035):
+                cur = read()
+                result.steps.append(cur)
+                if (result.first_displacement_mono is None and cur.get('speed')
+                        and world_dist(origin, exit_pt, xy_ratio) - world_dist(xy(cur), exit_pt, xy_ratio) > 0.00008):
+                    result.first_displacement_mono = clock()
+                    result.first_displacement_pos = xy(cur)
+                if (not allowed(cur)
+                        or (stop_if is not None and stop_if(cur))
+                        or world_dist(xy(cur), exit_pt, xy_ratio) <= arrival_radius):
+                    break
+                cur_aim, _ = corridor_lookahead_point(
+                    xy(cur), entry, exit_pt, lookahead=lookahead, xy_ratio=xy_ratio
+                )
+                if abs(angle_error(heading_to(xy(cur), cur_aim, xy_ratio), cur['facing'])) > heading_tolerance * 1.6:
+                    break
+
+        state = read()
+        result.steps.append(state)
+        result.state = state
+        if stop_if is not None and stop_if(state):
+            result.reached = True
+            result.reason = 'stop_condition'
+            return result
+        if not allowed(state):
+            result.reason = 'gate_closed'
+            return result
+        if world_dist(xy(state), exit_pt, xy_ratio) <= arrival_radius:
+            result.reached = True
+            result.reason = 'arrived'
+            return result
+
+        moved = world_dist(start_pos, xy(state), xy_ratio)
+        expected_move = step_s * rate
+        min_step_move = max(0.00008, min(0.00030, expected_move * 0.16))
+        if moved < min_step_move:
+            stalls += 1
+            if stalls > max_stalls:
+                result.reason = 'no_progress'
+                return result
+            # Axial backoff only (never +-78 deg lateral strafe on a bridge!)
+            back_s = max(0.15, min(0.60, float(backoff_s)))
+            with lease_type(lambda down: send(VK_S, down), back_s) as back_lease:
+                while not back_lease.expired.wait(0.035):
+                    cur = read()
+                    if not allowed(cur) or (stop_if is not None and stop_if(cur)):
+                        break
+            sleep(0.05)
+            state = read()
+            result.steps.append(state)
+            result.state = state
+            result.detours.append(dict(stage='corridor_axial_backoff', stall=stalls, pos=list(xy(state))))
+            continue
+        stalls = 0
     return result
 
 

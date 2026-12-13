@@ -5,12 +5,18 @@ from wowclient.constants import (
     ELWYNN_XY_RATIO,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_STRANGLETHORN,
+    VK_S,
     VK_W,
     world_to_zone_norm,
     yards_to_norm_radius,
 )
 from wowclient.detour import attempt_detour_unstuck
-from wowclient.navigation import forward_vector
+from wowclient.navigation import (
+    corridor_lookahead_point,
+    forward_vector,
+    walk_corridor_segment,
+    walk_to_waypoint,
+)
 
 
 class InstantLease:
@@ -37,7 +43,7 @@ class InstantLease:
 def _state(x=0.50, y=0.50, facing=0.0, **extra):
     base = dict(
         pos_x=x, pos_y=y, facing=facing, dead=False, combat=False,
-        chat_open=False, game_menu=False, speed=0.0,
+        chat_open=False, game_menu=False, speed=0.0, game_ms=1000, sequence=1,
     )
     base.update(extra)
     return base
@@ -136,6 +142,76 @@ class WideDetourTests(unittest.TestCase):
         r_elw = yards_to_norm_radius(3.0, HASH_ZONE_ELWYNN_FOREST)
         self.assertLess(r_stv, r_elw)
         self.assertAlmostEqual(r_stv, 3.0 / 4254.1660, places=6)
+
+    def test_corridor_lookahead_pulls_back_to_bridge_centerline(self):
+        # Bridge from (0.50, 0.50) due North to (0.50, 0.48); character drifted slightly east (0.5015, 0.495)
+        aim, cross = corridor_lookahead_point(
+            (0.5015, 0.495), (0.50, 0.50), (0.50, 0.48), lookahead=0.004, xy_ratio=ELWYNN_XY_RATIO
+        )
+        self.assertAlmostEqual(aim[0], 0.50, places=5)
+        self.assertAlmostEqual(aim[1], 0.491, places=5)
+        self.assertGreater(cross, 0.002)
+
+    def test_walk_corridor_uses_axial_backoff_and_reaches_bridge_exit(self):
+        pos = [0.50, 0.50]
+        facing = [0.0]
+        w_holds = [0]
+        s_holds = [0]
+
+        def read():
+            return _state(pos[0], pos[1], facing[0], speed=7.0)
+
+        def send(vk, down):
+            if vk == VK_W and down:
+                w_holds[0] += 1
+                # First W hold stalls against bridgehead parapet; after VK_S backoff, moves freely!
+                if w_holds[0] == 1:
+                    return
+                pos[1] -= 0.004
+            elif vk == VK_S and down:
+                s_holds[0] += 1
+                pos[1] += 0.0005
+
+        res = walk_corridor_segment(
+            (0.50, 0.50),
+            (0.50, 0.492),
+            read(),
+            read=read,
+            send=send,
+            allowed=lambda _s: True,
+            arrival_radius=0.001,
+            sleep=lambda _s: None,
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res.reached)
+        self.assertEqual(res.reason, 'arrived')
+        self.assertEqual(s_holds[0], 1)
+        self.assertEqual(res.detours[0]['stage'], 'corridor_axial_backoff')
+
+    def test_walk_to_waypoint_continuous_run_skips_stop_sleep(self):
+        pos = [0.50, 0.50]
+        sleeps = []
+
+        def read():
+            return _state(pos[0], pos[1], 0.0, speed=7.0)
+
+        def send(vk, down):
+            if vk == VK_W and down:
+                pos[1] -= 0.0025
+
+        res = walk_to_waypoint(
+            (0.50, 0.495),
+            read(),
+            read=read,
+            send=send,
+            allowed=lambda _s: True,
+            arrival_radius=0.001,
+            continuous_run=True,
+            sleep=lambda s: sleeps.append(s),
+            lease_type=InstantLease,
+        )
+        self.assertTrue(res.reached)
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == '__main__':
