@@ -24,6 +24,19 @@ navigation with real-displacement verification on normalized 2D map coordinates:
       or loops indefinitely.
     - Strictly respects `in_bounds`, `exclusion_boxes`, and aborts immediately on combat,
       death, UI menus, or runtime stop.
+
+  Layer 3 (Wide / Reverse Detour — steep cliff, terrace wall, cul-de-sac, massive obstacle):
+    - Optional (`wide_detour=True`) escalation when Layer 2 fails (`layer2_failed` or
+      `rejoin_blocked` on both sides).
+    - Instead of grinding against a cliff base or wide barrier, executes a bounded
+      reverse-and-flank arc on each eligible side:
+        1) Reverse pullback along `(base_heading + pi +- 25 deg)` for `wide_retreat_s`
+           (default `3.0s`, clamped `2.0..5.0s`) to exit the cliff pocket / dead-end;
+        2) Wide lateral sweep perpendicular to `base_heading` for `wide_flank_s`
+           (default `3.5s`, clamped `2.0..6.0s`) to clear the barrier width and find a ramp;
+        3) Turn back toward `goal` and advance (`wide_rejoin_s`, default `2.0s`) with real
+           displacement verification.
+    - Strictly bounded, respects `in_bounds` / `exclusion_boxes` / `_safe`, never loops.
 """
 import math
 import time
@@ -47,6 +60,14 @@ DEFAULT_LATERAL_S = 1.5
 DEFAULT_REJOIN_S = 1.5
 MIN_DETOUR_LEG_S = 1.2
 MAX_DETOUR_LEG_S = 2.0
+DEFAULT_WIDE_RETREAT_S = 3.0
+MIN_WIDE_RETREAT_S = 2.0
+MAX_WIDE_RETREAT_S = 5.0
+DEFAULT_WIDE_FLANK_S = 3.5
+MIN_WIDE_FLANK_S = 2.0
+MAX_WIDE_FLANK_S = 6.0
+DEFAULT_WIDE_REJOIN_S = 2.0
+DEFAULT_WIDE_REVERSE_ANGLE_RAD = math.radians(150.0)
 
 
 def _resolve_exclusion_boxes(in_bounds=None, exclusion_boxes=()):
@@ -250,17 +271,24 @@ def attempt_detour_unstuck(
     walk_rate=DEFAULT_WALK_Y_RATE,
     preferred_side=None,
     arrival_radius=0.00050,
+    wide_detour=False,
+    wide_retreat_s=DEFAULT_WIDE_RETREAT_S,
+    wide_flank_s=DEFAULT_WIDE_FLANK_S,
+    wide_rejoin_s=DEFAULT_WIDE_REJOIN_S,
+    wide_reverse_angle_rad=DEFAULT_WIDE_REVERSE_ANGLE_RAD,
     clock=time.monotonic,
     sleep=time.sleep,
     lease_type=TimedKey,
     turn_fn=None,
 ):
-    """Execute layered obstacle avoidance (Layer 1 jump -> Layer 2 bounded lateral arc detour).
+    """Execute layered obstacle avoidance (Layer 1 jump -> Layer 2 lateral arc -> optional Layer 3 wide reverse detour).
 
     Returns a structured dict containing:
       ok: bool (True if verified real displacement cleared the obstacle safely)
-      stage: 'layer1_jump' | 'layer2_detour' | 'layer2_failed' | 'layer2_bounds_blocked' | 'aborted_gate'
-      method: 'jump_forward' | 'detour_left' | 'detour_right' | 'detour_blocked' | 'detour_bounds_blocked' | 'aborted_gate'
+      stage: 'layer1_jump' | 'layer2_detour' | 'layer2_failed' | 'layer2_bounds_blocked'
+             | 'layer3_wide_detour' | 'layer3_failed' | 'aborted_gate'
+      method: 'jump_forward' | 'detour_left' | 'detour_right' | 'wide_detour_left'
+              | 'wide_detour_right' | 'detour_blocked' | 'detour_bounds_blocked' | 'aborted_gate'
       side: None | 'left' | 'right'
       moved: total world_dist displacement from initial stall position
       jump_moved: Layer 1 displacement (0.0 if skipped)
@@ -659,9 +687,230 @@ def attempt_detour_unstuck(
         attempt_rec['outcome'] = 'rejoin_blocked'
         attempts.append(attempt_rec)
 
+    if not wide_detour:
+        return dict(
+            ok=False,
+            stage='layer2_failed',
+            method='detour_blocked',
+            side=None,
+            moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+            jump_moved=round(jump_moved, 6),
+            origin=list(origin),
+            after_pos=list(xy(cur_state)),
+            attempts=attempts,
+            side_scores=side_scores,
+            state=cur_state,
+        )
+
+    # ── Layer 3: Wide / Reverse Detour (steep cliff, terrace wall, cul-de-sac) ──
+    w_retreat_s = max(MIN_WIDE_RETREAT_S, min(MAX_WIDE_RETREAT_S, float(wide_retreat_s)))
+    w_flank_s = max(MIN_WIDE_FLANK_S, min(MAX_WIDE_FLANK_S, float(wide_flank_s)))
+    w_rejoin_s = max(MIN_DETOUR_LEG_S, min(MAX_WIDE_FLANK_S, float(wide_rejoin_s)))
+    rev_angle = max(math.radians(120.0), min(math.pi, float(wide_reverse_angle_rad)))
+    wide_attempts = []
+
+    for side in side_order:
+        if not _safe(cur_state):
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                wide_attempts=wide_attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        sign = 1.0 if side == 'left' else -1.0
+        retreat_heading = (base_heading + sign * rev_angle) % math.tau
+        flank_heading = (base_heading + sign * (0.5 * math.pi)) % math.tau
+        w_rec = dict(
+            side=side,
+            retreat_heading=round(retreat_heading, 4),
+            flank_heading=round(flank_heading, 4),
+            start_pos=list(xy(cur_state)),
+            retreat_moved=0.0,
+            flank_moved=0.0,
+            rejoin_moved=0.0,
+            outcome='init',
+        )
+
+        # 3a. Reverse-oblique pullback out of the cliff base / dead-end pocket.
+        turn_impl(
+            retreat_heading,
+            cur_state,
+            read=read,
+            send=send,
+            allowed=_safe,
+            tolerance=0.18,
+            timeout=2.2,
+            clock=clock,
+            lease_type=lease_type,
+        )
+        cur_state = read()
+        if not _safe(cur_state):
+            w_rec['outcome'] = 'aborted_retreat_turn'
+            wide_attempts.append(w_rec)
+            return dict(
+                ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6), origin=list(origin),
+                after_pos=list(xy(cur_state)), attempts=attempts,
+                wide_attempts=wide_attempts, side_scores=side_scores, state=cur_state,
+            )
+
+        retreat_start = xy(cur_state)
+        cur_state, ret_reason = _hold_key_bounded(
+            VK_W, w_retreat_s, read=read, send=send,
+            safe_fn=_safe, area_ok_fn=area_guard, stop_pos_fn=goal_stop,
+            sleep=sleep, lease_type=lease_type,
+        )
+        ret_moved = world_dist(retreat_start, xy(cur_state), xy_ratio)
+        w_rec['retreat_moved'] = round(ret_moved, 6)
+        w_rec['retreat_stop_reason'] = ret_reason
+        if ret_reason == 'aborted_gate':
+            w_rec['outcome'] = 'aborted_retreat'
+            wide_attempts.append(w_rec)
+            return dict(
+                ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6), origin=list(origin),
+                after_pos=list(xy(cur_state)), attempts=attempts,
+                wide_attempts=wide_attempts, side_scores=side_scores, state=cur_state,
+            )
+
+        # 3b. Wide perpendicular flank sweep to clear barrier width / reach ramp.
+        turn_impl(
+            flank_heading,
+            cur_state,
+            read=read,
+            send=send,
+            allowed=_safe,
+            tolerance=0.18,
+            timeout=2.2,
+            clock=clock,
+            lease_type=lease_type,
+        )
+        cur_state = read()
+        if not _safe(cur_state):
+            w_rec['outcome'] = 'aborted_flank_turn'
+            wide_attempts.append(w_rec)
+            return dict(
+                ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6), origin=list(origin),
+                after_pos=list(xy(cur_state)), attempts=attempts,
+                wide_attempts=wide_attempts, side_scores=side_scores, state=cur_state,
+            )
+
+        flank_start = xy(cur_state)
+        cur_state, flk_reason = _hold_key_bounded(
+            VK_W, w_flank_s, read=read, send=send,
+            safe_fn=_safe, area_ok_fn=area_guard, stop_pos_fn=goal_stop,
+            sleep=sleep, lease_type=lease_type,
+        )
+        flk_moved = world_dist(flank_start, xy(cur_state), xy_ratio)
+        w_rec['flank_moved'] = round(flk_moved, 6)
+        w_rec['flank_stop_reason'] = flk_reason
+        if flk_reason == 'aborted_gate':
+            w_rec['outcome'] = 'aborted_flank'
+            wide_attempts.append(w_rec)
+            return dict(
+                ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6), origin=list(origin),
+                after_pos=list(xy(cur_state)), attempts=attempts,
+                wide_attempts=wide_attempts, side_scores=side_scores, state=cur_state,
+            )
+        if flk_moved < detour_min_progress and ret_moved < detour_min_progress:
+            w_rec['outcome'] = 'wide_flank_blocked'
+            w_rec['end_pos'] = list(xy(cur_state))
+            wide_attempts.append(w_rec)
+            continue
+
+        # 3c. Turn back toward goal and advance to verify we cleared the barrier.
+        rejoin_heading = heading_to(xy(cur_state), goal, xy_ratio) if goal is not None else base_heading
+        w_rec['rejoin_heading'] = round(rejoin_heading, 4)
+        turn_impl(
+            rejoin_heading,
+            cur_state,
+            read=read,
+            send=send,
+            allowed=_safe,
+            tolerance=0.18,
+            timeout=2.2,
+            clock=clock,
+            lease_type=lease_type,
+        )
+        cur_state = read()
+        if not _safe(cur_state):
+            w_rec['outcome'] = 'aborted_rejoin_turn'
+            wide_attempts.append(w_rec)
+            return dict(
+                ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6), origin=list(origin),
+                after_pos=list(xy(cur_state)), attempts=attempts,
+                wide_attempts=wide_attempts, side_scores=side_scores, state=cur_state,
+            )
+
+        rejoin_start = xy(cur_state)
+        cur_state, rej_reason = _hold_key_bounded(
+            VK_W, w_rejoin_s, read=read, send=send,
+            safe_fn=_safe, area_ok_fn=area_guard, stop_pos_fn=goal_stop,
+            sleep=sleep, lease_type=lease_type,
+        )
+        rejoin_moved = world_dist(rejoin_start, xy(cur_state), xy_ratio)
+        total_moved = world_dist(origin, xy(cur_state), xy_ratio)
+        w_rec['rejoin_moved'] = round(rejoin_moved, 6)
+        w_rec['rejoin_stop_reason'] = rej_reason
+        w_rec['end_pos'] = list(xy(cur_state))
+        if rej_reason == 'aborted_gate':
+            w_rec['outcome'] = 'aborted_rejoin'
+            wide_attempts.append(w_rec)
+            return dict(
+                ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                moved=round(total_moved, 6), jump_moved=round(jump_moved, 6),
+                origin=list(origin), after_pos=list(xy(cur_state)),
+                attempts=attempts, wide_attempts=wide_attempts,
+                side_scores=side_scores, state=cur_state,
+            )
+
+        reached_goal = bool(goal is not None and world_dist(xy(cur_state), goal, xy_ratio) <= arrival_radius)
+        if (rejoin_moved >= min_progress or reached_goal) and (
+            total_moved >= detour_min_progress or flk_moved >= detour_min_progress
+        ):
+            w_rec['outcome'] = 'cleared'
+            wide_attempts.append(w_rec)
+            return dict(
+                ok=True,
+                stage='layer3_wide_detour',
+                method=f'wide_detour_{side}',
+                side=side,
+                moved=round(total_moved, 6),
+                jump_moved=round(jump_moved, 6),
+                retreat_moved=round(ret_moved, 6),
+                flank_moved=round(flk_moved, 6),
+                rejoin_moved=round(rejoin_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=attempts,
+                wide_attempts=wide_attempts,
+                side_scores=side_scores,
+                state=cur_state,
+            )
+
+        w_rec['outcome'] = 'wide_rejoin_blocked'
+        wide_attempts.append(w_rec)
+
     return dict(
         ok=False,
-        stage='layer2_failed',
+        stage='layer3_failed',
         method='detour_blocked',
         side=None,
         moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
@@ -669,6 +918,7 @@ def attempt_detour_unstuck(
         origin=list(origin),
         after_pos=list(xy(cur_state)),
         attempts=attempts,
+        wide_attempts=wide_attempts,
         side_scores=side_scores,
         state=cur_state,
     )
