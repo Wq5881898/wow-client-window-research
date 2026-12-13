@@ -1,0 +1,104 @@
+{
+  "source_root": "C:\\APP\\opencode\\project\\wow pure network",
+  "updated_at": "2026-12-13T19:27:23Z",
+  "files": {
+    "AGENTS.md": {
+      "size": 7510,
+      "sha256_16": "ef426b33abc992c9",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "data/leveling_stages.json": {
+      "size": 27311,
+      "sha256_16": "6c68e79828036f35",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "scripts/agent_wow_town_service.py": {
+      "size": 73803,
+      "sha256_16": "52dfe317fb507b54",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "docs/kb/lessons/教训-不要重做.md": {
+      "size": 5509,
+      "sha256_16": "ff81d80b7ee34465",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "docs/238_跨角色升级复用与路线资产.md": {
+      "size": 3568,
+      "sha256_16": "55a097fb6178d009",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "docs/246_项目总评与下一阶段验收框架.md": {
+      "size": 6965,
+      "sha256_16": "6722548fe31c9317",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "docs/253_开怪前停滞消除与可配置反击及野外脱战恢复_2026-12-04.md": {
+      "size": 9227,
+      "sha256_16": "48f8bcc324f65e64",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "docs/254_34至37级格罗姆高鞭尾迅猛龙阶段规划_2026-12-04.md": {
+      "size": 29222,
+      "sha256_16": "b3c75ad8483253f5",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "docs/262_冬泉谷winterGPS升60验收_2026-12-12.md": {
+      "size": 2549,
+      "sha256_16": "0e0cbe524229f2d3",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "data/stages/30_33_stv_nesingwary.json": {
+      "size": 157357,
+      "sha256_16": "a2c443a7c594bcfb",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "data/stages/30_33_stv_nesingwary_spawns.json": {
+      "size": 15200,
+      "sha256_16": "1534a5ade7b72eae",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "data/stages/33_35_stv_gromgol_east.json": {
+      "size": 122406,
+      "sha256_16": "25fef67c4d655326",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "data/stages/33_37_stv_gromgol.json": {
+      "size": 140509,
+      "sha256_16": "a3619b474285bed6",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    },
+    "data/stages/34_37_stv_gromgol_raptors.json": {
+      "size": 85101,
+      "sha256_16": "4e74f952ca62ab9e",
+      "scanned_at": "2026-12-13T19:27:23Z",
+      "status": "extracted",
+      "summary": "Phase 2 initial extraction into pure_network_lessons.md"
+    }
+  }
+}

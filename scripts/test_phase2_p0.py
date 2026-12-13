@@ -1,0 +1,438 @@
+"""Unit tests for Phase 2 P0 fixes and cross-project KB reuse utilities."""
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from wowclient.combat import (
+    ActionBarConfig,
+    BlinkTracker,
+    NovaTracker,
+    retreat_with_nova,
+)
+from wowclient.navigation import ClearedTrail
+from wowclient.constants import HASH_STATIC_POPUP_BUTTON1
+from wowclient.owner import ClientRuntime
+from wowclient.recovery import (
+    accept_corpse_popup_servo,
+    ensure_safe_finish,
+    release_spirit_servo,
+)
+from wowclient.targeting import rest_until_ready
+from wowclient.town import (
+    DEFAULT_PROTECTED_ITEM_IDS,
+    ITEM_FLAG_BOUND,
+    ITEM_FLAG_CONSUMABLE,
+    ITEM_FLAG_EQUIPPED,
+    ITEM_FLAG_QUEST,
+    SELL_PROFILES,
+    is_sellable_junk_item,
+)
+
+
+def _frame(**overrides):
+    base = dict(
+        sequence=1,
+        game_ms=1000,
+        player_guid='0x0000000000000001',
+        pos_x=0.3550,
+        pos_y=0.1050,
+        facing=1.0,
+        speed=0.0,
+        health=600,
+        max_health=1067,
+        power=1500,
+        max_power=2751,
+        level=33,
+        xp=3484,
+        xp_max=48000,
+        dead=False,
+        combat=False,
+        casting=False,
+        chat_open=False,
+        game_menu=False,
+        corpse_exists=False,
+        corpse_x=0.0,
+        corpse_y=0.0,
+        corpse_popup_state=0,
+        corpse_popup_x=0,
+        corpse_popup_y=0,
+        corpse_popup_focused=False,
+        ui_cursor_x=500,
+        ui_cursor_y=400,
+        ui_width=1365,
+        ui_height=768,
+        mouse_focus_hash=0,
+        zone_hash=52400,
+        subzone_hash=1234,
+        map_id=0,
+        consumables_telemetry=True,
+        has_water=False,
+        has_food=True,
+        drinking=False,
+        eating=False,
+        frost_armor=True,
+        bag_items=40,
+        money=100000,
+        attacker_guid='0x0000000000000000',
+        attacker_serial=0,
+        attacker_at=0,
+        target_guid='0x0000000000000000',
+        target_exists=False,
+        target_hostile=False,
+        target_dead=False,
+        target_health=0,
+        target_max_health=0,
+        target_level=0,
+        spell_learned=True,
+        spell_range=0,
+        threat=0,
+    )
+    base.update(overrides)
+    return base
+
+
+class _FakeTelemetry:
+    def __init__(self, frames):
+        self._frames = list(frames)
+        self._idx = 0
+        self.latest = self._frames[0] if self._frames else None
+        self.last_image = None
+
+    def display_check(self):
+        return {'ready': True}
+
+    def is_fresh(self):
+        return True
+
+    def read(self):
+        if self._idx < len(self._frames):
+            st = dict(self._frames[self._idx])
+            self._idx += 1
+        else:
+            st = dict(self._frames[-1])
+            st['sequence'] = st.get('sequence', 0) + self._idx
+            st['game_ms'] = st.get('game_ms', 0) + self._idx * 50
+            self._idx += 1
+        self.latest = st
+        return st
+
+    def capture(self):
+        return None
+
+
+class _FakeInput:
+    def __init__(self):
+        self.keys = []
+        self.moves = []
+        self.clicks = []
+
+    def modifier_held(self):
+        return False
+
+    def send_key(self, vk, down):
+        self.keys.append((vk, down))
+
+    def move_mouse_rel(self, dx, dy):
+        self.moves.append((dx, dy))
+
+    def click_mouse(self, button='left', hold_s=0.05):
+        self.clicks.append((button, hold_s))
+
+
+class _FakeExpired:
+    def __init__(self, max_ticks=6):
+        self._ticks = 0
+        self._max = max_ticks
+
+    def wait(self, _dt=0.0):
+        self._ticks += 1
+        return self._ticks > self._max
+
+
+class FakeLease:
+    def __init__(self, fn, duration_s=0.1, **_kwargs):
+        self.fn = fn
+        self.duration_s = duration_s
+        self.expired = _FakeExpired()
+
+    def __enter__(self):
+        self.fn(True)
+        return self
+
+    def __exit__(self, *_exc):
+        self.fn(False)
+
+
+class _FakeClock:
+    def __init__(self, start=100.0):
+        self.t = start
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+
+
+class TestPhase2P0(unittest.TestCase):
+    def _make_runtime(self, frames):
+        clk = _FakeClock()
+        tel = _FakeTelemetry(frames)
+        inp = _FakeInput()
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        rt = ClientRuntime(
+            run_name='test_p0',
+            run_dir=Path(td.name),
+            telemetry=tel,
+            input_backend=inp,
+            clock=clk,
+            sleep=clk.sleep,
+        )
+        return rt, clk, inp
+
+    # --- P0-1: Graceful /stop vs /force_stop ---
+    def test_p0_1_can_send_input_stop_vs_force_stop(self):
+        rt, _, _ = self._make_runtime([_frame(combat=True, dead=False)])
+        self.assertTrue(rt.can_send_input())
+        # Escalating to stop while in combat keeps input open so combat can drain.
+        self.assertEqual(rt._set_command('stop'), 'stop')
+        self.assertTrue(rt.can_send_input())
+        # Cannot revert stop back to run.
+        self.assertEqual(rt._set_command('run'), 'stop')
+        # Once combat clears, stop blocks input.
+        rt.telemetry.latest = _frame(combat=False, dead=False)
+        self.assertFalse(rt.can_send_input())
+        # Even in combat, force_stop blocks input immediately.
+        rt.telemetry.latest = _frame(combat=True, dead=False)
+        self.assertEqual(rt._set_command('force_stop'), 'force_stop')
+        self.assertFalse(rt.can_send_input())
+
+    def test_p0_1_ensure_safe_finish_drains_combat_on_graceful_stop(self):
+        frames = [
+            _frame(sequence=1, game_ms=1000, combat=True, health=400),
+            _frame(sequence=2, game_ms=1050, combat=True, health=400),
+            _frame(sequence=3, game_ms=1100, combat=False, health=400),
+            _frame(sequence=4, game_ms=1150, combat=False, health=400),
+            _frame(sequence=5, game_ms=1200, combat=False, health=400),
+            _frame(sequence=6, game_ms=1250, combat=False, health=400),
+        ]
+        rt, _, _ = self._make_runtime(frames)
+        rt._set_command('stop')
+
+        def fake_drain(*_args, **_kwargs):
+            return _frame(sequence=10, game_ms=2000, combat=False, health=400), [dict(decision='retreat')]
+
+        with mock.patch('wowclient.recovery._drain_combat_first', side_effect=fake_drain) as m_drain:
+            res = ensure_safe_finish(rt, after='logout', lease_type=FakeLease)
+        self.assertTrue(m_drain.called)
+        self.assertEqual(res['result'], 'stopped_after_combat_drain')
+        self.assertIsNone(res['logout'])
+
+    def test_p0_1_ensure_safe_finish_skips_on_force_stop(self):
+        rt, _, _ = self._make_runtime([_frame(combat=True)])
+        rt._set_command('force_stop')
+        res = ensure_safe_finish(rt, after='logout', lease_type=FakeLease)
+        self.assertEqual(res['result'], 'skipped_stopped_or_handed_off')
+
+    # --- P0-2: Blink 0-displacement rotation + ClearedTrail handoff ---
+    def test_p0_2_retreat_rotates_heading_on_zero_displacement_blink(self):
+        clk = _FakeClock()
+        init_state = _frame(sequence=1, game_ms=1000, combat=True, facing=2.0)
+        seq = [1]
+
+        def fake_read():
+            seq[0] += 1
+            return _frame(sequence=seq[0], game_ms=1000 + seq[0] * 50, combat=(seq[0] < 6), facing=2.0)
+
+        def fake_blink(cur_s, **_kwargs):
+            return dict(attempted=True, succeeded=True, displacement_est_yd=0.1, after=cur_s)
+
+        def fake_turn(target_h, cur_s, **_kwargs):
+            return dict(cur_s, facing=target_h), 1
+
+        with mock.patch('wowclient.combat.try_hotkey_blink', side_effect=fake_blink), \
+             mock.patch('wowclient.combat.turn_and_confirm', side_effect=fake_turn):
+            rec = retreat_with_nova(
+                init_state,
+                read=fake_read,
+                send=lambda _vk, _d: None,
+                running=lambda: True,
+                nova_tracker=NovaTracker(25.0),
+                blink_tracker=BlinkTracker(15.0),
+                heading_fn=lambda _s: 2.0,
+                allow_nova=False,
+                action_bar=ActionBarConfig(blink_key=0x39),
+                max_run_s=0.5,
+                clock=clk,
+                sleep=clk.sleep,
+                lease_type=FakeLease,
+            )
+        self.assertGreaterEqual(len(rec['blink_zero_disp_rotations']), 1)
+        rot = rec['blink_zero_disp_rotations'][0]
+        self.assertEqual(rot['phase'], 'post_turn')
+        self.assertAlmostEqual(abs(rot['delta_rad']), 1.05, places=2)
+        self.assertAlmostEqual(rec['final_heading'], (2.0 + 1.05) % math.tau, places=2)
+
+    def test_p0_2_ensure_safe_finish_forwards_cleared_trail(self):
+        frames = [
+            _frame(sequence=1, game_ms=1000, combat=True, health=400),
+            _frame(sequence=2, game_ms=1050, combat=False, health=400),
+            _frame(sequence=3, game_ms=1100, combat=False, health=400),
+            _frame(sequence=4, game_ms=1150, combat=False, health=400),
+            _frame(sequence=5, game_ms=1200, combat=False, health=400),
+        ]
+        rt, _, _ = self._make_runtime(frames)
+        trail = ClearedTrail()
+        trail.record(_frame(pos_x=0.3580, pos_y=0.1060))
+        captured = {}
+
+        def fake_drain(*_args, **kwargs):
+            captured['cleared_trail'] = kwargs.get('cleared_trail')
+            return _frame(sequence=10, game_ms=2000, combat=False, health=400), []
+
+        with mock.patch('wowclient.recovery._drain_combat_first', side_effect=fake_drain):
+            res = ensure_safe_finish(rt, after='none', cleared_trail=trail, lease_type=FakeLease)
+        self.assertIs(captured.get('cleared_trail'), trail)
+        self.assertEqual(res['result'], 'drained_no_logout')
+
+    # --- P0-3: Configurable SELL_PROFILES + 80/80 bag-full hook ---
+    def test_p0_3_sell_profiles_and_hard_protections(self):
+        grey = dict(bag=0, slot=1, item_id=1001, quality=0, count=2, unit_sell_price=15, flags=0)
+        white_cloth = dict(bag=0, slot=2, item_id=4306, quality=1, count=5, unit_sell_price=150, flags=0)
+        green_boe = dict(bag=0, slot=3, item_id=9876, quality=2, count=1, unit_sell_price=3500, flags=0)
+        green_bound = dict(bag=0, slot=4, item_id=9877, quality=2, count=1, unit_sell_price=3500, flags=ITEM_FLAG_BOUND)
+        blue_boe = dict(bag=0, slot=5, item_id=9878, quality=3, count=1, unit_sell_price=9000, flags=0)
+        hearthstone = dict(bag=0, slot=6, item_id=6948, quality=1, count=1, unit_sell_price=1, flags=0)
+        water = dict(bag=0, slot=7, item_id=3772, quality=1, count=20, unit_sell_price=1, flags=ITEM_FLAG_CONSUMABLE)
+        white_food = dict(bag=0, slot=8, item_id=4539, quality=1, count=5, unit_sell_price=25, flags=ITEM_FLAG_CONSUMABLE)
+        quest_item = dict(bag=0, slot=9, item_id=5000, quality=1, count=1, unit_sell_price=10, flags=ITEM_FLAG_QUEST)
+        equipped = dict(bag=0, slot=10, item_id=5001, quality=0, count=1, unit_sell_price=10, flags=ITEM_FLAG_EQUIPPED)
+
+        self.assertIn('conservative', SELL_PROFILES)
+        self.assertIn('aggressive_leveling', SELL_PROFILES)
+        self.assertIn('aggressive_leveling_full', SELL_PROFILES)
+
+        # conservative: grey only
+        self.assertTrue(is_sellable_junk_item(grey, sell_profile='conservative')[0])
+        self.assertFalse(is_sellable_junk_item(white_cloth, sell_profile='conservative')[0])
+        self.assertFalse(is_sellable_junk_item(green_boe, sell_profile='conservative')[0])
+
+        # aggressive_leveling: grey + white non-consumable + green BoE; protects consumables/bound/blue/quest/hearthstone/water
+        self.assertTrue(is_sellable_junk_item(grey, sell_profile='aggressive_leveling')[0])
+        self.assertTrue(is_sellable_junk_item(white_cloth, sell_profile='aggressive_leveling')[0])
+        self.assertTrue(is_sellable_junk_item(green_boe, sell_profile='aggressive_leveling')[0])
+        self.assertFalse(is_sellable_junk_item(white_food, sell_profile='aggressive_leveling')[0])
+        self.assertFalse(is_sellable_junk_item(green_bound, sell_profile='aggressive_leveling')[0])
+        self.assertFalse(is_sellable_junk_item(blue_boe, sell_profile='aggressive_leveling')[0])
+        self.assertFalse(is_sellable_junk_item(hearthstone, sell_profile='aggressive_leveling')[0])
+        self.assertFalse(is_sellable_junk_item(water, sell_profile='aggressive_leveling')[0])
+        self.assertFalse(is_sellable_junk_item(quest_item, sell_profile='aggressive_leveling')[0])
+        self.assertFalse(is_sellable_junk_item(equipped, sell_profile='aggressive_leveling')[0])
+
+        # aggressive_leveling_full: also sells non-protected consumables, still protects Hearthstone & conjured water
+        self.assertTrue(is_sellable_junk_item(white_food, sell_profile='aggressive_leveling_full')[0])
+        self.assertFalse(is_sellable_junk_item(hearthstone, sell_profile='aggressive_leveling_full')[0])
+        self.assertFalse(is_sellable_junk_item(water, sell_profile='aggressive_leveling_full')[0])
+        self.assertFalse(is_sellable_junk_item(blue_boe, sell_profile='aggressive_leveling_full')[0])
+
+        with self.assertRaises(ValueError):
+            is_sellable_junk_item(grey, sell_profile='invalid_profile')
+
+    def test_p0_3_rest_until_ready_frees_bag_slot_when_full(self):
+        frames = [
+            _frame(sequence=1, game_ms=1000, power=900, max_power=2751, health=1067, has_water=False, bag_items=80),
+            _frame(sequence=2, game_ms=1050, power=900, max_power=2751, health=1067, has_water=False, bag_items=80),
+            _frame(sequence=3, game_ms=1100, power=900, max_power=2751, health=1067, has_water=False, bag_items=79),
+            _frame(sequence=4, game_ms=1150, power=2500, max_power=2751, health=1067, has_water=True, bag_items=80),
+        ]
+        rt, _, _ = self._make_runtime(frames)
+        freed_calls = []
+
+        def fake_free(runtime):
+            freed_calls.append(runtime)
+            return dict(ok=True, result='destroyed_grey_item')
+
+        def fake_conjure(runtime, state, **_kwargs):
+            return _frame(sequence=10, game_ms=2000, power=2500, max_power=2751, health=1067, has_water=True, bag_items=80), 1, 20
+
+        with mock.patch('wowclient.targeting.conjure_water_batch', side_effect=fake_conjure):
+            final = rest_until_ready(
+                rt,
+                min_hp_pct=75,
+                min_mana=1200,
+                target_mana_pct=80,
+                use_consumables=True,
+                auto_conjure=True,
+                bag_full_slots=80,
+                free_bag_slot_fn=fake_free,
+                action_bar=ActionBarConfig(water_key=0x33, conjure_water_key=0x34),
+                timeout=10.0,
+            )
+        self.assertEqual(len(freed_calls), 1)
+        self.assertTrue(final['has_water'])
+
+    # --- P0-4: Multi-Y release_spirit_servo & top-edge nudge accept_corpse_popup_servo ---
+    def test_p0_4_release_spirit_servo_scans_multiple_y(self):
+        frames = [
+            _frame(sequence=1, game_ms=1000, dead=True, health=0, corpse_exists=False),
+            _frame(sequence=2, game_ms=1100, dead=True, health=1, corpse_exists=True),
+        ]
+        rt, _, _ = self._make_runtime(frames)
+        tried_raw = []
+
+        class _Res:
+            def __init__(self, ok, reason='ok', state=None):
+                self.ok = ok
+                self.reason = reason
+                self.steps = 1
+                self.state = state or frames[0]
+
+        def fake_aim_and_click(raw_xy, **_kwargs):
+            tried_raw.append(raw_xy)
+            if len(tried_raw) == 1:
+                return _Res(False, reason='focus_not_matched')
+            return _Res(True, reason='ok')
+
+        with mock.patch('wowclient.recovery.aim_and_click', side_effect=fake_aim_and_click):
+            out = release_spirit_servo(rt, aim_budget=6.0, wait_ghost_s=2.0)
+        self.assertEqual(len(tried_raw), 2)
+        self.assertEqual(out['result'], 'released_to_graveyard')
+
+    def test_p0_4_accept_corpse_popup_nudges_down_on_retry(self):
+        frames = [
+            _frame(
+                sequence=1, game_ms=1000, dead=True, health=1, corpse_exists=True,
+                corpse_popup_state=2, corpse_popup_x=680, corpse_popup_y=590,
+                ui_cursor_x=680, ui_cursor_y=765,
+            ),
+        ]
+        rt, _, inp = self._make_runtime(frames)
+        calls = [0]
+
+        class _AimRes:
+            def __init__(self, ok):
+                self.ok = ok
+                self.trace = [(ok,)]
+                self.state = frames[0]
+
+        def fake_aim_ui(*_args, **_kwargs):
+            calls[0] += 1
+            return _AimRes(calls[0] >= 2)
+
+        def fake_accept_once(*, aim, **_kwargs):
+            ok = aim((680, 590))
+            return dict(result='accepted' if ok else 'aim_failed', submitted=ok, state=frames[0])
+
+        with mock.patch('wowclient.recovery.aim_ui_point', side_effect=fake_aim_ui), \
+             mock.patch('wowclient.recovery.accept_once', side_effect=fake_accept_once):
+            out = accept_corpse_popup_servo(rt)
+        self.assertEqual(calls[0], 2)
+        self.assertIn((0, 240), inp.moves)
+        self.assertEqual(out['result'], 'accepted')
+
+
+if __name__ == '__main__':
+    unittest.main()

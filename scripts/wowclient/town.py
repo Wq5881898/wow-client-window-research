@@ -129,6 +129,27 @@ DEFAULT_PROTECTED_ITEM_IDS = frozenset({
     5349, 1113, 1114, 1487, 8075, 8076, 22895, 22019, 34062, 43518, 43523,
 })
 
+# Configurable vendor bag-clearing profiles (ported from wow pure network SELL_PROFILES).
+# All profiles hard-protect Hearthstone (6948), conjured water/food, quest items,
+# soulbound items, equipped items, locked/readable items, and Blue/Epic/Legendary (quality >= 3).
+SELL_PROFILES = {
+    'conservative': {
+        'max_quality': 0,
+        'allow_consumable': False,
+        'description': 'Poor (grey, quality == 0) non-protected junk only.',
+    },
+    'aggressive_leveling': {
+        'max_quality': 2,
+        'allow_consumable': False,
+        'description': 'Grey + white non-consumable materials/cloth/ore/gear + green BoE gear; protects consumables, quest, bound, Hearthstone, conjured food/water, blue+.',
+    },
+    'aggressive_leveling_full': {
+        'max_quality': 2,
+        'allow_consumable': True,
+        'description': 'Grey + white + green non-bound/non-quest/non-protected items including misc consumables; still hard-protects Hearthstone, conjured food/water, quest, bound, equipped, blue+.',
+    },
+}
+
 # Bitmask flags encoded by the read-only Lua bag scanner.
 ITEM_FLAG_QUEST = 1 << 0
 ITEM_FLAG_BOUND = 1 << 1
@@ -1385,16 +1406,17 @@ def bind_hearthstone_at_innkeeper(runtime, *, inn='goldshire', spec=None,
     return rec
 
 
-def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS, max_quality=0):
+def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS, max_quality=0, sell_profile=None):
     """Strict whitelist/protection check for vendor junk selling.
 
-    Only Poor (quality == 0) bag items with positive vendor sell price and zero
-    protection flags are allowed. Explicitly rejects:
-      - Uncommon/Common/Rare/Epic/Legendary (quality != 0)
+    Supports configurable `sell_profile` (`conservative`, `aggressive_leveling`,
+    `aggressive_leveling_full`). When `sell_profile` is omitted, defaults to backward-compatible
+    `max_quality` behavior (Poor `quality == 0` only by default).
+    Always hard-protects:
+      - Rare/Epic/Legendary (quality >= 3)
       - Quest items (flag or field)
       - Bound / Soulbound / Conjured items (tooltip flag or field)
-      - Consumables / Food / Water
-      - Protected item IDs (Hearthstone, Conjured Food/Water, caller overrides)
+      - Protected item IDs (Hearthstone 6948, Conjured Food/Water, caller overrides)
       - Equipped items or non-container slots
       - Locked, readable, empty-stack, or zero-sell-price items
     """
@@ -1409,7 +1431,16 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if item.get('is_equipped') or (flags & ITEM_FLAG_EQUIPPED):
         return False, 'equipped_item'
 
-    allowed_max = 1 if int(max_quality) >= 1 else 0
+    if sell_profile is not None:
+        if sell_profile not in SELL_PROFILES:
+            raise ValueError(f'unknown sell_profile: {sell_profile!r}')
+        prof = SELL_PROFILES[sell_profile]
+        allowed_max = int(prof['max_quality'])
+        allow_consumable = bool(prof['allow_consumable'])
+    else:
+        allowed_max = 1 if int(max_quality) >= 1 else 0
+        allow_consumable = False
+
     quality = item.get('quality')
     if not isinstance(quality, int) or isinstance(quality, bool) or quality < 0 or quality > allowed_max:
         return False, f'quality_{quality}_protected'
@@ -1424,7 +1455,7 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if item.get('is_bound') or (flags & ITEM_FLAG_BOUND):
         return False, 'bound_or_conjured_item'
 
-    if item.get('is_consumable') or (flags & ITEM_FLAG_CONSUMABLE):
+    if not allow_consumable and (item.get('is_consumable') or (flags & ITEM_FLAG_CONSUMABLE)):
         return False, 'consumable_food_water'
 
     if item.get('is_conjured'):
@@ -1444,7 +1475,11 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if unit_price <= 0:
         return False, 'zero_sell_price'
 
-    return True, ('eligible_poor_junk' if quality == 0 else 'eligible_common_item')
+    if quality == 0:
+        return True, 'eligible_poor_junk'
+    if quality == 1:
+        return True, 'eligible_common_item'
+    return True, 'eligible_uncommon_boe'
 
 
 def _ro_strip_checksum(raw_bytes):
@@ -2180,6 +2215,7 @@ def vendor_sell_junk(
     confirm_timeout_s=1.6,
     protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
     max_quality=0,
+    sell_profile=None,
     scanner=None,
     scanner_mode='builtin_addon',
     lease_type=TimedKey,
@@ -2202,6 +2238,7 @@ def vendor_sell_junk(
     rec = dict(
         result='init',
         npc_name=npc_name,
+        sell_profile=sell_profile or ('conservative' if int(max_quality) <= 0 else f'max_quality_{int(max_quality)}'),
         interact=None,
         merchant_status=None,
         money_before=0,
@@ -2287,6 +2324,7 @@ def vendor_sell_junk(
                     item,
                     protected_item_ids=protected_item_ids,
                     max_quality=max_quality,
+                    sell_profile=sell_profile,
                 )
                 if ok:
                     eligible_in_bag.append(item)
@@ -2385,6 +2423,7 @@ def vendor_sell_junk(
                     item,
                     protected_item_ids=protected_item_ids,
                     max_quality=max_quality,
+                    sell_profile=sell_profile,
                 )
                 if not ok:
                     continue
@@ -2576,3 +2615,193 @@ def vendor_sell_junk(
     else:
         rec['result'] = 'no_junk_found'
     return rec
+
+
+def free_bag_slot_destroy_grey(
+    runtime,
+    *,
+    scanner=None,
+    scanner_mode='builtin_addon',
+    protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
+    budget_s=25.0,
+):
+    """Emergency field bag-slot recovery: destroy 1 lowest-value grey (quality == 0) item.
+
+    Used when bags are 80/80 full in the field and Conjure Water/Food cannot create
+    consumables. Strictly limited to `sell_profile='conservative'` (Poor quality == 0
+    non-protected items only) and picks the lowest total vendor value stack.
+    """
+    started = runtime.clock()
+    deadline = started + budget_s
+    rec = dict(
+        ok=False,
+        result='init',
+        bag_items_before=0,
+        bag_items_after=0,
+        destroyed=None,
+    )
+    state = _read_advancing(runtime)
+    if state.get('dead') or state.get('combat') or state.get('game_menu'):
+        rec['result'] = 'unsafe_state'
+        rec['final'] = state
+        return rec
+    rec['bag_items_before'] = int(state.get('bag_items', 0) or 0)
+
+    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
+    try:
+        setup_res = sc.setup()
+        if not setup_res.get('ok'):
+            rec['result'] = 'scanner_' + setup_res.get('reason', 'setup_failed')
+            return rec
+        mstatus = sc.read_merchant_status()
+        bag_slots = mstatus.get('bag_slots', [16, 0, 0, 0, 0])
+        bag_bar_coords = sc.read_bag_bar_coords()
+
+        candidates = []
+        for bag_idx in range(5):
+            if bag_idx >= len(bag_slots) or bag_slots[bag_idx] <= 0:
+                continue
+            if runtime.clock() >= deadline:
+                rec['result'] = 'budget_exhausted'
+                return rec
+            scan = sc.scan_bag(bag_idx)
+            for item in scan.get('items', ()):
+                ok, _reason = is_sellable_junk_item(
+                    item,
+                    protected_item_ids=protected_item_ids,
+                    sell_profile='conservative',
+                )
+                if ok and item.get('quality') == 0:
+                    total_val = int(item.get('unit_sell_price', 0) or 0) * max(1, int(item.get('count', 1) or 1))
+                    candidates.append((total_val, bag_idx, item))
+
+        if not candidates:
+            rec['result'] = 'no_grey_item_found'
+            return rec
+
+        candidates.sort(key=lambda t: (t[0], t[1], t[2].get('slot', 0)))
+        _val, target_bag, _target_item = candidates[0]
+
+        open_mask = int(mstatus.get('open_bags_mask', 0))
+        for other_b in range(5):
+            if other_b != target_bag and (open_mask & (1 << other_b)):
+                _toggle_bag_via_bar(runtime, other_b, bag_bar_coords, budget=min(3.5, max(0.5, deadline - runtime.clock())))
+        mstatus = sc.read_merchant_status()
+        open_mask = int(mstatus.get('open_bags_mask', 0))
+        opened_here = False
+        if not (open_mask & (1 << target_bag)):
+            open_res = _toggle_bag_via_bar(runtime, target_bag, bag_bar_coords, budget=min(4.0, max(0.5, deadline - runtime.clock())))
+            if not open_res.get('ok'):
+                rec['result'] = 'bag_open_' + open_res.get('reason', 'failed')
+                return rec
+            opened_here = True
+
+        bag_scan = sc.scan_bag(target_bag)
+        frame_idx = bag_scan.get('frame_idx', 0)
+        close_xy = bag_scan.get('close_xy', (0, 0))
+        if not frame_idx:
+            rec['result'] = 'bag_frame_not_visible'
+            return rec
+
+        picked = None
+        for it in bag_scan.get('items', ()):
+            if it.get('slot') == _target_item.get('slot') and it.get('item_id') == _target_item.get('item_id'):
+                picked = it
+                break
+        if picked is None:
+            rec['result'] = 'target_slot_changed'
+            return rec
+
+        raw_xy = (picked.get('raw_x', 0), picked.get('raw_y', 0))
+        item_idx = picked.get('item_idx', 0)
+        if not item_idx or (raw_xy[0] == 0 and raw_xy[1] == 0):
+            rec['result'] = 'slot_coord_unavailable'
+            return rec
+
+        btn_name = f'ContainerFrame{frame_idx}Item{item_idx}'
+        pick_res = click_named_button(
+            runtime,
+            raw_xy,
+            btn_name,
+            button='left',
+            coord_space='raw',
+            budget=min(4.0, max(0.5, deadline - runtime.clock())),
+            tolerance=5.0,
+        )
+        if not pick_res.get('ok'):
+            rec['result'] = 'pick_' + pick_res.get('reason', 'failed')
+            return rec
+
+        # Drop onto open world space (away from bags & bottom telemetry strip) to trigger DELETE_ITEM popup.
+        drop_raw = screen_to_raw_ui(960, 420)
+        aim_and_click(
+            drop_raw,
+            read=lambda: _read_advancing(runtime),
+            move_rel=runtime.move_mouse_rel,
+            click=lambda: runtime.click_mouse('left', hold_s=0.05),
+            active=_active_ui(runtime),
+            tolerance=8.0,
+            max_steps=20,
+            budget=min(3.5, max(0.5, deadline - runtime.clock())),
+            strip_nudge=_strip_nudge(runtime),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+        )
+        runtime.sleep(0.25)
+
+        confirm_ok = False
+        popup_hash = name_hash('StaticPopup1Button1')
+        for cand_y in (232, 226, 238, 220, 244):
+            if runtime.clock() >= deadline or not runtime.running:
+                break
+            c_res = aim_and_click(
+                screen_to_raw_ui(960, cand_y),
+                read=lambda: _read_advancing(runtime),
+                move_rel=runtime.move_mouse_rel,
+                click=lambda: runtime.click_mouse('left', hold_s=0.06),
+                active=_active_ui(runtime),
+                focus_check=lambda s: s.get('mouse_focus_hash') == popup_hash,
+                tolerance=5.0,
+                max_steps=24,
+                budget=min(2.5, max(0.5, deadline - runtime.clock())),
+                strip_nudge=_strip_nudge(runtime),
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+            )
+            if c_res.ok:
+                confirm_ok = True
+                break
+
+        if opened_here and runtime.clock() < deadline:
+            _close_bag_frame(
+                runtime,
+                target_bag,
+                frame_idx,
+                close_xy,
+                bag_bar_coords,
+                budget=min(3.5, max(0.5, deadline - runtime.clock())),
+            )
+
+        if not confirm_ok:
+            rec['result'] = 'delete_confirm_failed'
+            return rec
+
+        runtime.sleep(1.1)
+        after_st = _read_advancing(runtime)
+        rec['bag_items_after'] = int(after_st.get('bag_items', rec['bag_items_before']) or 0)
+        rec['final'] = after_st
+        rec['destroyed'] = dict(
+            bag=target_bag,
+            slot=picked.get('slot'),
+            item_id=picked.get('item_id'),
+            count=picked.get('count'),
+            unit_sell_price=picked.get('unit_sell_price'),
+        )
+        if rec['bag_items_after'] < rec['bag_items_before']:
+            rec['ok'] = True
+            rec['result'] = 'destroyed_grey_item'
+        else:
+            rec['result'] = 'bag_count_unchanged'
+        return rec
+    finally:
+        sc.teardown()

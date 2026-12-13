@@ -215,7 +215,7 @@ class ControlServer:
 
             def do_POST(self):
                 cmd = self.path.strip('/')
-                if cmd not in ('run', 'pause', 'stop', 'logout'):
+                if cmd not in ('run', 'pause', 'stop', 'force_stop', 'logout'):
                     self.send_error(400)
                     return
                 accepted = command_fn(cmd)
@@ -361,8 +361,11 @@ class ClientRuntime:
         self.close()
 
     def _set_command(self, cmd):
-        if self.command != 'stop':
-            self.command = cmd
+        if self.command == 'force_stop':
+            return self.command
+        if self.command == 'stop' and cmd != 'force_stop':
+            return self.command
+        self.command = cmd
         return self.command
 
     @property
@@ -386,8 +389,12 @@ class ClientRuntime:
         self.io.event(name, 'transition')
 
     def can_send_input(self, *, require_fresh=True):
-        if self.handed_off or self.command == 'stop':
+        if self.handed_off or self.command == 'force_stop':
             return False
+        if self.command == 'stop':
+            latest = self.latest
+            if not (latest and not latest.get('dead') and latest.get('combat')):
+                return False
         if not self.telemetry.display_check()['ready']:
             return False
         if require_fresh and not self.telemetry.is_fresh():

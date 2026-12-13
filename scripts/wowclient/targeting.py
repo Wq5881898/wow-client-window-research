@@ -573,6 +573,8 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                      force_rest_to_target=False,
                      post_conjure_rest_budget_s=None,
                      evocation_tracker=None,
+                     bag_full_slots=80,
+                     free_bag_slot_fn=None,
                      action_bar=None, timeout=45.0, max_transient_recoveries=3):
     """Recover HP/MP via conjured water/food while staying immediately interruptible by combat or death.
 
@@ -784,6 +786,26 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
     drink_baseline_mp = None
     conjured_food = False
     conjured_water = False
+    freed_bag_slot_attempted = False
+
+    def _maybe_free_bag_slot(cur_state):
+        nonlocal freed_bag_slot_attempted
+        if freed_bag_slot_attempted or bag_full_slots <= 0:
+            return cur_state
+        if int(cur_state.get('bag_items', 0) or 0) < bag_full_slots:
+            return cur_state
+        fn = free_bag_slot_fn
+        if fn is None and getattr(runtime, 'allow_live_window_ops', False):
+            from .town import free_bag_slot_destroy_grey
+            fn = free_bag_slot_destroy_grey
+        if fn is None:
+            return cur_state
+        freed_bag_slot_attempted = True
+        try:
+            fn(runtime)
+        except Exception:
+            pass
+        return _read_resilient()
 
     while runtime.running and runtime.clock() < deadline:
         state = _read_resilient()
@@ -906,6 +928,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         and not state.get('drinking') and not conjured_water
                         and bar.conjure_water_key is not None
                         and state['power'] >= water_min_mp):
+                    state = _maybe_free_bag_slot(state)
+                    if state['dead'] or state['combat']:
+                        return state
                     conjured_water = True
                     state, _wc, _wb = conjure_water_batch(
                         runtime,
@@ -993,6 +1018,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         and not state.get('eating') and not conjured_food
                         and bar.conjure_food_key is not None
                         and state['power'] >= conjure_min_mana):
+                    state = _maybe_free_bag_slot(state)
+                    if state['dead'] or state['combat']:
+                        return state
                     conjured_food = True
                     state = _conjure_and_wait(bar.conjure_food_key, kind='food')
                     if state['dead'] or state['combat']:

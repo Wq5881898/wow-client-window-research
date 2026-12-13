@@ -2173,6 +2173,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
         blink=None,
         blink_events=[],
         blink_count=0,
+        blink_zero_disp_rotations=[],
         escape_pipeline=pipeline.names(),
         escape_skills=[],
         turned=None,
@@ -2375,6 +2376,51 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
         rec['after'] = state
         return rec
 
+    blink_zero_rot_idx = 0
+
+    def _blink_was_zero_disp(events):
+        for ev in events:
+            if ev.get('skill') == 'blink' and ev.get('succeeded'):
+                raw = ev.get('raw') or ev
+                disp = raw.get('displacement_est_yd', ev.get('displacement_est_yd'))
+                if disp is not None and float(disp) < 3.0:
+                    return float(disp)
+        return None
+
+    post_zero_disp = _blink_was_zero_disp(post_evs)
+    if post_zero_disp is not None and state.get('combat') and running() and not state['dead']:
+        rot_sign = 1.0 if (blink_zero_rot_idx % 2 == 0) else -1.0
+        blink_zero_rot_idx += 1
+        new_h = (current_heading + rot_sign * 1.05) % math.tau
+        confirmed_rot, rot_pulses = turn_and_confirm(
+            new_h,
+            state,
+            read=read,
+            send=send,
+            allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+            deadline=min(plan.deadline, clock() + 2.0),
+            clock=clock,
+            lease_type=lease_type,
+            tolerance=0.14,
+        )
+        rec['turn_pulses'] += rot_pulses
+        if confirmed_rot is not None:
+            state = confirmed_rot
+        rec['blink_zero_disp_rotations'].append(dict(
+            phase='post_turn',
+            displacement_est_yd=round(post_zero_disp, 2),
+            from_heading=round(current_heading, 4),
+            to_heading=round(new_h, 4),
+            delta_rad=round(rot_sign * 1.05, 4),
+        ))
+        current_heading = new_h
+        plan.target = current_heading
+        rec['final_heading'] = current_heading
+        esc_ctx['current_heading'] = current_heading
+        if state['dead'] or not running():
+            rec['after'] = state
+            return rec
+
     motion_anchor = state
     motion_at = clock()
     run_started = motion_at
@@ -2538,6 +2584,20 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                     if any(e['skill'] == 'blink' and e.get('succeeded') for e in run_evs):
                         motion_anchor = state
                         motion_at = clock()
+                        run_zero_disp = _blink_was_zero_disp(run_evs)
+                        if run_zero_disp is not None and state.get('combat') and boundary_slides < max_boundary_slides:
+                            rot_sign = 1.0 if (blink_zero_rot_idx % 2 == 0) else -1.0
+                            blink_zero_rot_idx += 1
+                            slide_heading = (current_heading + rot_sign * 1.05) % math.tau
+                            slide_mode = 'blink_zero_disp_rotate'
+                            rec['blink_zero_disp_rotations'].append(dict(
+                                phase='while_running',
+                                displacement_est_yd=round(run_zero_disp, 2),
+                                from_heading=round(current_heading, 4),
+                                to_heading=round(slide_heading, 4),
+                                delta_rad=round(rot_sign * 1.05, 4),
+                            ))
+                            break
                 if clock() - motion_at > 0.85:
                     if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
                         rec['collision'] = state
