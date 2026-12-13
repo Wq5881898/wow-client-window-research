@@ -1,7 +1,14 @@
 import math
 import unittest
 
-from wowclient.constants import ELWYNN_XY_RATIO, VK_W
+from wowclient.constants import (
+    ELWYNN_XY_RATIO,
+    HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_STRANGLETHORN,
+    VK_W,
+    world_to_zone_norm,
+    yards_to_norm_radius,
+)
 from wowclient.detour import attempt_detour_unstuck
 from wowclient.navigation import forward_vector
 
@@ -118,6 +125,17 @@ class WideDetourTests(unittest.TestCase):
         )
         self.assertFalse(res['ok'])
         self.assertEqual(res['stage'], 'aborted_gate')
+
+    def test_stv_dbc_world_to_zone_norm_and_yard_radius(self):
+        # Verify Stranglethorn Vale uses exact WorldMapArea.dbc bounds (left=2220.8333, right=-4160.4165)
+        nx, ny = world_to_zone_norm(-11382.271, -216.68352, HASH_ZONE_STRANGLETHORN)
+        self.assertAlmostEqual(nx, 0.3820, places=4)
+        self.assertAlmostEqual(ny, 0.0502, places=4)
+        # 3 yards in STV (4254 yd height) must be strictly smaller in norm units than in Elwynn (2200 yd)
+        r_stv = yards_to_norm_radius(3.0, HASH_ZONE_STRANGLETHORN)
+        r_elw = yards_to_norm_radius(3.0, HASH_ZONE_ELWYNN_FOREST)
+        self.assertLess(r_stv, r_elw)
+        self.assertAlmostEqual(r_stv, 3.0 / 4254.1660, places=6)
 
 
 if __name__ == '__main__':

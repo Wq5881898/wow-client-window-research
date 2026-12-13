@@ -246,6 +246,8 @@ HASH_ZONE_WESTFALL = 36615
 HASH_ZONE_DUSKWOOD = 16437
 HASH_ZONE_WETLANDS = 27655
 HASH_ZONE_IRONFORGE = 61712
+HASH_ZONE_STORMWIND = 25509
+HASH_ZONE_STRANGLETHORN = 7960
 HASH_SUBZONE_TOWER_OF_AZORA = 18920
 HASH_SUBZONE_WESTBROOK_GARRISON = 39946
 HASH_SUBZONE_FURLBROWS_PUMPKIN_FARM = 57564
@@ -298,6 +300,28 @@ WETLANDS_GHOST_Y_RATE = 0.00381
 # Normalized X/Y is map height / width, the inverse of the world width/height.
 IRONFORGE_MAP_HEIGHT_YD = 527.60449
 IRONFORGE_XY_RATIO = IRONFORGE_MAP_HEIGHT_YD / 790.62506
+# Stranglethorn Vale WorldMapArea.dbc (area=33, map=0):
+# locLeft=2220.8333, locRight=-4160.4165 (width 6381.2498 yd),
+# locTop=-11168.7500, locBottom=-15422.9160 (height 4254.1660 yd).
+STV_MAP_HEIGHT_YD = 4254.1660
+STV_XY_RATIO = STV_MAP_HEIGHT_YD / 6381.2498
+
+# DBC-verified WorldMapArea.dbc bounds: zone_hash -> (locLeft, locRight, locTop, locBottom)
+ZONE_WORLD_MAP_BOUNDS = {
+    HASH_ZONE_ELWYNN_FOREST: (1535.4166, -1935.4166, -7939.5830, -10254.1660),
+    HASH_ZONE_DUSKWOOD: (833.3333, -1866.6666, -9716.6660, -11516.6660),
+    HASH_ZONE_STORMWIND: (1722.9166, -14.5833, -7995.8330, -9154.1660),
+    HASH_ZONE_STRANGLETHORN: (2220.8333, -4160.4165, -11168.7500, -15422.9160),
+}
+
+
+def world_to_zone_norm(world_x, world_y, zone_hash):
+    """Convert map-0 world (X, Y) yards to normalized (pos_x, pos_y) using DBC-verified bounds."""
+    left, right, top, bottom = ZONE_WORLD_MAP_BOUNDS[zone_hash]
+    return (
+        (float(world_y) - left) / (right - left),
+        (float(world_x) - top) / (bottom - top),
+    )
 
 
 def zone_xy_ratio(zone_hash):
@@ -308,6 +332,8 @@ def zone_xy_ratio(zone_hash):
         return WETLANDS_XY_RATIO
     if zone_hash == HASH_ZONE_IRONFORGE:
         return IRONFORGE_XY_RATIO
+    if zone_hash == HASH_ZONE_STRANGLETHORN:
+        return STV_XY_RATIO
     return ELWYNN_XY_RATIO
 
 
@@ -319,7 +345,14 @@ def zone_yd_scale(zone_hash):
         return 2756.25
     if zone_hash == HASH_ZONE_IRONFORGE:
         return IRONFORGE_MAP_HEIGHT_YD
+    if zone_hash == HASH_ZONE_STRANGLETHORN:
+        return STV_MAP_HEIGHT_YD
     return 2200.0
+
+
+def yards_to_norm_radius(yards, zone_hash):
+    """Convert a desired arrival radius in world yards into normalized map-y units for `zone_hash`."""
+    return max(0.0002, float(yards) / float(zone_yd_scale(zone_hash)))
 
 # Runtime owner defaults.
 DEFAULT_OWNER_PORT = 18793
