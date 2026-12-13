@@ -451,7 +451,7 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
     runtime.phase('certify_quiet_survival')
     state = runtime.wait_ready(allow_ui_open=True)
     watcher = SurvivalWatch(required=required_s, player_guid=state['player_guid'])
-    bar = action_bar or ActionBarConfig()
+    bar = action_bar or ActionBarConfig(prefer_frostbolt=True)
     ambush = ambush_state or AmbushResponse(clock=runtime.clock)
     nova = nova_tracker or NovaTracker(bar.nova_cooldown_s)
     deadline = runtime.clock() + max_wait_s
@@ -1013,7 +1013,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
         rec.update(result='player_dead', final=state)
         return rec
 
-    bar = action_bar or ActionBarConfig()
+    bar = action_bar or ActionBarConfig(prefer_frostbolt=True)
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(bar.nova_cooldown_s)
     blink = BlinkTracker(bar.blink_cooldown_s)
@@ -1357,7 +1357,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                         active_fn=None, lease_type=TimedKey):
     """Counterattack-first combat drain: never abandon an active wilderness fight."""
     is_active = active_fn or (lambda: not runtime.handed_off and runtime.command != 'stop')
-    bar = action_bar or ActionBarConfig()
+    bar = action_bar or ActionBarConfig(prefer_frostbolt=True)
     ambushes = []
     state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=2.0, active_fn=is_active)
     deadline = (runtime.clock() + budget_s) if budget_s is not None else None
@@ -1566,7 +1566,7 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
     rec = dict(result='quiet_precondition', quiet_frames=[], submitted=False, ambushes=[])
 
     expected_guid = runtime.telemetry.expected_player_guid or PLAYER_GUID_PROBEHUMAN
-    bar = action_bar or ActionBarConfig()
+    bar = action_bar or ActionBarConfig(prefer_frostbolt=True)
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(bar.nova_cooldown_s)
 
@@ -2095,7 +2095,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
     loots on kill, rests back to healthy, and resumes guarding. Responds to HTTP
     `POST /logout` or `duration_s` expiry with ambush-guarded `logout_via_menu`.
     """
-    bar = action_bar or ActionBarConfig()
+    bar = action_bar or ActionBarConfig(prefer_frostbolt=True)
     ambush = AmbushResponse(clock=runtime.clock)
     nova = NovaTracker(bar.nova_cooldown_s)
     started = runtime.clock()
@@ -2218,7 +2218,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
     or finishing killable single targets until consecutive fresh out-of-combat frames
     or confirmed death are observed (bounded by `combat_drain_budget_s`).
     """
-    bar = action_bar or ActionBarConfig()
+    bar = action_bar or ActionBarConfig(prefer_frostbolt=True)
     if runtime.command == 'logout':
         after = 'logout'
     rec = dict(after=after, result='init', ambushes=[], escape_cycles=[], logout=None, guard=None)
