@@ -276,6 +276,7 @@ def attempt_detour_unstuck(
     wide_flank_s=DEFAULT_WIDE_FLANK_S,
     wide_rejoin_s=DEFAULT_WIDE_REJOIN_S,
     wide_reverse_angle_rad=DEFAULT_WIDE_REVERSE_ANGLE_RAD,
+    wall_follow_fallback=False,
     clock=time.monotonic,
     sleep=time.sleep,
     lease_type=TimedKey,
@@ -908,6 +909,32 @@ def attempt_detour_unstuck(
         w_rec['outcome'] = 'wide_rejoin_blocked'
         wide_attempts.append(w_rec)
 
+    if wall_follow_fallback:
+        wf = attempt_wall_follow_detour(
+            cur_state,
+            goal=goal,
+            target_heading=base_heading,
+            read=read,
+            send=send,
+            running=running,
+            allowed=allowed,
+            stop_if=stop_if,
+            in_bounds=in_bounds,
+            exclusion_boxes=excl,
+            xy_ratio=xy_ratio,
+            min_progress=min_progress,
+            arrival_radius=arrival_radius,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+            turn_fn=turn_impl,
+        )
+        wf['attempts'] = attempts
+        wf['wide_attempts'] = wide_attempts
+        wf['side_scores'] = side_scores
+        wf['jump_moved'] = round(jump_moved, 6)
+        return wf
+
     return dict(
         ok=False,
         stage='layer3_failed',
@@ -920,5 +947,250 @@ def attempt_detour_unstuck(
         attempts=attempts,
         wide_attempts=wide_attempts,
         side_scores=side_scores,
+        state=cur_state,
+    )
+
+
+def attempt_wall_follow_detour(
+    state,
+    *,
+    goal=None,
+    target_heading=None,
+    read,
+    send,
+    running=lambda: True,
+    allowed=None,
+    stop_if=None,
+    in_bounds=None,
+    exclusion_boxes=(),
+    xy_ratio=ELWYNN_XY_RATIO,
+    min_progress=0.00020,
+    step_s=0.75,
+    depth_s=1.10,
+    max_wall_steps=6,
+    max_depth_steps=3,
+    arrival_radius=0.00050,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    lease_type=TimedKey,
+    turn_fn=None,
+):
+    """Generic wall-following fallback detour (Layer 4).
+
+    Algorithm (user-specified):
+      1. Record `origin` and `base_heading` toward `goal`.
+      2. Try Left (`+90 deg`) first; if immediately blocked along the wall, return to `origin`
+         and switch to Right (`-90 deg`).
+      3. Slide along the wall in ~5 yd (`step_s`) increments; after each step, turn 90 deg back
+         to `base_heading` to probe whether forward movement is now clear.
+      4. Once forward is clear, advance ~5-10 yd (`depth_s`) to clear the obstacle's thickness,
+         then turn 90 deg inward (toward the original line) and probe:
+         - If inward is clear, obstacle thickness is cleared -> re-align heading directly to
+           `goal` and return `ok=True`.
+         - If inward is still blocked, keep advancing along `base_heading` (`depth_s`) and
+           re-probing inward (bounded by `max_depth_steps`).
+    """
+    origin = xy(state)
+    excl = _resolve_exclusion_boxes(in_bounds, exclusion_boxes)
+    turn_impl = turn_fn or turn_to
+
+    def _safe(st):
+        if not running():
+            return False
+        if stop_if is not None and stop_if(st):
+            return False
+        if allowed is not None:
+            return bool(allowed(st))
+        return bool(
+            not st.get('dead')
+            and not st.get('combat')
+            and not st.get('chat_open')
+            and not st.get('game_menu')
+        )
+
+    def _in_safe_area(st):
+        pt = xy(st)
+        if _point_in_exclusion_boxes(pt, excl):
+            return False
+        if in_bounds is not None and not in_bounds(st):
+            return False
+        return True
+
+    if not _safe(state):
+        return dict(
+            ok=False, stage='aborted_gate', method='aborted_gate', side=None,
+            moved=0.0, origin=list(origin), after_pos=list(origin),
+            wall_attempts=[], state=state,
+        )
+
+    base_heading = (
+        float(target_heading) % math.tau
+        if target_heading is not None
+        else (heading_to(origin, goal, xy_ratio) if goal is not None else float(state.get('facing', 0.0)))
+    )
+    cur_state = state
+    area_guard = _in_safe_area if (in_bounds is not None or excl) else None
+    goal_stop = (
+        (lambda st: world_dist(xy(st), goal, xy_ratio) <= arrival_radius)
+        if goal is not None
+        else None
+    )
+    wall_attempts = []
+
+    def _turn_and_step(heading, dur_s):
+        nonlocal cur_state
+        turn_impl(
+            heading,
+            cur_state,
+            read=read,
+            send=send,
+            allowed=_safe,
+            tolerance=0.18,
+            timeout=2.0,
+            clock=clock,
+            lease_type=lease_type,
+        )
+        cur_state = read()
+        if not _safe(cur_state):
+            return 0.0, 'aborted_gate'
+        p0 = xy(cur_state)
+        cur_state, reason = _hold_key_bounded(
+            VK_W, dur_s, read=read, send=send,
+            safe_fn=_safe, area_ok_fn=area_guard, stop_pos_fn=goal_stop,
+            sleep=sleep, lease_type=lease_type,
+        )
+        return world_dist(p0, xy(cur_state), xy_ratio), reason
+
+    for side in ('left', 'right'):
+        # Left = +pi/2, Right = -pi/2
+        wall_sign = 1.0 if side == 'left' else -1.0
+        wall_heading = (base_heading + wall_sign * (math.pi / 2.0)) % math.tau
+        inward_heading = (base_heading - wall_sign * (math.pi / 2.0)) % math.tau
+        s_rec = dict(side=side, wall_steps=0, depth_steps=0, outcome='init')
+
+        # If switching to the second side after moving away from origin, try returning toward origin first.
+        if side == 'right' and world_dist(xy(cur_state), origin, xy_ratio) > min_progress:
+            back_hdg = heading_to(xy(cur_state), origin, xy_ratio)
+            _turn_and_step(back_hdg, min(2.0, step_s * 2.0))
+            if not _safe(cur_state):
+                s_rec['outcome'] = 'aborted_return_origin'
+                wall_attempts.append(s_rec)
+                return dict(
+                    ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                    moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                    origin=list(origin), after_pos=list(xy(cur_state)),
+                    wall_attempts=wall_attempts, state=cur_state,
+                )
+
+        forward_cleared = False
+        for _ in range(max(1, int(max_wall_steps))):
+            s_rec['wall_steps'] += 1
+            lat_moved, lat_reason = _turn_and_step(wall_heading, step_s)
+            if lat_reason == 'aborted_gate':
+                s_rec['outcome'] = 'aborted_wall_step'
+                wall_attempts.append(s_rec)
+                return dict(
+                    ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                    moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                    origin=list(origin), after_pos=list(xy(cur_state)),
+                    wall_attempts=wall_attempts, state=cur_state,
+                )
+            if lat_moved < min_progress:
+                s_rec['outcome'] = 'wall_blocked'
+                break
+            # Probe 90 deg back toward base_heading (forward).
+            fwd_moved, fwd_reason = _turn_and_step(base_heading, step_s)
+            if fwd_reason == 'aborted_gate':
+                s_rec['outcome'] = 'aborted_forward_probe'
+                wall_attempts.append(s_rec)
+                return dict(
+                    ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                    moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                    origin=list(origin), after_pos=list(xy(cur_state)),
+                    wall_attempts=wall_attempts, state=cur_state,
+                )
+            if fwd_moved >= min_progress or fwd_reason == 'goal_reached':
+                forward_cleared = True
+                break
+
+        if not forward_cleared:
+            if s_rec['outcome'] == 'init':
+                s_rec['outcome'] = 'max_wall_steps_exhausted'
+            wall_attempts.append(s_rec)
+            continue
+
+        # Forward is clear: advance past obstacle thickness (5-10 yd) and probe inward 90 deg.
+        inward_cleared = False
+        for _ in range(max(1, int(max_depth_steps))):
+            s_rec['depth_steps'] += 1
+            _, dep_reason = _turn_and_step(base_heading, depth_s)
+            if dep_reason == 'aborted_gate':
+                s_rec['outcome'] = 'aborted_depth_step'
+                wall_attempts.append(s_rec)
+                return dict(
+                    ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                    moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                    origin=list(origin), after_pos=list(xy(cur_state)),
+                    wall_attempts=wall_attempts, state=cur_state,
+                )
+            if dep_reason == 'goal_reached':
+                inward_cleared = True
+                break
+            in_moved, in_reason = _turn_and_step(inward_heading, step_s)
+            if in_reason == 'aborted_gate':
+                s_rec['outcome'] = 'aborted_inward_probe'
+                wall_attempts.append(s_rec)
+                return dict(
+                    ok=False, stage='aborted_gate', method='aborted_gate', side=side,
+                    moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                    origin=list(origin), after_pos=list(xy(cur_state)),
+                    wall_attempts=wall_attempts, state=cur_state,
+                )
+            if in_moved >= min_progress or in_reason == 'goal_reached':
+                inward_cleared = True
+                break
+
+        if inward_cleared:
+            # Re-align directly to goal so subsequent navigation walks straight toward target.
+            realign_hdg = heading_to(xy(cur_state), goal, xy_ratio) if goal is not None else base_heading
+            turn_impl(
+                realign_hdg,
+                cur_state,
+                read=read,
+                send=send,
+                allowed=_safe,
+                tolerance=0.18,
+                timeout=2.0,
+                clock=clock,
+                lease_type=lease_type,
+            )
+            cur_state = read()
+            s_rec['outcome'] = 'cleared'
+            s_rec['realign_heading'] = round(realign_hdg, 4)
+            wall_attempts.append(s_rec)
+            return dict(
+                ok=True,
+                stage='layer4_wall_follow',
+                method=f'wall_follow_{side}',
+                side=side,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                wall_attempts=wall_attempts,
+                state=cur_state,
+            )
+
+        s_rec['outcome'] = 'depth_exhausted'
+        wall_attempts.append(s_rec)
+
+    return dict(
+        ok=False,
+        stage='layer4_failed',
+        method='wall_follow_blocked',
+        side=None,
+        moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+        origin=list(origin),
+        after_pos=list(xy(cur_state)),
+        wall_attempts=wall_attempts,
         state=cur_state,
     )

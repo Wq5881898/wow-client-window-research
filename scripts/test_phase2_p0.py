@@ -471,6 +471,244 @@ class TestPhase2P0(unittest.TestCase):
         self.assertEqual(res.reason, 'detour_advanced_to_downstream')
         self.assertTrue(res.detours[-1].get('advanced_downstream'))
 
+    # --- Mage combat survival & utility hooks + Wall-Follow Detour ---
+    def test_cone_of_cold_triggers_once_on_first_melee_hit(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, VK_OEM_PLUS, VK_3
+
+        clk = _FakeClock()
+        guid = '0xF1300002AB000001'
+        sent = []
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            frostbolt_key=VK_3,
+            cone_of_cold_key=VK_OEM_PLUS,
+            cone_of_cold_min_mana=200,
+        )
+        # First frame: mob hits us in melee (attacker_serial increments from 0 -> 1, health drops).
+        frames = [
+            _frame(sequence=1, game_ms=1000, combat=True, target_guid=guid, target_attackable=True,
+                   target_dead=False, target_health=400, target_max_health=400, spell_range=1,
+                   health=900, max_health=1000, power=800, max_power=1000, attacker_serial=1),
+            _frame(sequence=2, game_ms=1150, combat=True, target_guid=guid, target_attackable=True,
+                   target_dead=False, target_health=300, target_max_health=400, spell_range=1,
+                   health=900, max_health=1000, power=590, max_power=1000, attacker_serial=1),
+            _frame(sequence=3, game_ms=1300, combat=False, target_guid=guid, target_attackable=False,
+                   target_dead=True, target_health=0, target_max_health=400, spell_range=1,
+                   health=900, max_health=1000, power=590, max_power=1000, attacker_serial=1, xp=100),
+        ]
+        idx = [0]
+
+        def fake_read():
+            i = min(idx[0], len(frames) - 1)
+            idx[0] += 1
+            return frames[i]
+
+        start = _frame(sequence=0, game_ms=900, combat=True, target_guid=guid, target_attackable=True,
+                       target_dead=False, target_health=400, target_max_health=400, spell_range=1,
+                       health=1000, max_health=1000, power=800, max_power=1000, attacker_serial=0)
+        res = engage_single_target(
+            start,
+            guid,
+            read=fake_read,
+            send=lambda vk, down: sent.append((vk, down)),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+        )
+        self.assertEqual(res.skill_stats.get('cone_of_cold_attempts'), 1)
+        self.assertIn((VK_OEM_PLUS, True), sent)
+
+    def test_mana_shield_triggers_below_20_pct_hp(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, VK_F4
+
+        clk = _FakeClock()
+        guid = '0xF1300002AB000002'
+        sent = []
+        bar = ActionBarConfig(mana_shield_key=VK_F4, mana_shield_hp_pct=20, mana_shield_min_mana=260)
+        frames = [
+            _frame(sequence=1, game_ms=1000, combat=True, target_guid=guid, target_attackable=True,
+                   target_dead=False, target_health=500, target_max_health=500, spell_range=1,
+                   health=180, max_health=1000, power=500, max_power=1000),
+            _frame(sequence=2, game_ms=1100, combat=True, target_guid=guid, target_attackable=True,
+                   target_dead=False, target_health=500, target_max_health=500, spell_range=1,
+                   health=180, max_health=1000, power=240, max_power=1000),
+        ]
+        idx = [0]
+
+        def fake_read():
+            i = min(idx[0], len(frames) - 1)
+            idx[0] += 1
+            return frames[i]
+
+        start = frames[0]
+        res = engage_single_target(
+            start,
+            guid,
+            read=fake_read,
+            send=lambda vk, down: sent.append((vk, down)),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+        )
+        self.assertEqual(res.skill_stats.get('mana_shield_attempts'), 1)
+        self.assertIn((VK_F4, True), sent)
+
+    def test_mana_gem_triggers_below_5_pct_mp_before_low_mana_exit(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, VK_F6
+
+        clk = _FakeClock()
+        guid = '0xF1300002AB000003'
+        sent = []
+        bar = ActionBarConfig(mana_gem_key=VK_F6, mana_gem_mp_pct=5)
+        frames = [
+            _frame(sequence=1, game_ms=1000, combat=True, target_guid=guid, target_attackable=True,
+                   target_dead=False, target_health=100, target_max_health=500, spell_range=1,
+                   health=800, max_health=1000, power=40, max_power=1000),
+            # After gem tap, mana jumps by +400 so we don't immediately exit with low_mana!
+            _frame(sequence=2, game_ms=1150, combat=False, target_guid=guid, target_attackable=False,
+                   target_dead=True, target_health=0, target_max_health=500, spell_range=1,
+                   health=800, max_health=1000, power=440, max_power=1000, xp=100),
+        ]
+        idx = [0]
+
+        def fake_read():
+            i = min(idx[0], len(frames) - 1)
+            idx[0] += 1
+            return frames[i]
+
+        res = engage_single_target(
+            frames[0],
+            guid,
+            read=fake_read,
+            send=lambda vk, down: sent.append((vk, down)),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+        )
+        self.assertEqual(res.skill_stats.get('mana_gem_attempts'), 1)
+        self.assertEqual(res.skill_stats.get('mana_gem_succeeded'), 1)
+        self.assertIn((VK_F6, True), sent)
+
+    def test_rest_conjures_mana_gem_after_water_batch(self):
+        from wowclient.targeting import rest_until_ready
+        from wowclient.constants import ActionBarConfig, VK_F4, VK_F5
+
+        clk = _FakeClock()
+        tapped = []
+
+        class _FakeRT:
+            running = True
+
+            def __init__(self):
+                self.st = _frame(
+                    sequence=1, game_ms=1000, level=10, health=1000, max_health=1000,
+                    power=700, max_power=1000, consumables_telemetry=True,
+                    has_water=False, has_food=True, drinking=False, eating=False,
+                )
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def phase(self, _p):
+                pass
+
+            def read(self):
+                self.st = dict(self.st, sequence=self.st['sequence'] + 1)
+                return self.st
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_F5:
+                    # Conjure Mana Gem finishes, then mark mana full to exit rest loop cleanly.
+                    self.st = dict(self.st, power=950, has_water=True)
+
+        rt = _FakeRT()
+        bar = ActionBarConfig(
+            conjure_water_key=VK_F4,
+            conjure_mana_gem_key=VK_F5,
+            conjure_mana_gem_min_mana=300,
+            evocation_key=None,
+        )
+
+        def fake_water_batch(_rt, st, **_kw):
+            out = dict(st, has_water=True, power=450)
+            _rt.st = out
+            return out, 1, 20
+
+        with mock.patch('wowclient.targeting.conjure_water_batch', side_effect=fake_water_batch):
+            rest_until_ready(
+                rt,
+                min_hp_pct=80,
+                min_mana=800,
+                target_mana_pct=90,
+                conjure_min_mana=200,
+                action_bar=bar,
+                timeout=10.0,
+            )
+        self.assertIn(VK_F5, tapped)
+
+    def test_wall_follow_detour_switches_right_clears_obstacle_and_realigns(self):
+        from wowclient.detour import attempt_wall_follow_detour
+        from wowclient.navigation import forward_vector, heading_to
+
+        clk = _FakeClock()
+        # Obstacle sits from x in [0.495, 0.506], y in [0.490, 0.499].
+        # Player starts at (0.500, 0.500) facing North (0.0) toward goal (0.500, 0.480).
+        # Left (West, x < 0.500) is blocked by a wall at x=0.4995; Right (East, x > 0.500) is open!
+        state = [_frame(sequence=1, game_ms=1000, pos_x=0.500, pos_y=0.500, facing=0.0)]
+
+        def fake_turn(goal_hdg, cur_s, **_kw):
+            state[0] = dict(cur_s, facing=goal_hdg)
+            return state[0], []
+
+        def fake_read():
+            state[0] = dict(state[0], sequence=state[0]['sequence'] + 1)
+            return state[0]
+
+        def fake_send(vk, down):
+            if vk == 0x57 and down:  # VK_W
+                fx, fy = forward_vector(state[0]['facing'])
+                nx = state[0]['pos_x'] + fx * 0.004
+                ny = state[0]['pos_y'] + fy * 0.004
+                # Blocked if trying to go west past x < 0.4995 while y >= 0.490,
+                # OR inside obstacle box [0.495, 0.506] x [0.490, 0.499].
+                in_obs = (0.495 <= nx <= 0.506 and 0.490 <= ny <= 0.499)
+                left_wall = (nx < 0.4995 and ny >= 0.490)
+                if not in_obs and not left_wall:
+                    state[0] = dict(state[0], pos_x=nx, pos_y=ny)
+
+        res = attempt_wall_follow_detour(
+            state[0],
+            goal=(0.500, 0.480),
+            read=fake_read,
+            send=fake_send,
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+            turn_fn=fake_turn,
+        )
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['stage'], 'layer4_wall_follow')
+        self.assertEqual(res['side'], 'right')
+        # Verify final heading was re-aligned toward goal (0.500, 0.480)
+        expected_hdg = heading_to((res['after_pos'][0], res['after_pos'][1]), (0.500, 0.480))
+        self.assertAlmostEqual(res['state']['facing'], expected_hdg, places=2)
+
 
 if __name__ == '__main__':
     unittest.main()

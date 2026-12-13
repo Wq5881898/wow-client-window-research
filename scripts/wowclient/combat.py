@@ -1196,6 +1196,11 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     combat_nova_tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
     combat_blink_tracker = blink_tracker or BlinkTracker(bar.blink_cooldown_s)
     kite_hp_mark = state.get('health', 0)
+    initial_attacker_serial = int(state.get('attacker_serial', 0) or 0)
+    initial_player_hp = int(state.get('health', 0) or 0)
+    coc_used_on_melee = False
+    mana_shield_used = False
+    mana_gem_used = False
     two_mob_burst_active = False
     two_mob_close_steps = 0
     second_mob_execute_committed = False
@@ -1616,6 +1621,57 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             ctx.last_target_hp = state['target_health']
             ctx.hit_at = clock()
 
+        # Emergency Mana Shield when HP drops strictly below `mana_shield_hp_pct` (default 20%)
+        # and mana is sufficient to absorb lethal damage before retreating or finishing.
+        if (bar.mana_shield_key is not None
+                and not mana_shield_used
+                and not state.get('casting')
+                and state.get('max_health', 0) > 0
+                and state['health'] * 100 < bar.mana_shield_hp_pct * state['max_health']
+                and state.get('power', 0) >= bar.mana_shield_min_mana):
+            mana_shield_used = True
+            ctx.skill_counts['mana_shield_attempts'] = ctx.skill_counts.get('mana_shield_attempts', 0) + 1
+            with lease_type(lambda down: send(bar.mana_shield_key, down), 0.06):
+                pass
+            sleep(0.08)
+            state = read()
+            ctx.casts.append(dict(spell='mana_shield', result='tapped', state=state))
+            if state.get('dead'):
+                outcome = 'player_dead'
+                break
+
+        # Emergency Mana Gem when MP drops strictly below `mana_gem_mp_pct` (default 5%),
+        # checked BEFORE the `low_mana` exit gate so the gem actually saves the fight.
+        if (bar.mana_gem_key is not None
+                and not mana_gem_used
+                and not state.get('casting')
+                and state.get('max_power', 0) > 0
+                and state['power'] * 100 < bar.mana_gem_mp_pct * state['max_power']):
+            gem_ready_at = cooldowns.get('mana_gem_ready_at', -1e9)
+            if clock() >= gem_ready_at:
+                mana_gem_used = True
+                before_gem_mp = int(state.get('power', 0) or 0)
+                ctx.skill_counts['mana_gem_attempts'] = ctx.skill_counts.get('mana_gem_attempts', 0) + 1
+                with lease_type(lambda down: send(bar.mana_gem_key, down), 0.06):
+                    pass
+                sleep(0.10)
+                state = read()
+                after_gem_mp = int(state.get('power', 0) or 0)
+                if after_gem_mp > before_gem_mp:
+                    ctx.skill_counts['mana_gem_succeeded'] = ctx.skill_counts.get('mana_gem_succeeded', 0) + 1
+                    cooldowns['mana_gem_ready_at'] = clock() + float(bar.mana_gem_cooldown_s)
+                else:
+                    cooldowns['mana_gem_ready_at'] = clock() + 15.0
+                ctx.casts.append(dict(
+                    spell='mana_gem',
+                    result='succeeded' if after_gem_mp > before_gem_mp else 'unconfirmed',
+                    mp_delta=after_gem_mp - before_gem_mp,
+                    state=state,
+                ))
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+
         # Configurable retreat_low_hp_pct OR normal budget triggers boundary; bounded execute finish
         # allowed — and in `kite_mode` against Mob #2, NEVER abandon a target in execute range
         # (`<= second_mob_execute_target_hp_pct`% or `observed_hit + Fire Blast`) while player HP
@@ -1651,6 +1707,35 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         if state['casting']:
             sleep(0.04)
             continue
+
+        # Cone of Cold on first melee hit: when the target first strikes the player in melee
+        # (`attacker_serial` advanced or player HP dropped while target is not casting),
+        # immediately weave Cone of Cold for instant frontal AoE damage + 8s 50% chill.
+        if (bar.cone_of_cold_key is not None
+                and not coc_used_on_melee
+                and state.get('combat')
+                and not state.get('speed')
+                and not state.get('target_casting')
+                and state.get('spell_range') == 1
+                and state.get('power', 0) >= bar.cone_of_cold_min_mana
+                and (
+                    int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial
+                    or int(state.get('health', 0) or 0) < initial_player_hp
+                )):
+            coc_ready_at = cooldowns.get('cone_of_cold_ready_at', -1e9)
+            if clock() >= coc_ready_at:
+                coc_used_on_melee = True
+                ctx.skill_counts['cone_of_cold_attempts'] = ctx.skill_counts.get('cone_of_cold_attempts', 0) + 1
+                with lease_type(lambda down: send(bar.cone_of_cold_key, down), 0.06):
+                    pass
+                sleep(0.12)
+                state = read()
+                cooldowns['cone_of_cold_ready_at'] = clock() + float(bar.cone_of_cold_cooldown_s)
+                ctx.casts.append(dict(spell='cone_of_cold', mode='first_melee_hit', result='tapped', state=state))
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+                continue
 
         # Kite discipline (e.g. fighting Mob #2 after killing primary): whenever Mob #2 closes into
         # melee / lands a hit, root + back off along `cleared_trail` (+ Blink if ready), OR if Frost

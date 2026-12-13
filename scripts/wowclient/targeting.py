@@ -786,6 +786,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
     drink_baseline_mp = None
     conjured_food = False
     conjured_water = False
+    conjured_mana_gem = False
     freed_bag_slot_attempted = False
 
     def _maybe_free_bag_slot(cur_state):
@@ -947,6 +948,16 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                     if _wc > 0:
                         fresh_rest = max(35.0, float(post_conjure_rest_budget_s or 40.0))
                         deadline = max(deadline, runtime.clock() + fresh_rest)
+                        # Also conjure a backup Mana Gem while conjuring water if configured and mana permits.
+                        if (bar.conjure_mana_gem_key is not None
+                                and not conjured_mana_gem
+                                and not state['dead']
+                                and not state['combat']
+                                and state['power'] >= bar.conjure_mana_gem_min_mana):
+                            conjured_mana_gem = True
+                            state = _conjure_and_wait(bar.conjure_mana_gem_key, kind='mana_gem')
+                            if state['dead'] or state['combat']:
+                                return state
                     drank = False
                     drink_tapped_at = None
                     drink_tap_retries = 0
