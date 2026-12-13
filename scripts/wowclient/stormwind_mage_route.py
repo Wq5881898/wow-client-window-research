@@ -30,6 +30,22 @@ RAMP_POINTS = (
 )
 INDOOR_POINT = (-9017.01, 885.55365, 29.621292)
 
+# User-recorded Trade District ground -> Gryphon Tower 3-switchback stairs -> Dungar Longdrink (2026-12-14).
+GRYPHON_TOWER_ROUTE_WORLD = (
+    (-8831.76, 557.93),  # Trade District ramp foot
+    (-8835.79, 547.62),  # Switchback 1 (SE)
+    (-8843.85, 532.34),
+    (-8849.40, 524.58),
+    (-8851.87, 525.87),  # Landing 1
+    (-8854.70, 531.50),  # Switchback 2 (SW)
+    (-8858.36, 537.17),  # Landing 2
+    (-8864.10, 534.28),  # Switchback 3 (SE up top stairs)
+    (-8866.40, 533.14),  # Top landing
+    (-8863.94, 526.70),  # Turn NE into Gryphon Roost archway
+    (-8850.00, 508.00),  # Mid wooden roost floor
+    (-8839.00, 494.00),  # Beside Dungar Longdrink (-8835.8, 490.1, Z=109.7)
+)
+
 # Local 3.3.5 WorldMapArea.dbc row 301, map 0, area 1519.
 NORTH, SOUTH = -7995.8330078125, -9154.166015625
 WEST, EAST = 1722.9166259765625, -14.583333015441895
