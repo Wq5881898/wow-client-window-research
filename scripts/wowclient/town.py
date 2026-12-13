@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from client_live_state import name_hash
 from client_timed_key import TimedKey
 
-from .constants import UI_BASE_HEIGHT, UI_BASE_WIDTH_16_9, VK_RETURN, ZERO_GUID
+from .constants import UI_BASE_HEIGHT, UI_BASE_WIDTH_16_9, VK_ESCAPE, VK_RETURN, ZERO_GUID
 from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui, uiparent_to_raw_ui
 from .navigation import (
     GOLDSHIRE_INN_DOOR_TO_FARLEY,
@@ -176,18 +176,27 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active
     """
     is_active = active_fn if active_fn is not None else (lambda: runtime.running)
     state = runtime.wait_ready(allow_ui_open=True, running=is_active)
+    def cancel_chat(state):
+        if is_active() and state.get('chat_open'):
+            runtime.tap_key(VK_ESCAPE)
+            deadline = runtime.clock() + 1.0
+            while is_active() and runtime.clock() < deadline:
+                state = _read_advancing(runtime)
+                if not state.get('chat_open'):
+                    break
+                runtime.sleep(.04)
+        return state
+
     if state['dead'] or state['combat'] or state.get('game_menu'):
         return dict(ok=False, reason='unsafe_for_chat', state=state)
 
     # Clear any stale pre-existing open chat input box first so our command starts clean.
     if state.get('chat_open'):
-        runtime.tap_key(VK_RETURN)
-        end = runtime.clock() + 1.5
-        while is_active() and runtime.clock() < end:
-            state = _read_advancing(runtime)
-            if not state.get('chat_open'):
-                break
-            runtime.sleep(0.04)
+        state = cancel_chat(state)
+        if state.get('chat_open'):
+            return dict(ok=False, reason='stale_chat_not_closed', state=state)
+        if not is_active() or state['dead'] or state['combat'] or state.get('game_menu'):
+            return dict(ok=False, reason='unsafe_for_chat', state=state)
 
     if not state.get('chat_open'):
         runtime.tap_key(VK_RETURN)
@@ -205,11 +214,13 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active
             return dict(ok=False, reason='interrupted', state=runtime.latest)
         state = _read_advancing(runtime)
         if state['dead'] or state['combat']:
-            return dict(ok=False, reason='interrupted_by_combat', state=state)
+            return dict(ok=False, reason='interrupted_by_combat', state=cancel_chat(state))
         runtime.type_text(text[idx:idx + chunk_size])
         runtime.sleep(0.02)
 
-    _read_advancing(runtime)
+    state = _read_advancing(runtime)
+    if not is_active() or state['dead'] or state['combat'] or not state.get('chat_open'):
+        return dict(ok=False, reason='unsafe_before_submit', state=cancel_chat(state))
     runtime.tap_key(VK_RETURN)
     end = runtime.clock() + 1.8
     while is_active() and runtime.clock() < end:
@@ -603,8 +614,15 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
                           max_trains=10, close_after=True,
                           train_interval_s=DEFAULT_TRAINER_CLICK_INTERVAL_S,
                           gossip_candidates=None,
+                          spell_name=None, spell_rank=None,
                           lease_type=TimedKey):
-    """Interact with Mage Trainer, open training list, train available spells, and audit action bar 1..8."""
+    """Train all available spells by default; specify a client-localized name to train just one."""
+    if spell_name is not None:
+        spell_name = _trainer_term(spell_name)
+    if spell_rank is not None:
+        if spell_name is None:
+            raise ValueError('spell_rank requires spell_name')
+        spell_rank = _trainer_term(spell_rank)
     if npc_name.casefold() == IRONFORGE_TRAINER.casefold():
         gossip_candidates = IRONFORGE_TRAINER_GOSSIP
     rec = dict(result='init', npc_name=npc_name, interact=None, gossip=None, trained=[], queries=[], close=None)
@@ -635,6 +653,18 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
 
     runtime.sleep(0.45)
     runtime.io.capture(runtime.telemetry.capture, 'trainer_list_before.png')
+
+    if spell_name is not None:
+        runtime.phase('town_train_named_spell')
+        named = train_named_spell(runtime, spell_name, rank=spell_rank)
+        rec.update(result=named['result'], named_spell=named, total_spent=named['spent'],
+                   trained=[named] if named['result'] == 'trained' else [],
+                   spells_trained=int(named['result'] == 'trained'))
+        if close_after and runtime.running:
+            rec['close'] = click_named_button(runtime, UIPARENT_TRAINER_CLOSE,
+                                               'ClassTrainerFrameCloseButton', budget=4.5)
+        rec['final'] = _read_advancing(runtime)
+        return rec
 
     # Read-only print of all currently available spells at the trainer (<=220 chars).
     q_avail = send_chat_command(
@@ -1955,6 +1985,125 @@ class _TaxiControlProbe(ReadOnlyLuaMerchantScanner):
         if kind not in (1, 2) or not index or not all(point):
             return 0, 0, None
         return kind, index, point
+
+
+def _trainer_term(value):
+    if not isinstance(value, str) or not value.strip() or len(value.strip().encode('utf-8')) > 48:
+        raise ValueError('trainer name or rank must be 1–48 UTF-8 bytes')
+    return value.strip()
+
+
+class _TrainerControlProbe(ReadOnlyLuaMerchantScanner):
+    """Inspect trainer rows, selection and spellbook without buying through Lua."""
+
+    KIND = 5
+    SETUP_COMMANDS = _TaxiControlProbe.SETUP_COMMANDS[:5] + (
+        '/run function _WNM(n,r)return n and n:lower()==_WNN and (_WNR=="" or (r or ""):lower()==_WNR)end',
+        '/run function _WNH(r)local h=0 for i=1,#r do h=(h*31+r:byte(i))%65521 end return h end',
+        '/run function _WNK()local k,h=0,0 for t=1,GetNumSpellTabs()do local _,_,o,c=GetSpellTabInfo(t)for i=o+1,o+c do local n,r=GetSpellName(i,BOOKTYPE_SPELL)if _WNM(n,r)then k=k+1 h=(h+_WNH(r or ""))%65521 end end end return k,h end',
+        '/run function _WNI()local j,k,m=0,0,0 for i=1,GetNumTrainerServices()do local n,r,s=GetTrainerServiceInfo(i)if s~="header" and _WNM(n,r)then m=m+1 if s=="available"then j=i k=k+1 end end end return j,k,m end',
+        '/run function _WNB(j,o)if j==0 then return 0,nil end local i=j-o if i<1 then return 12,ClassTrainerListScrollFrameScrollBarScrollUpButton end if i>11 then return 13,ClassTrainerListScrollFrameScrollBarScrollDownButton end',
+        '/run function _WNV(j,o)local i,b=_WNB(j,o)if i then return i,b end local r=_G["ClassTrainerSkill"..(j-o)]if r and r:GetID()==j then return j-o,r end return 0,nil end',
+        '/run function _WNC(p,b)local x,y=_WC(b)_WP(p,x,2)_WP(p,y,2)end',
+        '/run function _WNQ(q)local p={0}if ClassTrainerFrame and ClassTrainerFrame:IsVisible()then p[1]=1 _WNP(p)end local k,h=_WNK()_WP(p,k,2)_WP(p,h,2)_WD(5,q,p)end',
+        '/run function _WNP(p)local j,k,m=_WNI()local i,b=_WNV(j,FauxScrollFrame_GetOffset(ClassTrainerListScrollFrame))_WP(p,j,2)_WP(p,k,2)_WP(p,m,2)_WP(p,i,1)_WNC(p,b) _WNS(p,j)end',
+        '/run function _WNS(p,j)local s=GetTrainerSelectionIndex()_WP(p,s,2)_WP(p,j>0 and GetTrainerServiceCost(j) or 0,4)_WNC(p,ClassTrainerTrainButton)end',
+    )
+
+    def set_target(self, name, rank):
+        for var, text in (('_WNN', name), ('_WNR', rank or '')):
+            # Escape bytes before interpolating into Lua; lower in the client to match its locale.
+            literal = ''.join(f'\\{byte:03d}' for byte in text.encode('utf-8'))
+            sent = send_chat_command(self.runtime, f'/run {var}=("{literal}"):lower()', wait_after_s=0.08)
+            if not sent['ok']:
+                raise RuntimeError('trainer_name_query_' + sent['reason'])
+
+    def snapshot(self):
+        seq = self._next_seq()
+        payload = self._query_strip(f'/run _WNQ({seq})', self.KIND, seq)
+        if len(payload) == 5 and payload[0] == 0:
+            return dict(open=False, known=_parse_u16(payload, 1)[0], rank_sum=_parse_u16(payload, 3)[0])
+        if len(payload) != 26 or payload[0] != 1:
+            raise ValueError('invalid trainer control payload')
+        index, count, listed = (_parse_u16(payload, off)[0] for off in (1, 3, 5))
+        return dict(open=True, index=index, available=count, listed=listed, row=payload[7],
+                    point=tuple(_parse_u16(payload, off)[0] for off in (8, 10)),
+                    selected=_parse_u16(payload, 12)[0], cost=_parse_u32(payload, 14)[0],
+                    train_point=tuple(_parse_u16(payload, off)[0] for off in (18, 20)),
+                    known=_parse_u16(payload, 22)[0], rank_sum=_parse_u16(payload, 24)[0])
+
+
+def train_named_spell(runtime, spell_name, *, rank=None, max_scroll_steps=60):
+    """Buy one exact skill in an open trainer window. Names and ranks use the client language."""
+    name = _trainer_term(spell_name)
+    rank = _trainer_term(rank) if rank is not None else None
+    rec = dict(result='not_started', spell_name=name, rank=rank, spent=0)
+    probe = _TrainerControlProbe(runtime, scanner_mode='chat_run')
+    scroll_limit = max(0, int(max_scroll_steps))
+    try:
+        setup = probe.setup()
+        if not setup['ok']:
+            rec.update(result='trainer_probe_failed', detail=setup['reason'])
+            return rec
+        probe.set_target(name, rank)
+        scroll_buttons = {12: 'ClassTrainerListScrollFrameScrollBarScrollUpButton',
+                          13: 'ClassTrainerListScrollFrameScrollBarScrollDownButton'}
+        for step in range(scroll_limit + 1):
+            view = probe.snapshot()
+            if not view['open']:
+                rec['result'] = 'trainer_not_open'
+                return rec
+            if view['available'] != 1:
+                rec['result'] = ('ambiguous_spell' if view['available'] > 1 else
+                                 'already_known' if view['known'] else
+                                 'spell_unavailable' if view['listed'] else 'spell_not_listed')
+                return rec
+            row = view['row']
+            if 1 <= row <= 11 and all(view['point']):
+                break
+            if row not in scroll_buttons or not all(view['point']) or step >= scroll_limit:
+                rec['result'] = 'spell_row_not_visible'
+                return rec
+            if not click_named_button(runtime, view['point'], scroll_buttons[row], coord_space='raw')['ok']:
+                rec['result'] = 'trainer_scroll_failed'
+                return rec
+
+        if not click_named_button(runtime, view['point'], f'ClassTrainerSkill{row}', coord_space='raw')['ok']:
+            rec['result'] = 'spell_row_not_focused'
+            return rec
+        checked = probe.snapshot()
+        if (not checked['open'] or checked['available'] != 1 or
+                checked['selected'] != checked['index'] or not all(checked['train_point'])):
+            rec['result'] = 'spell_selection_not_verified'
+            return rec
+        state = _read_advancing(runtime)
+        before = state['money']
+        if before < checked['cost']:
+            rec['result'] = 'not_enough_money'
+            return rec
+        rec['train_button'] = click_named_button(runtime, checked['train_point'],
+                                                  'ClassTrainerTrainButton', coord_space='raw',
+                                                  state_guard=lambda s: not s.get('chat_open')
+                                                  and not s.get('game_menu') and s.get('money') == before)
+        if not rec['train_button']['ok']:
+            rec['result'] = 'train_button_not_focused'
+            return rec
+        rec['result'] = 'purchase_unverified'
+        runtime.sleep(1.3)
+        after = probe.snapshot()
+        rec['spent'] = before - _read_advancing(runtime)['money']
+        book_changed = (after['known'] > checked['known'] or
+                        after['known'] == checked['known'] > 0 and after['rank_sum'] != checked['rank_sum'])
+        if book_changed and rec['spent'] == checked['cost']:
+            rec['result'] = 'trained'
+        return rec
+    except (RuntimeError, ValueError) as exc:
+        if rec['result'] != 'purchase_unverified':
+            rec['result'] = 'trainer_probe_failed'
+        rec['detail'] = str(exc)
+        return rec
+    finally:
+        probe.teardown()
 
 
 def _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, *, budget=4.5, max_attempts=2):

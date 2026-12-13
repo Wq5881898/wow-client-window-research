@@ -229,6 +229,7 @@ from .town import (
     send_chat_command,
     taxi_node_is_unlocked,
     train_at_mage_trainer,
+    train_named_spell,
     unlock_flight_master,
     vendor_sell_junk,
 )
@@ -395,6 +396,7 @@ __all__ = [
     'total_talent_points_for_level',
     'town',
     'train_at_mage_trainer',
+    'train_named_spell',
     'trim_waypoints_from_position',
     'try_hotkey_fire_blast',
     'try_hotkey_nova',

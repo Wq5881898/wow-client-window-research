@@ -438,6 +438,7 @@ def cmd_walk(args):
         'goldshire-tharynn': GOLDSHIRE_ROAD_TO_THARYNN,
         'tharynn-road': GOLDSHIRE_THARYNN_TO_ROAD,
         'menethil-greenbelt': MENETHIL_FLIGHT_MASTER_TO_GREENBELT,
+        'menethil-greenbelt-east-approach': ((0.189746, 0.488762), *MENETHIL_FLIGHT_MASTER_TO_GREENBELT[-3:]),
     }
     indoor_routes = {
         'goldshire-blacksmith', 'blacksmith-road',
@@ -462,9 +463,10 @@ def cmd_walk(args):
         is_indoor = args.route in indoor_routes
     bounds_fn = elwynn_or_westfall_bounds if is_road_transit else eastvale_safe_escape_bounds
     heading_fn = (lambda s: heading_to(xy(s), route_pts[-1])) if is_road_transit else eastvale_safe_escape_heading
-    wetlands_transit = not args.waypoints and args.route == 'menethil-greenbelt'
+    wetlands_transit = not args.waypoints and args.route in (
+        'menethil-greenbelt', 'menethil-greenbelt-east-approach')
     if wetlands_transit:
-        bounds_fn = wetlands_greenbelt_transit_bounds
+        bounds_fn = lambda s: wetlands_greenbelt_transit_bounds(s, route=route_pts)
         heading_fn = lambda s: heading_to(xy(s), min(route_pts, key=lambda p: (
             (p[0] - s['pos_x']) ** 2 + (p[1] - s['pos_y']) ** 2)), xy_ratio=WETLANDS_XY_RATIO)
     ironforge = not args.waypoints and args.route.startswith('ironforge-')
@@ -1773,6 +1775,7 @@ def build_parser():
             'goldshire-tharynn',
             'tharynn-road',
             'menethil-greenbelt',
+            'menethil-greenbelt-east-approach',
         ),
         default='',
     )

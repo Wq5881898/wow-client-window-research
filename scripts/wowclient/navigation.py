@@ -2054,11 +2054,10 @@ MENETHIL_FLIGHT_MASTER_TO_GREENBELT = (
 )
 
 
-def wetlands_greenbelt_transit_bounds(state):
+def wetlands_greenbelt_transit_bounds(state, *, route=MENETHIL_FLIGHT_MASTER_TO_GREENBELT):
     if state.get('map_id') != 0 or state.get('zone_hash') != HASH_ZONE_WETLANDS:
         return False
     point = state['pos_x'], state['pos_y']
-    route = MENETHIL_FLIGHT_MASTER_TO_GREENBELT
     for a, b in zip(route, route[1:]):
         along, cross, length = project_segment(point, a, b)
         if math.hypot(cross, max(0.0, -along, along - length)) <= 0.002:
