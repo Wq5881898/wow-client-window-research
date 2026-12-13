@@ -617,7 +617,8 @@ class PatrolConfig:
 
 
 def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_heading,
-               escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
+               escape_bounds_fn=eastvale_safe_escape_bounds, cleared_trail=None,
+               lease_type=TimedKey):
     """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
     cfg = config or PatrolConfig()
     policy_cfg = cfg.policy_config or BotPolicyConfig()
@@ -786,6 +787,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             eff_rest_cfg=eff_rest_cfg,
             escape_heading_fn=escape_heading_fn,
             escape_bounds_fn=escape_bounds_fn,
+            cleared_trail=cleared_trail,
             lease_type=lease_type,
         )
     except BaseException as exc:
@@ -809,7 +811,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
 def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                      policy_cfg=None, eff_rest_cfg=None,
                      escape_heading_fn=eastvale_safe_escape_heading,
-                     escape_bounds_fn=eastvale_safe_escape_bounds, lease_type=TimedKey):
+                     escape_bounds_fn=eastvale_safe_escape_bounds,
+                     cleared_trail=None, lease_type=TimedKey):
     policy_cfg = policy_cfg or cfg.policy_config or BotPolicyConfig()
     eff_rest_cfg = eff_rest_cfg or policy_cfg.rest
     eff_cautious_interval_s = (
@@ -862,7 +865,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     )
     session_cooldowns = {'icy_veins': icy_veins_tracker}
     evocation_tracker = EvocationTracker(cfg.action_bar.evocation_cooldown_s)
-    cleared_trail = ClearedTrail()
+    cleared_trail = cleared_trail if cleared_trail is not None else ClearedTrail()
     blacklist = {}
 
     total_deadline = started + cfg.time_budget_s
