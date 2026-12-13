@@ -145,6 +145,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                      stop_if=None, max_stalls=2, detour_strafe=True,
                      wide_detour=False, continuous_run=False,
                      in_bounds=None, exclusion_boxes=(),
+                     downstream_goals=(),
                      max_step_s=1.4, timeout=35.0, xy_ratio=ELWYNN_XY_RATIO,
                      ghost=False, clock=time.monotonic, sleep=time.sleep,
                      lease_type=TimedKey):
@@ -296,6 +297,36 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                     return result
                 if det['ok']:
                     stalls = 0
+                    cur_xy = xy(state)
+                    # If detour already carried us closer to a downstream waypoint than to the
+                    # bypassed intermediate `goal`, advance forward instead of turning backward!
+                    if downstream_goals:
+                        d_goal = world_dist(cur_xy, goal, xy_ratio)
+                        best_down_dist = min(world_dist(cur_xy, dg, xy_ratio) for dg in downstream_goals)
+                        if best_down_dist + 0.0002 < d_goal:
+                            result.detours[-1]['advanced_downstream'] = True
+                            result.reached = True
+                            result.reason = 'detour_advanced_to_downstream'
+                            result.state = state
+                            return result
+                    # Explicitly re-acquire the exact heading back toward `goal` right after clearing the obstacle.
+                    reacq_h = heading_to(cur_xy, goal, xy_ratio)
+                    if abs(angle_error(reacq_h, state['facing'])) > heading_tolerance:
+                        turn_to(
+                            reacq_h,
+                            state,
+                            read=read,
+                            send=send,
+                            allowed=lambda s: allowed(s) and not (stop_if and stop_if(s)),
+                            tolerance=heading_tolerance,
+                            timeout=min(2.0, max(0.25, deadline - clock())),
+                            clock=clock,
+                            lease_type=lease_type,
+                        )
+                        state = read()
+                        result.steps.append(state)
+                        result.state = state
+                    result.detours[-1]['reacquired_heading'] = round(reacq_h, 4)
                     continue
                 if det.get('stage') in ('layer2_failed', 'layer2_bounds_blocked', 'layer3_failed'):
                     result.reason = 'no_progress'

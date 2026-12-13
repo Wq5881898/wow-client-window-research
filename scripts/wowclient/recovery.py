@@ -1097,8 +1097,11 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
     deadline = runtime.clock() + timeout
     runtime.phase('walk_route_guarded')
 
-    for idx, goal in enumerate(route, start=1):
+    idx = 0
+    while idx < len(route):
+        goal = route[idx]
         arrived = False
+        advanced_to = None
         while runtime.running and runtime.clock() < deadline and not state['dead']:
             if stop_if is not None and stop_if(state):
                 rec.update(result='stop_condition', final=state)
@@ -1166,6 +1169,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 stop_if=lambda s: bool(s['combat']) or (stop_if is not None and bool(stop_if(s))),
                 max_stalls=max_stalls,
                 detour_strafe=detour_strafe,
+                downstream_goals=route[idx + 1:],
                 max_step_s=max_step_s,
                 timeout=max(1.0, deadline - runtime.clock()),
                 ghost=False,
@@ -1188,8 +1192,16 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 continue
             if leg.reached:
                 arrived = True
-                if snap_every and (idx % snap_every == 0):
-                    runtime.io.capture(runtime.telemetry.capture, f'wp_{idx:02d}.png')
+                if leg.reason == 'detour_advanced_to_downstream' and idx + 1 < len(route):
+                    cur_xy = xy(state)
+                    eff_ratio = xy_ratio if xy_ratio is not None else ELWYNN_XY_RATIO
+                    best_j = min(
+                        range(idx + 1, len(route)),
+                        key=lambda j: world_dist(cur_xy, route[j], eff_ratio),
+                    )
+                    advanced_to = best_j
+                if snap_every and ((idx + 1) % snap_every == 0):
+                    runtime.io.capture(runtime.telemetry.capture, f'wp_{idx + 1:02d}.png')
                 break
             rec.update(result='route_' + leg.reason, final=state)
             return rec
@@ -1199,6 +1211,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
         if not runtime.running or not arrived:
             rec.update(result='interrupted' if not runtime.running else 'route_timeout', final=state)
             return rec
+        idx = advanced_to if advanced_to is not None else (idx + 1)
 
     rec.update(result='completed' if runtime.running else 'interrupted', final=state)
     return rec

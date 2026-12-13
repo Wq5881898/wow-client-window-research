@@ -433,6 +433,44 @@ class TestPhase2P0(unittest.TestCase):
         self.assertIn((0, 240), inp.moves)
         self.assertEqual(out['result'], 'accepted')
 
+    # --- Post-detour target re-acquisition & downstream waypoint advancement ---
+    def test_post_detour_advances_to_downstream_waypoint_instead_of_turning_back(self):
+        from wowclient.navigation import walk_to_waypoint
+
+        clk = _FakeClock()
+        # Start at (0.500, 0.500), trying to reach wp0 (0.505, 0.500), downstream wp1 (0.515, 0.500).
+        # Detour carries character around obstacle to (0.513, 0.500) — closer to wp1 than wp0!
+        cur = [_frame(sequence=1, game_ms=1000, pos_x=0.500, pos_y=0.500, facing=4.71)]
+
+        def fake_read():
+            cur[0] = dict(cur[0], sequence=cur[0]['sequence'] + 1, game_ms=cur[0]['game_ms'] + 50)
+            return cur[0]
+
+        def fake_detour(*_args, **_kwargs):
+            after = dict(cur[0], pos_x=0.513, pos_y=0.500, facing=3.14)
+            cur[0] = after
+            return dict(ok=True, stage='layer2_right', state=after)
+
+        with mock.patch('wowclient.detour.attempt_detour_unstuck', side_effect=fake_detour):
+            res = walk_to_waypoint(
+                (0.505, 0.500),
+                cur[0],
+                read=fake_read,
+                send=lambda _vk, _d: None,
+                allowed=lambda _s: True,
+                downstream_goals=((0.515, 0.500),),
+                arrival_radius=0.001,
+                detour_strafe=True,
+                max_stalls=2,
+                timeout=10.0,
+                clock=clk,
+                sleep=clk.sleep,
+                lease_type=FakeLease,
+            )
+        self.assertTrue(res.reached)
+        self.assertEqual(res.reason, 'detour_advanced_to_downstream')
+        self.assertTrue(res.detours[-1].get('advanced_downstream'))
+
 
 if __name__ == '__main__':
     unittest.main()
