@@ -251,7 +251,8 @@ def probe_visual_target(runtime, image, *, expected_name_hash=None,
 
 
 def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_POINTS,
-                        auto_loot=False, budget=2.0, step_back_on_miss=True):
+                        auto_loot=False, budget=2.0, step_back_on_miss=True,
+                        step_forward_on_out_of_range=True):
     """Locate a dead corpse matching exact `guid` via unified relative cursor servo and right-click.
 
     Carries calibrated `(gain_x, gain_y)` across candidate points so a near-melee left/center/right
@@ -391,6 +392,32 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
         else:
             rec['result'] = 'clicked_no_slot_or_money_delta'
             rec['succeeded'] = False
+            # Large-hitbox corpses (e.g. dragon/serpent tail at feet, center 7-8 yd ahead)
+            # hover & click cleanly but fail 5-yd loot range. Step forward 0.5s (~3.5 yd)
+            # once toward the corpse center and retry a single quick sweep.
+            if (
+                step_forward_on_out_of_range
+                and float(budget) >= 1.8
+                and hasattr(runtime, 'send_key')
+                and can_loot(after)
+            ):
+                runtime.send_key(0x57, True)
+                runtime.sleep(0.50)
+                runtime.send_key(0x57, False, require_fresh=False)
+                runtime.sleep(0.15)
+                st_fwd = runtime.read()
+                if can_loot(st_fwd):
+                    retry_fwd = loot_corpse_by_guid(
+                        runtime,
+                        guid,
+                        candidate_points=((960, 608), (855, 555), (960, 560), (1065, 555)),
+                        auto_loot=auto_loot,
+                        budget=1.2,
+                        step_back_on_miss=False,
+                        step_forward_on_out_of_range=False,
+                    )
+                    retry_fwd['stepped_forward_for_range'] = True
+                    return retry_fwd
         rec['elapsed_s'] = round(runtime.clock() - started, 3)
         rec['after'] = after
         return rec
