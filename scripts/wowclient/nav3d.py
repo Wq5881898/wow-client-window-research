@@ -171,18 +171,21 @@ class Detour3DNavigator:
             return None
         return [tuple(round(float(v), 2) for v in wp) for wp in data['waypoints']]
 
-    def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=(35.0, 20.0, 10.0, 45.0, 5.0, 60.0, 0.0, 80.0)):
+    def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=(35.0, 20.0, 10.0, 45.0), thorough=False):
         """Snap `(wx, wy)` to its real `.mmap` terrain Z (cached on 5-yd grid)."""
         key = (int(map_id), int(round(wx / 5.0)), int(round(wy / 5.0)))
         if key in self._z_cache:
             return self._z_cache[key]
-        for dx, dy in ((4.0, 4.0), (-4.0, 4.0), (4.0, -4.0), (-4.0, -4.0), (0.0, 6.0)):
-            for zh in z_hints:
+        offsets = ((4.0, 4.0), (-4.0, 4.0), (4.0, -4.0), (-4.0, -4.0)) if thorough else ((4.0, 4.0),)
+        hints = (35.0, 20.0, 10.0, 45.0, 5.0, 60.0, 0.0) if thorough else z_hints
+        for dx, dy in offsets:
+            for zh in hints:
                 wps = self.query_raw((wx, wy, zh), (wx + dx, wy + dy, zh), map_id=map_id)
                 if wps:
                     z_val = float(wps[0][2])
                     self._z_cache[key] = z_val
                     return z_val
+        self._z_cache[key] = None
         return None
 
     def plan_path_world(
@@ -339,8 +342,8 @@ class Detour3DNavigator:
         mid = zone_map_id(zone_hash)
         sx, sy = zone_norm_to_world(start_norm[0], start_norm[1], zone_hash)
         gx, gy = zone_norm_to_world(goal_norm[0], goal_norm[1], zone_hash)
-        sz = self.estimate_ground_z(sx, sy, map_id=mid)
-        gz = self.estimate_ground_z(gx, gy, map_id=mid)
+        sz = self.estimate_ground_z(sx, sy, map_id=mid, thorough=True)
+        gz = self.estimate_ground_z(gx, gy, map_id=mid, thorough=True)
         if sz is None or gz is None:
             return dict(ok=False, reason='ground_z_unavailable', waypoints_norm=[], waypoints_world=[])
         res = self.plan_path_world(
@@ -416,8 +419,8 @@ class Detour3DNavigator:
             )
 
         # Wedged right against a steep slope or obstacle: probe 8 radial open points around `cur`
-        sz = self.estimate_ground_z(sx, sy, map_id=mid)
-        gz = self.estimate_ground_z(gx, gy, map_id=mid)
+        sz = self.estimate_ground_z(sx, sy, map_id=mid, thorough=True)
+        gz = self.estimate_ground_z(gx, gy, map_id=mid, thorough=True)
         if sz is None or gz is None:
             return dict(ok=False, reason='ground_z_unavailable', waypoints_norm=[])
         best_escape = None
