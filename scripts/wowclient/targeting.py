@@ -33,12 +33,14 @@ from .rotation import EvocationTracker
 # Ordered as a compact near-melee alternating right/left fan with high-frequency blind
 # spots (head-left, outer-left feet, outer-right feet) front-loaded within <=2.0s budget.
 DEFAULT_LOOT_SCREEN_POINTS = (
-    (960, 608),
-    (1025, 598),
-    (895, 598),
+    (960, 608),   # front-center feet
+    (855, 555),   # front-left melee corpse torso (e.g. Gorilla/Raptor/Tiger)
+    (895, 598),   # front-left feet
     (875, 515),   # head-left blind spot
     (820, 612),   # outer-left feet blind spot
     (1095, 612),  # outer-right feet blind spot
+    (1065, 555),  # front-right melee corpse torso (symmetric)
+    (1025, 598),  # front-right feet
     (960, 560),
     (1045, 560),
     (875, 560),
