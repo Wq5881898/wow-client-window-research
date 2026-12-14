@@ -373,6 +373,19 @@ class ClientRuntime:
         return self.command == 'run'
 
     @property
+    def running_for_combat(self):
+        """Stay True during graceful `/stop` while still in combat so current mob is finished cleanly.
+
+        Only `/force_stop`, `/pause`, or death aborts an active fight mid-cast.
+        """
+        if self.command == 'run':
+            return True
+        if self.command == 'stop':
+            st = self.latest
+            return bool(st and st.get('combat') and not st.get('dead'))
+        return False
+
+    @property
     def latest(self):
         return self.telemetry.latest
 
