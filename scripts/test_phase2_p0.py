@@ -935,6 +935,21 @@ class TestPhase2P0(unittest.TestCase):
         self.assertIn((VK_A, True), sent)
         self.assertIn((VK_W, True), sent)
 
+    def test_sell_everything_profile_sells_blues_lockboxes_and_protects_hearthstone_mana_gem(self):
+        from wowclient.town import is_sellable_junk_item
+
+        old_blue = dict(bag=1, slot=1, item_id=7001, quality=3, is_bound=True, count=1, unit_sell_price=3535)
+        lockbox = dict(bag=1, slot=2, item_id=4634, quality=1, locked=True, count=1, unit_sell_price=120)
+        hearth = dict(bag=0, slot=1, item_id=6948, quality=1, is_bound=True, count=1, unit_sell_price=10)
+        mana_gem = dict(bag=0, slot=2, item_id=5514, quality=1, is_conjured=True, count=1, unit_sell_price=0)
+        quest = dict(bag=0, slot=3, item_id=9999, quality=1, is_quest=True, count=1, unit_sell_price=10)
+
+        self.assertTrue(is_sellable_junk_item(old_blue, sell_profile='sell_everything')[0])
+        self.assertTrue(is_sellable_junk_item(lockbox, sell_profile='sell_everything')[0])
+        self.assertFalse(is_sellable_junk_item(hearth, sell_profile='sell_everything')[0])
+        self.assertFalse(is_sellable_junk_item(mana_gem, sell_profile='sell_everything')[0])
+        self.assertFalse(is_sellable_junk_item(quest, sell_profile='sell_everything')[0])
+
 
 if __name__ == '__main__':
     unittest.main()

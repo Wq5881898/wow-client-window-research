@@ -123,6 +123,8 @@ BAG_BAR_BUTTON_NAMES = (
 # guarantees they can never be sold even if client item metadata is anomalous.
 DEFAULT_PROTECTED_ITEM_IDS = frozenset({
     6948,   # Hearthstone
+    # Mana Gems (Mana Agate / Jade / Citrine / Ruby / Emerald / Sapphire)
+    5514, 5513, 8007, 8008, 22044, 33312,
     # Conjured Water (all ranks Lv1-Lv80)
     5350, 2288, 2136, 3772, 8077, 8078, 8079, 30703, 22018, 34062, 43518, 43523,
     # Conjured Food (all ranks Lv1-Lv80)
@@ -146,7 +148,16 @@ SELL_PROFILES = {
     'aggressive_leveling_full': {
         'max_quality': 2,
         'allow_consumable': True,
+        'allow_bound': False,
+        'allow_locked': False,
         'description': 'Grey + white + green non-bound/non-quest/non-protected items including misc consumables; still hard-protects Hearthstone, conjured food/water, quest, bound, equipped, blue+.',
+    },
+    'sell_everything': {
+        'max_quality': 3,
+        'allow_consumable': True,
+        'allow_bound': True,
+        'allow_locked': True,
+        'description': 'Sell all sellable grey/white/green/blue bag items including lockboxes, gems/stones, unequipped bags, and replaced soulbound gear via pure pixel-scan + right-click (zero chat box); still hard-protects Hearthstone, Mana Gems, conjured food/water, quest items, equipped items, and zero-sell-price items.',
     },
 }
 
@@ -1437,9 +1448,13 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
         prof = SELL_PROFILES[sell_profile]
         allowed_max = int(prof['max_quality'])
         allow_consumable = bool(prof['allow_consumable'])
+        allow_bound = bool(prof.get('allow_bound', False))
+        allow_locked = bool(prof.get('allow_locked', False))
     else:
         allowed_max = 1 if int(max_quality) >= 1 else 0
         allow_consumable = False
+        allow_bound = False
+        allow_locked = False
 
     quality = item.get('quality')
     if not isinstance(quality, int) or isinstance(quality, bool) or quality < 0 or quality > allowed_max:
@@ -1452,7 +1467,7 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if item.get('is_quest') or (flags & ITEM_FLAG_QUEST):
         return False, 'quest_item'
 
-    if item.get('is_bound') or (flags & ITEM_FLAG_BOUND):
+    if not allow_bound and (item.get('is_bound') or (flags & ITEM_FLAG_BOUND)):
         return False, 'bound_or_conjured_item'
 
     if not allow_consumable and (item.get('is_consumable') or (flags & ITEM_FLAG_CONSUMABLE)):
@@ -1461,7 +1476,7 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if item.get('is_conjured'):
         return False, 'conjured_item'
 
-    if item.get('locked') or (flags & ITEM_FLAG_LOCKED):
+    if not allow_locked and (item.get('locked') or (flags & ITEM_FLAG_LOCKED)):
         return False, 'locked_item'
 
     if item.get('readable') or (flags & ITEM_FLAG_READABLE):
