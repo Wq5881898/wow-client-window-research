@@ -1262,6 +1262,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             ctx.skill_counts['two_mob_primary_kills'] += 1
             outcome = 'two_mob_primary_killed' if state.get('combat') else 'target_dead_or_gone'
             break
+        two_mob_defer_kite = False
         if multiple(state, guid):
             total_mobs = _resolve_attacker_count(state, guid, multiple, attacker_count)
             # > max_adds_to_fight (default 3+ mobs): NEVER hard-fight or kite-kill -> immediate safe retreat!
@@ -1270,8 +1271,22 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 break
             # Already in Step 3 (post-Nova/Blink burst on frozen primary while total <= max_adds):
             # keep nuking primary to death unless another mob arrives, HP < retreat_low_hp_pct, or OOM!
+            _tm_dist = float(state.get('target_distance', 0.0) or 0.0)
+            _tm_still_ranged = (
+                12.0 < _tm_dist < 500.0
+                and int(state.get('health', 0) or 0) >= initial_player_hp
+            )
             if two_mob_burst_active and total_mobs is not None and total_mobs <= max_adds:
                 pass
+            elif (enable_two_mob_kite
+                  and c_cfg.enable_two_mob_kite
+                  and c_cfg.kite_nova_enabled
+                  and total_mobs is not None
+                  and 2 <= total_mobs <= max_adds
+                  and not ctx.two_mob_kite_used
+                  and _tm_still_ranged):
+                # Do NOT waste Frost Nova at 25-30yd before any mob closes into melee or lands a hit.
+                two_mob_defer_kite = True
             elif (enable_two_mob_kite
                   and c_cfg.enable_two_mob_kite
                   and c_cfg.kite_nova_enabled
@@ -1358,7 +1373,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 outcome = defense_result = 'multiple_attackers'
                 break
 
-        if not two_mob_burst_active and multiple(state, guid):
+        if not two_mob_burst_active and not two_mob_defer_kite and multiple(state, guid):
             if _can_multi_attacker_harvest(state, guid, ctx, bar):
                 ctx.multi_harvest_used = True
                 ctx.skill_counts['multi_harvest_attempts'] += 1

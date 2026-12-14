@@ -513,12 +513,12 @@ class ClientRuntime:
             self.attackers.pop(guid, None)
             now = self.clock()
             self._recently_killed[guid] = now
-            # Prune stale killed records older than 20s.
-            stale = [g for g, ts in self._recently_killed.items() if (now - ts) > 20.0]
+            # Prune stale killed records older than 30s (covers 15-18s Tiger/Raptor bleed DoTs).
+            stale = [g for g, ts in self._recently_killed.items() if (now - ts) > 30.0]
             for g in stale:
                 self._recently_killed.pop(g, None)
 
-    def recently_killed_guids(self, window_s=12.0):
+    def recently_killed_guids(self, window_s=25.0):
         """Return frozenset of GUIDs explicitly removed/killed within `window_s`."""
         now = self.clock()
         return frozenset(

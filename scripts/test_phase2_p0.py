@@ -763,6 +763,60 @@ class TestPhase2P0(unittest.TestCase):
         expected_hdg = heading_to((res['after_pos'][0], res['after_pos'][1]), (0.500, 0.480))
         self.assertAlmostEqual(res['state']['facing'], expected_hdg, places=2)
 
+    def test_recently_killed_bleed_filtered_beyond_12s_prevents_false_two_mob_nova(self):
+        rt, clk, _ = self._make_runtime([_frame(combat=True, dead=False)])
+        dead_mob = '0xF13000043D000001'
+        live_mob = '0xF13000043D000002'
+        rt.remove_attacker(dead_mob)
+        # 16s later, dead_mob's leftover Rake/Rend bleed ticks while fighting live_mob.
+        clk.t += 16.0
+        rt.attackers[dead_mob] = clk.t
+        self.assertFalse(rt.multiple_attackers(_frame(combat=True), live_mob))
+        # After 26s, the killed record expires as expected.
+        clk.t += 10.0
+        rt.attackers[dead_mob] = clk.t
+        self.assertTrue(rt.multiple_attackers(_frame(combat=True), live_mob))
+
+    def test_two_mob_kite_defers_nova_while_target_far_and_unhit(self):
+        from wowclient.combat import CombatKiteConfig, engage_single_target
+
+        clk = _FakeClock()
+        mob1 = '0xF13000043D000011'
+        frames = [
+            _frame(sequence=1, game_ms=1000, combat=True, health=1000, max_health=1000, power=2000,
+                   target_guid=mob1, target_health=1000, target_max_health=1000, target_distance=25.0,
+                   spell_range=1, target_attackable=True, target_class=1, target_level=35, level=36),
+            _frame(sequence=2, game_ms=1100, combat=True, health=1000, max_health=1000, power=2000,
+                   target_guid=mob1, target_health=1000, target_max_health=1000, target_distance=25.0,
+                   spell_range=1, target_attackable=True, target_class=1, target_level=35, level=36),
+            _frame(sequence=3, game_ms=1200, combat=False, health=1000, max_health=1000, power=1900,
+                   target_guid=mob1, target_health=0, target_dead=True, target_distance=25.0,
+                   spell_range=1, target_attackable=True, target_class=1, target_level=35, level=36, xp=1200),
+        ]
+        idx = [0]
+
+        def fake_read():
+            i = min(idx[0], len(frames) - 1)
+            idx[0] += 1
+            return frames[i]
+
+        res = engage_single_target(
+            frames[0],
+            mob1,
+            read=fake_read,
+            send=lambda *_: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: True,
+            attacker_count=lambda _s, _g: 2,
+            enable_two_mob_kite=True,
+            combat_config=CombatKiteConfig(max_adds_to_fight=2, enable_two_mob_kite=True),
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+        )
+        self.assertEqual(res.skill_stats['two_mob_kite_attempts'], 0)
+        self.assertEqual(res.skill_stats['frost_nova_attempts'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()
