@@ -4,6 +4,7 @@ Single source of truth for virtual keys, action bar hotkeys, verified UI/world
 hashes, coordinate scale constants, and runtime defaults.
 """
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 # Windows virtual-key codes used with SendInput.
@@ -499,3 +500,25 @@ class ActionBarConfig:
     arcane_explosion_key: Any = None
     combat_skills: tuple = None
     escape_skills: tuple = ('frost_nova', 'blink')
+
+
+DEFAULT_ACTION_BAR_PROFILE_PATH = Path(__file__).resolve().with_name('action_bar_profile.json')
+
+
+def load_live_action_bar_config(profile_path=None, **overrides):
+    """Load `ActionBarConfig` from the single-source-of-truth `action_bar_profile.json`.
+
+    Every live patrol / combat / recovery script should call this instead of hardcoding
+    per-script keybinds, so updating `action_bar_profile.json` updates every rotation at once.
+    """
+    import json
+    path = Path(profile_path) if profile_path is not None else DEFAULT_ACTION_BAR_PROFILE_PATH
+    kwargs = {}
+    if path.is_file():
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if 'prefer_frostbolt' in data:
+            kwargs['prefer_frostbolt'] = bool(data['prefer_frostbolt'])
+        for field_name, key_spec in (data.get('keys') or {}).items():
+            kwargs[field_name] = parse_key_spec(key_spec)
+    kwargs.update(overrides)
+    return ActionBarConfig(**kwargs)

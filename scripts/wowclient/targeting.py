@@ -37,6 +37,11 @@ DEFAULT_LOOT_SCREEN_POINTS = (
     (855, 555),   # front-left melee corpse torso (e.g. Gorilla/Raptor/Tiger)
     (895, 598),   # front-left feet
     (875, 515),   # head-left blind spot
+    (820, 475),   # upper-left wide-body / wind-serpent / dragon corpse
+    (960, 475),   # upper-center tall / elongated corpse
+    (1100, 475),  # upper-right wide-body corpse
+    (760, 520),   # outer-left wide-body corpse wing/torso
+    (1160, 520),  # outer-right wide-body corpse wing/torso
     (820, 612),   # outer-left feet blind spot
     (1095, 612),  # outer-right feet blind spot
     (1065, 555),  # front-right melee corpse torso (symmetric)
