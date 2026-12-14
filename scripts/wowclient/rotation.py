@@ -484,7 +484,12 @@ class FrostNovaCombatSkill(CombatSkillModule):
             return False
         if sp.require_melee:
             dist = state.get('target_distance', 0) or 0
-            took_hit = state.get('health', 0) < ctx.start_hp
+            atk_guid = state.get('attacker_guid')
+            t_guid = state.get('target_guid')
+            bleed_from_other = bool(
+                t_guid and atk_guid and atk_guid != '0x0000000000000000' and atk_guid != t_guid
+            )
+            took_hit = (state.get('health', 0) < ctx.start_hp) and not bleed_from_other
             in_melee = (0 < dist <= sp.max_range_yd)
             if not (took_hit or in_melee):
                 return False

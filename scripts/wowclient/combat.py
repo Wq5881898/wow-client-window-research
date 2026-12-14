@@ -1750,7 +1750,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 and not two_mob_burst_active
                 and state.get('combat')
                 and not state.get('speed')
-                and _melee_threat_for_nova(state, kite_hp_mark)):
+                and _melee_threat_for_nova(state, kite_hp_mark, target_guid=guid)):
             nova_can_kite = bool(
                 c_cfg.kite_nova_enabled
                 and state.get('power', 0) >= bar.nova_min_mana + min_cast_mp
@@ -2079,10 +2079,15 @@ def _distance_to_bounds(state, in_bounds):
     return best
 
 
-def _melee_threat_for_nova(cur_state, start_hp, *, melee_dist=10.0):
-    """True when the player has taken a hit during retreat or a target is within 10yd Nova radius."""
+def _melee_threat_for_nova(cur_state, start_hp, *, melee_dist=10.0, target_guid=None):
+    """True when the player has taken a melee hit from the active target or target is within 10yd Nova radius."""
     if cur_state.get('health', 0) < start_hp:
-        return True
+        atk_guid = cur_state.get('attacker_guid')
+        # Guard against leftover bleed/DoT ticks from a previous dead mob firing Nova at 30yd range.
+        if target_guid and atk_guid and atk_guid != '0x0000000000000000' and atk_guid != target_guid:
+            pass
+        else:
+            return True
     dist = cur_state.get('target_distance', 0) or 0
     return 0 < dist <= melee_dist
 
