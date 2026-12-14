@@ -3,7 +3,7 @@
   "map_id": 0,
   "zone": "Stranglethorn Vale",
   "anchor_count": 22,
-  "baked_waypoint_count": 27,
+  "baked_waypoint_count": 29,
   "segments": [
     {
       "seg": "0->1",
@@ -25,15 +25,15 @@
     },
     {
       "seg": "3->4",
-      "raw_count": 6,
+      "raw_count": 4,
       "simplified_count": 2,
       "max_deviation_yd": 0.0
     },
     {
       "seg": "4->5",
-      "raw_count": 22,
-      "simplified_count": 3,
-      "max_deviation_yd": 2.69
+      "raw_count": 18,
+      "simplified_count": 5,
+      "max_deviation_yd": 11.59
     },
     {
       "seg": "5->6",
@@ -161,8 +161,18 @@
     ],
     [
       -12184.9,
-      117.1,
-      14.73
+      148.0,
+      18.75
+    ],
+    [
+      -12138.67,
+      149.33,
+      17.75
+    ],
+    [
+      -12100.8,
+      156.27,
+      21.75
     ],
     [
       -12058.13,
