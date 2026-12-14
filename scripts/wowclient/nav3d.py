@@ -152,7 +152,13 @@ class Detour3DNavigator:
             f'{p2[0]:.2f}', f'{p2[1]:.2f}', f'{p2[2]:.2f}',
         ]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
         except Exception:
             return None
         if res.returncode != 0 or not res.stdout.strip():
