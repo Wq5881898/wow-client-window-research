@@ -251,7 +251,7 @@ def probe_visual_target(runtime, image, *, expected_name_hash=None,
 
 
 def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_POINTS,
-                        auto_loot=False, budget=2.0):
+                        auto_loot=False, budget=2.0, step_back_on_miss=True):
     """Locate a dead corpse matching exact `guid` via unified relative cursor servo and right-click.
 
     Carries calibrated `(gain_x, gain_y)` across candidate points so a near-melee left/center/right
@@ -394,6 +394,32 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
         rec['elapsed_s'] = round(runtime.clock() - started, 3)
         rec['after'] = after
         return rec
+
+    # If corpse fell directly underfoot / below the 7px telemetry strip (y > 600, e.g. steep gully),
+    # step back ~0.35s (~2.4 yd) once to bring it into the upper-center scan band above the strip.
+    if (
+        step_back_on_miss
+        and rec['result'] == 'corpse_not_found'
+        and float(budget) >= 1.8
+        and hasattr(runtime, 'send_key')
+        and can_loot(runtime.latest or before)
+    ):
+        runtime.send_key(0x53, True)
+        runtime.sleep(0.35)
+        runtime.send_key(0x53, False, require_fresh=False)
+        runtime.sleep(0.15)
+        st_back = runtime.read()
+        if can_loot(st_back):
+            retry = loot_corpse_by_guid(
+                runtime,
+                guid,
+                candidate_points=((960, 540), (960, 580), (960, 490)),
+                auto_loot=auto_loot,
+                budget=1.2,
+                step_back_on_miss=False,
+            )
+            retry['stepped_back_for_underfoot'] = True
+            return retry
 
     rec['elapsed_s'] = round(runtime.clock() - started, 3)
     rec['after'] = runtime.latest

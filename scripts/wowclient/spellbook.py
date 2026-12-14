@@ -185,6 +185,21 @@ def sync_conjured_consumables_to_bar(runtime, state=None, *, sync_water=True, sy
     has_tel = bool(cur.get('consumables_telemetry'))
     need_water = bool(sync_water and (force or (has_tel and not cur.get('has_water'))))
     need_food = bool(sync_food and (force or (has_tel and not cur.get('has_food'))))
+    # WowProbeLive refreshes action-bar item counts every ~1.0s; wait briefly before opening chat
+    # so we never send a `/run` chat macro when Slot 9/10 is already bound to the conjured item.
+    if not force and has_tel and (need_water or need_food):
+        wait_until = runtime.clock() + 1.25
+        while getattr(runtime, 'running', True) and runtime.clock() < wait_until:
+            runtime.sleep(0.12)
+            cur = _read()
+            if cur.get('dead') or cur.get('combat'):
+                rec.update(ok=False, reason='dead_or_combat', after=cur)
+                return rec
+            need_water = bool(sync_water and not cur.get('has_water'))
+            need_food = bool(sync_food and not cur.get('has_food'))
+            if not need_water and not need_food:
+                rec['after'] = cur
+                return rec
     if not need_water and not need_food:
         return rec
 
@@ -195,6 +210,14 @@ def sync_conjured_consumables_to_bar(runtime, state=None, *, sync_water=True, sy
             return rec
         sender = send_chat_command
 
+    def _close_lingering_chat():
+        nonlocal cur
+        if cur.get('chat_open') and hasattr(runtime, 'tap_key'):
+            from .constants import VK_ESCAPE
+            runtime.tap_key(VK_ESCAPE)
+            runtime.sleep(0.15)
+            cur = _read()
+
     def _sync_one(kind, slot, item_ids, tel_field):
         nonlocal cur
         cmd = build_sync_consumable_slot_command(kind, slot=slot, item_ids=item_ids)
@@ -202,6 +225,7 @@ def sync_conjured_consumables_to_bar(runtime, state=None, *, sync_water=True, sy
         chat_res = sender(runtime, cmd, wait_after_s=0.35)
         if isinstance(chat_res, dict) and chat_res.get('state') is not None:
             cur = chat_res['state']
+        _close_lingering_chat()
         if not (isinstance(chat_res, dict) and chat_res.get('ok')):
             reason = (chat_res.get('reason') if isinstance(chat_res, dict) else 'chat_failed') or 'chat_failed'
             return False, f'chat_{reason}'
