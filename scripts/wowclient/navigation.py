@@ -146,6 +146,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                      wide_detour=False, continuous_run=False,
                      in_bounds=None, exclusion_boxes=(),
                      downstream_goals=(),
+                     nav3d=None, zone_hash=None,
                      max_step_s=1.4, timeout=35.0, xy_ratio=ELWYNN_XY_RATIO,
                      ghost=False, clock=time.monotonic, sleep=time.sleep,
                      lease_type=TimedKey):
@@ -251,6 +252,69 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
         )
         if stalled_step:
             stalls += 1
+            # Live 3D Detour NavMesh stall re-planning (replaces blind 2D wall-feeling when nav3d is enabled).
+            if nav3d is not None and not ghost and stalls <= max_stalls:
+                eff_zone = zone_hash if zone_hash is not None else state.get('zone_hash')
+                replan = nav3d.replan_unstuck_norm(xy(state), goal, eff_zone)
+                if replan.get('ok') and replan.get('waypoints_norm'):
+                    sub_wps = list(replan['waypoints_norm'])[:12]
+                    sub_origin = xy(state)
+                    sub_ok = False
+                    for swp in sub_wps:
+                        if clock() >= deadline or not allowed(state) or (stop_if is not None and stop_if(state)):
+                            break
+                        sub_res = walk_to_waypoint(
+                            swp,
+                            state,
+                            read=read,
+                            send=send,
+                            allowed=allowed,
+                            arrival_radius=max(arrival_radius, 0.0006),
+                            heading_tolerance=heading_tolerance,
+                            stop_if=stop_if,
+                            max_stalls=1,
+                            detour_strafe=False,
+                            nav3d=None,
+                            max_step_s=max_step_s,
+                            timeout=min(12.0, max(1.0, deadline - clock())),
+                            xy_ratio=xy_ratio,
+                            ghost=ghost,
+                            clock=clock,
+                            sleep=sleep,
+                            lease_type=lease_type,
+                        )
+                        state = sub_res.state
+                        result.steps.append(state)
+                        result.state = state
+                        if stop_if is not None and stop_if(state):
+                            result.detours.append(dict(stage='detour3d', reason=replan.get('reason'), max_slope_deg=replan.get('max_slope_deg'), sub_wps=len(sub_wps), ok=True))
+                            result.reached = True
+                            result.reason = 'stop_condition'
+                            return result
+                        if not allowed(state):
+                            result.detours.append(dict(stage='detour3d', reason=replan.get('reason'), max_slope_deg=replan.get('max_slope_deg'), sub_wps=len(sub_wps), ok=False))
+                            result.reason = 'gate_closed'
+                            return result
+                        if world_dist(xy(state), goal, xy_ratio) <= arrival_radius:
+                            result.detours.append(dict(stage='detour3d', reason=replan.get('reason'), max_slope_deg=replan.get('max_slope_deg'), sub_wps=len(sub_wps), ok=True))
+                            result.reached = True
+                            result.reason = 'arrived'
+                            return result
+                        if not sub_res.reached:
+                            break
+                    sub_moved = world_dist(sub_origin, xy(state), xy_ratio)
+                    sub_ok = sub_moved >= max(0.0008, arrival_radius * 0.6)
+                    result.detours.append(dict(
+                        stage='detour3d',
+                        reason=replan.get('reason'),
+                        max_slope_deg=replan.get('max_slope_deg'),
+                        sub_wps=len(sub_wps),
+                        moved=round(sub_moved, 5),
+                        ok=sub_ok,
+                    ))
+                    if sub_ok:
+                        stalls = 0
+                        continue
             if detour_strafe and stalls <= max_stalls:
                 from .detour import attempt_detour_unstuck
 

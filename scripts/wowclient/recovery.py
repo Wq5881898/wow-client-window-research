@@ -1039,6 +1039,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                        stop_if=None, snap_every=0,
                        max_stalls=3, detour_strafe=True, max_step_s=0.85,
                        trim_start=True, rest_after_ambush=True,
+                       nav3d=None,
                        lease_type=TimedKey, leg_guard=None, xy_ratio=None):
     """Walk a verified live route with automatic Frost Armor buff and ambush defense.
 
@@ -1171,6 +1172,8 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 max_stalls=max_stalls,
                 detour_strafe=detour_strafe,
                 downstream_goals=route[idx + 1:],
+                nav3d=nav3d,
+                zone_hash=state.get('zone_hash'),
                 max_step_s=max_step_s,
                 timeout=max(1.0, deadline - runtime.clock()),
                 ghost=False,

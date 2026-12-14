@@ -11,7 +11,7 @@ Layered modules (no `exec()` patching, fully injectable for offline tests):
   - `targeting`  : TargetPolicy, is_eligible_target, red_name_probes, loot_corpse_by_guid, rest_until_ready.
   - `patrol`     : PatrolConfig, run_patrol.
 """
-from . import auto, combat, config, constants, cursor, detour, navigation, owner, patrol, recovery, rotation, spellbook, talents, targeting, telemetry, town, unstuck
+from . import auto, combat, config, constants, cursor, detour, nav3d, navigation, owner, patrol, recovery, rotation, spellbook, talents, targeting, telemetry, town, unstuck
 from .config import (
     BotPolicyConfig,
     CombatKiteConfig,

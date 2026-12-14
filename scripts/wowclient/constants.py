@@ -325,18 +325,44 @@ ZONE_WORLD_MAP_BOUNDS = {
     HASH_ZONE_ELWYNN_FOREST: (1535.4166, -1935.4166, -7939.5830, -10254.1660),
     HASH_ZONE_DUSKWOOD: (833.3333, -1866.6666, -9716.6660, -11516.6660),
     HASH_ZONE_STORMWIND: (1722.9166, -14.5833, -7995.8330, -9154.1660),
+    HASH_ZONE_WETLANDS: (-389.5833, -4525.0000, -2147.9165, -4904.1665),
     HASH_ZONE_STRANGLETHORN: (2220.8333, -4160.4165, -11168.7500, -15422.9160),
     HASH_ZONE_DUSTWALLOW: (-974.9999, -6225.0000, -2033.3333, -5533.3330),
 }
 
+ZONE_MAP_ID = {
+    HASH_ZONE_ELWYNN_FOREST: 0,
+    HASH_ZONE_WESTFALL: 0,
+    HASH_ZONE_DUSKWOOD: 0,
+    HASH_ZONE_STORMWIND: 0,
+    HASH_ZONE_WETLANDS: 0,
+    HASH_ZONE_IRONFORGE: 0,
+    HASH_ZONE_STRANGLETHORN: 0,
+    HASH_ZONE_DUSTWALLOW: 1,
+}
+
 
 def world_to_zone_norm(world_x, world_y, zone_hash):
-    """Convert map-0 world (X, Y) yards to normalized (pos_x, pos_y) using DBC-verified bounds."""
+    """Convert WoW world (X, Y) yards to normalized (pos_x, pos_y) using DBC-verified bounds."""
     left, right, top, bottom = ZONE_WORLD_MAP_BOUNDS[zone_hash]
     return (
         (float(world_y) - left) / (right - left),
         (float(world_x) - top) / (bottom - top),
     )
+
+
+def zone_norm_to_world(pos_x, pos_y, zone_hash):
+    """Convert normalized (pos_x, pos_y) to WoW world (X, Y) yards using DBC-verified bounds."""
+    left, right, top, bottom = ZONE_WORLD_MAP_BOUNDS[zone_hash]
+    return (
+        top + float(pos_y) * (bottom - top),
+        left + float(pos_x) * (right - left),
+    )
+
+
+def zone_map_id(zone_hash):
+    """Return AzerothCore continent map_id (0=Eastern Kingdoms, 1=Kalimdor) for `zone_hash`."""
+    return int(ZONE_MAP_ID.get(zone_hash, 0))
 
 
 def zone_xy_ratio(zone_hash):

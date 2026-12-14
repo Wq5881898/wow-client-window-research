@@ -1,0 +1,465 @@
+"""Runtime 3D Detour NavMesh path planner & slope-aware unstuck engine for WoW 3.3.5a.
+
+Uses AzerothCore's offline `.mmap` 3D navigation mesh via `agent_wow_nav.exe` (purely
+offline geometric queries — zero runtime memory reading) to replace blind 2D wall-feeling
+with real 3D pathfinding and slope-filtered re-planning:
+
+  1. Slope Validation (`compute_max_uphill_slope`):
+     AzerothCore `.mmap` marks 52-59 deg cliffs as walkable polygons, but the WoW 3.3.5a
+     client slips on uphill slopes above ~50 deg. Every planned 3D Detour path is checked
+     edge-by-edge against `max_slope_deg` (default 44.0 deg).
+  2. Automatic Lateral Slope Bypass (`plan_path_world`):
+     When the direct Detour path crosses an unclimbable slope (`> max_slope_deg`),
+     automatically searches perpendicular bypass corridors around the steep ridge and
+     picks the shortest 3D Detour path with `max_slope <= max_slope_deg`.
+  3. Live Stall Re-planning (`replan_unstuck_norm`):
+     Called directly by `walk_to_waypoint` on obstacle stall to compute a real 3D Detour
+     bypass from the live `(pos_x, pos_y)` around walls, trees, stairs, or cliffs, and
+     caches verified bypasses to `.cache/nav3d_learned_bypasses.json`.
+"""
+import json
+import math
+import subprocess
+from pathlib import Path
+
+from .constants import (
+    ZONE_WORLD_MAP_BOUNDS,
+    world_to_zone_norm,
+    zone_map_id,
+    zone_norm_to_world,
+)
+
+DEFAULT_NAV_EXE = Path(
+    r'C:\APP\opencode\project\wow pure network\.cache\agent-wow-nav-build\Release\agent_wow_nav.exe'
+)
+DEFAULT_MMAPS_DIR = Path(
+    r'C:\Azerothcore\azerothcore-wotlk\build\bin\Debug\data\mmaps'
+)
+DEFAULT_BYPASS_CACHE = Path(__file__).resolve().parents[2] / '.cache' / 'nav3d_learned_bypasses.json'
+DEFAULT_MAX_SLOPE_DEG = 44.0
+
+
+def _point_line_dist_2d(pt, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 <= 1e-9:
+        return math.hypot(pt[0] - a[0], pt[1] - a[1])
+    t = max(0.0, min(1.0, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / seg_len2))
+    return math.hypot(pt[0] - (a[0] + t * dx), pt[1] - (a[1] + t * dy))
+
+
+def rdp_simplify_3d(points, epsilon_yd=2.0):
+    """Ramer-Douglas-Peucker simplification in world XY yards while preserving Z."""
+    if len(points) <= 2:
+        return list(points)
+    max_d = -1.0
+    max_idx = 0
+    for i in range(1, len(points) - 1):
+        d = _point_line_dist_2d(points[i], points[0], points[-1])
+        if d > max_d:
+            max_d = d
+            max_idx = i
+    if max_d > epsilon_yd:
+        left = rdp_simplify_3d(points[:max_idx + 1], epsilon_yd)
+        right = rdp_simplify_3d(points[max_idx:], epsilon_yd)
+        return left[:-1] + right
+    return [points[0], points[-1]]
+
+
+def compute_max_uphill_slope(waypoints_xyz, *, max_slope_deg=DEFAULT_MAX_SLOPE_DEG, min_horiz_yd=0.5):
+    """Return `(max_slope_deg_observed, bad_edges)` over consecutive 3D edges.
+
+    Each entry in `bad_edges` is `(edge_idx, slope_deg, p_start, p_end)`.
+    Only uphill edges (`dz > 0` and `horiz >= min_horiz_yd`) are penalized.
+    """
+    max_ang = 0.0
+    bad = []
+    for i, (p, q) in enumerate(zip(waypoints_xyz, waypoints_xyz[1:])):
+        d2 = math.hypot(q[0] - p[0], q[1] - p[1])
+        dz = q[2] - p[2]
+        if d2 >= min_horiz_yd and dz > 0.0:
+            ang = math.degrees(math.atan2(dz, d2))
+            if ang > max_ang:
+                max_ang = ang
+            if ang > max_slope_deg:
+                bad.append((i, round(ang, 1), p, q))
+    return round(max_ang, 1), bad
+
+
+def path_length_2d(waypoints_xyz):
+    return sum(
+        math.hypot(q[0] - p[0], q[1] - p[1])
+        for p, q in zip(waypoints_xyz, waypoints_xyz[1:])
+    )
+
+
+class Detour3DNavigator:
+    """Offline-mmap 3D Detour path planner and live stall re-planner."""
+
+    def __init__(
+        self,
+        *,
+        nav_exe=DEFAULT_NAV_EXE,
+        mmaps_dir=DEFAULT_MMAPS_DIR,
+        max_slope_deg=DEFAULT_MAX_SLOPE_DEG,
+        bypass_cache_path=DEFAULT_BYPASS_CACHE,
+        query_fn=None,
+    ):
+        self.nav_exe = Path(nav_exe)
+        self.mmaps_dir = Path(mmaps_dir)
+        self.max_slope_deg = float(max_slope_deg)
+        self.bypass_cache_path = Path(bypass_cache_path) if bypass_cache_path else None
+        self._query_fn = query_fn
+        self._z_cache = {}
+        self._learned = self._load_cache()
+
+    def available(self):
+        if self._query_fn is not None:
+            return True
+        return self.nav_exe.is_file() and self.mmaps_dir.is_dir()
+
+    def _load_cache(self):
+        if self.bypass_cache_path and self.bypass_cache_path.is_file():
+            try:
+                data = json.loads(self.bypass_cache_path.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_cache(self):
+        if not self.bypass_cache_path:
+            return
+        try:
+            self.bypass_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.bypass_cache_path.write_text(
+                json.dumps(self._learned, ensure_ascii=False, indent=2),
+                encoding='utf-8',
+            )
+        except Exception:
+            pass
+
+    def query_raw(self, p1, p2, *, map_id=0, timeout=4.0):
+        """Query raw 3D Detour polyline between `p1=(x,y,z)` and `p2=(x,y,z)`. Returns list[(x,y,z)] or None."""
+        if self._query_fn is not None:
+            return self._query_fn(p1, p2, map_id)
+        if not self.available():
+            return None
+        cmd = [
+            str(self.nav_exe), str(self.mmaps_dir), str(int(map_id)),
+            f'{p1[0]:.2f}', f'{p1[1]:.2f}', f'{p1[2]:.2f}',
+            f'{p2[0]:.2f}', f'{p2[1]:.2f}', f'{p2[2]:.2f}',
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except Exception:
+            return None
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            data = json.loads(res.stdout.strip())
+        except Exception:
+            return None
+        if data.get('status') != 'PASS' or not data.get('waypoints'):
+            return None
+        return [tuple(round(float(v), 2) for v in wp) for wp in data['waypoints']]
+
+    def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=(35.0, 20.0, 10.0, 45.0, 5.0, 60.0)):
+        """Snap `(wx, wy)` to its real `.mmap` terrain Z (cached on 5-yd grid)."""
+        key = (int(map_id), int(round(wx / 5.0)), int(round(wy / 5.0)))
+        if key in self._z_cache:
+            return self._z_cache[key]
+        for zh in z_hints:
+            wps = self.query_raw((wx, wy, zh), (wx + 4.0, wy + 4.0, zh), map_id=map_id)
+            if wps:
+                z_val = float(wps[0][2])
+                self._z_cache[key] = z_val
+                return z_val
+        return None
+
+    def plan_path_world(
+        self,
+        start_xyz,
+        goal_xyz,
+        *,
+        map_id=0,
+        max_slope_deg=None,
+        epsilon_yd=2.0,
+        allow_lateral_bypass=True,
+        lateral_offsets=(90.0, 180.0, 300.0, 450.0),
+        _depth=0,
+        _max_depth=1,
+    ):
+        """Plan a slope-validated 3D Detour path from `start_xyz` to `goal_xyz`.
+
+        Returns dict with keys: `ok`, `waypoints_world`, `max_slope_deg`, `length_yd`,
+        `bypass_used`, `slope_ok`, `bad_edge_count`.
+        """
+        slope_limit = self.max_slope_deg if max_slope_deg is None else float(max_slope_deg)
+        direct = self.query_raw(start_xyz, goal_xyz, map_id=map_id)
+        best = None
+        if direct:
+            ms, bad = compute_max_uphill_slope(direct, max_slope_deg=slope_limit)
+            best = dict(
+                ok=True,
+                raw=direct,
+                max_slope_deg=ms,
+                bad_edge_count=len(bad),
+                length_yd=round(path_length_2d(direct), 1),
+                bypass_used=None,
+                slope_ok=(ms <= slope_limit),
+            )
+            if best['slope_ok'] or not allow_lateral_bypass:
+                simp = rdp_simplify_3d(direct, epsilon_yd=epsilon_yd)
+                return {**best, 'waypoints_world': simp}
+
+        # Direct path either failed or crossed a steep cliff (> slope_limit):
+        # search perpendicular bypass corridors around the first steep edge (or midpoint).
+        dx = goal_xyz[0] - start_xyz[0]
+        dy = goal_xyz[1] - start_xyz[1]
+        dist_sg = math.hypot(dx, dy)
+        if allow_lateral_bypass and dist_sg >= 20.0:
+            ux, uy = dx / dist_sg, dy / dist_sg
+            px, py = -uy, ux  # perpendicular unit vector
+            pivot = (
+                (start_xyz[0] + goal_xyz[0]) * 0.5,
+                (start_xyz[1] + goal_xyz[1]) * 0.5,
+            )
+            if direct:
+                _, bad = compute_max_uphill_slope(direct, max_slope_deg=slope_limit)
+                if bad:
+                    pivot = (bad[0][2][0], bad[0][2][1])
+
+            best_ok_cand = None
+            for offset in lateral_offsets:
+                for sign in (1.0, -1.0):
+                    mx = pivot[0] + px * offset * sign
+                    my = pivot[1] + py * offset * sign
+                    mz = self.estimate_ground_z(mx, my, map_id=map_id)
+                    if mz is None:
+                        continue
+                    seg1 = self.query_raw(start_xyz, (mx, my, mz), map_id=map_id)
+                    if not seg1:
+                        continue
+                    ms1, _ = compute_max_uphill_slope(seg1, max_slope_deg=slope_limit)
+                    if ms1 > slope_limit and best_ok_cand is not None:
+                        continue
+                    seg2 = self.query_raw(seg1[-1], goal_xyz, map_id=map_id)
+                    if not seg2:
+                        continue
+                    combined = seg1 + seg2[1:]
+                    ms_c, bad_c = compute_max_uphill_slope(combined, max_slope_deg=slope_limit)
+                    cand = dict(
+                        ok=True,
+                        raw=combined,
+                        max_slope_deg=ms_c,
+                        bad_edge_count=len(bad_c),
+                        length_yd=round(path_length_2d(combined), 1),
+                        bypass_used=(round(mx, 1), round(my, 1), round(mz, 1)),
+                        slope_ok=(ms_c <= slope_limit),
+                    )
+                    if cand['slope_ok']:
+                        if best_ok_cand is None or cand['length_yd'] < best_ok_cand['length_yd']:
+                            best_ok_cand = cand
+                    elif best is None or (cand['max_slope_deg'], cand['length_yd']) < (best['max_slope_deg'], best['length_yd']):
+                        best = cand
+                if best_ok_cand is not None:
+                    best = best_ok_cand
+                    break
+
+        if best is None:
+            return dict(
+                ok=False,
+                waypoints_world=[],
+                max_slope_deg=999.0,
+                bad_edge_count=0,
+                length_yd=0.0,
+                bypass_used=None,
+                slope_ok=False,
+            )
+        # If 1-level bypass reduced the steep edges to a single sub-segment, recursively refine it once.
+        if (
+            not best['slope_ok']
+            and allow_lateral_bypass
+            and _depth < _max_depth
+            and best.get('bypass_used') is not None
+        ):
+            bx, by, bz = best['bypass_used']
+            p1 = self.plan_path_world(
+                start_xyz, (bx, by, bz),
+                map_id=map_id, max_slope_deg=slope_limit, epsilon_yd=epsilon_yd,
+                allow_lateral_bypass=True, lateral_offsets=(90.0, 180.0, 300.0),
+                _depth=_depth + 1, _max_depth=_max_depth,
+            )
+            p2 = self.plan_path_world(
+                (bx, by, bz), goal_xyz,
+                map_id=map_id, max_slope_deg=slope_limit, epsilon_yd=epsilon_yd,
+                allow_lateral_bypass=True, lateral_offsets=(90.0, 180.0, 300.0),
+                _depth=_depth + 1, _max_depth=_max_depth,
+            )
+            if p1.get('ok') and p2.get('ok'):
+                merged = p1['waypoints_world'] + p2['waypoints_world'][1:]
+                ms_m = max(p1['max_slope_deg'], p2['max_slope_deg'])
+                if ms_m < best['max_slope_deg']:
+                    return dict(
+                        ok=True,
+                        waypoints_world=merged,
+                        max_slope_deg=ms_m,
+                        bad_edge_count=p1['bad_edge_count'] + p2['bad_edge_count'],
+                        length_yd=round(path_length_2d(merged), 1),
+                        bypass_used=best['bypass_used'],
+                        slope_ok=(ms_m <= slope_limit),
+                    )
+        simp = rdp_simplify_3d(best['raw'], epsilon_yd=epsilon_yd)
+        out = {k: v for k, v in best.items() if k != 'raw'}
+        out['waypoints_world'] = simp
+        return out
+
+    def plan_path_norm(
+        self,
+        start_norm,
+        goal_norm,
+        zone_hash,
+        *,
+        max_slope_deg=None,
+        epsilon_yd=2.0,
+        allow_lateral_bypass=True,
+    ):
+        """Plan a slope-validated 3D Detour route in normalized zone coordinates."""
+        if zone_hash not in ZONE_WORLD_MAP_BOUNDS:
+            return dict(ok=False, reason='unsupported_zone', waypoints_norm=[], waypoints_world=[])
+        mid = zone_map_id(zone_hash)
+        sx, sy = zone_norm_to_world(start_norm[0], start_norm[1], zone_hash)
+        gx, gy = zone_norm_to_world(goal_norm[0], goal_norm[1], zone_hash)
+        sz = self.estimate_ground_z(sx, sy, map_id=mid)
+        gz = self.estimate_ground_z(gx, gy, map_id=mid)
+        if sz is None or gz is None:
+            return dict(ok=False, reason='ground_z_unavailable', waypoints_norm=[], waypoints_world=[])
+        res = self.plan_path_world(
+            (sx, sy, sz),
+            (gx, gy, gz),
+            map_id=mid,
+            max_slope_deg=max_slope_deg,
+            epsilon_yd=epsilon_yd,
+            allow_lateral_bypass=allow_lateral_bypass,
+        )
+        res['waypoints_norm'] = [
+            world_to_zone_norm(wx, wy, zone_hash)
+            for wx, wy, _wz in res.get('waypoints_world', ())
+        ]
+        res['reason'] = 'ok' if res.get('ok') else 'no_path'
+        return res
+
+    def replan_unstuck_norm(
+        self,
+        cur_norm,
+        goal_norm,
+        zone_hash,
+        *,
+        max_slope_deg=None,
+        epsilon_yd=2.0,
+        escape_radii=(22.0, 45.0),
+    ):
+        """Live 3D stall recovery: find a walkable low-slope 3D Detour bypass from `cur_norm` to `goal_norm`.
+
+        Checks cached learned bypasses first (within 15 yd of a previously solved stall),
+        then tries direct slope-validated 3D Detour, and if `cur_norm` is wedged in a cliff/tree
+        pocket, probes 8 radial escape anchors around `cur_norm` to find an open `< max_slope` exit.
+        """
+        if zone_hash not in ZONE_WORLD_MAP_BOUNDS or not self.available():
+            return dict(ok=False, reason='nav3d_unavailable', waypoints_norm=[])
+        slope_limit = self.max_slope_deg if max_slope_deg is None else float(max_slope_deg)
+        mid = zone_map_id(zone_hash)
+        sx, sy = zone_norm_to_world(cur_norm[0], cur_norm[1], zone_hash)
+        gx, gy = zone_norm_to_world(goal_norm[0], goal_norm[1], zone_hash)
+
+        cache_key = f'{int(zone_hash)}:{int(round(sx / 15.0))},{int(round(sy / 15.0))}->{int(round(gx / 25.0))},{int(round(gy / 25.0))}'
+        cached = self._learned.get(cache_key)
+        if cached and cached.get('waypoints_norm'):
+            return dict(
+                ok=True,
+                reason='cached_3d_bypass',
+                waypoints_norm=[tuple(p) for p in cached['waypoints_norm']],
+                max_slope_deg=cached.get('max_slope_deg', 0.0),
+                slope_ok=True,
+            )
+
+        res = self.plan_path_norm(
+            cur_norm,
+            goal_norm,
+            zone_hash,
+            max_slope_deg=slope_limit,
+            epsilon_yd=epsilon_yd,
+            allow_lateral_bypass=True,
+        )
+        if res.get('ok') and res.get('slope_ok') and len(res.get('waypoints_norm', ())) >= 2:
+            out_wps = res['waypoints_norm'][1:]
+            self._learned[cache_key] = {
+                'waypoints_norm': [list(p) for p in out_wps],
+                'max_slope_deg': res['max_slope_deg'],
+            }
+            self._save_cache()
+            return dict(
+                ok=True,
+                reason='detour3d_replan',
+                waypoints_norm=out_wps,
+                max_slope_deg=res['max_slope_deg'],
+                slope_ok=True,
+            )
+
+        # Wedged right against a steep slope or obstacle: probe 8 radial open points around `cur`
+        sz = self.estimate_ground_z(sx, sy, map_id=mid)
+        gz = self.estimate_ground_z(gx, gy, map_id=mid)
+        if sz is None or gz is None:
+            return dict(ok=False, reason='ground_z_unavailable', waypoints_norm=[])
+        best_escape = None
+        for rad in escape_radii:
+            for k in range(8):
+                ang = k * (math.tau / 8.0)
+                ex = sx + math.cos(ang) * rad
+                ey = sy + math.sin(ang) * rad
+                ez = self.estimate_ground_z(ex, ey, map_id=mid)
+                if ez is None:
+                    continue
+                seg_out = self.query_raw((sx, sy, sz), (ex, ey, ez), map_id=mid)
+                if not seg_out:
+                    continue
+                ms_out, _ = compute_max_uphill_slope(seg_out, max_slope_deg=slope_limit)
+                if ms_out > slope_limit:
+                    continue
+                tail = self.plan_path_world(
+                    seg_out[-1],
+                    (gx, gy, gz),
+                    map_id=mid,
+                    max_slope_deg=slope_limit,
+                    epsilon_yd=epsilon_yd,
+                    allow_lateral_bypass=True,
+                )
+                if tail.get('ok') and tail.get('slope_ok'):
+                    combined = rdp_simplify_3d(seg_out, epsilon_yd=epsilon_yd) + tail['waypoints_world'][1:]
+                    total_len = path_length_2d(combined)
+                    if best_escape is None or total_len < best_escape[0]:
+                        best_escape = (total_len, max(ms_out, tail['max_slope_deg']), combined)
+            if best_escape is not None:
+                break
+
+        if best_escape is not None:
+            out_wps = [
+                world_to_zone_norm(wx, wy, zone_hash)
+                for wx, wy, _wz in best_escape[2][1:]
+            ]
+            self._learned[cache_key] = {
+                'waypoints_norm': [list(p) for p in out_wps],
+                'max_slope_deg': best_escape[1],
+            }
+            self._save_cache()
+            return dict(
+                ok=True,
+                reason='detour3d_radial_escape',
+                waypoints_norm=out_wps,
+                max_slope_deg=best_escape[1],
+                slope_ok=True,
+            )
+
+        return dict(ok=False, reason='no_low_slope_3d_path', waypoints_norm=[])

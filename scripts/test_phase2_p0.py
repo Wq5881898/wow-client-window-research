@@ -950,6 +950,73 @@ class TestPhase2P0(unittest.TestCase):
         self.assertFalse(is_sellable_junk_item(mana_gem, sell_profile='sell_everything')[0])
         self.assertFalse(is_sellable_junk_item(quest, sell_profile='sell_everything')[0])
 
+    def test_nav3d_rejects_steep_cliff_and_finds_lateral_bypass(self):
+        from wowclient.nav3d import Detour3DNavigator, compute_max_uphill_slope
+
+        # Direct path (0,0,10)->(100,0,10) climbs a 58-deg cliff; lateral bypass via y=+90 is flat (10 deg).
+        def fake_query(p1, p2, map_id):
+            if abs(p1[1]) < 1.0 and abs(p2[1]) < 1.0 and abs(p2[0] - p1[0]) > 20.0:
+                return [(0.0, 0.0, 10.0), (50.0, 0.0, 10.0), (60.0, 0.0, 26.0), (100.0, 0.0, 10.0)]
+            return [p1, ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5, 12.0), p2]
+
+        nav = Detour3DNavigator(max_slope_deg=44.0, bypass_cache_path=None, query_fn=fake_query)
+        ms, bad = compute_max_uphill_slope([(0.0, 0.0, 10.0), (50.0, 0.0, 10.0), (60.0, 0.0, 26.0)], max_slope_deg=44.0)
+        self.assertGreater(ms, 50.0)
+        self.assertEqual(len(bad), 1)
+
+        res = nav.plan_path_world((0.0, 0.0, 10.0), (100.0, 0.0, 10.0), map_id=1, max_slope_deg=44.0)
+        self.assertTrue(res['ok'], res)
+        self.assertTrue(res['slope_ok'], res)
+        self.assertLessEqual(res['max_slope_deg'], 44.0)
+        self.assertIsNotNone(res['bypass_used'])
+
+    def test_walk_to_waypoint_triggers_live_nav3d_replan_on_stall(self):
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW, VK_W
+        from wowclient.navigation import walk_to_waypoint
+
+        clk = _FakeClock()
+        st = [_frame(sequence=1, game_ms=1000, pos_x=0.500, pos_y=0.500, facing=0.0, zone_hash=HASH_ZONE_DUSTWALLOW)]
+        replans = []
+
+        class FakeNav3D:
+            def replan_unstuck_norm(self, cur, goal, zh):
+                replans.append((cur, goal, zh))
+                return dict(ok=True, reason='detour3d_replan', max_slope_deg=18.0, waypoints_norm=[(0.500, 0.495), goal])
+
+        blocked = [True]
+
+        def fake_read():
+            st[0] = dict(st[0], sequence=st[0]['sequence'] + 1)
+            return st[0]
+
+        def fake_send(vk, down):
+            if vk == VK_W and down:
+                if blocked[0]:
+                    # First attempt stalls -> triggers FakeNav3D; unblock once nav3d replans!
+                    if replans:
+                        blocked[0] = False
+                        st[0] = dict(st[0], pos_y=st[0]['pos_y'] - 0.005)
+                else:
+                    st[0] = dict(st[0], pos_y=st[0]['pos_y'] - 0.005)
+
+        res = walk_to_waypoint(
+            (0.500, 0.490),
+            st[0],
+            read=fake_read,
+            send=fake_send,
+            allowed=lambda s: True,
+            arrival_radius=0.001,
+            nav3d=FakeNav3D(),
+            zone_hash=HASH_ZONE_DUSTWALLOW,
+            detour_strafe=False,
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+        )
+        self.assertTrue(res.reached, res)
+        self.assertEqual(len(replans), 1)
+        self.assertEqual(res.detours[0]['stage'], 'detour3d')
+
 
 if __name__ == '__main__':
     unittest.main()
