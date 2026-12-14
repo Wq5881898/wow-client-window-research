@@ -171,17 +171,18 @@ class Detour3DNavigator:
             return None
         return [tuple(round(float(v), 2) for v in wp) for wp in data['waypoints']]
 
-    def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=(35.0, 20.0, 10.0, 45.0, 5.0, 60.0)):
+    def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=(35.0, 20.0, 10.0, 45.0, 5.0, 60.0, 0.0, 80.0)):
         """Snap `(wx, wy)` to its real `.mmap` terrain Z (cached on 5-yd grid)."""
         key = (int(map_id), int(round(wx / 5.0)), int(round(wy / 5.0)))
         if key in self._z_cache:
             return self._z_cache[key]
-        for zh in z_hints:
-            wps = self.query_raw((wx, wy, zh), (wx + 4.0, wy + 4.0, zh), map_id=map_id)
-            if wps:
-                z_val = float(wps[0][2])
-                self._z_cache[key] = z_val
-                return z_val
+        for dx, dy in ((4.0, 4.0), (-4.0, 4.0), (4.0, -4.0), (-4.0, -4.0), (0.0, 6.0)):
+            for zh in z_hints:
+                wps = self.query_raw((wx, wy, zh), (wx + dx, wy + dy, zh), map_id=map_id)
+                if wps:
+                    z_val = float(wps[0][2])
+                    self._z_cache[key] = z_val
+                    return z_val
         return None
 
     def plan_path_world(
