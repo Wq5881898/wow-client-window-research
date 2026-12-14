@@ -485,17 +485,20 @@ class TestPhase2P0(unittest.TestCase):
             cone_of_cold_key=VK_OEM_PLUS,
             cone_of_cold_min_mana=200,
         )
-        # First frame: mob hits us in melee (attacker_serial increments from 0 -> 1, health drops).
+        # First frame: mob hits us in melee (attacker_serial increments 0 -> 1 AND attacker_guid == guid).
         frames = [
             _frame(sequence=1, game_ms=1000, combat=True, target_guid=guid, target_attackable=True,
                    target_dead=False, target_health=400, target_max_health=400, spell_range=1,
-                   health=900, max_health=1000, power=800, max_power=1000, attacker_serial=1),
+                   health=900, max_health=1000, power=800, max_power=1000,
+                   attacker_serial=1, attacker_guid=guid),
             _frame(sequence=2, game_ms=1150, combat=True, target_guid=guid, target_attackable=True,
                    target_dead=False, target_health=300, target_max_health=400, spell_range=1,
-                   health=900, max_health=1000, power=590, max_power=1000, attacker_serial=1),
+                   health=900, max_health=1000, power=590, max_power=1000,
+                   attacker_serial=1, attacker_guid=guid),
             _frame(sequence=3, game_ms=1300, combat=False, target_guid=guid, target_attackable=False,
                    target_dead=True, target_health=0, target_max_health=400, spell_range=1,
-                   health=900, max_health=1000, power=590, max_power=1000, attacker_serial=1, xp=100),
+                   health=900, max_health=1000, power=590, max_power=1000,
+                   attacker_serial=1, attacker_guid=guid, xp=100),
         ]
         idx = [0]
 
@@ -521,6 +524,57 @@ class TestPhase2P0(unittest.TestCase):
         )
         self.assertEqual(res.skill_stats.get('cone_of_cold_attempts'), 1)
         self.assertIn((VK_OEM_PLUS, True), sent)
+
+    def test_cone_of_cold_ignores_bleed_or_non_target_damage(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, VK_OEM_PLUS, VK_3
+
+        clk = _FakeClock()
+        guid = '0xF1300002AB000099'
+        other_guid = '0xF1300002AB000001'
+        sent = []
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            frostbolt_key=VK_3,
+            cone_of_cold_key=VK_OEM_PLUS,
+            cone_of_cold_min_mana=200,
+        )
+        # HP drops and attacker_serial advances due to a leftover bleed from `other_guid`, NOT `guid`.
+        frames = [
+            _frame(sequence=1, game_ms=1000, combat=True, target_guid=guid, target_attackable=True,
+                   target_dead=False, target_health=400, target_max_health=400, spell_range=1,
+                   health=920, max_health=1000, power=800, max_power=1000,
+                   attacker_serial=2, attacker_guid=other_guid),
+            _frame(sequence=2, game_ms=1150, combat=False, target_guid=guid, target_attackable=False,
+                   target_dead=True, target_health=0, target_max_health=400, spell_range=1,
+                   health=920, max_health=1000, power=800, max_power=1000,
+                   attacker_serial=2, attacker_guid=other_guid, xp=100),
+        ]
+        idx = [0]
+
+        def fake_read():
+            i = min(idx[0], len(frames) - 1)
+            idx[0] += 1
+            return frames[i]
+
+        start = _frame(sequence=0, game_ms=900, combat=True, target_guid=guid, target_attackable=True,
+                       target_dead=False, target_health=400, target_max_health=400, spell_range=1,
+                       health=1000, max_health=1000, power=800, max_power=1000,
+                       attacker_serial=1, attacker_guid=other_guid)
+        res = engage_single_target(
+            start,
+            guid,
+            read=fake_read,
+            send=lambda vk, down: sent.append((vk, down)),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            action_bar=bar,
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+        )
+        self.assertEqual(res.skill_stats.get('cone_of_cold_attempts', 0), 0)
+        self.assertNotIn((VK_OEM_PLUS, True), sent)
 
     def test_mana_shield_triggers_below_20_pct_hp(self):
         from wowclient.combat import engage_single_target

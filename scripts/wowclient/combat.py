@@ -1708,9 +1708,16 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             sleep(0.04)
             continue
 
-        # Cone of Cold on first melee hit: when the target first strikes the player in melee
-        # (`attacker_serial` advanced or player HP dropped while target is not casting),
-        # immediately weave Cone of Cold for instant frontal AoE damage + 8s 50% chill.
+        # Cone of Cold on first melee hit: require that OUR CURRENT TARGET `guid` actually
+        # struck us during this fight (`attacker_serial` advanced AND `attacker_guid == guid`,
+        # preventing false triggers from leftover bleeds/DoTs from a previous mob or fall damage).
+        # Also honor `target_distance` when valid (`0 < dist < 500 -> dist <= 11.0`).
+        _coc_dist = float(state.get('target_distance', 0.0) or 0.0)
+        _coc_dist_ok = (not (0.0 < _coc_dist < 500.0)) or (_coc_dist <= 11.0)
+        _coc_target_hit = (
+            int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial
+            and state.get('attacker_guid') == guid
+        )
         if (bar.cone_of_cold_key is not None
                 and not coc_used_on_melee
                 and state.get('combat')
@@ -1718,10 +1725,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 and not state.get('target_casting')
                 and state.get('spell_range') == 1
                 and state.get('power', 0) >= bar.cone_of_cold_min_mana
-                and (
-                    int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial
-                    or int(state.get('health', 0) or 0) < initial_player_hp
-                )):
+                and _coc_dist_ok
+                and _coc_target_hit):
             coc_ready_at = cooldowns.get('cone_of_cold_ready_at', -1e9)
             if clock() >= coc_ready_at:
                 coc_used_on_melee = True

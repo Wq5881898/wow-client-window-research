@@ -112,6 +112,49 @@ if __name__ == '__main__':
     }
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     print(f'Baked {len(STV_RAPTORS_ANCHORS)} anchors -> {len(baked)} tree-free NavMesh waypoints -> {out_path}')
-    for s in segs:
+    # Expanded STV 33-36 Super-Loop: West Raptors + North Elder Tigers + East Tigers + Mistvale Gorillas (40+ melee beasts)
+    STV_RAPTORS_GORILLAS_ANCHORS = (
+        # West Raptor Plateau (Lv35-36)
+        (-12079.9, 146.8, 18.0),
+        (-12154.4, 153.5, 18.3),
+        (-12180.8, 174.7, 17.7),
+        (-12214.7, 153.5, 16.7),
+        (-12184.9, 117.1, 14.7),
+        # North Elder Tiger Ridge (Lv34-35)
+        (-12048.7, 180.7, 18.3),
+        (-12025.4, 209.9, 15.5),
+        (-11976.5, 173.1, 16.0),
+        (-11953.4, 151.7, 21.6),
+        (-11978.1, 120.8, 11.7),
+        # East Tiger Corridor (33_35_stv_gromgol_east)
+        (-11995.4, 53.3, 7.6),
+        (-11985.5, -13.9, 16.1),
+        (-11971.2, -79.0, 4.2),
+        # Mistvale Gorilla Grove (11x Lv32-33 Gorillas!)
+        (-11948.5, -118.5, 7.8),
+        (-11924.1, -154.6, 12.8),
+        (-11917.2, -206.5, 14.9),
+        (-11884.7, -251.3, 17.0),
+        (-11856.9, -158.5, 14.8),
+        (-11881.3, -113.7, 21.6),
+        # Return via East Tiger corridor back to West Raptor Plateau
+        (-11971.2, -79.0, 4.2),
+        (-11995.4, 53.3, 7.6),
+        (-12019.9, 147.2, 18.8),
+    )
+    baked_sup, segs_sup = bake_closed_loop(STV_RAPTORS_GORILLAS_ANCHORS, map_id=0, epsilon_yd=2.2, min_spacing_yd=6.0)
+    sup_path = Path(__file__).resolve().parent / 'wowclient' / 'routes' / 'stv_gromgol_raptors_gorillas_detour.json'
+    sup_payload = {
+        'name': 'stv_gromgol_raptors_gorillas_detour',
+        'map_id': 0,
+        'zone': 'Stranglethorn Vale',
+        'anchor_count': len(STV_RAPTORS_GORILLAS_ANCHORS),
+        'baked_waypoint_count': len(baked_sup),
+        'segments': segs_sup,
+        'waypoints_world': [list(p) for p in baked_sup],
+    }
+    sup_path.write_text(json.dumps(sup_payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    print(f'Baked {len(STV_RAPTORS_GORILLAS_ANCHORS)} anchors -> {len(baked_sup)} tree-free Super-Loop waypoints -> {sup_path}')
+    for s in segs_sup:
         if s['max_deviation_yd'] >= 3.0:
-            print(f"  Obstacle bend avoided on seg {s['seg']}: max_dev={s['max_deviation_yd']} yd ({s['raw_count']} -> {s['simplified_count']} pts)")
+            print(f"  Super-Loop bend avoided on seg {s['seg']}: max_dev={s['max_deviation_yd']} yd ({s['raw_count']} -> {s['simplified_count']} pts)")
