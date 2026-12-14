@@ -817,6 +817,124 @@ class TestPhase2P0(unittest.TestCase):
         self.assertEqual(res.skill_stats['two_mob_kite_attempts'], 0)
         self.assertEqual(res.skill_stats['frost_nova_attempts'], 0)
 
+    def test_consecutive_retreat_never_reverses_180_into_pursuers(self):
+        from wowclient.navigation import ClearedTrail, angle_error
+
+        clk = _FakeClock()
+        trail = ClearedTrail()
+        # Trail behind player on NW beach (west at x=0.305); player climbed east to x=0.324.
+        trail.record(_frame(pos_x=0.305, pos_y=0.243, combat=False), force=True)
+        trail.last_retreat_heading = 4.88  # Ran East up the ramp
+        trail.last_retreat_at = clk.t - 1.0
+
+        # Second retreat starts immediately while still in combat at x=0.324.
+        st = [_frame(sequence=1, game_ms=1000, pos_x=0.324, pos_y=0.245, facing=4.88, combat=True)]
+
+        def fake_read():
+            st[0] = dict(st[0], sequence=st[0]['sequence'] + 1, game_ms=st[0]['game_ms'] + 100, combat=False)
+            return st[0]
+
+        def fake_turn(target_h, cur_s, **_kw):
+            st[0] = dict(cur_s, facing=target_h)
+            return st[0], 1
+
+        with mock.patch('wowclient.combat.turn_and_confirm', side_effect=fake_turn):
+            rec = retreat_with_nova(
+                st[0],
+                read=fake_read,
+                send=lambda *_: None,
+                running=lambda: True,
+                cleared_trail=trail,
+                allow_nova=False,
+                clock=clk,
+                sleep=clk.sleep,
+                lease_type=FakeLease,
+                max_run_s=2.0,
+            )
+        # Must NOT reverse 180 deg back west (~1.57 rad); must stay within +-90 deg of 4.88 rad!
+        self.assertLessEqual(abs(angle_error(rec['final_heading'], 4.88)), math.pi / 2 + 0.05)
+
+    def test_retreat_collision_strafes_5yd_instead_of_turning_around(self):
+        from wowclient.constants import VK_A, VK_D
+
+        clk = _FakeClock()
+        st = [_frame(sequence=1, game_ms=1000, pos_x=0.320, pos_y=0.240, facing=4.88, combat=True)]
+        sent = []
+        reads = [0]
+
+        def fake_read():
+            reads[0] += 1
+            clk.t += 0.25
+            # Exit combat right after strafe succeeds
+            combat_now = len([k for k, d in sent if k in (VK_A, VK_D) and d]) == 0
+            st[0] = dict(st[0], sequence=st[0]['sequence'] + 1, game_ms=st[0]['game_ms'] + 250, combat=combat_now)
+            return st[0]
+
+        def fake_send(vk, down):
+            sent.append((vk, down))
+            if vk == VK_A and down:
+                # Strafe A moves ~5 yd cleanly
+                st[0] = dict(st[0], pos_y=st[0]['pos_y'] - 0.0012)
+
+        def fake_turn(target_h, cur_s, **_kw):
+            st[0] = dict(cur_s, facing=target_h)
+            return st[0], 1
+
+        with mock.patch('wowclient.combat.turn_and_confirm', side_effect=fake_turn):
+            rec = retreat_with_nova(
+                st[0],
+                read=fake_read,
+                send=fake_send,
+                running=lambda: True,
+                heading_fn=lambda _s: 4.88,
+                allow_nova=False,
+                clock=clk,
+                sleep=clk.sleep,
+                lease_type=FakeLease,
+                max_run_s=4.0,
+            )
+        self.assertTrue(rec.get('collision_strafes'), rec)
+        self.assertIn((VK_A, True), sent)
+        self.assertAlmostEqual(rec['final_heading'], 4.88, places=2)
+
+    def test_patrol_detour_strafe_first_clears_tree_trunk(self):
+        from wowclient.constants import VK_A, VK_D, VK_W
+        from wowclient.detour import attempt_detour_unstuck
+
+        clk = _FakeClock()
+        # Tree trunk blocks W at x=0.500; strafing left (A) moves x to 0.498 where W is clear!
+        st = [_frame(sequence=1, game_ms=1000, pos_x=0.500, pos_y=0.500, facing=0.0)]
+        sent = []
+
+        def fake_read():
+            st[0] = dict(st[0], sequence=st[0]['sequence'] + 1)
+            return st[0]
+
+        def fake_send(vk, down):
+            sent.append((vk, down))
+            if vk == VK_A and down:
+                st[0] = dict(st[0], pos_x=st[0]['pos_x'] - 0.0015)
+            elif vk == VK_W and down and st[0]['pos_x'] < 0.499:
+                st[0] = dict(st[0], pos_y=st[0]['pos_y'] - 0.0015)
+
+        res = attempt_detour_unstuck(
+            st[0],
+            goal=(0.500, 0.480),
+            read=fake_read,
+            send=fake_send,
+            skip_jump=True,
+            strafe_first=True,
+            preferred_side='left',
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=FakeLease,
+        )
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['stage'], 'layer1_strafe')
+        self.assertEqual(res['method'], 'strafe_left')
+        self.assertIn((VK_A, True), sent)
+        self.assertIn((VK_W, True), sent)
+
 
 if __name__ == '__main__':
     unittest.main()

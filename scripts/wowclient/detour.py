@@ -46,6 +46,8 @@ from client_timed_key import TimedKey
 from .constants import (
     DEFAULT_WALK_Y_RATE,
     ELWYNN_XY_RATIO,
+    VK_A,
+    VK_D,
     VK_S,
     VK_SPACE,
     VK_W,
@@ -277,6 +279,8 @@ def attempt_detour_unstuck(
     wide_rejoin_s=DEFAULT_WIDE_REJOIN_S,
     wide_reverse_angle_rad=DEFAULT_WIDE_REVERSE_ANGLE_RAD,
     wall_follow_fallback=False,
+    strafe_first=False,
+    strafe_s=0.75,
     clock=time.monotonic,
     sleep=time.sleep,
     lease_type=TimedKey,
@@ -424,7 +428,7 @@ def attempt_detour_unstuck(
                 state=cur_state,
             )
 
-    # ── Layer 2: True obstacle -> bounded lateral arc detour ────────────────
+    # ── Layer 1.5: Fast lateral strafe (~5 yd via A/D) for tree trunks & slopes ─
     probe_dist = lat_s * float(walk_rate)
     side_order, side_scores = pick_detour_side_order(
         xy(cur_state),
@@ -437,6 +441,78 @@ def attempt_detour_unstuck(
         xy_ratio=xy_ratio,
         preferred_side=preferred_side,
     )
+    if strafe_first and side_order:
+        s_dur = max(0.45, min(1.20, float(strafe_s)))
+        for s_side in side_order:
+            s_vk = VK_A if s_side == 'left' else VK_D
+            s_start = xy(cur_state)
+            aborted_s = False
+            with lease_type(lambda down, k=s_vk: send(k, down), s_dur) as lease:
+                while not lease.expired.wait(0.04):
+                    cur = read()
+                    cur_state = cur
+                    if not _safe(cur) or (area_guard is not None and not area_guard(cur)):
+                        aborted_s = not _safe(cur)
+                        break
+            if aborted_s or not _safe(cur_state):
+                return dict(
+                    ok=False,
+                    stage='aborted_gate',
+                    method='aborted_gate',
+                    side=s_side,
+                    moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                    jump_moved=round(jump_moved, 6),
+                    origin=list(origin),
+                    after_pos=list(xy(cur_state)),
+                    attempts=[],
+                    side_scores=side_scores,
+                    state=cur_state,
+                )
+            lat_moved = world_dist(s_start, xy(cur_state), xy_ratio)
+            if lat_moved >= min_progress:
+                # Verify we can now advance forward cleanly past the tree trunk / slope.
+                fwd_start = xy(cur_state)
+                with lease_type(lambda down: send(VK_W, down), 0.45) as lease:
+                    while not lease.expired.wait(0.04):
+                        cur = read()
+                        cur_state = cur
+                        if not _safe(cur) or (area_guard is not None and not area_guard(cur)):
+                            aborted_s = not _safe(cur)
+                            break
+                        if goal_stop is not None and goal_stop(cur):
+                            break
+                if aborted_s or not _safe(cur_state):
+                    return dict(
+                        ok=False,
+                        stage='aborted_gate',
+                        method='aborted_gate',
+                        side=s_side,
+                        moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                        jump_moved=round(jump_moved, 6),
+                        origin=list(origin),
+                        after_pos=list(xy(cur_state)),
+                        attempts=[],
+                        side_scores=side_scores,
+                        state=cur_state,
+                    )
+                fwd_moved = world_dist(fwd_start, xy(cur_state), xy_ratio)
+                total_moved = world_dist(origin, xy(cur_state), xy_ratio)
+                if fwd_moved >= min_progress and total_moved >= min_progress:
+                    return dict(
+                        ok=True,
+                        stage='layer1_strafe',
+                        method='strafe_' + s_side,
+                        side=s_side,
+                        moved=round(total_moved, 6),
+                        jump_moved=round(jump_moved, 6),
+                        origin=list(origin),
+                        after_pos=list(xy(cur_state)),
+                        attempts=[dict(side=s_side, lat_moved=round(lat_moved, 6), fwd_moved=round(fwd_moved, 6))],
+                        side_scores=side_scores,
+                        state=cur_state,
+                    )
+
+    # ── Layer 2: True obstacle -> bounded lateral arc detour ────────────────
     if not side_order:
         return dict(
             ok=False,

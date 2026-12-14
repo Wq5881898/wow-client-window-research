@@ -56,6 +56,7 @@ from .constants import (
     SPELL_BLINK,
     SPELL_ICY_VEINS,
     VK_A,
+    VK_D,
     VK_ESCAPE,
     VK_W,
     zone_xy_ratio,
@@ -2410,6 +2411,11 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
 
     plan = ForwardEscape(state['facing'], clock(), budget=max_run_s)
     before_facing = float(state.get('facing', 0.0) or 0.0) % math.tau
+    if prev_escape_heading is None and cleared_trail is not None:
+        _last_h = getattr(cleared_trail, 'last_retreat_heading', None)
+        _last_at = getattr(cleared_trail, 'last_retreat_at', None)
+        if _last_h is not None and _last_at is not None and (clock() - _last_at) <= 20.0:
+            prev_escape_heading = _last_h
     use_smart_retreat = (cleared_trail is not None) or (avoid_forward_facing is True) or (retreat_config is not None and r_cfg.avoid_forward_facing)
     if use_smart_retreat:
         dec = choose_safe_retreat_decision(
@@ -2708,19 +2714,31 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                                 delta_rad=round(rot_sign * 1.05, 4),
                             ))
                             break
-                if clock() - motion_at > 0.85:
+                if clock() - motion_at > 0.75:
                     if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
                         rec['collision'] = state
                         rec['stalled'] = True
-                        if state.get('combat') and boundary_slides < max_boundary_slides:
-                            # Turn +-60 deg around the tree trunk / barrier instead of grinding straight into it!
-                            rot_sign = 1.0 if (blink_zero_rot_idx % 2 == 0) else -1.0
-                            blink_zero_rot_idx += 1
-                            slide_heading = (current_heading + rot_sign * 1.05) % math.tau
-                            slide_mode = 'collision_rotate'
-                            break
-                        with lease_type(lambda down: send(VK_A, down), 0.35):
-                            sleep(0.35)
+                        # Tree trunk / steep slope during retreat: NEVER turn back toward pursuers!
+                        # Immediately strafe ~5 yd sideways (A/D ~0.75s) while keeping escape heading;
+                        # if the first side is also blocked, immediately strafe the opposite side.
+                        first_vk = VK_A if (blink_zero_rot_idx % 2 == 0) else VK_D
+                        second_vk = VK_D if first_vk == VK_A else VK_A
+                        blink_zero_rot_idx += 1
+                        strafe_before = state
+                        with lease_type(lambda down, k=first_vk: send(k, down), 0.75):
+                            sleep(0.75)
+                        state = read()
+                        moved1 = abs(state['pos_x'] - strafe_before['pos_x']) + abs(state['pos_y'] - strafe_before['pos_y'])
+                        used_key = 'A' if first_vk == VK_A else 'D'
+                        if moved1 < 0.00025 and running() and not state['dead'] and state.get('combat'):
+                            with lease_type(lambda down, k=second_vk: send(k, down), 0.75):
+                                sleep(0.75)
+                            state = read()
+                            used_key += ('->D' if second_vk == VK_D else '->A')
+                        rec.setdefault('collision_strafes', []).append(dict(
+                            keys=used_key,
+                            moved=round(abs(state['pos_x'] - strafe_before['pos_x']) + abs(state['pos_y'] - strafe_before['pos_y']), 6),
+                        ))
                     motion_anchor = state
                     motion_at = clock()
 
@@ -2774,6 +2792,13 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
     rec['after'] = state
     rec['final_heading'] = current_heading
     rec['stalled'] = bool(rec.get('collision'))
+    if cleared_trail is not None:
+        if state.get('combat') and not state.get('dead'):
+            cleared_trail.last_retreat_heading = current_heading
+            cleared_trail.last_retreat_at = clock()
+        elif not state.get('combat'):
+            cleared_trail.last_retreat_heading = None
+            cleared_trail.last_retreat_at = None
     if crossed_to_westfall:
         rec['crossed_to_westfall'] = True
         rec['shore_push_s'] = round(max(0.0, clock() - westfall_entered_at), 2)
