@@ -232,50 +232,56 @@ class Detour3DNavigator:
         if allow_lateral_bypass and dist_sg >= 20.0:
             ux, uy = dx / dist_sg, dy / dist_sg
             px, py = -uy, ux  # perpendicular unit vector
-            pivot = (
+            mid_pivot = (
                 (start_xyz[0] + goal_xyz[0]) * 0.5,
                 (start_xyz[1] + goal_xyz[1]) * 0.5,
             )
+            pivots = [mid_pivot]
             if direct:
                 _, bad = compute_max_uphill_slope(direct, max_slope_deg=slope_limit)
                 if bad:
-                    pivot = (bad[0][2][0], bad[0][2][1])
+                    bad_p = (bad[0][2][0], bad[0][2][1])
+                    if math.hypot(bad_p[0] - mid_pivot[0], bad_p[1] - mid_pivot[1]) > 40.0:
+                        pivots.insert(0, bad_p)
 
             best_ok_cand = None
-            for offset in lateral_offsets:
-                for sign in (1.0, -1.0):
-                    mx = pivot[0] + px * offset * sign
-                    my = pivot[1] + py * offset * sign
-                    mz = self.estimate_ground_z(mx, my, map_id=map_id)
-                    if mz is None:
-                        continue
-                    seg1 = self.query_raw(start_xyz, (mx, my, mz), map_id=map_id)
-                    if not seg1:
-                        continue
-                    ms1, _ = compute_max_uphill_slope(seg1, max_slope_deg=slope_limit)
-                    if ms1 > slope_limit and best_ok_cand is not None:
-                        continue
-                    seg2 = self.query_raw(seg1[-1], goal_xyz, map_id=map_id)
-                    if not seg2:
-                        continue
-                    combined = seg1 + seg2[1:]
-                    ms_c, bad_c = compute_max_uphill_slope(combined, max_slope_deg=slope_limit)
-                    cand = dict(
-                        ok=True,
-                        raw=combined,
-                        max_slope_deg=ms_c,
-                        bad_edge_count=len(bad_c),
-                        length_yd=round(path_length_2d(combined), 1),
-                        bypass_used=(round(mx, 1), round(my, 1), round(mz, 1)),
-                        slope_ok=(ms_c <= slope_limit),
-                    )
-                    if cand['slope_ok']:
-                        if best_ok_cand is None or cand['length_yd'] < best_ok_cand['length_yd']:
-                            best_ok_cand = cand
-                    elif best is None or (cand['max_slope_deg'], cand['length_yd']) < (best['max_slope_deg'], best['length_yd']):
-                        best = cand
+            for pivot in pivots:
+                for offset in lateral_offsets:
+                    for sign in (1.0, -1.0):
+                        mx = pivot[0] + px * offset * sign
+                        my = pivot[1] + py * offset * sign
+                        mz = self.estimate_ground_z(mx, my, map_id=map_id)
+                        if mz is None:
+                            continue
+                        seg1 = self.query_raw(start_xyz, (mx, my, mz), map_id=map_id)
+                        if not seg1:
+                            continue
+                        ms1, _ = compute_max_uphill_slope(seg1, max_slope_deg=slope_limit)
+                        if ms1 > slope_limit and best_ok_cand is not None:
+                            continue
+                        seg2 = self.query_raw(seg1[-1], goal_xyz, map_id=map_id)
+                        if not seg2:
+                            continue
+                        combined = seg1 + seg2[1:]
+                        ms_c, bad_c = compute_max_uphill_slope(combined, max_slope_deg=slope_limit)
+                        cand = dict(
+                            ok=True,
+                            raw=combined,
+                            max_slope_deg=ms_c,
+                            bad_edge_count=len(bad_c),
+                            length_yd=round(path_length_2d(combined), 1),
+                            bypass_used=(round(mx, 1), round(my, 1), round(mz, 1)),
+                            slope_ok=(ms_c <= slope_limit),
+                        )
+                        if cand['slope_ok']:
+                            if best_ok_cand is None or cand['length_yd'] < best_ok_cand['length_yd']:
+                                best_ok_cand = cand
+                        elif best is None or (cand['max_slope_deg'], cand['length_yd']) < (best['max_slope_deg'], best['length_yd']):
+                            best = cand
+                    if best_ok_cand is not None:
+                        best = best_ok_cand
+                        break
                 if best_ok_cand is not None:
-                    best = best_ok_cand
                     break
 
         if best is None:
