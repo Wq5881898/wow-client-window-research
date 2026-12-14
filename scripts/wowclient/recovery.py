@@ -57,6 +57,7 @@ from .navigation import (
     trim_waypoints_from_position,
     turn_to,
     walk_to_waypoint,
+    world_dist,
     xy,
 )
 from .rotation import BlinkTracker, EvocationTracker, IcyVeinsTracker

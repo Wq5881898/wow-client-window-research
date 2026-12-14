@@ -182,14 +182,8 @@ local function build_bag_pages(bag)
       if link then
         local _, cnt, locked, _, readable = GetContainerItemInfo(bag, s)
         local _, _, qual, _, _, item_type, _, _, _, _, sell_val = GetItemInfo(link)
-        local pack_item = (qual == 0)
+        local pack_item = (qual ~= nil and qual <= 3 and (sell_val or 0) > 0) or (qual == 0)
         local fl = nil
-        if not pack_item and qual == 1 and (sell_val or 0) > 0 and item_type ~= "Quest" and item_type ~= "Consumable" then
-          fl = item_flags(bag, s, item_type, locked, readable)
-          if fl == 0 then
-            pack_item = true
-          end
-        end
         if pack_item then
           local item_idx = n + 1 - s
           local rx, ry = 0, 0

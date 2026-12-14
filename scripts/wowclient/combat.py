@@ -2777,7 +2777,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             plan.target = current_heading
             rec['final_heading'] = current_heading
             soft_escape_override = (slide_mode == 'soft_escape_continue')
-            entered_bounds = bool(in_bounds(state))
+            entered_bounds = True if in_bounds is None else bool(in_bounds(state))
             run_started = clock()
             grace_s = min(reentry_grace_s, max(0.5, plan.deadline - clock()))
             oob_best_dist = None if entered_bounds else _distance_to_bounds(state, in_bounds)
