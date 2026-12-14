@@ -158,3 +158,45 @@ if __name__ == '__main__':
     for s in segs_sup:
         if s['max_deviation_yd'] >= 3.0:
             print(f"  Super-Loop bend avoided on seg {s['seg']}: max_dev={s['max_deviation_yd']} yd ({s['raw_count']} -> {s['simplified_count']} pts)")
+
+    # Lv35-37 High-XP Pure Raptor + Elder Tiger Loop (drops thick-HP Lv32-33 Gorillas, adds 7x NW Beach Raptors!)
+    STV_35_37_NW_BEACH_ANCHORS = (
+        # Plateau Raptors (Lv35-36)
+        (-12079.9, 146.8, 17.6),
+        (-12154.4, 153.5, 18.1),
+        (-12180.8, 174.7, 17.3),
+        (-12214.7, 153.5, 16.4),
+        # NW Beach Raptors (7x Lv35-36 thin-HP Raptors, >=45yd from Lv38 Crocolisk)
+        (-12205.0, 278.0, 3.5),
+        (-12189.7, 268.2, 4.1),
+        (-12168.5, 264.4, 2.9),
+        (-12156.5, 255.5, 4.5),
+        (-12124.7, 271.3, 2.8),
+        # Climb smoothly back onto Plateau & North/NE Elder Tigers (Lv34-35)
+        (-12048.7, 180.7, 18.0),
+        (-12025.4, 209.9, 15.1),
+        (-11976.5, 173.1, 15.6),
+        (-11953.4, 151.7, 21.4),
+        (-11978.1, 120.8, 11.4),
+        (-11995.4, 53.3, 7.2),
+        (-11985.5, -13.9, 15.8),
+        (-11954.6, -45.8, 16.1),
+        (-11947.7, 81.3, 15.7),
+        (-12019.9, 147.2, 18.8),
+    )
+    baked_nw, segs_nw = bake_closed_loop(STV_35_37_NW_BEACH_ANCHORS, map_id=0, epsilon_yd=2.0, min_spacing_yd=6.0)
+    nw_path = Path(__file__).resolve().parent / 'wowclient' / 'routes' / 'stv_35_37_raptors_nw_beach_detour.json'
+    nw_payload = {
+        'name': 'stv_35_37_raptors_nw_beach_detour',
+        'map_id': 0,
+        'zone': 'Stranglethorn Vale',
+        'anchor_count': len(STV_35_37_NW_BEACH_ANCHORS),
+        'baked_waypoint_count': len(baked_nw),
+        'segments': segs_nw,
+        'waypoints_world': [list(p) for p in baked_nw],
+    }
+    nw_path.write_text(json.dumps(nw_payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    print(f'Baked {len(STV_35_37_NW_BEACH_ANCHORS)} anchors -> {len(baked_nw)} NW-Beach+Plateau Raptor/Tiger waypoints -> {nw_path}')
+    for s in segs_nw:
+        if s['max_deviation_yd'] >= 3.0:
+            print(f"  NW-Beach bend avoided on seg {s['seg']}: max_dev={s['max_deviation_yd']} yd ({s['raw_count']} -> {s['simplified_count']} pts)")

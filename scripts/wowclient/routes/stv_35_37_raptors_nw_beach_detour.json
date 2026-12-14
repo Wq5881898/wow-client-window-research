@@ -1,0 +1,260 @@
+{
+  "name": "stv_35_37_raptors_nw_beach_detour",
+  "map_id": 0,
+  "zone": "Stranglethorn Vale",
+  "anchor_count": 19,
+  "baked_waypoint_count": 27,
+  "segments": [
+    {
+      "seg": "0->1",
+      "raw_count": 9,
+      "simplified_count": 2,
+      "max_deviation_yd": 1.08
+    },
+    {
+      "seg": "1->2",
+      "raw_count": 5,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "2->3",
+      "raw_count": 7,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.01
+    },
+    {
+      "seg": "3->4",
+      "raw_count": 12,
+      "simplified_count": 3,
+      "max_deviation_yd": 5.69
+    },
+    {
+      "seg": "4->5",
+      "raw_count": 3,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.69
+    },
+    {
+      "seg": "5->6",
+      "raw_count": 4,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "6->7",
+      "raw_count": 5,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.01
+    },
+    {
+      "seg": "7->8",
+      "raw_count": 7,
+      "simplified_count": 3,
+      "max_deviation_yd": 6.04
+    },
+    {
+      "seg": "8->9",
+      "raw_count": 18,
+      "simplified_count": 3,
+      "max_deviation_yd": 5.3
+    },
+    {
+      "seg": "9->10",
+      "raw_count": 8,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "10->11",
+      "raw_count": 5,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "11->12",
+      "raw_count": 6,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.01
+    },
+    {
+      "seg": "12->13",
+      "raw_count": 6,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "13->14",
+      "raw_count": 5,
+      "simplified_count": 3,
+      "max_deviation_yd": 2.07
+    },
+    {
+      "seg": "14->15",
+      "raw_count": 7,
+      "simplified_count": 2,
+      "max_deviation_yd": 1.76
+    },
+    {
+      "seg": "15->16",
+      "raw_count": 8,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    },
+    {
+      "seg": "16->17",
+      "raw_count": 15,
+      "simplified_count": 3,
+      "max_deviation_yd": 6.9
+    },
+    {
+      "seg": "17->18",
+      "raw_count": 17,
+      "simplified_count": 5,
+      "max_deviation_yd": 14.5
+    },
+    {
+      "seg": "18->0",
+      "raw_count": 10,
+      "simplified_count": 2,
+      "max_deviation_yd": 0.0
+    }
+  ],
+  "waypoints_world": [
+    [
+      -12079.9,
+      146.8,
+      17.95
+    ],
+    [
+      -12154.4,
+      153.5,
+      18.33
+    ],
+    [
+      -12180.8,
+      174.7,
+      17.66
+    ],
+    [
+      -12214.7,
+      153.5,
+      16.72
+    ],
+    [
+      -12202.67,
+      234.67,
+      4.15
+    ],
+    [
+      -12205.0,
+      278.0,
+      3.38
+    ],
+    [
+      -12189.7,
+      268.2,
+      4.32
+    ],
+    [
+      -12168.5,
+      264.4,
+      3.35
+    ],
+    [
+      -12156.5,
+      255.5,
+      4.6
+    ],
+    [
+      -12134.93,
+      259.47,
+      3.88
+    ],
+    [
+      -12124.7,
+      271.3,
+      3.21
+    ],
+    [
+      -12089.07,
+      237.07,
+      14.28
+    ],
+    [
+      -12048.7,
+      180.7,
+      18.27
+    ],
+    [
+      -12025.4,
+      209.9,
+      15.52
+    ],
+    [
+      -11976.5,
+      173.1,
+      16.05
+    ],
+    [
+      -11953.4,
+      151.7,
+      21.61
+    ],
+    [
+      -11978.1,
+      120.8,
+      11.73
+    ],
+    [
+      -11989.33,
+      85.33,
+      7.35
+    ],
+    [
+      -11995.4,
+      53.3,
+      7.59
+    ],
+    [
+      -11985.5,
+      -13.9,
+      16.11
+    ],
+    [
+      -11954.6,
+      -45.8,
+      16.43
+    ],
+    [
+      -11957.87,
+      21.33,
+      20.15
+    ],
+    [
+      -11947.7,
+      81.3,
+      16.05
+    ],
+    [
+      -11989.33,
+      128.0,
+      16.68
+    ],
+    [
+      -11989.33,
+      138.93,
+      19.62
+    ],
+    [
+      -11998.13,
+      146.4,
+      20.68
+    ],
+    [
+      -12019.9,
+      147.2,
+      18.77
+    ]
+  ]
+}
