@@ -2692,6 +2692,13 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                     if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
                         rec['collision'] = state
                         rec['stalled'] = True
+                        if state.get('combat') and boundary_slides < max_boundary_slides:
+                            # Turn +-60 deg around the tree trunk / barrier instead of grinding straight into it!
+                            rot_sign = 1.0 if (blink_zero_rot_idx % 2 == 0) else -1.0
+                            blink_zero_rot_idx += 1
+                            slide_heading = (current_heading + rot_sign * 1.05) % math.tau
+                            slide_mode = 'collision_rotate'
+                            break
                         with lease_type(lambda down: send(VK_A, down), 0.35):
                             sleep(0.35)
                     motion_anchor = state
