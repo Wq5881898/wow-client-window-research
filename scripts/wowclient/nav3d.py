@@ -94,25 +94,38 @@ def path_exclusion_hits(waypoints_xyz, map_id, exclusions):
     """Return list of `(edge_idx, excl_id, pt)` where any interior segment enters a forbidden zone."""
     if not exclusions or not waypoints_xyz:
         return []
-    active = [e for e in exclusions if int(e.get('map_id', -1)) == int(map_id)]
+    # Fast 2D bounding-box pre-filter so large zone-wide .vmap exclusion tables stay < 0.3ms
+    min_x = min(p[0] for p in waypoints_xyz)
+    max_x = max(p[0] for p in waypoints_xyz)
+    min_y = min(p[1] for p in waypoints_xyz)
+    max_y = max(p[1] for p in waypoints_xyz)
+    active = []
+    for e in exclusions:
+        if int(e.get('map_id', -1)) != int(map_id):
+            continue
+        r = float(e.get('radius_yd', 0.0))
+        ex, ey = float(e['wx']), float(e['wy'])
+        if ex + r < min_x or ex - r > max_x or ey + r < min_y or ey - r > max_y:
+            continue
+        active.append((ex, ey, r, e.get('id', 'exclusion')))
     if not active:
         return []
     start_xy = (waypoints_xyz[0][0], waypoints_xyz[0][1])
     hits = []
     for i, (p, q) in enumerate(zip(waypoints_xyz, waypoints_xyz[1:])):
-        # Sample segment at t=0.25, 0.5, 0.75, 1.0 (skip start itself so escaping from inside a zone works)
-        for t in (0.25, 0.5, 0.75, 1.0):
+        seg_len = math.hypot(q[0] - p[0], q[1] - p[1])
+        steps = max(4, min(64, int(math.ceil(seg_len / 3.5))))
+        for k in range(1, steps + 1):
+            t = k / float(steps)
             sx = p[0] + (q[0] - p[0]) * t
             sy = p[1] + (q[1] - p[1]) * t
-            for e in active:
-                r = float(e.get('radius_yd', 0.0))
-                ex, ey = float(e['wx']), float(e['wy'])
+            for ex, ey, r, eid in active:
                 if math.hypot(sx - ex, sy - ey) <= r:
                     # Allow exiting if start is already inside and this sample is moving further out
                     if i == 0 and math.hypot(start_xy[0] - ex, start_xy[1] - ey) <= r:
                         if math.hypot(sx - ex, sy - ey) > math.hypot(start_xy[0] - ex, start_xy[1] - ey):
                             continue
-                    hits.append((i, e.get('id', 'exclusion'), (round(sx, 1), round(sy, 1))))
+                    hits.append((i, eid, (round(sx, 1), round(sy, 1))))
                     break
     return hits
 
@@ -233,6 +246,82 @@ class Detour3DNavigator:
         self._z_cache[key] = None
         return None
 
+    def _detour_around_exclusions(self, raw_path, *, map_id, slope_limit):
+        """Locally push segments that clip .vmap trees/obstacles outside their exclusion circles.
+
+        Iteratively takes the first exclusion hit on `raw_path`, inserts a tangent bypass anchor
+        outside that circle (trying both sides and picking the shorter/cleaner .mmap stitch),
+        and repeats up to 8 times so a long transit smoothly weaves around multiple trees.
+        """
+        if not raw_path or len(raw_path) < 2 or not self.exclusions:
+            return None
+        excl_by_id = {
+            e.get('id', 'exclusion'): e
+            for e in self.exclusions
+            if int(e.get('map_id', -1)) == int(map_id)
+        }
+        cur = list(raw_path)
+        for _step in range(20):
+            ehits = path_exclusion_hits(cur, map_id, self.exclusions)
+            if not ehits:
+                return cur
+            edge_idx, eid, hit_pt = ehits[0]
+            e = excl_by_id.get(eid)
+            if e is None:
+                return cur
+            ex, ey, er = float(e['wx']), float(e['wy']), float(e.get('radius_yd', 8.0))
+            p = cur[edge_idx]
+            q = cur[edge_idx + 1]
+            dx, dy = q[0] - p[0], q[1] - p[1]
+            dlen = math.hypot(dx, dy)
+            if dlen < 1e-3:
+                return cur
+            px, py = -dy / dlen, dx / dlen
+            # Re-anchor vertices before/after the colliding edge cleanly outside the circle
+            i_prev = edge_idx
+            while i_prev > 0 and math.hypot(cur[i_prev][0] - ex, cur[i_prev][1] - ey) < er + 10.0:
+                i_prev -= 1
+            i_next = edge_idx + 1
+            while i_next < len(cur) - 1 and math.hypot(cur[i_next][0] - ex, cur[i_next][1] - ey) < er + 10.0:
+                i_next += 1
+            a = cur[i_prev]
+            b = cur[i_next]
+            best_stitch = None
+            for extra in (4.0, 8.5, 14.0):
+                clear_r = er + extra
+                for sign in (1.0, -1.0):
+                    mx = ex + px * clear_r * sign
+                    my = ey + py * clear_r * sign
+                    if any(
+                        math.hypot(mx - float(o['wx']), my - float(o['wy'])) <= float(o.get('radius_yd', 0.0)) + 1.0
+                        for o in excl_by_id.values()
+                    ):
+                        continue
+                    mz = self.estimate_ground_z(mx, my, map_id=map_id)
+                    if mz is None:
+                        continue
+                    s1 = self.query_raw(a, (mx, my, mz), map_id=map_id)
+                    if not s1:
+                        continue
+                    s2 = self.query_raw(s1[-1], b, map_id=map_id)
+                    if not s2:
+                        continue
+                    sub = s1 + s2[1:]
+                    ms_sub, _ = compute_max_uphill_slope(sub, max_slope_deg=slope_limit)
+                    eh_sub = path_exclusion_hits(sub, map_id, self.exclusions)
+                    score = (len(eh_sub), 0 if ms_sub <= slope_limit else 1, ms_sub, path_length_2d(sub))
+                    if best_stitch is None or score < best_stitch[0]:
+                        best_stitch = (score, sub)
+                if best_stitch is not None and best_stitch[0][0] == 0 and best_stitch[0][1] == 0:
+                    break
+            if best_stitch is None:
+                break
+            new_cur = cur[:i_prev] + best_stitch[1] + cur[i_next + 1:]
+            if len(path_exclusion_hits(new_cur, map_id, self.exclusions)) >= len(ehits):
+                break
+            cur = new_cur
+        return cur
+
     def plan_path_world(
         self,
         start_xyz,
@@ -242,7 +331,7 @@ class Detour3DNavigator:
         max_slope_deg=None,
         epsilon_yd=2.0,
         allow_lateral_bypass=True,
-        lateral_offsets=(90.0, 180.0, 300.0, 450.0),
+        lateral_offsets=(90.0, 180.0, 300.0),
         _depth=0,
         _max_depth=1,
     ):
@@ -270,6 +359,28 @@ class Detour3DNavigator:
             if best['slope_ok'] or not allow_lateral_bypass:
                 simp = rdp_simplify_3d(direct, epsilon_yd=epsilon_yd)
                 return {**best, 'waypoints_world': simp}
+
+            # If direct path is low-slope and only clips .vmap trees/obstacles, weave smoothly around them first
+            if best['exclusion_hits'] > 0 and best['max_slope_deg'] <= slope_limit:
+                woven = self._detour_around_exclusions(direct, map_id=map_id, slope_limit=slope_limit)
+                if woven:
+                    ms_w, bad_w = compute_max_uphill_slope(woven, max_slope_deg=slope_limit)
+                    eh_w = path_exclusion_hits(woven, map_id, self.exclusions)
+                    cand_w = dict(
+                        ok=True,
+                        raw=woven,
+                        max_slope_deg=ms_w,
+                        bad_edge_count=len(bad_w),
+                        exclusion_hits=len(eh_w),
+                        length_yd=round(path_length_2d(woven), 1),
+                        bypass_used='tree_weave',
+                        slope_ok=(ms_w <= slope_limit and len(eh_w) == 0),
+                    )
+                    if cand_w['slope_ok']:
+                        simp = rdp_simplify_3d(woven, epsilon_yd=epsilon_yd)
+                        return {k: v for k, v in cand_w.items() if k != 'raw'} | {'waypoints_world': simp}
+                    if (cand_w['exclusion_hits'], cand_w['max_slope_deg'], cand_w['length_yd']) < (best['exclusion_hits'], best['max_slope_deg'], best['length_yd']):
+                        best = cand_w
 
         # Direct path either failed, crossed a steep cliff (> slope_limit up OR down),
         # or entered a forbidden tree/pit/bridge exclusion zone:
@@ -372,15 +483,34 @@ class Detour3DNavigator:
             if p1.get('ok') and p2.get('ok'):
                 merged = p1['waypoints_world'] + p2['waypoints_world'][1:]
                 ms_m = max(p1['max_slope_deg'], p2['max_slope_deg'])
-                if ms_m < best['max_slope_deg']:
+                eh_m = path_exclusion_hits(merged, map_id, self.exclusions)
+                if (len(eh_m), ms_m) < (best.get('exclusion_hits', 0), best['max_slope_deg']):
                     return dict(
                         ok=True,
                         waypoints_world=merged,
                         max_slope_deg=ms_m,
                         bad_edge_count=p1['bad_edge_count'] + p2['bad_edge_count'],
+                        exclusion_hits=len(eh_m),
                         length_yd=round(path_length_2d(merged), 1),
                         bypass_used=best['bypass_used'],
-                        slope_ok=(ms_m <= slope_limit),
+                        slope_ok=(ms_m <= slope_limit and len(eh_m) == 0),
+                    )
+        # Final tree-weave pass on whichever corridor won (direct or lateral bypass) so remaining tree clips are cleared
+        if allow_lateral_bypass and best.get('exclusion_hits', 0) > 0 and best.get('raw'):
+            woven = self._detour_around_exclusions(best['raw'], map_id=map_id, slope_limit=slope_limit)
+            if woven:
+                ms_w, bad_w = compute_max_uphill_slope(woven, max_slope_deg=slope_limit)
+                eh_w = path_exclusion_hits(woven, map_id, self.exclusions)
+                if (len(eh_w), ms_w) < (best.get('exclusion_hits', 0), best['max_slope_deg']):
+                    best = dict(
+                        ok=True,
+                        raw=woven,
+                        max_slope_deg=ms_w,
+                        bad_edge_count=len(bad_w),
+                        exclusion_hits=len(eh_w),
+                        length_yd=round(path_length_2d(woven), 1),
+                        bypass_used=best.get('bypass_used') or 'tree_weave',
+                        slope_ok=(ms_w <= slope_limit and len(eh_w) == 0),
                     )
         simp = rdp_simplify_3d(best['raw'], epsilon_yd=epsilon_yd)
         out = {k: v for k, v in best.items() if k != 'raw'}

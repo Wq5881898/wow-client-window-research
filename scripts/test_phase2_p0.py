@@ -1136,6 +1136,34 @@ class TestPhase2P0(unittest.TestCase):
         self.assertTrue(moved_w[0], 'Expected rest_until_ready to move out of water via VK_W when drinking failed twice')
         self.assertGreaterEqual(st['power'], 1500)
 
+    def test_nav3d_weaves_around_multiple_trees_along_transit(self):
+        from wowclient.nav3d import Detour3DNavigator, path_exclusion_hits
+
+        # Two trees directly on the straight transit (0,0)->(200,0) at x=60 and x=140
+        excl = [
+            {'id': 'vmap_tree_a', 'map_id': 1, 'wx': 60.0, 'wy': 0.0, 'radius_yd': 7.0},
+            {'id': 'vmap_tree_b', 'map_id': 1, 'wx': 140.0, 'wy': 0.0, 'radius_yd': 7.0},
+        ]
+
+        def fake_query(p1, p2, _map_id):
+            # Dense 20-yd interpolation so tree_weave has local vertices before/after each tree
+            steps = max(2, int(math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 20.0))
+            return [
+                (
+                    p1[0] + (p2[0] - p1[0]) * i / steps,
+                    p1[1] + (p2[1] - p1[1]) * i / steps,
+                    10.0,
+                )
+                for i in range(steps + 1)
+            ]
+
+        nav = Detour3DNavigator(max_slope_deg=44.0, exclusions=excl, query_fn=fake_query)
+        plan = nav.plan_path_world((0.0, 0.0, 10.0), (200.0, 0.0, 10.0), map_id=1)
+        self.assertTrue(plan['ok'], plan)
+        self.assertTrue(plan['slope_ok'], plan)
+        self.assertEqual(plan['exclusion_hits'], 0, plan)
+        self.assertEqual(path_exclusion_hits(plan['waypoints_world'], 1, excl), [])
+
 
 if __name__ == '__main__':
     unittest.main()
