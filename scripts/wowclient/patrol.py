@@ -2164,19 +2164,24 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         summary['chase_rng0_hits'] += 1
                     eligible_guids.add(t['target_guid'])
                     found_candidate = t
-                    # Auto-verify enemy nameplates (V key) once when targeting an in-range mob:
-                    # if 0 red/yellow nameplates are visible on screen, tap V (0x56) once to enable them!
+                    # Auto-verify enemy nameplates (V key) safely: ONLY toggle V once if 3 separate
+                    # in-range targets all show 0 red/yellow nameplates (prevents turning V OFF when
+                    # a single distant or tree-occluded mob has no visible nameplate).
                     if (cfg.enable_nameplate_scan
                             and not nameplate_v_verified
                             and getattr(runtime, 'last_image', None) is not None):
                         from .targeting import detect_enemy_nameplates
                         if detect_enemy_nameplates(runtime.last_image):
                             nameplate_v_verified = True
+                            summary['nameplate_v_zero_streak'] = 0
                         elif not nameplate_v_toggled and not t.get('chat_open') and not t.get('game_menu'):
-                            nameplate_v_toggled = True
-                            summary['nameplate_v_auto_enabled'] = True
-                            with lease_type(lambda down: runtime.send_key(0x56, down), 0.05):
-                                runtime.sleep(0.05)
+                            z_streak = int(summary.get('nameplate_v_zero_streak', 0)) + 1
+                            summary['nameplate_v_zero_streak'] = z_streak
+                            if z_streak >= 3:
+                                nameplate_v_toggled = True
+                                summary['nameplate_v_auto_enabled'] = True
+                                with lease_type(lambda down: runtime.send_key(0x56, down), 0.05):
+                                    runtime.sleep(0.05)
                     break
 
                 if cfg.enable_chase_rng0:
