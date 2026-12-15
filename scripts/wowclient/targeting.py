@@ -255,6 +255,212 @@ def probe_visual_target(runtime, image, *, expected_name_hash=None,
     return dict(selected=False, reason='no_confirmed_hover', guid=None, state=runtime.latest)
 
 
+def detect_enemy_nameplates(
+    image,
+    *,
+    region=(180, 160, 1740, 625),
+    min_width=70,
+    max_width=155,
+    min_height=5,
+    max_height=18,
+    min_fill_ratio=0.65,
+    ignored_points=(),
+    ignore_radius=100.0,
+    prefer_side=None,
+    max_results=4,
+):
+    """Detect Red (hostile) and Yellow (neutral) WoW 3.3.5a enemy nameplates in an already-captured frame.
+
+    Strictly scans `region` above the 7px telemetry strip (`y <= 625`) and excludes green friendly bars.
+    Returns list of dicts sorted by priority (closer & more centered first, with `prefer_side` tie-break
+    when left and right flanks both show nameplates within 80 score points).
+    """
+    if image is None:
+        return []
+    import math
+    import numpy as np
+
+    arr = np.asarray(image)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return []
+    h_img, w_img = arr.shape[:2]
+    x0 = max(0, min(w_img, int(region[0])))
+    y0 = max(0, min(h_img, int(region[1])))
+    x1 = max(x0, min(w_img, int(region[2])))
+    y1 = max(y0, min(h_img, int(region[3])))
+    if x1 - x0 < min_width or y1 - y0 < min_height:
+        return []
+
+    crop = arr[y0:y1, x0:x1, :3].astype(np.int16)
+    r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+
+    # WoW 3.3.5a nameplate health bar RGB signatures (strictly excludes green friendly bars & muddy terrain).
+    red_mask = (r >= 170) & (g <= 55) & (b <= 55) & ((r - g) >= 115)
+    yellow_mask = (r >= 180) & (g >= 165) & (b <= 65) & ((r - b) >= 115) & ((g - b) >= 100)
+
+    candidates = []
+    for kind, mask in (('red', red_mask), ('yellow', yellow_mask)):
+        row_counts = mask.sum(axis=1)
+        active_rows = np.where(row_counts >= min_width)[0]
+        if active_rows.size == 0:
+            continue
+        # Group contiguous active rows into vertical bands (potential nameplate bars).
+        bands = []
+        b_start = int(active_rows[0])
+        b_prev = b_start
+        for ry in active_rows[1:]:
+            ry_i = int(ry)
+            if ry_i <= b_prev + 2:
+                b_prev = ry_i
+            else:
+                bands.append((b_start, b_prev))
+                b_start = b_prev = ry_i
+        bands.append((b_start, b_prev))
+
+        for by0, by1 in bands:
+            bh = by1 - by0 + 1
+            if not (min_height <= bh <= max_height):
+                continue
+            band_slice = mask[by0:by1 + 1, :]
+            col_hits = band_slice.sum(axis=0) >= max(2, int(bh * 0.5))
+            active_cols = np.where(col_hits)[0]
+            if active_cols.size < min_width:
+                continue
+            # Split into horizontal runs so two side-by-side nameplates on the same row are separated.
+            runs = []
+            c_start = int(active_cols[0])
+            c_prev = c_start
+            for cx in active_cols[1:]:
+                cx_i = int(cx)
+                if cx_i <= c_prev + 4:
+                    c_prev = cx_i
+                else:
+                    runs.append((c_start, c_prev))
+                    c_start = c_prev = cx_i
+            runs.append((c_start, c_prev))
+
+            for rx0, rx1 in runs:
+                bw = rx1 - rx0 + 1
+                if not (min_width <= bw <= max_width):
+                    continue
+                fill = float(band_slice[:, rx0:rx1 + 1].mean())
+                if fill < min_fill_ratio:
+                    continue
+                sc_x = x0 + int((rx0 + rx1) * 0.5)
+                sc_y = y0 + int((by0 + by1) * 0.5)
+                if any(math.hypot(sc_x - ix, sc_y - iy) <= ignore_radius for ix, iy in ignored_points):
+                    continue
+                side = 'left' if sc_x < (w_img * 0.5) else 'right'
+                # Closer (larger y) and more centered (smaller |dx|) yields lower score.
+                base_score = (y1 - sc_y) * 1.4 + abs(sc_x - (w_img * 0.5)) * 0.6
+                tie_bonus = -40.0 if (prefer_side and side == prefer_side) else 0.0
+                candidates.append(dict(
+                    x=sc_x,
+                    y=sc_y,
+                    w=bw,
+                    h=bh,
+                    kind=kind,
+                    side=side,
+                    score=round(base_score + tie_bonus, 1),
+                ))
+
+    candidates.sort(key=lambda c: c['score'])
+    return candidates[:max_results]
+
+
+def acquire_target_from_nameplate(
+    runtime,
+    plate,
+    policy,
+    *,
+    blacklist=None,
+    now=None,
+    budget_s=1.2,
+    max_level_delta=None,
+    lease_type=TimedKey,
+):
+    """Lock onto a detected enemy nameplate: left-click nameplate first, yaw-nudge + Tab fallback.
+
+    Returns `(outcome, state)` where `outcome` is one of:
+      - `'hit'`       : eligible target locked and in spell_range == 1
+      - `'hit_far'`   : eligible target locked at 36-40 yd (spell_range == 0, needs brief close-in)
+      - `'ineligible'`: locked a target that failed `TargetPolicy` (caller should blacklist GUID)
+      - `'missed'`    : failed to lock any target within `budget_s`
+    """
+    from .navigation import turn_to
+
+    started = runtime.clock()
+    deadline = started + max(0.3, float(budget_s))
+    cur_now = runtime.clock() if now is None else now
+    st0 = runtime.read()
+    if st0.get('dead') or st0.get('combat') or st0.get('chat_open') or st0.get('game_menu'):
+        return 'missed', st0
+
+    def _classify(s):
+        if not s.get('target_exists'):
+            return None
+        if is_eligible_target(s, policy, blacklist=blacklist, now=cur_now, require_in_range=True, max_level_delta=max_level_delta):
+            return 'hit'
+        if is_eligible_target(s, policy, blacklist=blacklist, now=cur_now, require_in_range=False, max_level_delta=max_level_delta):
+            return 'hit_far'
+        return 'ineligible'
+
+    # Path A: Direct left-click on the detected nameplate center via relative cursor servo.
+    tx, ty = screen_to_raw_ui(plate['x'], plate['y'])
+    res = aim_ui_point(
+        (tx, ty),
+        read=runtime.read,
+        move_rel=runtime.move_mouse_rel,
+        active=lambda: runtime.running and runtime.can_send_input() and not (runtime.latest or st0).get('combat'),
+        focus_check=lambda s: (
+            abs(s.get('ui_cursor_x', -9999) - tx) <= 18.0
+            and abs(s.get('ui_cursor_y', -9999) - ty) <= 18.0
+        ),
+        strip_nudge=lambda dx, dy: runtime.move_mouse_rel(dx, dy, require_fresh=False),
+        tolerance=18.0,
+        max_steps=10,
+        budget=min(0.55, max(0.15, deadline - runtime.clock())),
+        clock=runtime.clock,
+        sleep=runtime.sleep,
+    )
+    st = res.state
+    if runtime.running and not st.get('dead') and not st.get('combat'):
+        runtime.click_mouse('left', hold_s=0.05)
+        runtime.sleep(0.14)
+        st = runtime.read()
+        verdict = _classify(st)
+        if verdict is not None:
+            return verdict, st
+
+    # Path B: Click missed a moving nameplate -> nudge yaw toward plate X and tap Tab once.
+    rem = deadline - runtime.clock()
+    if runtime.running and rem > 0.25 and not st.get('dead') and not st.get('combat'):
+        dx = float(plate['x']) - 960.0
+        delta_yaw = max(-0.75, min(0.75, -(dx / 960.0) * 0.65))
+        if abs(delta_yaw) >= 0.08:
+            target_hdg = (float(st.get('facing', 0.0)) + delta_yaw) % 6.283185307179586
+            turn_to(
+                target_hdg,
+                st,
+                read=runtime.read,
+                send=runtime.send_key,
+                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'],
+                tolerance=0.14,
+                timeout=min(0.45, rem * 0.6),
+                clock=runtime.clock,
+                lease_type=lease_type,
+            )
+        with lease_type(lambda down: runtime.send_key(VK_TAB, down), 0.05):
+            runtime.sleep(0.05)
+        runtime.sleep(0.12)
+        st = runtime.read()
+        verdict = _classify(st)
+        if verdict is not None:
+            return verdict, st
+
+    return 'missed', st
+
+
 def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_POINTS,
                         auto_loot=False, budget=2.0, step_back_on_miss=True,
                         step_forward_on_out_of_range=True):

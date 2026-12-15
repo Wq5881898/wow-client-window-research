@@ -1017,6 +1017,37 @@ class TestPhase2P0(unittest.TestCase):
         self.assertEqual(len(replans), 1)
         self.assertEqual(res.detours[0]['stage'], 'detour3d')
 
+    def test_detect_enemy_nameplates_red_yellow_inward_tiebreak_and_exclusions(self):
+        import numpy as np
+        from wowclient.targeting import detect_enemy_nameplates
+
+        img = np.full((1080, 1920, 3), 60, dtype=np.uint8)
+        # Left flank: Red hostile nameplate (110x10 at x=420..530, y=380..390)
+        img[380:390, 420:530] = (210, 25, 25)
+        # Right flank: Yellow neutral nameplate at same y & symmetric x (110x10 at x=1390..1500, y=380..390)
+        img[380:390, 1390:1500] = (225, 205, 30)
+        # Friendly green nameplate (must be IGNORED!)
+        img[320:330, 900:1010] = (30, 210, 40)
+        # Red bar inside telemetry strip y=660 (must be IGNORED!)
+        img[658:668, 800:910] = (220, 20, 20)
+
+        plates_left_pref = detect_enemy_nameplates(img, prefer_side='left')
+        self.assertEqual(len(plates_left_pref), 2, plates_left_pref)
+        self.assertEqual(plates_left_pref[0]['kind'], 'red')
+        self.assertEqual(plates_left_pref[0]['side'], 'left')
+        self.assertEqual(plates_left_pref[1]['kind'], 'yellow')
+        self.assertEqual(plates_left_pref[1]['side'], 'right')
+
+        # Flipping prefer_side='right' selects the neutral yellow right-flank mob first!
+        plates_right_pref = detect_enemy_nameplates(img, prefer_side='right')
+        self.assertEqual(plates_right_pref[0]['kind'], 'yellow')
+        self.assertEqual(plates_right_pref[0]['side'], 'right')
+
+        # 100px ignored_points cooldown suppresses the rejected left red nameplate!
+        plates_cool = detect_enemy_nameplates(img, ignored_points=[(475, 385)], prefer_side='left')
+        self.assertEqual(len(plates_cool), 1, plates_cool)
+        self.assertEqual(plates_cool[0]['kind'], 'yellow')
+
 
 if __name__ == '__main__':
     unittest.main()

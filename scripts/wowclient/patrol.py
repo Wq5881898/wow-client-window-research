@@ -611,6 +611,10 @@ class PatrolConfig:
     cautious_scan_angle_rad: float = 0.96
     cautious_scan_alternating: bool = True
     cautious_scan_close_in_s: float = 2.2
+    enable_nameplate_scan: bool = False
+    nameplate_scan_interval_s: float = 0.85
+    nameplate_ignore_guid_s: float = 15.0
+    nameplate_ignore_xy_s: float = 5.0
     skip_arrival_settle: bool = False
     walk_y_rate: float = DEFAULT_WALK_Y_RATE
     fight_budget_s: float = 24.0
@@ -705,6 +709,11 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         cautious_scan_right=0,
         cautious_scan_hits=0,
         cautious_scan_close_ins=0,
+        nameplate_scans=0,
+        nameplate_hits=0,
+        nameplate_hits_red=0,
+        nameplate_hits_yellow=0,
+        nameplate_ineligible=0,
         loot_attempts=0,
         loot_succeeded=0,
         loot_rate=0.0,
@@ -1271,6 +1280,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     last_scan_mono = -1e9
     last_scan_token = None
     last_cautious_activity_mono = runtime.clock()
+    last_nameplate_scan_mono = -1e9
+    nameplate_ignored_xy = []
 
     def record_tab_sample(frame):
         ts = summary['tab_stats']
@@ -2119,6 +2130,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         chase_rng0_guid = None
         chase_rng0_until = -1e9
         cautious_scan_due = False
+        nameplate_candidate = None
 
         leg_capture_err = None
         with lease_type(lambda down: runtime.send_key(VK_W, down), travel_s) as lease:
@@ -2181,6 +2193,30 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         and player_ready_to_pull(t, cfg.target_policy, max_power=effective_max_power(runtime, t), rest_config=eff_rest_cfg)):
                     cautious_scan_due = True
                     break
+
+                if (cfg.enable_nameplate_scan
+                        and chase_rng0_guid is None
+                        and (now - last_nameplate_scan_mono) >= cfg.nameplate_scan_interval_s
+                        and getattr(runtime, 'last_image', None) is not None
+                        and player_ready_to_pull(t, cfg.target_policy, max_power=effective_max_power(runtime, t), rest_config=eff_rest_cfg)):
+                    last_nameplate_scan_mono = now
+                    summary['nameplate_scans'] += 1
+                    active_ignored_xy = [pt for pt, exp in nameplate_ignored_xy if exp > now]
+                    nameplate_ignored_xy[:] = [(pt, exp) for pt, exp in nameplate_ignored_xy if exp > now]
+                    pref_side = None
+                    if cfg.bounds_box is not None:
+                        bx0, bx1, by0, by1 = cfg.bounds_box
+                        inward_h = heading_to(xy(t), ((bx0 + bx1) * 0.5, (by0 + by1) * 0.5), ELWYNN_XY_RATIO)
+                        pref_side = 'left' if angle_error(inward_h, t['facing']) >= 0.0 else 'right'
+                    from .targeting import detect_enemy_nameplates
+                    plates = detect_enemy_nameplates(
+                        runtime.last_image,
+                        ignored_points=active_ignored_xy,
+                        prefer_side=pref_side,
+                    )
+                    if plates:
+                        nameplate_candidate = plates[0]
+                        break
 
                 if now >= next_progress_check:
                     if world_dist(progress_pos, xy(t), ELWYNN_XY_RATIO) < 0.00008:
@@ -2250,6 +2286,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 or found_candidate is not None
                 or stalled
                 or cautious_scan_due
+                or nameplate_candidate is not None
             )
             if need_settle:
                 settle_end = runtime.clock() + 0.60
@@ -2262,11 +2299,52 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 and leg_capture_err is None
                 and found_candidate is None
                 and not cautious_scan_due
+                and nameplate_candidate is None
                 and not state['combat']
                 and not state['dead']
                 and moved_dist < 0.00008
                 and world_dist(xy(state), dest, ELWYNN_XY_RATIO) > cfg.arrival_radius):
             stalled = True
+        if (nameplate_candidate is not None
+                and leg_capture_err is None
+                and found_candidate is None
+                and not stalled
+                and runtime.running
+                and not state['combat']
+                and not state['dead']
+                and in_field(state)
+                and runtime.clock() < deadline()):
+            from .targeting import acquire_target_from_nameplate
+            np_outcome, state = acquire_target_from_nameplate(
+                runtime,
+                nameplate_candidate,
+                cfg.target_policy,
+                blacklist=blacklist,
+                now=runtime.clock(),
+                budget_s=1.2,
+                max_level_delta=eff_max_level_delta,
+                lease_type=lease_type,
+            )
+            if np_outcome == 'hit_far' and runtime.running and not state['combat'] and not state['dead']:
+                # Mob is at 36-40 yd nameplate edge: close in 1.0s to enter 30-36 yd cast range.
+                with lease_type(lambda down: runtime.send_key(VK_W, down), 1.0):
+                    runtime.sleep(1.0)
+                state = read_patrol_resilient('patrol_nameplate_close_in')
+                if is_eligible_target(state, cfg.target_policy, blacklist=blacklist, now=runtime.clock(), require_in_range=True, max_level_delta=eff_max_level_delta):
+                    np_outcome = 'hit'
+            if np_outcome == 'hit':
+                summary['nameplate_hits'] += 1
+                if nameplate_candidate.get('kind') == 'yellow':
+                    summary['nameplate_hits_yellow'] += 1
+                else:
+                    summary['nameplate_hits_red'] += 1
+                found_candidate = state
+                eligible_guids.add(state['target_guid'])
+            else:
+                nameplate_ignored_xy.append(((nameplate_candidate['x'], nameplate_candidate['y']), runtime.clock() + cfg.nameplate_ignore_xy_s))
+                if np_outcome == 'ineligible' and state.get('target_exists') and state.get('target_guid'):
+                    blacklist[state['target_guid']] = runtime.clock() + cfg.nameplate_ignore_guid_s
+                    summary['nameplate_ineligible'] += 1
         if (cfg.enable_cautious_scan
                 and leg_capture_err is None
                 and found_candidate is None
