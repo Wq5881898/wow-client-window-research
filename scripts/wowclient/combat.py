@@ -697,7 +697,7 @@ def _can_multi_attacker_harvest(state, guid, ctx, bar):
             or not state.get('target_attackable')
             or state.get('spell_range') != 1):
         return False
-    if int(state.get('target_class') or 0) != 1:
+    if int(state.get('target_class') or 0) not in (1, 5):
         return False
     if state.get('target_name_hash') in _HIGH_THREAT_NAME_HASHES:
         return False
@@ -1296,7 +1296,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                   and not ctx.two_mob_kite_used
                   and not _below_retreat(state)
                   and state.get('power', 0) >= bar.nova_min_mana + 40
-                  and int(state.get('target_class') or 0) == 1
+                  and int(state.get('target_class') or 0) in (1, 5)
                   and state.get('target_name_hash') not in _HIGH_THREAT_NAME_HASHES
                   and (int(state.get('level') or 0) <= 0
                        or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + 1)):
@@ -2851,7 +2851,7 @@ def wilderness_counterattack_target(state, *, require_in_range=True,
         state.get('target_exists')
         and state.get('target_attackable')
         and not state.get('target_dead')
-        and state.get('target_class') == 1
+        and state.get('target_class') in (1, 5)
         and 1 <= state.get('target_level', 0) <= max_lvl
         and 0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= eff_max_hp_cap
         and (not require_in_range or state.get('spell_range') == 1)

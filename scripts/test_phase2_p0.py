@@ -1164,6 +1164,25 @@ class TestPhase2P0(unittest.TestCase):
         self.assertEqual(plan['exclusion_hits'], 0, plan)
         self.assertEqual(path_exclusion_hits(plan['waypoints_world'], 1, excl), [])
 
+    def test_ordinary_rare_silver_dragon_allowed_up_to_plus_2_levels_while_elites_rejected(self):
+        from wowclient.combat import wilderness_counterattack_target
+        from wowclient.targeting import TargetPolicy, is_eligible_target
+
+        pol = TargetPolicy(min_level=35, max_level=45, max_health=2600, require_ordinary=True, allow_rare=True, max_target_level_delta=2)
+        base = dict(target_guid='0xF13000379900276E', target_exists=True, target_attackable=True, target_dead=False, spell_range=1)
+        rare_plus2 = _frame(**base, level=39, target_level=41, target_class=5, target_health=1850, target_max_health=1850)
+        rare_plus3 = _frame(**base, level=39, target_level=42, target_class=5, target_health=1850, target_max_health=1850)
+        elite = _frame(**base, level=39, target_level=39, target_class=2, target_health=1850, target_max_health=1850)
+        rare_elite = _frame(**base, level=39, target_level=39, target_class=3, target_health=1850, target_max_health=1850)
+
+        self.assertTrue(is_eligible_target(rare_plus2, pol))
+        self.assertTrue(wilderness_counterattack_target(rare_plus2, max_level_delta=2, target_max_hp=2600))
+        self.assertFalse(is_eligible_target(rare_plus3, pol))
+        self.assertFalse(is_eligible_target(elite, pol))
+        self.assertFalse(is_eligible_target(rare_elite, pol))
+        self.assertFalse(wilderness_counterattack_target(elite, max_level_delta=2, target_max_hp=2600))
+        self.assertFalse(wilderness_counterattack_target(rare_elite, max_level_delta=2, target_max_hp=2600))
+
 
 if __name__ == '__main__':
     unittest.main()

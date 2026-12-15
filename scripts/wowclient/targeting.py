@@ -67,6 +67,7 @@ class TargetPolicy:
     max_level: int = 10
     max_health: int = 180
     require_ordinary: bool = True
+    allow_rare: bool = True
     require_in_range: bool = True
     excluded_name_hashes: frozenset = field(default_factory=lambda: frozenset({HASH_WILD_TURKEY, HASH_DUST_DEVIL}))
     min_player_hp_pct: int = 85
@@ -99,7 +100,8 @@ def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_
             return False
     if not (state.get('target_exists') and state.get('target_attackable') and not state.get('target_dead')):
         return False
-    if p.require_ordinary and state.get('target_class') != 1:
+    allowed_classes = (1, 5) if p.allow_rare else (1,)
+    if p.require_ordinary and state.get('target_class') not in allowed_classes:
         return False
     player_lvl = int(state.get('level') or 0)
     eff_delta = p.max_target_level_delta if max_level_delta is None else max(0, int(max_level_delta))
