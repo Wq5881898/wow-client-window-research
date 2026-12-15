@@ -1265,6 +1265,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 last_ai_mono = runtime.clock()
         summary['evocation']['attempts'] = evocation_tracker.attempts
         summary['evocation']['succeeded'] = evocation_tracker.successes
+        bag_rec_ev = getattr(runtime, 'bag_slot_recovery_events', None)
+        if bag_rec_ev:
+            summary['bag_slot_recovery'] = list(bag_rec_ev)
         state = prep['after']
     if state['dead']:
         summary['result'] = 'player_dead'
@@ -2052,6 +2055,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         )
         summary['evocation']['attempts'] = evocation_tracker.attempts
         summary['evocation']['succeeded'] = evocation_tracker.successes
+        bag_rec_ev = getattr(runtime, 'bag_slot_recovery_events', None)
+        if bag_rec_ev:
+            summary['bag_slot_recovery'] = list(bag_rec_ev)
         if (runtime.clock() - rest_started_mono) >= 0.5:
             last_cautious_activity_mono = runtime.clock()
         if not state['dead'] and not state['combat']:
