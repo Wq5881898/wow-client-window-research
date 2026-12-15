@@ -2650,7 +2650,7 @@ def free_bag_slot_destroy_grey(
     scanner_mode='builtin_addon',
     protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
     allow_cheap_white_fallback=True,
-    budget_s=25.0,
+    budget_s=35.0,
 ):
     """Emergency field bag-slot recovery: destroy 1 lowest-value grey (quality == 0) item,
     falling back to 1 lowest-value non-quest/non-bound/non-conjured white junk item (quality == 1)

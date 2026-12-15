@@ -9,7 +9,7 @@ local KIND_MERCHANT_STATUS = 1
 local KIND_BAG_PAGE = 2
 local KIND_BAG_BAR = 3
 local CELL = 8
-local TICK_S = 0.25
+local TICK_S = 0.12
 
 local frame = CreateFrame("Frame", "WowProbeTownFrame", UIParent)
 frame:SetFrameStrata("TOOLTIP")
