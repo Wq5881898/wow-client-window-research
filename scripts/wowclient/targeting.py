@@ -34,6 +34,8 @@ from .rotation import EvocationTracker
 # spots (head-left, outer-left feet, outer-right feet) front-loaded within <=2.0s budget.
 DEFAULT_LOOT_SCREEN_POINTS = (
     (960, 608),   # front-center feet
+    (1030, 575),  # front-right melee corpse right next to feet (e.g. Drywallow Snapper)
+    (890, 575),   # front-left melee corpse right next to feet
     (855, 555),   # front-left melee corpse torso (e.g. Gorilla/Raptor/Tiger)
     (895, 598),   # front-left feet
     (875, 515),   # head-left blind spot
@@ -1196,7 +1198,15 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                     continue
 
             # --- Water / Drinking ---
-            if (need_mp or need_conjure_water) and bar.water_key is not None:
+            # Also drink for free whenever we are already sitting down to eat (`need_hp`)
+            # and mana is below 95% — zero extra downtime, tops off mana while eating!
+            free_drink_while_eating = bool(
+                need_hp
+                and max_power > 0
+                and state['power'] * 100 < 95 * max_power
+                and (not has_tel or state.get('has_water'))
+            )
+            if (need_mp or need_conjure_water or free_drink_while_eating) and bar.water_key is not None:
                 # If a bottle just finished (`drinking` True -> False) while mana is still below
                 # target, wait a brief debounce (`eff_redrink_debounce_s`) and immediately re-drink
                 # the next bottle (bounded by `eff_max_drink_bottles` and `has_water` stock).

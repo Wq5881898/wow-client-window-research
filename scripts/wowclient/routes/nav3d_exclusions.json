@@ -48,6 +48,852 @@
       "wy": -4348.0,
       "radius_yd": 4.5,
       "reason": "Theramore stone bridge west parapet ledge"
+    },
+    {
+      "id": "vmap_tree_212474",
+      "map_id": 1,
+      "wx": -3558.5,
+      "wy": -3086.5,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.5x3.7yd)"
+    },
+    {
+      "id": "vmap_tree_212475",
+      "map_id": 1,
+      "wx": -3589.6,
+      "wy": -2872.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.5x3.5yd)"
+    },
+    {
+      "id": "vmap_tree_212477",
+      "map_id": 1,
+      "wx": -3635.3,
+      "wy": -2746.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.4x3.5yd)"
+    },
+    {
+      "id": "vmap_tree_212478",
+      "map_id": 1,
+      "wx": -3652.7,
+      "wy": -3033.4,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.5x3.3yd)"
+    },
+    {
+      "id": "vmap_tree_212497",
+      "map_id": 1,
+      "wx": -3426.4,
+      "wy": -2950.5,
+      "radius_yd": 9.8,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=18.7x11.1yd)"
+    },
+    {
+      "id": "vmap_tree_212500",
+      "map_id": 1,
+      "wx": -3473.8,
+      "wy": -2987.0,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.3x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212504",
+      "map_id": 1,
+      "wx": -3599.2,
+      "wy": -2847.7,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.3x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212505",
+      "map_id": 1,
+      "wx": -3631.2,
+      "wy": -2777.4,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.2x14.7yd)"
+    },
+    {
+      "id": "vmap_tree_212507",
+      "map_id": 1,
+      "wx": -3635.6,
+      "wy": -2834.2,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.3x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212521",
+      "map_id": 1,
+      "wx": -3434.9,
+      "wy": -3002.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=4.5x4.1yd)"
+    },
+    {
+      "id": "vmap_tree_212524",
+      "map_id": 1,
+      "wx": -3478.7,
+      "wy": -2866.9,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=2.8x3.0yd)"
+    },
+    {
+      "id": "vmap_tree_212525",
+      "map_id": 1,
+      "wx": -3537.9,
+      "wy": -3098.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=4.6x4.3yd)"
+    },
+    {
+      "id": "vmap_tree_212526",
+      "map_id": 1,
+      "wx": -3593.9,
+      "wy": -2861.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=3.2x3.6yd)"
+    },
+    {
+      "id": "vmap_tree_212527",
+      "map_id": 1,
+      "wx": -3569.6,
+      "wy": -2874.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=3.9x4.1yd)"
+    },
+    {
+      "id": "vmap_tree_212529",
+      "map_id": 1,
+      "wx": -3621.4,
+      "wy": -2849.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=4.9x4.7yd)"
+    },
+    {
+      "id": "vmap_tree_212530",
+      "map_id": 1,
+      "wx": -3665.4,
+      "wy": -2832.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=2.8x3.2yd)"
+    },
+    {
+      "id": "vmap_tree_212538",
+      "map_id": 1,
+      "wx": -3432.5,
+      "wy": -2749.0,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.3x11.2yd)"
+    },
+    {
+      "id": "vmap_tree_212539",
+      "map_id": 1,
+      "wx": -3490.3,
+      "wy": -2966.2,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.4x11.2yd)"
+    },
+    {
+      "id": "vmap_tree_212542",
+      "map_id": 1,
+      "wx": -3512.8,
+      "wy": -3058.2,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.3x11.2yd)"
+    },
+    {
+      "id": "vmap_tree_212543",
+      "map_id": 1,
+      "wx": -3519.9,
+      "wy": -3088.3,
+      "radius_yd": 9.3,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=15.7x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212544",
+      "map_id": 1,
+      "wx": -3564.1,
+      "wy": -2840.8,
+      "radius_yd": 9.8,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=18.7x18.1yd)"
+    },
+    {
+      "id": "vmap_tree_212545",
+      "map_id": 1,
+      "wx": -3543.8,
+      "wy": -2916.3,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=17.4x15.0yd)"
+    },
+    {
+      "id": "vmap_tree_212546",
+      "map_id": 1,
+      "wx": -3568.3,
+      "wy": -2760.8,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.5x10.7yd)"
+    },
+    {
+      "id": "vmap_tree_212547",
+      "map_id": 1,
+      "wx": -3610.0,
+      "wy": -2781.4,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=10.8x12.5yd)"
+    },
+    {
+      "id": "vmap_tree_212548",
+      "map_id": 1,
+      "wx": -3628.3,
+      "wy": -3047.5,
+      "radius_yd": 9.3,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=15.6x14.6yd)"
+    },
+    {
+      "id": "vmap_tree_212562",
+      "map_id": 1,
+      "wx": -3463.2,
+      "wy": -2954.3,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.1yd)"
+    },
+    {
+      "id": "vmap_tree_212563",
+      "map_id": 1,
+      "wx": -3456.3,
+      "wy": -3088.2,
+      "radius_yd": 9.7,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.9x15.7yd)"
+    },
+    {
+      "id": "vmap_tree_212564",
+      "map_id": 1,
+      "wx": -3472.2,
+      "wy": -2842.3,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.0x14.9yd)"
+    },
+    {
+      "id": "vmap_tree_212565",
+      "map_id": 1,
+      "wx": -3483.8,
+      "wy": -3051.6,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212566",
+      "map_id": 1,
+      "wx": -3553.4,
+      "wy": -2983.0,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212567",
+      "map_id": 1,
+      "wx": -3535.8,
+      "wy": -3056.7,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212569",
+      "map_id": 1,
+      "wx": -3611.6,
+      "wy": -2923.5,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212570",
+      "map_id": 1,
+      "wx": -3641.3,
+      "wy": -2891.6,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212571",
+      "map_id": 1,
+      "wx": -3636.0,
+      "wy": -3066.1,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212593",
+      "map_id": 1,
+      "wx": -3438.5,
+      "wy": -2791.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212594",
+      "map_id": 1,
+      "wx": -3452.3,
+      "wy": -2920.4,
+      "radius_yd": 8.6,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=11.3x11.6yd)"
+    },
+    {
+      "id": "vmap_tree_212595",
+      "map_id": 1,
+      "wx": -3530.8,
+      "wy": -2747.5,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212596",
+      "map_id": 1,
+      "wx": -3504.5,
+      "wy": -2798.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212597",
+      "map_id": 1,
+      "wx": -3531.8,
+      "wy": -2842.3,
+      "radius_yd": 8.6,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=11.6x11.8yd)"
+    },
+    {
+      "id": "vmap_tree_212598",
+      "map_id": 1,
+      "wx": -3529.8,
+      "wy": -2949.4,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212599",
+      "map_id": 1,
+      "wx": -3501.5,
+      "wy": -3015.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212601",
+      "map_id": 1,
+      "wx": -3588.3,
+      "wy": -3021.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=10.1x10.5yd)"
+    },
+    {
+      "id": "vmap_tree_212603",
+      "map_id": 1,
+      "wx": -3614.7,
+      "wy": -2817.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212604",
+      "map_id": 1,
+      "wx": -3620.2,
+      "wy": -2959.0,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212605",
+      "map_id": 1,
+      "wx": -3666.9,
+      "wy": -3005.1,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=10.1x9.9yd)"
+    },
+    {
+      "id": "vmap_tree_212618",
+      "map_id": 1,
+      "wx": -3494.9,
+      "wy": -2779.9,
+      "radius_yd": 8.8,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=12.9x10.9yd)"
+    },
+    {
+      "id": "vmap_tree_212620",
+      "map_id": 1,
+      "wx": -3510.1,
+      "wy": -2909.5,
+      "radius_yd": 9.0,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=12.9x14.2yd)"
+    },
+    {
+      "id": "vmap_tree_212622",
+      "map_id": 1,
+      "wx": -3535.3,
+      "wy": -2778.3,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=14.7x12.5yd)"
+    },
+    {
+      "id": "vmap_tree_212623",
+      "map_id": 1,
+      "wx": -3550.4,
+      "wy": -3069.0,
+      "radius_yd": 8.8,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=12.9x10.9yd)"
+    },
+    {
+      "id": "vmap_tree_212625",
+      "map_id": 1,
+      "wx": -3640.6,
+      "wy": -2849.7,
+      "radius_yd": 8.9,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=13.3x10.6yd)"
+    },
+    {
+      "id": "vmap_tree_212626",
+      "map_id": 1,
+      "wx": -3645.8,
+      "wy": -2938.9,
+      "radius_yd": 9.5,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=16.7x14.1yd)"
+    },
+    {
+      "id": "vmap_tree_212645",
+      "map_id": 1,
+      "wx": -3458.4,
+      "wy": -3006.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=8.6x8.7yd)"
+    },
+    {
+      "id": "vmap_tree_212646",
+      "map_id": 1,
+      "wx": -3449.1,
+      "wy": -3055.5,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=10.1x9.9yd)"
+    },
+    {
+      "id": "vmap_tree_212648",
+      "map_id": 1,
+      "wx": -3509.6,
+      "wy": -2884.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=7.3x7.3yd)"
+    },
+    {
+      "id": "vmap_tree_212649",
+      "map_id": 1,
+      "wx": -3531.3,
+      "wy": -2868.9,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=5.4x5.5yd)"
+    },
+    {
+      "id": "vmap_tree_212653",
+      "map_id": 1,
+      "wx": -3566.0,
+      "wy": -2817.7,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=6.0x6.1yd)"
+    },
+    {
+      "id": "vmap_tree_212654",
+      "map_id": 1,
+      "wx": -3599.6,
+      "wy": -2765.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=7.5x7.5yd)"
+    },
+    {
+      "id": "vmap_tree_212655",
+      "map_id": 1,
+      "wx": -3569.2,
+      "wy": -2857.0,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=10.4x10.3yd)"
+    },
+    {
+      "id": "vmap_tree_212656",
+      "map_id": 1,
+      "wx": -3653.1,
+      "wy": -2770.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=8.8x8.7yd)"
+    },
+    {
+      "id": "vmap_tree_212657",
+      "map_id": 1,
+      "wx": -3660.0,
+      "wy": -2818.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=9.1x9.1yd)"
+    },
+    {
+      "id": "vmap_tree_212787",
+      "map_id": 1,
+      "wx": -3463.9,
+      "wy": -2895.1,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=7.8x7.4yd)"
+    },
+    {
+      "id": "vmap_tree_212788",
+      "map_id": 1,
+      "wx": -3530.6,
+      "wy": -2797.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=10.9x9.5yd)"
+    },
+    {
+      "id": "vmap_tree_212789",
+      "map_id": 1,
+      "wx": -3577.5,
+      "wy": -2810.9,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=6.9x8.0yd)"
+    },
+    {
+      "id": "vmap_tree_212790",
+      "map_id": 1,
+      "wx": -3593.8,
+      "wy": -2881.6,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=5.7x6.1yd)"
+    },
+    {
+      "id": "vmap_tree_212791",
+      "map_id": 1,
+      "wx": -3585.7,
+      "wy": -3093.7,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=8.9x9.6yd)"
+    },
+    {
+      "id": "vmap_tree_212793",
+      "map_id": 1,
+      "wx": -3620.3,
+      "wy": -2766.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=6.9x7.4yd)"
+    },
+    {
+      "id": "vmap_tree_212833",
+      "map_id": 1,
+      "wx": -3421.8,
+      "wy": -2904.5,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.4yd)"
+    },
+    {
+      "id": "vmap_tree_212834",
+      "map_id": 1,
+      "wx": -3426.4,
+      "wy": -3032.0,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212836",
+      "map_id": 1,
+      "wx": -3444.3,
+      "wy": -2979.6,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212837",
+      "map_id": 1,
+      "wx": -3438.7,
+      "wy": -3009.2,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212841",
+      "map_id": 1,
+      "wx": -3495.1,
+      "wy": -2876.6,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.4yd)"
+    },
+    {
+      "id": "vmap_tree_212844",
+      "map_id": 1,
+      "wx": -3548.5,
+      "wy": -2826.1,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212845",
+      "map_id": 1,
+      "wx": -3543.6,
+      "wy": -3099.8,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212848",
+      "map_id": 1,
+      "wx": -3609.1,
+      "wy": -2759.7,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.4yd)"
+    },
+    {
+      "id": "vmap_tree_212849",
+      "map_id": 1,
+      "wx": -3655.4,
+      "wy": -2754.8,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212878",
+      "map_id": 1,
+      "wx": -3449.3,
+      "wy": -2875.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=5.3x3.7yd)"
+    },
+    {
+      "id": "vmap_tree_212879",
+      "map_id": 1,
+      "wx": -3465.8,
+      "wy": -2891.6,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.0x5.6yd)"
+    },
+    {
+      "id": "vmap_tree_212880",
+      "map_id": 1,
+      "wx": -3459.3,
+      "wy": -2878.4,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=6.1x3.8yd)"
+    },
+    {
+      "id": "vmap_tree_212881",
+      "map_id": 1,
+      "wx": -3524.0,
+      "wy": -2782.0,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=4.1x8.4yd)"
+    },
+    {
+      "id": "vmap_tree_212882",
+      "map_id": 1,
+      "wx": -3519.3,
+      "wy": -2796.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=5.7x3.6yd)"
+    },
+    {
+      "id": "vmap_tree_212883",
+      "map_id": 1,
+      "wx": -3529.5,
+      "wy": -2803.9,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=4.7x6.4yd)"
+    },
+    {
+      "id": "vmap_tree_212884",
+      "map_id": 1,
+      "wx": -3524.8,
+      "wy": -2812.8,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.5x4.3yd)"
+    },
+    {
+      "id": "vmap_tree_212886",
+      "map_id": 1,
+      "wx": -3537.7,
+      "wy": -2795.9,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=6.4x4.2yd)"
+    },
+    {
+      "id": "vmap_tree_212887",
+      "map_id": 1,
+      "wx": -3546.3,
+      "wy": -2796.2,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=5.3x4.1yd)"
+    },
+    {
+      "id": "vmap_tree_212888",
+      "map_id": 1,
+      "wx": -3535.2,
+      "wy": -2785.7,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.6x4.5yd)"
+    },
+    {
+      "id": "vmap_tree_212889",
+      "map_id": 1,
+      "wx": -3576.8,
+      "wy": -3086.2,
+      "radius_yd": 8.7,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=12.5x6.5yd)"
+    },
+    {
+      "id": "vmap_tree_212890",
+      "map_id": 1,
+      "wx": -3588.6,
+      "wy": -3095.4,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=4.7x7.0yd)"
+    },
+    {
+      "id": "vmap_tree_212891",
+      "map_id": 1,
+      "wx": -3668.5,
+      "wy": -3041.9,
+      "radius_yd": 8.6,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=12.0x4.9yd)"
+    },
+    {
+      "id": "vmap_tree_212892",
+      "map_id": 1,
+      "wx": -3673.1,
+      "wy": -3033.8,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.5x7.7yd)"
+    },
+    {
+      "id": "vmap_tree_213045",
+      "map_id": 1,
+      "wx": -3453.1,
+      "wy": -2872.6,
+      "radius_yd": 10.5,
+      "model": "Swamptreelog01.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog01.m2, bbox=9.8x22.2yd)"
+    },
+    {
+      "id": "vmap_tree_213048",
+      "map_id": 1,
+      "wx": -3586.8,
+      "wy": -2811.5,
+      "radius_yd": 9.4,
+      "model": "Swamptreelog01.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog01.m2, bbox=16.3x15.1yd)"
+    },
+    {
+      "id": "vmap_tree_213054",
+      "map_id": 1,
+      "wx": -3448.5,
+      "wy": -2897.5,
+      "radius_yd": 10.5,
+      "model": "Dustwallowfootbridge.wmo",
+      "reason": "vmap 3D obstacle (Dustwallowfootbridge.wmo, bbox=25.3x24.3yd)"
+    },
+    {
+      "id": "vmap_tree_213055",
+      "map_id": 1,
+      "wx": -3474.3,
+      "wy": -2878.5,
+      "radius_yd": 10.5,
+      "model": "Dustwallowfootbridge.wmo",
+      "reason": "vmap 3D obstacle (Dustwallowfootbridge.wmo, bbox=26.9x21.1yd)"
+    },
+    {
+      "id": "vmap_tree_213056",
+      "map_id": 1,
+      "wx": -3571.1,
+      "wy": -2781.6,
+      "radius_yd": 10.5,
+      "model": "Dustwallowfootbridge.wmo",
+      "reason": "vmap 3D obstacle (Dustwallowfootbridge.wmo, bbox=18.7x27.4yd)"
     }
   ]
 }

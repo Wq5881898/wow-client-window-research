@@ -52,13 +52,860 @@
       "wy": -4348.0,
       "radius_yd": 4.5,
       "reason": "Theramore stone bridge west parapet ledge"
+    },
+    {
+      "id": "vmap_tree_212474",
+      "map_id": 1,
+      "wx": -3558.5,
+      "wy": -3086.5,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.5x3.7yd)"
+    },
+    {
+      "id": "vmap_tree_212475",
+      "map_id": 1,
+      "wx": -3589.6,
+      "wy": -2872.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.5x3.5yd)"
+    },
+    {
+      "id": "vmap_tree_212477",
+      "map_id": 1,
+      "wx": -3635.3,
+      "wy": -2746.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.4x3.5yd)"
+    },
+    {
+      "id": "vmap_tree_212478",
+      "map_id": 1,
+      "wx": -3652.7,
+      "wy": -3033.4,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree05.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree05.m2, bbox=3.5x3.3yd)"
+    },
+    {
+      "id": "vmap_tree_212497",
+      "map_id": 1,
+      "wx": -3426.4,
+      "wy": -2950.5,
+      "radius_yd": 9.8,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=18.7x11.1yd)"
+    },
+    {
+      "id": "vmap_tree_212500",
+      "map_id": 1,
+      "wx": -3473.8,
+      "wy": -2987.0,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.3x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212504",
+      "map_id": 1,
+      "wx": -3599.2,
+      "wy": -2847.7,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.3x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212505",
+      "map_id": 1,
+      "wx": -3631.2,
+      "wy": -2777.4,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.2x14.7yd)"
+    },
+    {
+      "id": "vmap_tree_212507",
+      "map_id": 1,
+      "wx": -3635.6,
+      "wy": -2834.2,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree04.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree04.m2, bbox=14.3x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212521",
+      "map_id": 1,
+      "wx": -3434.9,
+      "wy": -3002.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=4.5x4.1yd)"
+    },
+    {
+      "id": "vmap_tree_212524",
+      "map_id": 1,
+      "wx": -3478.7,
+      "wy": -2866.9,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=2.8x3.0yd)"
+    },
+    {
+      "id": "vmap_tree_212525",
+      "map_id": 1,
+      "wx": -3537.9,
+      "wy": -3098.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=4.6x4.3yd)"
+    },
+    {
+      "id": "vmap_tree_212526",
+      "map_id": 1,
+      "wx": -3593.9,
+      "wy": -2861.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=3.2x3.6yd)"
+    },
+    {
+      "id": "vmap_tree_212527",
+      "map_id": 1,
+      "wx": -3569.6,
+      "wy": -2874.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=3.9x4.1yd)"
+    },
+    {
+      "id": "vmap_tree_212529",
+      "map_id": 1,
+      "wx": -3621.4,
+      "wy": -2849.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=4.9x4.7yd)"
+    },
+    {
+      "id": "vmap_tree_212530",
+      "map_id": 1,
+      "wx": -3665.4,
+      "wy": -2832.6,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree08.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree08.m2, bbox=2.8x3.2yd)"
+    },
+    {
+      "id": "vmap_tree_212538",
+      "map_id": 1,
+      "wx": -3432.5,
+      "wy": -2749.0,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.3x11.2yd)"
+    },
+    {
+      "id": "vmap_tree_212539",
+      "map_id": 1,
+      "wx": -3490.3,
+      "wy": -2966.2,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.4x11.2yd)"
+    },
+    {
+      "id": "vmap_tree_212542",
+      "map_id": 1,
+      "wx": -3512.8,
+      "wy": -3058.2,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.3x11.2yd)"
+    },
+    {
+      "id": "vmap_tree_212543",
+      "map_id": 1,
+      "wx": -3519.9,
+      "wy": -3088.3,
+      "radius_yd": 9.3,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=15.7x14.4yd)"
+    },
+    {
+      "id": "vmap_tree_212544",
+      "map_id": 1,
+      "wx": -3564.1,
+      "wy": -2840.8,
+      "radius_yd": 9.8,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=18.7x18.1yd)"
+    },
+    {
+      "id": "vmap_tree_212545",
+      "map_id": 1,
+      "wx": -3543.8,
+      "wy": -2916.3,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=17.4x15.0yd)"
+    },
+    {
+      "id": "vmap_tree_212546",
+      "map_id": 1,
+      "wx": -3568.3,
+      "wy": -2760.8,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=12.5x10.7yd)"
+    },
+    {
+      "id": "vmap_tree_212547",
+      "map_id": 1,
+      "wx": -3610.0,
+      "wy": -2781.4,
+      "radius_yd": 8.7,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=10.8x12.5yd)"
+    },
+    {
+      "id": "vmap_tree_212548",
+      "map_id": 1,
+      "wx": -3628.3,
+      "wy": -3047.5,
+      "radius_yd": 9.3,
+      "model": "Dustwallowtree07.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree07.m2, bbox=15.6x14.6yd)"
+    },
+    {
+      "id": "vmap_tree_212562",
+      "map_id": 1,
+      "wx": -3463.2,
+      "wy": -2954.3,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.1yd)"
+    },
+    {
+      "id": "vmap_tree_212563",
+      "map_id": 1,
+      "wx": -3456.3,
+      "wy": -3088.2,
+      "radius_yd": 9.7,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.9x15.7yd)"
+    },
+    {
+      "id": "vmap_tree_212564",
+      "map_id": 1,
+      "wx": -3472.2,
+      "wy": -2842.3,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.0x14.9yd)"
+    },
+    {
+      "id": "vmap_tree_212565",
+      "map_id": 1,
+      "wx": -3483.8,
+      "wy": -3051.6,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212566",
+      "map_id": 1,
+      "wx": -3553.4,
+      "wy": -2983.0,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212567",
+      "map_id": 1,
+      "wx": -3535.8,
+      "wy": -3056.7,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212569",
+      "map_id": 1,
+      "wx": -3611.6,
+      "wy": -2923.5,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212570",
+      "map_id": 1,
+      "wx": -3641.3,
+      "wy": -2891.6,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212571",
+      "map_id": 1,
+      "wx": -3636.0,
+      "wy": -3066.1,
+      "radius_yd": 9.6,
+      "model": "Dustwallowtree01.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree01.m2, bbox=17.1x17.2yd)"
+    },
+    {
+      "id": "vmap_tree_212593",
+      "map_id": 1,
+      "wx": -3438.5,
+      "wy": -2791.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212594",
+      "map_id": 1,
+      "wx": -3452.3,
+      "wy": -2920.4,
+      "radius_yd": 8.6,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=11.3x11.6yd)"
+    },
+    {
+      "id": "vmap_tree_212595",
+      "map_id": 1,
+      "wx": -3530.8,
+      "wy": -2747.5,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212596",
+      "map_id": 1,
+      "wx": -3504.5,
+      "wy": -2798.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212597",
+      "map_id": 1,
+      "wx": -3531.8,
+      "wy": -2842.3,
+      "radius_yd": 8.6,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=11.6x11.8yd)"
+    },
+    {
+      "id": "vmap_tree_212598",
+      "map_id": 1,
+      "wx": -3529.8,
+      "wy": -2949.4,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212599",
+      "map_id": 1,
+      "wx": -3501.5,
+      "wy": -3015.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212601",
+      "map_id": 1,
+      "wx": -3588.3,
+      "wy": -3021.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=10.1x10.5yd)"
+    },
+    {
+      "id": "vmap_tree_212603",
+      "map_id": 1,
+      "wx": -3614.7,
+      "wy": -2817.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212604",
+      "map_id": 1,
+      "wx": -3620.2,
+      "wy": -2959.0,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=9.3x9.4yd)"
+    },
+    {
+      "id": "vmap_tree_212605",
+      "map_id": 1,
+      "wx": -3666.9,
+      "wy": -3005.1,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree02.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree02.m2, bbox=10.1x9.9yd)"
+    },
+    {
+      "id": "vmap_tree_212618",
+      "map_id": 1,
+      "wx": -3494.9,
+      "wy": -2779.9,
+      "radius_yd": 8.8,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=12.9x10.9yd)"
+    },
+    {
+      "id": "vmap_tree_212620",
+      "map_id": 1,
+      "wx": -3510.1,
+      "wy": -2909.5,
+      "radius_yd": 9.0,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=12.9x14.2yd)"
+    },
+    {
+      "id": "vmap_tree_212622",
+      "map_id": 1,
+      "wx": -3535.3,
+      "wy": -2778.3,
+      "radius_yd": 9.1,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=14.7x12.5yd)"
+    },
+    {
+      "id": "vmap_tree_212623",
+      "map_id": 1,
+      "wx": -3550.4,
+      "wy": -3069.0,
+      "radius_yd": 8.8,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=12.9x10.9yd)"
+    },
+    {
+      "id": "vmap_tree_212625",
+      "map_id": 1,
+      "wx": -3640.6,
+      "wy": -2849.7,
+      "radius_yd": 8.9,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=13.3x10.6yd)"
+    },
+    {
+      "id": "vmap_tree_212626",
+      "map_id": 1,
+      "wx": -3645.8,
+      "wy": -2938.9,
+      "radius_yd": 9.5,
+      "model": "Dustwallowtree03.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree03.m2, bbox=16.7x14.1yd)"
+    },
+    {
+      "id": "vmap_tree_212645",
+      "map_id": 1,
+      "wx": -3458.4,
+      "wy": -3006.3,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=8.6x8.7yd)"
+    },
+    {
+      "id": "vmap_tree_212646",
+      "map_id": 1,
+      "wx": -3449.1,
+      "wy": -3055.5,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=10.1x9.9yd)"
+    },
+    {
+      "id": "vmap_tree_212648",
+      "map_id": 1,
+      "wx": -3509.6,
+      "wy": -2884.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=7.3x7.3yd)"
+    },
+    {
+      "id": "vmap_tree_212649",
+      "map_id": 1,
+      "wx": -3531.3,
+      "wy": -2868.9,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=5.4x5.5yd)"
+    },
+    {
+      "id": "vmap_tree_212653",
+      "map_id": 1,
+      "wx": -3566.0,
+      "wy": -2817.7,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=6.0x6.1yd)"
+    },
+    {
+      "id": "vmap_tree_212654",
+      "map_id": 1,
+      "wx": -3599.6,
+      "wy": -2765.8,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=7.5x7.5yd)"
+    },
+    {
+      "id": "vmap_tree_212655",
+      "map_id": 1,
+      "wx": -3569.2,
+      "wy": -2857.0,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=10.4x10.3yd)"
+    },
+    {
+      "id": "vmap_tree_212656",
+      "map_id": 1,
+      "wx": -3653.1,
+      "wy": -2770.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=8.8x8.7yd)"
+    },
+    {
+      "id": "vmap_tree_212657",
+      "map_id": 1,
+      "wx": -3660.0,
+      "wy": -2818.2,
+      "radius_yd": 8.4,
+      "model": "Dustwallowtree06.m2",
+      "reason": "vmap 3D obstacle (Dustwallowtree06.m2, bbox=9.1x9.1yd)"
+    },
+    {
+      "id": "vmap_tree_212787",
+      "map_id": 1,
+      "wx": -3463.9,
+      "wy": -2895.1,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=7.8x7.4yd)"
+    },
+    {
+      "id": "vmap_tree_212788",
+      "map_id": 1,
+      "wx": -3530.6,
+      "wy": -2797.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=10.9x9.5yd)"
+    },
+    {
+      "id": "vmap_tree_212789",
+      "map_id": 1,
+      "wx": -3577.5,
+      "wy": -2810.9,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=6.9x8.0yd)"
+    },
+    {
+      "id": "vmap_tree_212790",
+      "map_id": 1,
+      "wx": -3593.8,
+      "wy": -2881.6,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=5.7x6.1yd)"
+    },
+    {
+      "id": "vmap_tree_212791",
+      "map_id": 1,
+      "wx": -3585.7,
+      "wy": -3093.7,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=8.9x9.6yd)"
+    },
+    {
+      "id": "vmap_tree_212793",
+      "map_id": 1,
+      "wx": -3620.3,
+      "wy": -2766.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog02.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog02.m2, bbox=6.9x7.4yd)"
+    },
+    {
+      "id": "vmap_tree_212833",
+      "map_id": 1,
+      "wx": -3421.8,
+      "wy": -2904.5,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.4yd)"
+    },
+    {
+      "id": "vmap_tree_212834",
+      "map_id": 1,
+      "wx": -3426.4,
+      "wy": -3032.0,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212836",
+      "map_id": 1,
+      "wx": -3444.3,
+      "wy": -2979.6,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212837",
+      "map_id": 1,
+      "wx": -3438.7,
+      "wy": -3009.2,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212841",
+      "map_id": 1,
+      "wx": -3495.1,
+      "wy": -2876.6,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.4yd)"
+    },
+    {
+      "id": "vmap_tree_212844",
+      "map_id": 1,
+      "wx": -3548.5,
+      "wy": -2826.1,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212845",
+      "map_id": 1,
+      "wx": -3543.6,
+      "wy": -3099.8,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212848",
+      "map_id": 1,
+      "wx": -3609.1,
+      "wy": -2759.7,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.2x1.4yd)"
+    },
+    {
+      "id": "vmap_tree_212849",
+      "map_id": 1,
+      "wx": -3655.4,
+      "wy": -2754.8,
+      "radius_yd": 8.4,
+      "model": "Duskwoodbrowntree.m2",
+      "reason": "vmap 3D obstacle (Duskwoodbrowntree.m2, bbox=1.1x1.3yd)"
+    },
+    {
+      "id": "vmap_tree_212878",
+      "map_id": 1,
+      "wx": -3449.3,
+      "wy": -2875.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=5.3x3.7yd)"
+    },
+    {
+      "id": "vmap_tree_212879",
+      "map_id": 1,
+      "wx": -3465.8,
+      "wy": -2891.6,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.0x5.6yd)"
+    },
+    {
+      "id": "vmap_tree_212880",
+      "map_id": 1,
+      "wx": -3459.3,
+      "wy": -2878.4,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=6.1x3.8yd)"
+    },
+    {
+      "id": "vmap_tree_212881",
+      "map_id": 1,
+      "wx": -3524.0,
+      "wy": -2782.0,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=4.1x8.4yd)"
+    },
+    {
+      "id": "vmap_tree_212882",
+      "map_id": 1,
+      "wx": -3519.3,
+      "wy": -2796.3,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=5.7x3.6yd)"
+    },
+    {
+      "id": "vmap_tree_212883",
+      "map_id": 1,
+      "wx": -3529.5,
+      "wy": -2803.9,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=4.7x6.4yd)"
+    },
+    {
+      "id": "vmap_tree_212884",
+      "map_id": 1,
+      "wx": -3524.8,
+      "wy": -2812.8,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.5x4.3yd)"
+    },
+    {
+      "id": "vmap_tree_212886",
+      "map_id": 1,
+      "wx": -3537.7,
+      "wy": -2795.9,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=6.4x4.2yd)"
+    },
+    {
+      "id": "vmap_tree_212887",
+      "map_id": 1,
+      "wx": -3546.3,
+      "wy": -2796.2,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=5.3x4.1yd)"
+    },
+    {
+      "id": "vmap_tree_212888",
+      "map_id": 1,
+      "wx": -3535.2,
+      "wy": -2785.7,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.6x4.5yd)"
+    },
+    {
+      "id": "vmap_tree_212889",
+      "map_id": 1,
+      "wx": -3576.8,
+      "wy": -3086.2,
+      "radius_yd": 8.7,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=12.5x6.5yd)"
+    },
+    {
+      "id": "vmap_tree_212890",
+      "map_id": 1,
+      "wx": -3588.6,
+      "wy": -3095.4,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=4.7x7.0yd)"
+    },
+    {
+      "id": "vmap_tree_212891",
+      "map_id": 1,
+      "wx": -3668.5,
+      "wy": -3041.9,
+      "radius_yd": 8.6,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=12.0x4.9yd)"
+    },
+    {
+      "id": "vmap_tree_212892",
+      "map_id": 1,
+      "wx": -3673.1,
+      "wy": -3033.8,
+      "radius_yd": 8.4,
+      "model": "Swamptreelog04.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog04.m2, bbox=3.5x7.7yd)"
+    },
+    {
+      "id": "vmap_tree_213045",
+      "map_id": 1,
+      "wx": -3453.1,
+      "wy": -2872.6,
+      "radius_yd": 10.5,
+      "model": "Swamptreelog01.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog01.m2, bbox=9.8x22.2yd)"
+    },
+    {
+      "id": "vmap_tree_213048",
+      "map_id": 1,
+      "wx": -3586.8,
+      "wy": -2811.5,
+      "radius_yd": 9.4,
+      "model": "Swamptreelog01.m2",
+      "reason": "vmap 3D obstacle (Swamptreelog01.m2, bbox=16.3x15.1yd)"
+    },
+    {
+      "id": "vmap_tree_213054",
+      "map_id": 1,
+      "wx": -3448.5,
+      "wy": -2897.5,
+      "radius_yd": 10.5,
+      "model": "Dustwallowfootbridge.wmo",
+      "reason": "vmap 3D obstacle (Dustwallowfootbridge.wmo, bbox=25.3x24.3yd)"
+    },
+    {
+      "id": "vmap_tree_213055",
+      "map_id": 1,
+      "wx": -3474.3,
+      "wy": -2878.5,
+      "radius_yd": 10.5,
+      "model": "Dustwallowfootbridge.wmo",
+      "reason": "vmap 3D obstacle (Dustwallowfootbridge.wmo, bbox=26.9x21.1yd)"
+    },
+    {
+      "id": "vmap_tree_213056",
+      "map_id": 1,
+      "wx": -3571.1,
+      "wy": -2781.6,
+      "radius_yd": 10.5,
+      "model": "Dustwallowfootbridge.wmo",
+      "reason": "vmap 3D obstacle (Dustwallowfootbridge.wmo, bbox=18.7x27.4yd)"
     }
   ],
   "grinding_loop": {
-    "name": "dustwallow_v4_2_east_meadow_loop",
-    "waypoint_count": 48,
-    "max_abs_slope_deg": 32.6,
+    "name": "dustwallow_v4_3_wide_tree_clearance_loop",
+    "waypoint_count": 105,
+    "max_abs_slope_deg": 34.0,
     "exclusion_hits": 0,
+    "vmap_trees_excluded": 94,
     "waypoints": [
       {
         "idx": 0,
@@ -75,65 +922,185 @@
       {
         "idx": 1,
         "world_xyz": [
-          -3494.97,
-          -2795.44,
-          37.93
+          -3477.33,
+          -2794.67,
+          35.0
         ],
         "norm_xy": [
-          0.34675,
-          0.41761
+          0.3466,
+          0.41257
         ]
       },
       {
         "idx": 2,
         "world_xyz": [
-          -3503.73,
-          -2801.07,
-          38.73
+          -3490.13,
+          -2793.99,
+          37.63
         ],
         "norm_xy": [
-          0.34782,
-          0.42011
+          0.34647,
+          0.41623
         ]
       },
       {
         "idx": 3,
         "world_xyz": [
-          -3562.67,
-          -2819.73,
-          33.67
+          -3479.54,
+          -2812.07,
+          37.32
         ],
         "norm_xy": [
-          0.35138,
-          0.43695
+          0.34992,
+          0.4132
         ]
       },
       {
         "idx": 4,
         "world_xyz": [
-          -3577.02,
-          -2823.24,
-          32.47
+          -3500.48,
+          -2812.75,
+          38.52
         ],
         "norm_xy": [
-          0.35205,
-          0.44105
+          0.35005,
+          0.41918
         ]
       },
       {
         "idx": 5,
         "world_xyz": [
-          -3555.42,
-          -2835.84,
-          31.74
+          -3514.99,
+          -2817.56,
+          36.71
         ],
         "norm_xy": [
-          0.35445,
-          0.43488
+          0.35096,
+          0.42333
         ]
       },
       {
         "idx": 6,
+        "world_xyz": [
+          -3522.35,
+          -2823.42,
+          35.8
+        ],
+        "norm_xy": [
+          0.35208,
+          0.42543
+        ]
+      },
+      {
+        "idx": 7,
+        "world_xyz": [
+          -3531.53,
+          -2821.38,
+          34.9
+        ],
+        "norm_xy": [
+          0.35169,
+          0.42806
+        ]
+      },
+      {
+        "idx": 8,
+        "world_xyz": [
+          -3538.59,
+          -2821.55,
+          33.09
+        ],
+        "norm_xy": [
+          0.35172,
+          0.43007
+        ]
+      },
+      {
+        "idx": 9,
+        "world_xyz": [
+          -3548.25,
+          -2815.2,
+          32.64
+        ],
+        "norm_xy": [
+          0.35051,
+          0.43283
+        ]
+      },
+      {
+        "idx": 10,
+        "world_xyz": [
+          -3554.85,
+          -2817.24,
+          32.41
+        ],
+        "norm_xy": [
+          0.3509,
+          0.43472
+        ]
+      },
+      {
+        "idx": 11,
+        "world_xyz": [
+          -3558.63,
+          -2823.76,
+          32.18
+        ],
+        "norm_xy": [
+          0.35214,
+          0.4358
+        ]
+      },
+      {
+        "idx": 12,
+        "world_xyz": [
+          -3561.94,
+          -2829.2,
+          31.27
+        ],
+        "norm_xy": [
+          0.35318,
+          0.43674
+        ]
+      },
+      {
+        "idx": 13,
+        "world_xyz": [
+          -3579.32,
+          -2825.62,
+          31.25
+        ],
+        "norm_xy": [
+          0.3525,
+          0.44171
+        ]
+      },
+      {
+        "idx": 14,
+        "world_xyz": [
+          -3562.36,
+          -2829.13,
+          31.27
+        ],
+        "norm_xy": [
+          0.35317,
+          0.43686
+        ]
+      },
+      {
+        "idx": 15,
+        "world_xyz": [
+          -3547.0,
+          -2841.04,
+          32.27
+        ],
+        "norm_xy": [
+          0.35544,
+          0.43248
+        ]
+      },
+      {
+        "idx": 16,
         "world_xyz": [
           -3548.17,
           -2845.41,
@@ -145,7 +1112,7 @@
         ]
       },
       {
-        "idx": 7,
+        "idx": 17,
         "world_xyz": [
           -3541.33,
           -2858.67,
@@ -157,19 +1124,31 @@
         ]
       },
       {
-        "idx": 8,
+        "idx": 18,
         "world_xyz": [
-          -3529.76,
-          -2874.08,
-          36.48
+          -3508.24,
+          -2855.9,
+          33.22
         ],
         "norm_xy": [
-          0.36173,
-          0.42755
+          0.35827,
+          0.4214
         ]
       },
       {
-        "idx": 9,
+        "idx": 19,
+        "world_xyz": [
+          -3527.03,
+          -2883.28,
+          36.27
+        ],
+        "norm_xy": [
+          0.36348,
+          0.42677
+        ]
+      },
+      {
+        "idx": 20,
         "world_xyz": [
           -3528.58,
           -2896.29,
@@ -181,55 +1160,79 @@
         ]
       },
       {
-        "idx": 10,
+        "idx": 21,
         "world_xyz": [
-          -3520.0,
-          -2901.33,
-          32.07
+          -3522.36,
+          -2899.38,
+          31.99
         ],
         "norm_xy": [
-          0.36692,
-          0.42476
+          0.36655,
+          0.42544
         ]
       },
       {
-        "idx": 11,
+        "idx": 22,
         "world_xyz": [
-          -3509.87,
-          -2903.2,
+          -3501.99,
+          -2897.13,
+          33.32
+        ],
+        "norm_xy": [
+          0.36612,
+          0.41962
+        ]
+      },
+      {
+        "idx": 23,
+        "world_xyz": [
+          -3496.89,
+          -2900.65,
+          31.05
+        ],
+        "norm_xy": [
+          0.36679,
+          0.41816
+        ]
+      },
+      {
+        "idx": 24,
+        "world_xyz": [
+          -3499.47,
+          -2903.73,
           31.27
         ],
         "norm_xy": [
-          0.36728,
-          0.42187
+          0.36738,
+          0.4189
         ]
       },
       {
-        "idx": 12,
+        "idx": 25,
         "world_xyz": [
-          -3505.07,
-          -2906.13,
-          31.27
+          -3495.09,
+          -2914.75,
+          32.14
         ],
         "norm_xy": [
-          0.36783,
-          0.4205
+          0.36948,
+          0.41764
         ]
       },
       {
-        "idx": 13,
+        "idx": 26,
         "world_xyz": [
-          -3503.73,
-          -2911.73,
-          31.8
+          -3502.09,
+          -2935.86,
+          34.62
         ],
         "norm_xy": [
-          0.3689,
-          0.42011
+          0.3735,
+          0.41964
         ]
       },
       {
-        "idx": 14,
+        "idx": 27,
         "world_xyz": [
           -3520.0,
           -2922.67,
@@ -241,7 +1244,7 @@
         ]
       },
       {
-        "idx": 15,
+        "idx": 28,
         "world_xyz": [
           -3528.0,
           -2923.73,
@@ -253,31 +1256,31 @@
         ]
       },
       {
-        "idx": 16,
+        "idx": 29,
         "world_xyz": [
-          -3542.67,
-          -2917.07,
-          33.67
+          -3550.05,
+          -2946.42,
+          35.86
         ],
         "norm_xy": [
-          0.36992,
-          0.43124
+          0.37551,
+          0.43335
         ]
       },
       {
-        "idx": 17,
+        "idx": 30,
         "world_xyz": [
-          -3582.4,
-          -2887.2,
-          31.0
+          -3580.86,
+          -2888.73,
+          31.22
         ],
         "norm_xy": [
-          0.36423,
-          0.44259
+          0.36452,
+          0.44215
         ]
       },
       {
-        "idx": 18,
+        "idx": 31,
         "world_xyz": [
           -3582.93,
           -2884.0,
@@ -289,55 +1292,451 @@
         ]
       },
       {
-        "idx": 19,
+        "idx": 32,
         "world_xyz": [
-          -3580.41,
-          -2870.24,
-          34.32
+          -3579.41,
+          -2869.85,
+          33.2
         ],
         "norm_xy": [
-          0.361,
-          0.44202
+          0.36092,
+          0.44174
         ]
       },
       {
-        "idx": 20,
+        "idx": 33,
         "world_xyz": [
-          -3560.85,
-          -2855.2,
-          31.23
+          -3584.17,
+          -2858.02,
+          35.41
         ],
         "norm_xy": [
-          0.35813,
-          0.43643
+          0.35867,
+          0.4431
         ]
       },
       {
-        "idx": 21,
+        "idx": 34,
         "world_xyz": [
-          -3588.76,
-          -2846.26,
-          33.78
+          -3579.69,
+          -2872.1,
+          33.2
         ],
         "norm_xy": [
-          0.35643,
-          0.44441
+          0.36135,
+          0.44182
         ]
       },
       {
-        "idx": 22,
+        "idx": 35,
         "world_xyz": [
-          -3605.33,
-          -2837.33,
+          -3582.4,
+          -2887.2,
+          31.0
+        ],
+        "norm_xy": [
+          0.36423,
+          0.44259
+        ]
+      },
+      {
+        "idx": 36,
+        "world_xyz": [
+          -3561.01,
+          -2907.16,
+          32.34
+        ],
+        "norm_xy": [
+          0.36803,
+          0.43648
+        ]
+      },
+      {
+        "idx": 37,
+        "world_xyz": [
+          -3555.8,
+          -2917.85,
+          33.01
+        ],
+        "norm_xy": [
+          0.37007,
+          0.43499
+        ]
+      },
+      {
+        "idx": 38,
+        "world_xyz": [
+          -3550.26,
+          -2926.53,
+          33.34
+        ],
+        "norm_xy": [
+          0.37172,
+          0.43341
+        ]
+      },
+      {
+        "idx": 39,
+        "world_xyz": [
+          -3539.61,
+          -2927.12,
           33.67
         ],
         "norm_xy": [
-          0.35473,
-          0.44914
+          0.37183,
+          0.43036
         ]
       },
       {
-        "idx": 23,
+        "idx": 40,
+        "world_xyz": [
+          -3528.0,
+          -2923.73,
+          31.27
+        ],
+        "norm_xy": [
+          0.37119,
+          0.42705
+        ]
+      },
+      {
+        "idx": 41,
+        "world_xyz": [
+          -3522.93,
+          -2922.67,
+          31.0
+        ],
+        "norm_xy": [
+          0.37098,
+          0.4256
+        ]
+      },
+      {
+        "idx": 42,
+        "world_xyz": [
+          -3512.27,
+          -2920.79,
+          31.54
+        ],
+        "norm_xy": [
+          0.37063,
+          0.42255
+        ]
+      },
+      {
+        "idx": 43,
+        "world_xyz": [
+          -3500.98,
+          -2915.65,
+          32.07
+        ],
+        "norm_xy": [
+          0.36965,
+          0.41933
+        ]
+      },
+      {
+        "idx": 44,
+        "world_xyz": [
+          -3500.96,
+          -2903.38,
+          31.27
+        ],
+        "norm_xy": [
+          0.36731,
+          0.41932
+        ]
+      },
+      {
+        "idx": 45,
+        "world_xyz": [
+          -3525.43,
+          -2881.07,
+          31.0
+        ],
+        "norm_xy": [
+          0.36306,
+          0.42631
+        ]
+      },
+      {
+        "idx": 46,
+        "world_xyz": [
+          -3534.92,
+          -2879.18,
+          30.94
+        ],
+        "norm_xy": [
+          0.3627,
+          0.42902
+        ]
+      },
+      {
+        "idx": 47,
+        "world_xyz": [
+          -3542.06,
+          -2870.63,
+          30.87
+        ],
+        "norm_xy": [
+          0.36107,
+          0.43106
+        ]
+      },
+      {
+        "idx": 48,
+        "world_xyz": [
+          -3549.89,
+          -2858.77,
+          30.74
+        ],
+        "norm_xy": [
+          0.35881,
+          0.4333
+        ]
+      },
+      {
+        "idx": 49,
+        "world_xyz": [
+          -3543.2,
+          -2872.53,
+          31.27
+        ],
+        "norm_xy": [
+          0.36143,
+          0.43139
+        ]
+      },
+      {
+        "idx": 50,
+        "world_xyz": [
+          -3542.93,
+          -2880.0,
+          31.0
+        ],
+        "norm_xy": [
+          0.36286,
+          0.43131
+        ]
+      },
+      {
+        "idx": 51,
+        "world_xyz": [
+          -3544.86,
+          -2886.27,
+          31.0
+        ],
+        "norm_xy": [
+          0.36405,
+          0.43186
+        ]
+      },
+      {
+        "idx": 52,
+        "world_xyz": [
+          -3534.67,
+          -2888.8,
+          31.27
+        ],
+        "norm_xy": [
+          0.36453,
+          0.42895
+        ]
+      },
+      {
+        "idx": 53,
+        "world_xyz": [
+          -3500.96,
+          -2903.38,
+          31.27
+        ],
+        "norm_xy": [
+          0.36731,
+          0.41932
+        ]
+      },
+      {
+        "idx": 54,
+        "world_xyz": [
+          -3499.72,
+          -2913.13,
+          31.8
+        ],
+        "norm_xy": [
+          0.36917,
+          0.41897
+        ]
+      },
+      {
+        "idx": 55,
+        "world_xyz": [
+          -3509.77,
+          -2921.0,
+          31.66
+        ],
+        "norm_xy": [
+          0.37067,
+          0.42184
+        ]
+      },
+      {
+        "idx": 56,
+        "world_xyz": [
+          -3520.0,
+          -2922.67,
+          31.53
+        ],
+        "norm_xy": [
+          0.37098,
+          0.42476
+        ]
+      },
+      {
+        "idx": 57,
+        "world_xyz": [
+          -3528.0,
+          -2923.73,
+          31.27
+        ],
+        "norm_xy": [
+          0.37119,
+          0.42705
+        ]
+      },
+      {
+        "idx": 58,
+        "world_xyz": [
+          -3533.04,
+          -2921.83,
+          32.2
+        ],
+        "norm_xy": [
+          0.37082,
+          0.42849
+        ]
+      },
+      {
+        "idx": 59,
+        "world_xyz": [
+          -3541.08,
+          -2928.09,
+          32.67
+        ],
+        "norm_xy": [
+          0.37202,
+          0.43078
+        ]
+      },
+      {
+        "idx": 60,
+        "world_xyz": [
+          -3552.81,
+          -2924.37,
+          32.9
+        ],
+        "norm_xy": [
+          0.37131,
+          0.43414
+        ]
+      },
+      {
+        "idx": 61,
+        "world_xyz": [
+          -3554.38,
+          -2911.55,
+          33.13
+        ],
+        "norm_xy": [
+          0.36887,
+          0.43458
+        ]
+      },
+      {
+        "idx": 62,
+        "world_xyz": [
+          -3580.53,
+          -2889.07,
+          31.27
+        ],
+        "norm_xy": [
+          0.36458,
+          0.44206
+        ]
+      },
+      {
+        "idx": 63,
+        "world_xyz": [
+          -3582.93,
+          -2884.0,
+          31.0
+        ],
+        "norm_xy": [
+          0.36362,
+          0.44274
+        ]
+      },
+      {
+        "idx": 64,
+        "world_xyz": [
+          -3579.65,
+          -2875.24,
+          31.21
+        ],
+        "norm_xy": [
+          0.36195,
+          0.4418
+        ]
+      },
+      {
+        "idx": 65,
+        "world_xyz": [
+          -3582.46,
+          -2863.97,
+          31.43
+        ],
+        "norm_xy": [
+          0.3598,
+          0.44261
+        ]
+      },
+      {
+        "idx": 66,
+        "world_xyz": [
+          -3583.35,
+          -2845.51,
+          31.86
+        ],
+        "norm_xy": [
+          0.35629,
+          0.44286
+        ]
+      },
+      {
+        "idx": 67,
+        "world_xyz": [
+          -3594.15,
+          -2837.25,
+          32.87
+        ],
+        "norm_xy": [
+          0.35471,
+          0.44595
+        ]
+      },
+      {
+        "idx": 68,
+        "world_xyz": [
+          -3607.34,
+          -2833.93,
+          33.88
+        ],
+        "norm_xy": [
+          0.35408,
+          0.44972
+        ]
+      },
+      {
+        "idx": 69,
         "world_xyz": [
           -3615.34,
           -2834.51,
@@ -349,55 +1748,91 @@
         ]
       },
       {
-        "idx": 24,
+        "idx": 70,
         "world_xyz": [
-          -3606.89,
-          -2855.6,
-          35.54
+          -3610.36,
+          -2859.17,
+          35.51
         ],
         "norm_xy": [
-          0.35821,
-          0.44959
+          0.35889,
+          0.45058
         ]
       },
       {
-        "idx": 25,
+        "idx": 71,
         "world_xyz": [
-          -3605.33,
-          -2858.67,
-          36.33
+          -3600.46,
+          -2871.31,
+          33.39
         ],
         "norm_xy": [
-          0.35879,
-          0.44914
+          0.3612,
+          0.44775
         ]
       },
       {
-        "idx": 26,
+        "idx": 72,
         "world_xyz": [
-          -3589.6,
-          -2877.07,
+          -3604.68,
+          -2880.92,
+          32.86
+        ],
+        "norm_xy": [
+          0.36303,
+          0.44896
+        ]
+      },
+      {
+        "idx": 73,
+        "world_xyz": [
+          -3599.06,
+          -2891.15,
+          32.33
+        ],
+        "norm_xy": [
+          0.36498,
+          0.44735
+        ]
+      },
+      {
+        "idx": 74,
+        "world_xyz": [
+          -3589.7,
+          -2891.7,
+          31.8
+        ],
+        "norm_xy": [
+          0.36509,
+          0.44468
+        ]
+      },
+      {
+        "idx": 75,
+        "world_xyz": [
+          -3583.68,
+          -2884.01,
           31.27
         ],
         "norm_xy": [
-          0.3623,
-          0.44465
+          0.36362,
+          0.44296
         ]
       },
       {
-        "idx": 27,
+        "idx": 76,
         "world_xyz": [
-          -3588.27,
-          -2884.53,
-          31.0
+          -3584.8,
+          -2893.6,
+          34.24
         ],
         "norm_xy": [
-          0.36372,
-          0.44427
+          0.36545,
+          0.44328
         ]
       },
       {
-        "idx": 28,
+        "idx": 77,
         "world_xyz": [
           -3616.77,
           -2906.52,
@@ -409,7 +1844,19 @@
         ]
       },
       {
-        "idx": 29,
+        "idx": 78,
+        "world_xyz": [
+          -3585.81,
+          -2914.38,
+          37.73
+        ],
+        "norm_xy": [
+          0.36941,
+          0.44356
+        ]
+      },
+      {
+        "idx": 79,
         "world_xyz": [
           -3581.83,
           -2946.08,
@@ -421,7 +1868,7 @@
         ]
       },
       {
-        "idx": 30,
+        "idx": 80,
         "world_xyz": [
           -3611.47,
           -2970.18,
@@ -433,7 +1880,7 @@
         ]
       },
       {
-        "idx": 31,
+        "idx": 81,
         "world_xyz": [
           -3597.07,
           -2976.27,
@@ -445,7 +1892,7 @@
         ]
       },
       {
-        "idx": 32,
+        "idx": 82,
         "world_xyz": [
           -3589.87,
           -2994.4,
@@ -457,7 +1904,7 @@
         ]
       },
       {
-        "idx": 33,
+        "idx": 83,
         "world_xyz": [
           -3605.33,
           -3029.33,
@@ -469,7 +1916,7 @@
         ]
       },
       {
-        "idx": 34,
+        "idx": 84,
         "world_xyz": [
           -3607.05,
           -3035.41,
@@ -481,7 +1928,7 @@
         ]
       },
       {
-        "idx": 35,
+        "idx": 85,
         "world_xyz": [
           -3605.33,
           -3029.33,
@@ -493,7 +1940,7 @@
         ]
       },
       {
-        "idx": 36,
+        "idx": 86,
         "world_xyz": [
           -3590.4,
           -2996.0,
@@ -505,7 +1952,7 @@
         ]
       },
       {
-        "idx": 37,
+        "idx": 87,
         "world_xyz": [
           -3590.85,
           -2989.34,
@@ -517,43 +1964,31 @@
         ]
       },
       {
-        "idx": 38,
+        "idx": 88,
         "world_xyz": [
-          -3553.58,
-          -2968.86,
-          34.93
+          -3553.61,
+          -2966.3,
+          35.16
         ],
         "norm_xy": [
-          0.37978,
+          0.3793,
           0.43436
         ]
       },
       {
-        "idx": 39,
+        "idx": 89,
         "world_xyz": [
-          -3550.74,
-          -2970.28,
-          35.1
+          -3545.15,
+          -2968.48,
+          35.57
         ],
         "norm_xy": [
-          0.38005,
-          0.43354
+          0.37971,
+          0.43195
         ]
       },
       {
-        "idx": 40,
-        "world_xyz": [
-          -3547.7,
-          -2972.97,
-          35.43
-        ],
-        "norm_xy": [
-          0.38057,
-          0.43268
-        ]
-      },
-      {
-        "idx": 41,
+        "idx": 90,
         "world_xyz": [
           -3518.44,
           -2980.36,
@@ -565,31 +2000,91 @@
         ]
       },
       {
-        "idx": 42,
+        "idx": 91,
         "world_xyz": [
-          -3504.0,
-          -2909.87,
-          31.53
+          -3494.53,
+          -2911.02,
+          31.11
         ],
         "norm_xy": [
-          0.36855,
-          0.42019
+          0.36877,
+          0.41748
         ]
       },
       {
-        "idx": 43,
+        "idx": 92,
         "world_xyz": [
-          -3505.07,
-          -2906.13,
+          -3498.67,
+          -2908.8,
           31.27
         ],
         "norm_xy": [
-          0.36783,
-          0.4205
+          0.36834,
+          0.41867
         ]
       },
       {
-        "idx": 44,
+        "idx": 93,
+        "world_xyz": [
+          -3499.47,
+          -2903.73,
+          31.27
+        ],
+        "norm_xy": [
+          0.36738,
+          0.4189
+        ]
+      },
+      {
+        "idx": 94,
+        "world_xyz": [
+          -3496.89,
+          -2900.65,
+          31.05
+        ],
+        "norm_xy": [
+          0.36679,
+          0.41816
+        ]
+      },
+      {
+        "idx": 95,
+        "world_xyz": [
+          -3533.33,
+          -2891.47,
+          30.73
+        ],
+        "norm_xy": [
+          0.36504,
+          0.42857
+        ]
+      },
+      {
+        "idx": 96,
+        "world_xyz": [
+          -3541.33,
+          -2880.0,
+          31.8
+        ],
+        "norm_xy": [
+          0.36286,
+          0.43086
+        ]
+      },
+      {
+        "idx": 97,
+        "world_xyz": [
+          -3544.27,
+          -2869.33,
+          31.27
+        ],
+        "norm_xy": [
+          0.36082,
+          0.4317
+        ]
+      },
+      {
+        "idx": 98,
         "world_xyz": [
           -3550.0,
           -2860.0,
@@ -601,31 +2096,67 @@
         ]
       },
       {
-        "idx": 45,
+        "idx": 99,
         "world_xyz": [
-          -3543.38,
-          -2832.16,
-          34.06
+          -3547.47,
+          -2847.73,
+          31.27
         ],
         "norm_xy": [
-          0.35374,
-          0.43144
+          0.35671,
+          0.43261
         ]
       },
       {
-        "idx": 46,
+        "idx": 100,
         "world_xyz": [
-          -3523.45,
-          -2834.18,
-          33.2
+          -3550.13,
+          -2842.13,
+          31.0
         ],
         "norm_xy": [
-          0.35413,
-          0.42575
+          0.35564,
+          0.43337
         ]
       },
       {
-        "idx": 47,
+        "idx": 101,
+        "world_xyz": [
+          -3553.2,
+          -2836.28,
+          31.0
+        ],
+        "norm_xy": [
+          0.35453,
+          0.43425
+        ]
+      },
+      {
+        "idx": 102,
+        "world_xyz": [
+          -3535.85,
+          -2832.0,
+          33.99
+        ],
+        "norm_xy": [
+          0.35371,
+          0.42929
+        ]
+      },
+      {
+        "idx": 103,
+        "world_xyz": [
+          -3520.9,
+          -2831.7,
+          32.77
+        ],
+        "norm_xy": [
+          0.35366,
+          0.42502
+        ]
+      },
+      {
+        "idx": 104,
         "world_xyz": [
           -3498.67,
           -2816.0,

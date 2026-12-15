@@ -875,6 +875,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     )
     session_cooldowns = {'icy_veins': icy_veins_tracker}
     evocation_tracker = EvocationTracker(cfg.action_bar.evocation_cooldown_s)
+    if escape_bounds_fn is eastvale_safe_escape_bounds and cfg.zone_hash != HASH_ZONE_ELWYNN_FOREST:
+        # Never filter non-Elwynn zones (e.g. Dustwallow/STV/Wetlands) with Elwynn Forest bounds,
+        # which silently emptied `cleared_trail` and blocked `two_mob_kite` Blink!
+        escape_bounds_fn = in_field
     cleared_trail = cleared_trail if cleared_trail is not None else ClearedTrail()
     blacklist = {}
 
