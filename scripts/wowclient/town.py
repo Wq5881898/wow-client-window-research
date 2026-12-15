@@ -2843,10 +2843,24 @@ def free_bag_slot_destroy_grey(
             rec['drop_reason'] = getattr(drop_res, 'reason', None)
         runtime.sleep(0.35)
 
-        popup_res, popup_attempts = _click_static_popup_accept(runtime, budget=2.0)
+        delete_popup_candidates = (
+            ('uiparent_center', (-67, 188)),
+            ('uiparent_center', (-67, 176)),
+            ('uiparent_center', (-67, 198)),
+            ('uiparent_center', (-67, 164)),
+            ('uiparent_center', (-67, 210)),
+            ('uiparent_center', (-55, 184)),
+            ('uiparent_center', (-80, 184)),
+            ('uiparent_center', (-67, 224)),
+        )
+        popup_res, popup_attempts = _click_static_popup_accept(
+            runtime,
+            popup_candidates=delete_popup_candidates,
+            budget=2.0,
+        )
         confirm_ok = bool(popup_res and popup_res.get('ok'))
         if not confirm_ok:
-            rec['popup_attempts'] = popup_attempts[:4]
+            rec['popup_attempts'] = popup_attempts[:6]
             try:
                 if hasattr(runtime, 'telemetry') and runtime.telemetry is not None:
                     runtime.telemetry.capture().save(Path(__file__).resolve().parents[2] / '.cache' / 'desktop-check' / 'hr001_popup_debug.png')
