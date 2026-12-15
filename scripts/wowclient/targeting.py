@@ -258,14 +258,14 @@ def probe_visual_target(runtime, image, *, expected_name_hash=None,
 def detect_enemy_nameplates(
     image,
     *,
-    region=(180, 160, 1740, 625),
+    region=(0, 60, 1920, 625),
     min_width=24,
     max_width=220,
     min_height=5,
     max_height=18,
     min_fill_ratio=0.65,
     ignored_points=(),
-    ignore_radius=100.0,
+    ignore_radius=50.0,
     prefer_side=None,
     max_results=4,
 ):
@@ -350,6 +350,9 @@ def detect_enemy_nameplates(
                     continue
                 sc_x = x0 + int((rx0 + rx1) * 0.5)
                 sc_y = y0 + int((by0 + by1) * 0.5)
+                # Exclude only top-left unit frames (player/target HP bars) and top-right minimap.
+                if (sc_x < 540 and sc_y < 125) or (sc_x > 1680 and sc_y < 230):
+                    continue
                 if any(math.hypot(sc_x - ix, sc_y - iy) <= ignore_radius for ix, iy in ignored_points):
                     continue
                 side = 'left' if sc_x < (w_img * 0.5) else 'right'
