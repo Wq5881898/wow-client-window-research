@@ -256,7 +256,12 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
             if nav3d is not None and not ghost and stalls <= max_stalls:
                 eff_zone = zone_hash if zone_hash is not None else state.get('zone_hash')
                 replan = nav3d.replan_unstuck_norm(xy(state), goal, eff_zone)
-                state = read()
+                for _refresh_i in range(8):
+                    try:
+                        state = read()
+                        break
+                    except RuntimeError:
+                        sleep(0.08)
                 if replan.get('ok') and replan.get('waypoints_norm'):
                     sub_wps = list(replan['waypoints_norm'])[:12]
                     sub_origin = xy(state)
