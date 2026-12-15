@@ -1064,6 +1064,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
     saw_eating_this_cycle = was_eating
     drink_finished_at = None
     eat_finished_at = None
+    swim_escape_attempts = 0
     eat_tapped_at = None
     drink_tapped_at = None
     eat_baseline_hp = None
@@ -1287,6 +1288,40 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                             drank = False
                             drink_tapped_at = None
                             continue
+                        if (state.get('has_water')
+                                and drink_tap_retries >= 2
+                                and swim_escape_attempts < 3
+                                and hasattr(runtime, 'send_key')):
+                            # Blocked from drinking (e.g. retreated into swimming-depth water):
+                            # move toward dry land (forward -> 180 deg back -> +90 deg) and retry!
+                            swim_escape_attempts += 1
+                            from .constants import VK_W
+                            from .navigation import turn_to
+                            if swim_escape_attempts >= 2:
+                                turn_off = 3.14159 if swim_escape_attempts == 2 else 1.5708
+                                target_h = (float(state.get('facing', 0.0)) + turn_off) % 6.2831853
+                                turn_to(
+                                    target_h, state, read=_read_resilient, send=runtime.send_key,
+                                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'],
+                                    tolerance=0.22, timeout=1.8, clock=runtime.clock, sleep=runtime.sleep,
+                                )
+                            move_s = 1.8 if swim_escape_attempts == 1 else 2.2
+                            with TimedKey(lambda down: runtime.send_key(VK_W, down), move_s) as w_lease:
+                                while not w_lease.expired.wait(0.05):
+                                    state = _read_resilient()
+                                    if state['dead'] or state['combat'] or not runtime.running:
+                                        break
+                            runtime.sleep(0.25)
+                            state = _read_resilient()
+                            if state['dead'] or state['combat']:
+                                return state
+                            drank = False
+                            drink_tapped_at = None
+                            drink_tap_retries = 0
+                            ate = False
+                            eat_tapped_at = None
+                            eat_tap_retries = 0
+                            continue
                 elif (auto_conjure and not conjured_water
                         and drink_tapped_at is not None
                         and (now - drink_tapped_at) >= conjure_verify_s
@@ -1364,6 +1399,40 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         if state.get('has_food') and eat_tap_retries < 2:
                             ate = False
                             eat_tapped_at = None
+                            continue
+                        if (state.get('has_food')
+                                and eat_tap_retries >= 2
+                                and swim_escape_attempts < 3
+                                and hasattr(runtime, 'send_key')):
+                            # Blocked from eating (e.g. swimming in water after retreat):
+                            # step/swim onto dry ground and retry eating & drinking!
+                            swim_escape_attempts += 1
+                            from .constants import VK_W
+                            from .navigation import turn_to
+                            if swim_escape_attempts >= 2:
+                                turn_off = 3.14159 if swim_escape_attempts == 2 else 1.5708
+                                target_h = (float(state.get('facing', 0.0)) + turn_off) % 6.2831853
+                                turn_to(
+                                    target_h, state, read=_read_resilient, send=runtime.send_key,
+                                    allowed=lambda s: runtime.running and not s['dead'] and not s['combat'],
+                                    tolerance=0.22, timeout=1.8, clock=runtime.clock, sleep=runtime.sleep,
+                                )
+                            move_s = 1.8 if swim_escape_attempts == 1 else 2.2
+                            with TimedKey(lambda down: runtime.send_key(VK_W, down), move_s) as w_lease:
+                                while not w_lease.expired.wait(0.05):
+                                    state = _read_resilient()
+                                    if state['dead'] or state['combat'] or not runtime.running:
+                                        break
+                            runtime.sleep(0.25)
+                            state = _read_resilient()
+                            if state['dead'] or state['combat']:
+                                return state
+                            ate = False
+                            eat_tapped_at = None
+                            eat_tap_retries = 0
+                            drank = False
+                            drink_tapped_at = None
+                            drink_tap_retries = 0
                             continue
                 elif (auto_conjure and not conjured_food
                         and eat_tapped_at is not None

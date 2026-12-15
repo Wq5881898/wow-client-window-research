@@ -672,6 +672,9 @@ class TestPhase2P0(unittest.TestCase):
                     has_water=False, has_food=True, drinking=False, eating=False,
                 )
 
+            def phase(self, _name):
+                pass
+
             def clock(self):
                 return clk()
 
@@ -1082,6 +1085,56 @@ class TestPhase2P0(unittest.TestCase):
         self.assertTrue(plan['slope_ok'])
         self.assertEqual(plan['exclusion_hits'], 0)
         self.assertIsNotNone(plan['bypass_used'])
+
+    def test_rest_until_ready_escapes_water_when_swimming_blocks_eat_drink(self):
+        from wowclient.constants import VK_W
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        moved_w = [False]
+        taps = []
+
+        class _FakeRT:
+            running = True
+            observed_max_power = 2000
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += dt
+
+            def tap_key(self, vk):
+                taps.append(vk)
+
+            def send_key(self, vk, down):
+                if vk == VK_W and down:
+                    moved_w[0] = True
+
+            def read(self):
+                now[0] += 0.35
+                # While in water (before VK_W), eating/drinking fails to activate;
+                # once VK_W steps onto dry land, tapping water activates drinking & restores MP!
+                on_land = moved_w[0]
+                return _frame(
+                    health=1297,
+                    max_health=1297,
+                    power=2000 if (on_land and len(taps) >= 3) else 600,
+                    consumables_telemetry=True,
+                    has_water=True,
+                    has_food=True,
+                    drinking=bool(on_land and len(taps) >= 3),
+                    eating=False,
+                )
+
+        rt = _FakeRT()
+        bar = ActionBarConfig(water_key=0x39, food_key=0x30)
+        st = rest_until_ready(rt, min_mana=1500, action_bar=bar, timeout=15.0, buff_verify_s=0.5)
+        self.assertTrue(moved_w[0], 'Expected rest_until_ready to move out of water via VK_W when drinking failed twice')
+        self.assertGreaterEqual(st['power'], 1500)
 
 
 if __name__ == '__main__':
