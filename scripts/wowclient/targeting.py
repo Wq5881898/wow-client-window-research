@@ -1202,8 +1202,8 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
             # and mana is below 95% — zero extra downtime, tops off mana while eating!
             free_drink_while_eating = bool(
                 need_hp
-                and max_power > 0
-                and state['power'] * 100 < 95 * max_power
+                and max_mp > 0
+                and state['power'] * 100 < 95 * max_mp
                 and (not has_tel or state.get('has_water'))
             )
             if (need_mp or need_conjure_water or free_drink_while_eating) and bar.water_key is not None:
