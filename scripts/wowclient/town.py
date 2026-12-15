@@ -2638,13 +2638,15 @@ def free_bag_slot_destroy_grey(
     scanner=None,
     scanner_mode='builtin_addon',
     protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
+    allow_cheap_white_fallback=True,
     budget_s=25.0,
 ):
-    """Emergency field bag-slot recovery: destroy 1 lowest-value grey (quality == 0) item.
+    """Emergency field bag-slot recovery: destroy 1 lowest-value grey (quality == 0) item,
+    falling back to 1 lowest-value non-quest/non-bound/non-conjured white junk item (quality == 1)
+    when zero grey items exist and `allow_cheap_white_fallback=True` (HR-001).
 
-    Used when bags are 80/80 full in the field and Conjure Water/Food cannot create
-    consumables. Strictly limited to `sell_profile='conservative'` (Poor quality == 0
-    non-protected items only) and picks the lowest total vendor value stack.
+    Hard red-line: NEVER destroys hearthstone, conjured water/food/gems, quest items,
+    bound items, protected IDs, or green/blue/epic items (quality >= 2).
     """
     started = runtime.clock()
     deadline = started + budget_s
@@ -2672,7 +2674,8 @@ def free_bag_slot_destroy_grey(
         bag_slots = mstatus.get('bag_slots', [16, 0, 0, 0, 0])
         bag_bar_coords = sc.read_bag_bar_coords()
 
-        candidates = []
+        grey_candidates = []
+        white_candidates = []
         for bag_idx in range(5):
             if bag_idx >= len(bag_slots) or bag_slots[bag_idx] <= 0:
                 continue
@@ -2681,21 +2684,39 @@ def free_bag_slot_destroy_grey(
                 return rec
             scan = sc.scan_bag(bag_idx)
             for item in scan.get('items', ()):
-                ok, _reason = is_sellable_junk_item(
+                q = int(item.get('quality', -1) if item.get('quality') is not None else -1)
+                iid = int(item.get('item_id', 0) or 0)
+                if iid in protected_item_ids or item.get('is_quest') or item.get('is_conjured') or item.get('is_bound'):
+                    continue
+                ok_grey, _reason = is_sellable_junk_item(
                     item,
                     protected_item_ids=protected_item_ids,
                     sell_profile='conservative',
                 )
-                if ok and item.get('quality') == 0:
-                    total_val = int(item.get('unit_sell_price', 0) or 0) * max(1, int(item.get('count', 1) or 1))
-                    candidates.append((total_val, bag_idx, item))
+                total_val = int(item.get('unit_sell_price', 0) or 0) * max(1, int(item.get('count', 1) or 1))
+                if ok_grey and q == 0:
+                    grey_candidates.append((total_val, bag_idx, item))
+                elif allow_cheap_white_fallback and q == 1 and int(item.get('unit_sell_price', 0) or 0) > 0:
+                    ok_white, _w_reason = is_sellable_junk_item(
+                        item,
+                        protected_item_ids=protected_item_ids,
+                        sell_profile='aggressive_leveling',
+                    )
+                    if ok_white:
+                        white_candidates.append((total_val, bag_idx, item))
 
-        if not candidates:
-            rec['result'] = 'no_grey_item_found'
+        if grey_candidates:
+            grey_candidates.sort(key=lambda t: (t[0], t[1], t[2].get('slot', 0)))
+            _val, target_bag, _target_item = grey_candidates[0]
+            destroy_tier = 'grey'
+        elif white_candidates:
+            white_candidates.sort(key=lambda t: (t[0], t[1], t[2].get('slot', 0)))
+            _val, target_bag, _target_item = white_candidates[0]
+            destroy_tier = 'cheap_white'
+        else:
+            rec['result'] = 'no_destroyable_item_found'
             return rec
-
-        candidates.sort(key=lambda t: (t[0], t[1], t[2].get('slot', 0)))
-        _val, target_bag, _target_item = candidates[0]
+        rec['tier'] = destroy_tier
 
         open_mask = int(mstatus.get('open_bags_mask', 0))
         for other_b in range(5):
@@ -2766,25 +2787,30 @@ def free_bag_slot_destroy_grey(
 
         confirm_ok = False
         popup_hash = name_hash('StaticPopup1Button1')
-        for cand_y in (232, 226, 238, 220, 244):
-            if runtime.clock() >= deadline or not runtime.running:
-                break
-            c_res = aim_and_click(
-                screen_to_raw_ui(960, cand_y),
-                read=lambda: _read_advancing(runtime),
-                move_rel=runtime.move_mouse_rel,
-                click=lambda: runtime.click_mouse('left', hold_s=0.06),
-                active=_active_ui(runtime),
-                focus_check=lambda s: s.get('mouse_focus_hash') == popup_hash,
-                tolerance=5.0,
-                max_steps=24,
-                budget=min(2.5, max(0.5, deadline - runtime.clock())),
-                strip_nudge=_strip_nudge(runtime),
-                clock=runtime.clock,
-                sleep=runtime.sleep,
-            )
-            if c_res.ok:
-                confirm_ok = True
+        # StaticPopup1Button1 ("Okay") sits LEFT of screen center (x ~ 860..910 on 1920x1080);
+        # scanning only x=960 previously landed in the gap between Button1 and Button2!
+        for cand_y in (232, 224, 240, 214, 248):
+            for cand_x in (885, 860, 910, 935, 960):
+                if runtime.clock() >= deadline or not runtime.running:
+                    break
+                c_res = aim_and_click(
+                    screen_to_raw_ui(cand_x, cand_y),
+                    read=lambda: _read_advancing(runtime),
+                    move_rel=runtime.move_mouse_rel,
+                    click=lambda: runtime.click_mouse('left', hold_s=0.06),
+                    active=_active_ui(runtime),
+                    focus_check=lambda s: s.get('mouse_focus_hash') == popup_hash,
+                    tolerance=5.0,
+                    max_steps=20,
+                    budget=min(1.6, max(0.4, deadline - runtime.clock())),
+                    strip_nudge=_strip_nudge(runtime),
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                )
+                if c_res.ok:
+                    confirm_ok = True
+                    break
+            if confirm_ok or runtime.clock() >= deadline or not runtime.running:
                 break
 
         if opened_here and runtime.clock() < deadline:
@@ -2814,7 +2840,7 @@ def free_bag_slot_destroy_grey(
         )
         if rec['bag_items_after'] < rec['bag_items_before']:
             rec['ok'] = True
-            rec['result'] = 'destroyed_grey_item'
+            rec['result'] = f'destroyed_{destroy_tier}_item'
         else:
             rec['result'] = 'bag_count_unchanged'
         return rec

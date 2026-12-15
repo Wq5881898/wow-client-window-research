@@ -597,6 +597,8 @@ class PatrolConfig:
     hazard_avoid_s: float = 45.0
     stop_at_level: int = None
     bag_full_limit: int = 0
+    max_bag_slots: int = 80
+    reserve_consumable_slots: int = 2
     max_consecutive_stalls: int = 4
     max_transient_recoveries: int = 3
     enable_weave: bool = False
@@ -1487,6 +1489,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
 
     def safe_loot_after_kill(guid, cur_after):
         """Loot corpse while isolating transient cursor strip-occlusion errors from patrol crash."""
+        if (cfg.reserve_consumable_slots > 0
+                and cfg.max_bag_slots > 0
+                and int(cur_after.get('bag_items', 0) or 0) >= (cfg.max_bag_slots - cfg.reserve_consumable_slots)):
+            summary['loot_results']['skipped_bag_reserve'] = summary['loot_results'].get('skipped_bag_reserve', 0) + 1
+            return 'skipped_bag_reserve', cur_after
         summary['loot_attempts'] += 1
         try:
             loot_rec = loot_corpse_by_guid(

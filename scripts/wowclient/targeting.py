@@ -1074,11 +1074,12 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
     conjured_food = False
     conjured_water = False
     conjured_mana_gem = False
-    freed_bag_slot_attempted = False
+    freed_bag_slot_attempts = 0
+    max_free_bag_slot_attempts = 2
 
     def _maybe_free_bag_slot(cur_state):
-        nonlocal freed_bag_slot_attempted
-        if freed_bag_slot_attempted or bag_full_slots <= 0:
+        nonlocal freed_bag_slot_attempts
+        if freed_bag_slot_attempts >= max_free_bag_slot_attempts or bag_full_slots <= 0:
             return cur_state
         if int(cur_state.get('bag_items', 0) or 0) < bag_full_slots:
             return cur_state
@@ -1088,11 +1089,22 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
             fn = free_bag_slot_destroy_grey
         if fn is None:
             return cur_state
-        freed_bag_slot_attempted = True
+        freed_bag_slot_attempts += 1
+        rec_log = None
         try:
-            fn(runtime)
-        except Exception:
-            pass
+            res = fn(runtime)
+            rec_log = res if isinstance(res, dict) else {'ok': bool(res), 'result': str(res)}
+        except Exception as exc:
+            rec_log = {'ok': False, 'result': 'exception', 'error': repr(exc)}
+        # Never swallow failures silently (HR-001): persist explicit telemetry on runtime.
+        events_list = getattr(runtime, 'bag_slot_recovery_events', None)
+        if isinstance(events_list, list):
+            events_list.append(rec_log)
+        else:
+            try:
+                setattr(runtime, 'bag_slot_recovery_events', [rec_log])
+            except Exception:
+                pass
         return _read_resilient()
 
     while runtime.running and runtime.clock() < deadline:

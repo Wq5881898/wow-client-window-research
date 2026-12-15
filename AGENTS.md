@@ -1,5 +1,6 @@
 # 客户端项目工作约定
 
+- **最高优先级硬规则总表（Agent 无关）**：所有修改、路线规划与实机运行前，必须先核对 `docs/用户硬规则与代码映射清册.md`（含 P0/P1 规则、代码映射、单测与实机状态）；新增用户硬规则必须同步回写该清册与代码测试，不以口头记忆或仅写进 `AGENTS.md` 作为兜底。
 - 仅维护窗口、截图、Lua只读探针与Python客户端驱动。
 - pure-network/是独立工程，禁止修改或加入父仓库；父.gitignore保留/pure-network/。
 - results/恢复冲突不覆盖；见docs/client_restore_conflicts.json。不要整体清理results。

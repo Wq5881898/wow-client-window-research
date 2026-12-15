@@ -1183,6 +1183,99 @@ class TestPhase2P0(unittest.TestCase):
         self.assertFalse(wilderness_counterattack_target(elite, max_level_delta=2, target_max_hp=2600))
         self.assertFalse(wilderness_counterattack_target(rare_elite, max_level_delta=2, target_max_hp=2600))
 
+    def test_free_bag_slot_falls_back_to_cheap_white_and_protects_green_quest_hearth(self):
+        from wowclient.town import free_bag_slot_destroy_grey
+
+        def _run_case(items):
+            now = [0.0]
+            bag_cnt = [80]
+
+            class _FakeRT:
+                running = True
+                def clock(self): return now[0]
+                def sleep(self, dt): now[0] += dt
+                def read(self, **_kw):
+                    now[0] += 0.1
+                    return _frame(sequence=int(now[0] * 10), game_ms=int(now[0] * 1000), bag_items=bag_cnt[0], dead=False, combat=False, game_menu=False)
+                def move_mouse_rel(self, dx, dy, **_kw): pass
+                def click_mouse(self, *_a, **_kw): pass
+
+            class _FakeScanner:
+                def setup(self): return {'ok': True}
+                def teardown(self): pass
+                def read_merchant_status(self): return {'bag_slots': [16, 0, 0, 0, 0], 'open_bags_mask': 1}
+                def read_bag_bar_coords(self): return {}
+                def scan_bag(self, bag_idx):
+                    return {'frame_idx': 1, 'close_xy': (100, 100), 'items': items if bag_idx == 0 else []}
+
+            class _OkClick:
+                ok = True
+
+            def _fake_aim(*_a, **_kw):
+                bag_cnt[0] = 79
+                return _OkClick()
+
+            with mock.patch('wowclient.town.click_named_button', return_value={'ok': True}), \
+                 mock.patch('wowclient.town.aim_and_click', side_effect=_fake_aim):
+                return free_bag_slot_destroy_grey(_FakeRT(), scanner=_FakeScanner(), allow_cheap_white_fallback=True)
+
+        # Case 1: Zero grey items -> must pick cheapest non-quest/non-bound/non-conjured white junk (item 5002 @ 12c),
+        # NEVER hearthstone (6948), quest, bound, conjured, or green (quality=2).
+        white_only = [
+            dict(bag=0, slot=1, item_idx=1, raw_x=10, raw_y=10, item_id=6948, quality=1, count=1, unit_sell_price=1, is_bound=True),
+            dict(bag=0, slot=2, item_idx=2, raw_x=10, raw_y=10, item_id=5000, quality=1, count=1, unit_sell_price=5, is_quest=True),
+            dict(bag=0, slot=3, item_idx=3, raw_x=10, raw_y=10, item_id=5001, quality=2, count=1, unit_sell_price=8),
+            dict(bag=0, slot=4, item_idx=4, raw_x=10, raw_y=10, item_id=5002, quality=1, count=1, unit_sell_price=12),
+            dict(bag=0, slot=5, item_idx=5, raw_x=10, raw_y=10, item_id=5003, quality=1, count=2, unit_sell_price=50),
+            dict(bag=0, slot=6, item_idx=6, raw_x=10, raw_y=10, item_id=5004, quality=1, count=1, unit_sell_price=1, is_conjured=True),
+        ]
+        r1 = _run_case(white_only)
+        self.assertTrue(r1['ok'], r1)
+        self.assertEqual(r1['tier'], 'cheap_white')
+        self.assertEqual(r1['destroyed']['item_id'], 5002)
+
+        # Case 2: Grey item exists -> strictly prioritizes grey (item 6001) even if pricier than white (item 5002).
+        mixed = white_only + [
+            dict(bag=0, slot=7, item_idx=7, raw_x=10, raw_y=10, item_id=6001, quality=0, count=1, unit_sell_price=80),
+        ]
+        r2 = _run_case(mixed)
+        self.assertTrue(r2['ok'], r2)
+        self.assertEqual(r2['tier'], 'grey')
+        self.assertEqual(r2['destroyed']['item_id'], 6001)
+
+    def test_patrol_reserve_consumable_slots_default_and_explicit_recovery_log(self):
+        from wowclient.patrol import PatrolConfig
+        from wowclient.targeting import rest_until_ready
+
+        cfg = PatrolConfig(waypoints=((0.5, 0.5),), bounds_box=(0.4, 0.6, 0.4, 0.6))
+        self.assertEqual(cfg.reserve_consumable_slots, 2)
+        self.assertEqual(cfg.max_bag_slots, 80)
+
+        now = [0.0]
+        class _FakeRT:
+            running = True
+            observed_max_power = 2000
+            def phase(self, _n): pass
+            def clock(self): return now[0]
+            def sleep(self, dt): now[0] += dt
+            def tap_key(self, _vk): pass
+            def read(self, **_kw):
+                now[0] += 0.5
+                return _frame(level=40, health=1200, max_health=1200, power=1200, bag_items=80,
+                              consumables_telemetry=True, has_water=False, has_food=True,
+                              known_spells=(5504,))
+
+        rt = _FakeRT()
+        def _boom(_rt):
+            raise RuntimeError('simulated_bag_scan_error')
+
+        rest_until_ready(rt, min_mana=1500, use_consumables=True, auto_conjure=True,
+                         action_bar=ActionBarConfig(water_key=0x39, conjure_water_key=0x73),
+                         free_bag_slot_fn=_boom, timeout=3.0)
+        events = getattr(rt, 'bag_slot_recovery_events', [])
+        self.assertTrue(events, 'Expected free_bag_slot exception to be explicitly logged on runtime')
+        self.assertEqual(events[0]['result'], 'exception')
+
 
 if __name__ == '__main__':
     unittest.main()
