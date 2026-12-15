@@ -2806,15 +2806,22 @@ def free_bag_slot_destroy_grey(
         if backend is not None and hasattr(backend, 'mouse_button'):
             backend.mouse_button('left', True)
             try:
-                runtime.sleep(0.12)
-                for _ in range(6):
-                    runtime.move_mouse_rel(-110, -45, require_fresh=False)
+                runtime.sleep(0.15)
+                for _ in range(8):
+                    runtime.move_mouse_rel(-65, -35, require_fresh=False)
                     runtime.sleep(0.05)
-                runtime.sleep(0.12)
+                runtime.sleep(0.15)
             finally:
                 backend.mouse_button('left', False)
+            runtime.sleep(0.20)
+            # In WoW 3.3.5a, releasing a bag-item drag over WorldFrame sometimes leaves the item
+            # on the cursor until a fresh LeftClick on WorldFrame triggers DELETE_ITEM.
+            st_after_drag = _read_advancing(runtime)
+            rec['after_drag_focus'] = st_after_drag.get('mouse_focus_hash')
+            if st_after_drag.get('mouse_focus_hash') == name_hash('WorldFrame'):
+                runtime.click_mouse('left', hold_s=0.06)
             rec['drop_ok'] = True
-            rec['drop_reason'] = 'real_drag_released'
+            rec['drop_reason'] = 'real_drag_and_world_click'
         else:
             # Unit-test fallback when mock runtime has no raw input_backend
             drop_raw = screen_to_raw_ui(960, 420)
