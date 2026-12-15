@@ -945,17 +945,33 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
         if nova_tracker is None or not nova_tracker.ready(state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
             return False, 'nova_not_ready', state, rec
 
-        nova_res = try_hotkey_nova(
-            state,
-            read=read,
-            send=send,
-            allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
-            tracker=nova_tracker,
-            action_bar=bar,
-            clock=clock,
-            sleep=sleep,
-            lease_type=lease_type,
-        )
+        # Retry Frost Nova across a brief 1.6s GCD window if an instant cast (e.g. Fire Blast)
+        # just triggered GCD (`last_error_reason == 3`) so healthy 2-mob fights don't falsely retreat.
+        nova_res = None
+        gcd_deadline = clock() + 1.65
+        for _gcd_try in range(4):
+            nova_res = try_hotkey_nova(
+                state,
+                read=read,
+                send=send,
+                allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                tracker=nova_tracker,
+                action_bar=bar,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            state = nova_res.get('after', state)
+            if nova_res.get('succeeded') or not running() or state.get('dead') or not state.get('combat'):
+                break
+            if abort_fn is not None and abort_fn(state):
+                break
+            if clock() >= gcd_deadline:
+                break
+            # Clear temporary failed_backoff_s only while riding out a 1.5s GCD collision
+            nova_tracker.retry_after_mono = -1e9
+            sleep(0.35)
+            state = read()
         state = nova_res['after']
         rec['nova'] = nova_res
         if not nova_res.get('succeeded'):

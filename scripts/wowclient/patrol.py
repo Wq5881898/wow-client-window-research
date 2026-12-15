@@ -614,7 +614,7 @@ class PatrolConfig:
     cautious_scan_alternating: bool = True
     cautious_scan_close_in_s: float = 2.2
     enable_nameplate_scan: bool = False
-    nameplate_scan_interval_s: float = 0.85
+    nameplate_scan_interval_s: float = 0.35
     nameplate_ignore_guid_s: float = 15.0
     nameplate_ignore_xy_s: float = 5.0
     skip_arrival_settle: bool = False

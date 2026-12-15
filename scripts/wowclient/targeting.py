@@ -262,7 +262,8 @@ def probe_visual_target(runtime, image, *, expected_name_hash=None,
 def detect_enemy_nameplates(
     image,
     *,
-    region=(0, 60, 1920, 625),
+    region=(0, 60, 1920, 658),
+    extra_regions=((1150, 740, 1920, 900),),
     min_width=24,
     max_width=220,
     min_height=5,
@@ -275,7 +276,8 @@ def detect_enemy_nameplates(
 ):
     """Detect Red (hostile) and Yellow (neutral) WoW 3.3.5a enemy nameplates in an already-captured frame.
 
-    Strictly scans `region` above the 7px telemetry strip (`y <= 625`) and excludes green friendly bars.
+    Scans `region` above the 7px telemetry strip (`y <= 658`) plus clean lower-right world space
+    (`extra_regions`, avoiding left chat/telemetry and bottom action bars), excluding green friendly bars.
     Returns list of dicts sorted by priority (closer & more centered first, with `prefer_side` tie-break
     when left and right flanks both show nameplates within 80 score points).
     """
@@ -288,90 +290,92 @@ def detect_enemy_nameplates(
     if arr.ndim != 3 or arr.shape[2] < 3:
         return []
     h_img, w_img = arr.shape[:2]
-    x0 = max(0, min(w_img, int(region[0])))
-    y0 = max(0, min(h_img, int(region[1])))
-    x1 = max(x0, min(w_img, int(region[2])))
-    y1 = max(y0, min(h_img, int(region[3])))
-    if x1 - x0 < min_width or y1 - y0 < min_height:
-        return []
-
-    crop = arr[y0:y1, x0:x1, :3].astype(np.int16)
-    r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
-
-    # WoW 3.3.5a nameplate health bar RGB signatures calibrated on live 1920x1080 frames
-    # (accounts for the glossy highlight sheen where red bars have G/B in 47..78 and yellow
-    # bars have B up to ~95, while strictly excluding green friendly bars & brown swamp terrain).
-    red_mask = (r >= 175) & (g <= 95) & (b <= 95) & ((r - g) >= 115) & ((r - b) >= 115)
-    yellow_mask = (r >= 180) & (g >= 165) & (b <= 105) & ((r - b) >= 95) & ((g - b) >= 85)
-
+    all_regions = [region] + list(extra_regions or ())
     candidates = []
-    for kind, mask in (('red', red_mask), ('yellow', yellow_mask)):
-        row_counts = mask.sum(axis=1)
-        active_rows = np.where(row_counts >= min_width)[0]
-        if active_rows.size == 0:
+    for reg in all_regions:
+        x0 = max(0, min(w_img, int(reg[0])))
+        y0 = max(0, min(h_img, int(reg[1])))
+        x1 = max(x0, min(w_img, int(reg[2])))
+        y1 = max(y0, min(h_img, int(reg[3])))
+        if x1 - x0 < min_width or y1 - y0 < min_height:
             continue
-        # Group contiguous active rows into vertical bands (potential nameplate bars).
-        bands = []
-        b_start = int(active_rows[0])
-        b_prev = b_start
-        for ry in active_rows[1:]:
-            ry_i = int(ry)
-            if ry_i <= b_prev + 2:
-                b_prev = ry_i
-            else:
-                bands.append((b_start, b_prev))
-                b_start = b_prev = ry_i
-        bands.append((b_start, b_prev))
 
-        for by0, by1 in bands:
-            bh = by1 - by0 + 1
-            if not (min_height <= bh <= max_height):
+        crop = arr[y0:y1, x0:x1, :3].astype(np.int16)
+        r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+
+        # WoW 3.3.5a nameplate health bar RGB signatures calibrated on live 1920x1080 frames
+        # (accounts for the glossy highlight sheen where red bars have G/B in 47..78 and yellow
+        # bars have B up to ~95, while strictly excluding green friendly bars & brown swamp terrain).
+        red_mask = (r >= 175) & (g <= 95) & (b <= 95) & ((r - g) >= 115) & ((r - b) >= 115)
+        yellow_mask = (r >= 180) & (g >= 165) & (b <= 105) & ((r - b) >= 95) & ((g - b) >= 85)
+
+        for kind, mask in (('red', red_mask), ('yellow', yellow_mask)):
+            row_counts = mask.sum(axis=1)
+            active_rows = np.where(row_counts >= min_width)[0]
+            if active_rows.size == 0:
                 continue
-            band_slice = mask[by0:by1 + 1, :]
-            col_hits = band_slice.sum(axis=0) >= max(2, int(bh * 0.5))
-            active_cols = np.where(col_hits)[0]
-            if active_cols.size < min_width:
-                continue
-            # Split into horizontal runs so two side-by-side nameplates on the same row are separated.
-            runs = []
-            c_start = int(active_cols[0])
-            c_prev = c_start
-            for cx in active_cols[1:]:
-                cx_i = int(cx)
-                if cx_i <= c_prev + 4:
-                    c_prev = cx_i
+            # Group contiguous active rows into vertical bands (potential nameplate bars).
+            bands = []
+            b_start = int(active_rows[0])
+            b_prev = b_start
+            for ry in active_rows[1:]:
+                ry_i = int(ry)
+                if ry_i <= b_prev + 2:
+                    b_prev = ry_i
                 else:
-                    runs.append((c_start, c_prev))
-                    c_start = c_prev = cx_i
-            runs.append((c_start, c_prev))
+                    bands.append((b_start, b_prev))
+                    b_start = b_prev = ry_i
+            bands.append((b_start, b_prev))
 
-            for rx0, rx1 in runs:
-                bw = rx1 - rx0 + 1
-                if not (min_width <= bw <= max_width):
+            for by0, by1 in bands:
+                bh = by1 - by0 + 1
+                if not (min_height <= bh <= max_height):
                     continue
-                fill = float(band_slice[:, rx0:rx1 + 1].mean())
-                if fill < min_fill_ratio:
+                band_slice = mask[by0:by1 + 1, :]
+                col_hits = band_slice.sum(axis=0) >= max(2, int(bh * 0.5))
+                active_cols = np.where(col_hits)[0]
+                if active_cols.size < min_width:
                     continue
-                sc_x = x0 + int((rx0 + rx1) * 0.5)
-                sc_y = y0 + int((by0 + by1) * 0.5)
-                # Exclude only top-left unit frames (player/target HP bars) and top-right minimap.
-                if (sc_x < 540 and sc_y < 125) or (sc_x > 1680 and sc_y < 230):
-                    continue
-                if any(math.hypot(sc_x - ix, sc_y - iy) <= ignore_radius for ix, iy in ignored_points):
-                    continue
-                side = 'left' if sc_x < (w_img * 0.5) else 'right'
-                # Closer (larger y) and more centered (smaller |dx|) yields lower score.
-                base_score = (y1 - sc_y) * 1.4 + abs(sc_x - (w_img * 0.5)) * 0.6
-                tie_bonus = -40.0 if (prefer_side and side == prefer_side) else 0.0
-                candidates.append(dict(
-                    x=sc_x,
-                    y=sc_y,
-                    w=bw,
-                    h=bh,
-                    kind=kind,
-                    side=side,
-                    score=round(base_score + tie_bonus, 1),
-                ))
+                # Split into horizontal runs so two side-by-side nameplates on the same row are separated.
+                runs = []
+                c_start = int(active_cols[0])
+                c_prev = c_start
+                for cx in active_cols[1:]:
+                    cx_i = int(cx)
+                    if cx_i <= c_prev + 4:
+                        c_prev = cx_i
+                    else:
+                        runs.append((c_start, c_prev))
+                        c_start = c_prev = cx_i
+                runs.append((c_start, c_prev))
+
+                for rx0, rx1 in runs:
+                    bw = rx1 - rx0 + 1
+                    if not (min_width <= bw <= max_width):
+                        continue
+                    fill = float(band_slice[:, rx0:rx1 + 1].mean())
+                    if fill < min_fill_ratio:
+                        continue
+                    sc_x = x0 + int((rx0 + rx1) * 0.5)
+                    sc_y = y0 + int((by0 + by1) * 0.5)
+                    # Exclude only top-left unit frames (player/target HP bars) and top-right minimap.
+                    if (sc_x < 540 and sc_y < 125) or (sc_x > 1680 and sc_y < 230):
+                        continue
+                    if any(math.hypot(sc_x - ix, sc_y - iy) <= ignore_radius for ix, iy in ignored_points):
+                        continue
+                    side = 'left' if sc_x < (w_img * 0.5) else 'right'
+                    # Closer (larger y) and more centered (smaller |dx|) yields lower score.
+                    base_score = (900 - sc_y) * 1.4 + abs(sc_x - (w_img * 0.5)) * 0.6
+                    tie_bonus = -40.0 if (prefer_side and side == prefer_side) else 0.0
+                    candidates.append(dict(
+                        x=sc_x,
+                        y=sc_y,
+                        w=bw,
+                        h=bh,
+                        kind=kind,
+                        side=side,
+                        score=round(base_score + tie_bonus, 1),
+                    ))
 
     candidates.sort(key=lambda c: c['score'])
     return candidates[:max_results]
