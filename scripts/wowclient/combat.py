@@ -1724,17 +1724,14 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             sleep(0.04)
             continue
 
-        # Cone of Cold on first melee hit: require that OUR CURRENT TARGET `guid` actually
-        # struck us in melee (never fire at 20-30 yd on a ranged spit/poison tick!).
-        # When valid `target_distance` is known (`0 < dist < 500`), strictly require `dist <= 9.5`.
-        # When `target_distance` is unavailable, require actual HP loss (`health < initial_player_hp`)
-        # plus >= 2 casts or >= 3.5s elapsed so pull-range ranged ticks never trigger empty CoC.
-        _coc_dist = float(state.get('target_distance', 0.0) or 0.0)
-        _coc_has_dist = (0.0 < _coc_dist < 500.0)
-        _coc_dist_ok = (_coc_dist <= 9.5) if _coc_has_dist else (state.get('health', 0) < initial_player_hp)
+        # Cone of Cold on first hit from our current target: purely triggered after our
+        # current target (`guid`) actually attacks us (`attacker_serial` advanced AND
+        # `attacker_guid == guid` AND player HP dropped below `initial_player_hp`).
+        # No `target_distance` gate — honors the user-defined "受攻击后再放" rule.
         _coc_target_hit = (
             int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial
             and state.get('attacker_guid') == guid
+            and int(state.get('health', 0) or 0) < initial_player_hp
         )
         if (bar.cone_of_cold_key is not None
                 and not coc_used_on_melee
@@ -1743,7 +1740,6 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 and not state.get('target_casting')
                 and state.get('spell_range') == 1
                 and state.get('power', 0) >= bar.cone_of_cold_min_mana
-                and _coc_dist_ok
                 and _coc_target_hit):
             coc_ready_at = cooldowns.get('cone_of_cold_ready_at', -1e9)
             if clock() >= coc_ready_at:

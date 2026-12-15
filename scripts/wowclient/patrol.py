@@ -2123,7 +2123,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         token = (state['sequence'], state['game_ms'])
         found_candidate = None
         progress_pos = origin
-        next_progress_check = runtime.clock() + 1.0
+        next_progress_check = runtime.clock() + 0.45
         stalled = False
         awaiting_tab_sample = False
         leg_started = runtime.clock()
@@ -2235,11 +2235,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         break
 
                 if now >= next_progress_check:
-                    if world_dist(progress_pos, xy(t), ELWYNN_XY_RATIO) < 0.00008:
+                    if world_dist(progress_pos, xy(t), ELWYNN_XY_RATIO) < 0.00004:
                         stalled = True
                         break
                     progress_pos = xy(t)
-                    next_progress_check = now + 1.0
+                    next_progress_check = now + 0.45
 
                 if cfg.enable_weave and t['speed'] > 0 and not lease.expired.is_set():
                     if weave_pending_return is not None and now >= weave_pending_return[1]:

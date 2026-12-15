@@ -259,8 +259,8 @@ def detect_enemy_nameplates(
     image,
     *,
     region=(180, 160, 1740, 625),
-    min_width=70,
-    max_width=155,
+    min_width=24,
+    max_width=220,
     min_height=5,
     max_height=18,
     min_fill_ratio=0.65,
@@ -294,9 +294,11 @@ def detect_enemy_nameplates(
     crop = arr[y0:y1, x0:x1, :3].astype(np.int16)
     r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
 
-    # WoW 3.3.5a nameplate health bar RGB signatures (strictly excludes green friendly bars & muddy terrain).
-    red_mask = (r >= 170) & (g <= 55) & (b <= 55) & ((r - g) >= 115)
-    yellow_mask = (r >= 180) & (g >= 165) & (b <= 65) & ((r - b) >= 115) & ((g - b) >= 100)
+    # WoW 3.3.5a nameplate health bar RGB signatures calibrated on live 1920x1080 frames
+    # (accounts for the glossy highlight sheen where red bars have G/B in 47..78 and yellow
+    # bars have B up to ~95, while strictly excluding green friendly bars & brown swamp terrain).
+    red_mask = (r >= 175) & (g <= 95) & (b <= 95) & ((r - g) >= 115) & ((r - b) >= 115)
+    yellow_mask = (r >= 180) & (g >= 165) & (b <= 105) & ((r - b) >= 95) & ((g - b) >= 85)
 
     candidates = []
     for kind, mask in (('red', red_mask), ('yellow', yellow_mask)):

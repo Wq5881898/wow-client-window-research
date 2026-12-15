@@ -442,7 +442,7 @@ class ActionBarConfig:
     conjure_water_spell: int = SPELL_CONJURE_WATER
     conjure_food_key: Any = VK_F5
     conjure_food_spell: int = SPELL_CONJURE_FOOD
-    frost_nova_key: Any = VK_7
+    frost_nova_key: Any = VK_4
     frost_nova_spell: int = SPELL_FROST_NOVA
     fire_blast_key: Any = VK_8
     fire_blast_spell: int = SPELL_FIRE_BLAST
