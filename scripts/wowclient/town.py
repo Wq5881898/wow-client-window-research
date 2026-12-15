@@ -2738,18 +2738,18 @@ def free_bag_slot_destroy_grey(
         rec['tier'] = destroy_tier
 
         open_mask = int(mstatus.get('open_bags_mask', 0))
-        for other_b in range(5):
-            if other_b != target_bag and (open_mask & (1 << other_b)):
-                _toggle_bag_via_bar(runtime, other_b, bag_bar_coords, budget=min(3.5, max(0.5, deadline - runtime.clock())))
-        mstatus = sc.read_merchant_status()
-        open_mask = int(mstatus.get('open_bags_mask', 0))
         opened_here = False
+        # Open target_bag BEFORE closing other bags so open_bags_mask() never drops to 0
+        # in the field (which would hide WowProbeTown.lua's read-only micro-strip).
         if not (open_mask & (1 << target_bag)):
             open_res = _toggle_bag_via_bar(runtime, target_bag, bag_bar_coords, budget=min(4.0, max(0.5, deadline - runtime.clock())))
             if not open_res.get('ok'):
                 rec['result'] = 'bag_open_' + open_res.get('reason', 'failed')
                 return rec
             opened_here = True
+        for other_b in range(5):
+            if other_b != target_bag and (open_mask & (1 << other_b)):
+                _toggle_bag_via_bar(runtime, other_b, bag_bar_coords, budget=min(3.5, max(0.5, deadline - runtime.clock())))
 
         bag_scan = sc.scan_bag(target_bag)
         frame_idx = bag_scan.get('frame_idx', 0)
