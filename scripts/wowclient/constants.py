@@ -442,7 +442,7 @@ class ActionBarConfig:
     conjure_water_spell: int = SPELL_CONJURE_WATER
     conjure_food_key: Any = VK_F5
     conjure_food_spell: int = SPELL_CONJURE_FOOD
-    frost_nova_key: Any = VK_4
+    frost_nova_key: Any = VK_7
     frost_nova_spell: int = SPELL_FROST_NOVA
     fire_blast_key: Any = VK_8
     fire_blast_spell: int = SPELL_FIRE_BLAST
@@ -462,7 +462,7 @@ class ActionBarConfig:
     blink_cooldown_s: float = 15.5
     blink_min_mana: int = 70
     blink_min_level: int = 20
-    icy_veins_key: Any = VK_OEM_PLUS
+    icy_veins_key: Any = VK_4
     icy_veins_spell: int = SPELL_ICY_VEINS
     icy_veins_cooldown_s: float = 180.0
     icy_veins_duration_s: float = 20.0
