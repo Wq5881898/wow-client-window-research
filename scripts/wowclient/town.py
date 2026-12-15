@@ -2723,6 +2723,10 @@ def free_bag_slot_destroy_grey(
                     )
                     if ok_white:
                         white_candidates.append((total_val, bag_idx, item))
+            # Fast-path: as soon as we find any grey item in an earlier bag, stop scanning remaining bags
+            # so field recovery finishes in ~5-8s instead of waiting ~30s for all 5 bags.
+            if grey_candidates:
+                break
 
         if grey_candidates:
             grey_candidates.sort(key=lambda t: (t[0], t[1], t[2].get('slot', 0)))
@@ -2777,7 +2781,7 @@ def free_bag_slot_destroy_grey(
             btn_name,
             button='left',
             coord_space='raw',
-            budget=min(4.0, max(0.5, deadline - runtime.clock())),
+            budget=max(5.0, min(8.0, deadline - runtime.clock())),
             tolerance=5.0,
         )
         if not pick_res.get('ok'):
