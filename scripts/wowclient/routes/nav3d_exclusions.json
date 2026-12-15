@@ -1,0 +1,53 @@
+{
+  "description": "Persistent 3D Detour obstacle/tree/pit/bridge exclusion zones (world XY yards + radius). Any nav3d path entering these circles is rejected and laterally bypassed.",
+  "exclusions": [
+    {
+      "id": "dustwallow_witch_hill_mangrove_pit",
+      "map_id": 1,
+      "wx": -3225.0,
+      "wy": -3785.0,
+      "radius_yd": 85.0,
+      "reason": "Witch Hill mangrove root arch pit & steep cliff (recurring trap)"
+    },
+    {
+      "id": "dustwallow_north_point_low_bridge",
+      "map_id": 1,
+      "wx": -2826.6,
+      "wy": -3383.6,
+      "radius_yd": 40.0,
+      "reason": "Low wooden bridge where character falls into water underneath"
+    },
+    {
+      "id": "dustwallow_east_meadow_wooden_bridge",
+      "map_id": 1,
+      "wx": -3462.0,
+      "wy": -2875.0,
+      "radius_yd": 32.0,
+      "reason": "East Meadow wooden bridge (caused 70% of Block 1 stalls)"
+    },
+    {
+      "id": "dustwallow_tree_trunk_sw_corner27",
+      "map_id": 1,
+      "wx": -3558.4,
+      "wy": -2982.0,
+      "radius_yd": 9.0,
+      "reason": "Recurring swamp tree trunk at v4 Corner 27 (5x stalls)"
+    },
+    {
+      "id": "dustwallow_tree_trunk_ne_corner32",
+      "map_id": 1,
+      "wx": -3534.4,
+      "wy": -2842.9,
+      "radius_yd": 9.0,
+      "reason": "Recurring swamp tree trunk at v4 Corner 32 (4x stalls)"
+    },
+    {
+      "id": "theramore_stone_bridge_west_parapet",
+      "map_id": 1,
+      "wx": -3628.0,
+      "wy": -4348.0,
+      "radius_yd": 4.5,
+      "reason": "Theramore stone bridge west parapet ledge"
+    }
+  ]
+}

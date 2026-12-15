@@ -1059,6 +1059,30 @@ class TestPhase2P0(unittest.TestCase):
         st_close = _frame(health=900, max_health=1267, target_distance=8.5, attacker_guid='0xF1300010FA02C53B')
         self.assertTrue(_melee_threat_for_nova(st_close, start_hp=1267, target_guid='0xF1300010FA02C53B'))
 
+    def test_nav3d_rejects_steep_downhill_drop_and_forbidden_tree_exclusion(self):
+        from wowclient.nav3d import Detour3DNavigator, compute_max_uphill_slope, path_exclusion_hits
+
+        # Steep -56 deg downhill cliff drop MUST be rejected by bidirectional slope check!
+        drop_path = [(0.0, 0.0, 40.0), (10.0, 0.0, 25.0)]
+        ms, bad = compute_max_uphill_slope(drop_path, max_slope_deg=44.0)
+        self.assertGreater(ms, 50.0)
+        self.assertEqual(len(bad), 1)
+
+        # Forbidden tree/pit circle MUST be detected and bypassed laterally by Detour3DNavigator!
+        excl = [{'id': 'test_tree_pit', 'map_id': 1, 'wx': 100.0, 'wy': 0.0, 'radius_yd': 25.0}]
+        hits = path_exclusion_hits([(0.0, 0.0, 10.0), (100.0, 0.0, 10.0), (200.0, 0.0, 10.0)], 1, excl)
+        self.assertGreater(len(hits), 0)
+
+        def fake_query(p1, p2, _map_id):
+            return [tuple(p1), tuple(p2)]
+
+        nav = Detour3DNavigator(max_slope_deg=44.0, exclusions=excl, query_fn=fake_query)
+        plan = nav.plan_path_world((0.0, 0.0, 10.0), (200.0, 0.0, 10.0), map_id=1, lateral_offsets=(60.0,))
+        self.assertTrue(plan['ok'])
+        self.assertTrue(plan['slope_ok'])
+        self.assertEqual(plan['exclusion_hits'], 0)
+        self.assertIsNotNone(plan['bypass_used'])
+
 
 if __name__ == '__main__':
     unittest.main()
