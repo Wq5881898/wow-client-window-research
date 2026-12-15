@@ -391,10 +391,21 @@ def acquire_target_from_nameplate(
     """
     from .navigation import turn_to
 
+    def _read_safe():
+        for _i in range(6):
+            try:
+                return runtime.read()
+            except RuntimeError as exc:
+                if any(tok in str(exc) for tok in ('waiting for advancing', 'capture interrupted')):
+                    runtime.sleep(0.06)
+                    continue
+                raise
+        return runtime.latest or st0
+
     started = runtime.clock()
     deadline = started + max(0.3, float(budget_s))
     cur_now = runtime.clock() if now is None else now
-    st0 = runtime.read()
+    st0 = _read_safe()
     if st0.get('dead') or st0.get('combat') or st0.get('chat_open') or st0.get('game_menu'):
         return 'missed', st0
 
@@ -411,7 +422,7 @@ def acquire_target_from_nameplate(
     tx, ty = screen_to_raw_ui(plate['x'], plate['y'])
     res = aim_ui_point(
         (tx, ty),
-        read=runtime.read,
+        read=_read_safe,
         move_rel=runtime.move_mouse_rel,
         active=lambda: runtime.running and runtime.can_send_input() and not (runtime.latest or st0).get('combat'),
         focus_check=lambda s: (
@@ -429,7 +440,7 @@ def acquire_target_from_nameplate(
     if runtime.running and not st.get('dead') and not st.get('combat'):
         runtime.click_mouse('left', hold_s=0.05)
         runtime.sleep(0.14)
-        st = runtime.read()
+        st = _read_safe()
         verdict = _classify(st)
         if verdict is not None:
             return verdict, st
