@@ -2611,6 +2611,17 @@ def vendor_sell_junk(
     except Exception as exc:
         aborted_reason = f'scanner_error:{exc}'
     finally:
+        if toggled_bag_for_probe and hasattr(runtime, 'tap_key'):
+            try:
+                # Close any bag we opened to wake WowProbeTown.lua (ESC safely closes open bags without opening menu if a bag is open;
+                # or re-tap 'B' only if backpack is still open).
+                if sc._installed:
+                    ms_end = sc.read_merchant_status()
+                    if int(ms_end.get('open_bags_mask', 0)) != 0:
+                        runtime.tap_key(0x42)
+                        runtime.sleep(0.2)
+            except Exception:
+                pass
         sc.teardown()
 
     final_state = _read_advancing(runtime)
@@ -2665,8 +2676,16 @@ def free_bag_slot_destroy_grey(
     rec['bag_items_before'] = int(state.get('bag_items', 0) or 0)
 
     sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
+    toggled_bag_for_probe = False
     try:
         setup_res = sc.setup()
+        if not setup_res.get('ok') and scanner is None and scanner_mode in ('builtin_addon', 'auto'):
+            # WowProbeTown.lua emits strip when any bag is open; tap 'B' (0x42) to wake it zero-chat!
+            if hasattr(runtime, 'tap_key'):
+                runtime.tap_key(0x42)
+                toggled_bag_for_probe = True
+                runtime.sleep(0.45)
+                setup_res = sc.setup()
         if not setup_res.get('ok'):
             rec['result'] = 'scanner_' + setup_res.get('reason', 'setup_failed')
             return rec
@@ -2845,4 +2864,15 @@ def free_bag_slot_destroy_grey(
             rec['result'] = 'bag_count_unchanged'
         return rec
     finally:
+        if toggled_bag_for_probe and hasattr(runtime, 'tap_key'):
+            try:
+                # Close any bag we opened to wake WowProbeTown.lua (ESC safely closes open bags without opening menu if a bag is open;
+                # or re-tap 'B' only if backpack is still open).
+                if sc._installed:
+                    ms_end = sc.read_merchant_status()
+                    if int(ms_end.get('open_bags_mask', 0)) != 0:
+                        runtime.tap_key(0x42)
+                        runtime.sleep(0.2)
+            except Exception:
+                pass
         sc.teardown()

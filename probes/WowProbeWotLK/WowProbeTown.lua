@@ -250,7 +250,8 @@ end
 
 local watcher = CreateFrame("Frame", "WowProbeTownWatcher", UIParent)
 watcher:SetScript("OnUpdate", function(_, dt)
-  local shown = MerchantFrame and MerchantFrame:IsShown()
+  -- Emit top micro-strip when either MerchantFrame OR any bag frame is open (HR-001 field bag recovery).
+  local shown = (MerchantFrame and MerchantFrame:IsShown()) or (open_bags_mask() > 0)
   if not shown then
     if frame:IsShown() then
       hide_cells()
