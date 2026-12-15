@@ -714,6 +714,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         nameplate_hits_red=0,
         nameplate_hits_yellow=0,
         nameplate_ineligible=0,
+        nameplate_v_auto_enabled=False,
         loot_attempts=0,
         loot_succeeded=0,
         loot_rate=0.0,
@@ -1282,6 +1283,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     last_cautious_activity_mono = runtime.clock()
     last_nameplate_scan_mono = -1e9
     nameplate_ignored_xy = []
+    nameplate_v_verified = False
+    nameplate_v_toggled = False
 
     def record_tab_sample(frame):
         ts = summary['tab_stats']
@@ -2161,6 +2164,19 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         summary['chase_rng0_hits'] += 1
                     eligible_guids.add(t['target_guid'])
                     found_candidate = t
+                    # Auto-verify enemy nameplates (V key) once when targeting an in-range mob:
+                    # if 0 red/yellow nameplates are visible on screen, tap V (0x56) once to enable them!
+                    if (cfg.enable_nameplate_scan
+                            and not nameplate_v_verified
+                            and getattr(runtime, 'last_image', None) is not None):
+                        from .targeting import detect_enemy_nameplates
+                        if detect_enemy_nameplates(runtime.last_image):
+                            nameplate_v_verified = True
+                        elif not nameplate_v_toggled and not t.get('chat_open') and not t.get('game_menu'):
+                            nameplate_v_toggled = True
+                            summary['nameplate_v_auto_enabled'] = True
+                            with lease_type(lambda down: runtime.send_key(0x56, down), 0.05):
+                                runtime.sleep(0.05)
                     break
 
                 if cfg.enable_chase_rng0:

@@ -1725,11 +1725,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             continue
 
         # Cone of Cold on first melee hit: require that OUR CURRENT TARGET `guid` actually
-        # struck us during this fight (`attacker_serial` advanced AND `attacker_guid == guid`,
-        # preventing false triggers from leftover bleeds/DoTs from a previous mob or fall damage).
-        # Also honor `target_distance` when valid (`0 < dist < 500 -> dist <= 11.0`).
+        # struck us in melee (never fire at 20-30 yd on a ranged spit/poison tick!).
+        # When valid `target_distance` is known (`0 < dist < 500`), strictly require `dist <= 9.5`.
+        # When `target_distance` is unavailable, require actual HP loss (`health < initial_player_hp`)
+        # plus >= 2 casts or >= 3.5s elapsed so pull-range ranged ticks never trigger empty CoC.
         _coc_dist = float(state.get('target_distance', 0.0) or 0.0)
-        _coc_dist_ok = (not (0.0 < _coc_dist < 500.0)) or (_coc_dist <= 11.0)
+        _coc_has_dist = (0.0 < _coc_dist < 500.0)
+        _coc_dist_ok = (_coc_dist <= 9.5) if _coc_has_dist else (state.get('health', 0) < initial_player_hp)
         _coc_target_hit = (
             int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial
             and state.get('attacker_guid') == guid
@@ -2096,16 +2098,21 @@ def _distance_to_bounds(state, in_bounds):
 
 
 def _melee_threat_for_nova(cur_state, start_hp, *, melee_dist=10.0, target_guid=None):
-    """True when the player has taken a melee hit from the active target or target is within 10yd Nova radius."""
+    """True when the target is genuinely within 10yd Frost Nova radius.
+
+    If valid `target_distance` (`0 < dist < 500`) is reported, NEVER fire Nova when
+    `dist > melee_dist` (prevents empty Nova at 20-30 yd on ranged spit/poison/bleed ticks).
+    """
+    dist = float(cur_state.get('target_distance', 0) or 0)
+    if 0.0 < dist < 500.0:
+        return dist <= melee_dist
     if cur_state.get('health', 0) < start_hp:
         atk_guid = cur_state.get('attacker_guid')
         # Guard against leftover bleed/DoT ticks from a previous dead mob firing Nova at 30yd range.
         if target_guid and atk_guid and atk_guid != '0x0000000000000000' and atk_guid != target_guid:
-            pass
-        else:
-            return True
-    dist = cur_state.get('target_distance', 0) or 0
-    return 0 < dist <= melee_dist
+            return False
+        return True
+    return False
 
 
 def _is_hard_danger(state, in_bounds):

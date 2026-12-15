@@ -1048,6 +1048,17 @@ class TestPhase2P0(unittest.TestCase):
         self.assertEqual(len(plates_cool), 1, plates_cool)
         self.assertEqual(plates_cool[0]['kind'], 'yellow')
 
+    def test_melee_threat_for_nova_blocks_ranged_spit_at_22yd(self):
+        from wowclient.combat import _melee_threat_for_nova
+
+        # Took damage from ranged poison/spit while target is still 22 yd away -> MUST NOT Nova!
+        st_far = _frame(health=900, max_health=1267, target_distance=22.0, attacker_guid='0xF1300010FA02C53B')
+        self.assertFalse(_melee_threat_for_nova(st_far, start_hp=1267, target_guid='0xF1300010FA02C53B'))
+
+        # Target closes to 8.5 yd -> MUST allow Nova!
+        st_close = _frame(health=900, max_health=1267, target_distance=8.5, attacker_guid='0xF1300010FA02C53B')
+        self.assertTrue(_melee_threat_for_nova(st_close, start_hp=1267, target_guid='0xF1300010FA02C53B'))
+
 
 if __name__ == '__main__':
     unittest.main()
