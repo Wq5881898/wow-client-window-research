@@ -2775,38 +2775,66 @@ def free_bag_slot_destroy_grey(
             return rec
 
         btn_name = f'ContainerFrame{frame_idx}Item{item_idx}'
-        pick_res = click_named_button(
-            runtime,
-            raw_xy,
-            btn_name,
-            button='left',
-            coord_space='raw',
-            budget=max(5.0, min(8.0, deadline - runtime.clock())),
-            tolerance=5.0,
+        rec['picked_debug'] = dict(
+            bag=target_bag,
+            slot=picked.get('slot'),
+            item_id=picked.get('item_id'),
+            btn=btn_name,
+            raw_xy=[raw_xy[0], raw_xy[1]],
         )
-        if not pick_res.get('ok'):
-            rec['result'] = 'pick_' + pick_res.get('reason', 'failed')
-            return rec
-
-        # Drop onto open world space (away from bags & bottom telemetry strip) to trigger DELETE_ITEM popup.
-        drop_raw = screen_to_raw_ui(960, 420)
-        drop_res = aim_and_click(
-            drop_raw,
+        expected_hash = name_hash(btn_name)
+        aim_res = aim_ui_point(
+            (float(raw_xy[0]), float(raw_xy[1])),
             read=lambda: _read_advancing(runtime),
             move_rel=runtime.move_mouse_rel,
-            click=lambda: runtime.click_mouse('left', hold_s=0.06),
             active=_active_ui(runtime),
-            focus_check=lambda _s: True,
-            tolerance=45.0,
-            max_steps=32,
-            budget=max(4.0, min(6.0, deadline - runtime.clock())),
+            focus_check=lambda s: (s.get('mouse_focus_hash') == expected_hash and not s['combat'] and not s['dead']),
+            tolerance=5.0,
+            max_steps=36,
+            budget=max(5.0, min(8.0, deadline - runtime.clock())),
             strip_nudge=_strip_nudge(runtime),
             clock=runtime.clock,
             sleep=runtime.sleep,
         )
-        rec['drop_ok'] = bool(getattr(drop_res, 'ok', False))
-        rec['drop_reason'] = getattr(drop_res, 'reason', None)
-        runtime.sleep(0.30)
+        if not aim_res.ok:
+            rec['result'] = 'pick_' + aim_res.reason
+            return rec
+
+        # Real hold-and-drag out of right-side bags into open world space (LeftDown -> smooth drag -> LeftUp)
+        # so WoW 3.3.5a reliably pops the DELETE_ITEM confirmation dialog.
+        backend = getattr(runtime, 'input_backend', None)
+        if backend is not None and hasattr(backend, 'mouse_button'):
+            backend.mouse_button('left', True)
+            try:
+                runtime.sleep(0.12)
+                for _ in range(6):
+                    runtime.move_mouse_rel(-110, -45, require_fresh=False)
+                    runtime.sleep(0.05)
+                runtime.sleep(0.12)
+            finally:
+                backend.mouse_button('left', False)
+            rec['drop_ok'] = True
+            rec['drop_reason'] = 'real_drag_released'
+        else:
+            # Unit-test fallback when mock runtime has no raw input_backend
+            drop_raw = screen_to_raw_ui(960, 420)
+            drop_res = aim_and_click(
+                drop_raw,
+                read=lambda: _read_advancing(runtime),
+                move_rel=runtime.move_mouse_rel,
+                click=lambda: runtime.click_mouse('left', hold_s=0.06),
+                active=_active_ui(runtime),
+                focus_check=lambda _s: True,
+                tolerance=45.0,
+                max_steps=32,
+                budget=max(4.0, min(6.0, deadline - runtime.clock())),
+                strip_nudge=_strip_nudge(runtime),
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+            )
+            rec['drop_ok'] = bool(getattr(drop_res, 'ok', False))
+            rec['drop_reason'] = getattr(drop_res, 'reason', None)
+        runtime.sleep(0.35)
 
         popup_res, popup_attempts = _click_static_popup_accept(runtime, budget=2.0)
         confirm_ok = bool(popup_res and popup_res.get('ok'))

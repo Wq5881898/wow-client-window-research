@@ -1215,7 +1215,7 @@ class TestPhase2P0(unittest.TestCase):
                 bag_cnt[0] = 79
                 return _OkClick()
 
-            with mock.patch('wowclient.town.click_named_button', return_value={'ok': True, 'reason': 'ok'}), \
+            with mock.patch('wowclient.town.aim_ui_point', return_value=_OkClick()), \
                  mock.patch('wowclient.town._click_static_popup_accept', return_value=({'ok': True}, [])), \
                  mock.patch('wowclient.town.aim_and_click', side_effect=_fake_aim):
                 return free_bag_slot_destroy_grey(_FakeRT(), scanner=_FakeScanner(), allow_cheap_white_fallback=True)
