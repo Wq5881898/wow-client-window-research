@@ -2806,33 +2806,8 @@ def free_bag_slot_destroy_grey(
         )
         runtime.sleep(0.25)
 
-        confirm_ok = False
-        popup_hash = name_hash('StaticPopup1Button1')
-        # Give popup confirmation its own 10s window independent of bag-scan elapsed time.
-        confirm_deadline = max(deadline, runtime.clock() + 10.0)
-        for cand_y in (232, 248, 216, 264, 200):
-            for cand_x in (885, 855, 915):
-                if runtime.clock() >= confirm_deadline or not runtime.running:
-                    break
-                c_res = aim_and_click(
-                    screen_to_raw_ui(cand_x, cand_y),
-                    read=lambda: _read_advancing(runtime),
-                    move_rel=runtime.move_mouse_rel,
-                    click=lambda: runtime.click_mouse('left', hold_s=0.06),
-                    active=_active_ui(runtime),
-                    focus_check=lambda s: s.get('mouse_focus_hash') == popup_hash,
-                    tolerance=5.0,
-                    max_steps=16,
-                    budget=min(1.4, max(0.4, confirm_deadline - runtime.clock())),
-                    strip_nudge=_strip_nudge(runtime),
-                    clock=runtime.clock,
-                    sleep=runtime.sleep,
-                )
-                if c_res.ok:
-                    confirm_ok = True
-                    break
-            if confirm_ok or runtime.clock() >= confirm_deadline or not runtime.running:
-                break
+        popup_res, _popup_attempts = _click_static_popup_accept(runtime, budget=2.0)
+        confirm_ok = bool(popup_res and popup_res.get('ok'))
 
         if opened_here and runtime.clock() < deadline:
             _close_bag_frame(
