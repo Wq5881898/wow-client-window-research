@@ -2790,24 +2790,33 @@ def free_bag_slot_destroy_grey(
 
         # Drop onto open world space (away from bags & bottom telemetry strip) to trigger DELETE_ITEM popup.
         drop_raw = screen_to_raw_ui(960, 420)
-        aim_and_click(
+        drop_res = aim_and_click(
             drop_raw,
             read=lambda: _read_advancing(runtime),
             move_rel=runtime.move_mouse_rel,
-            click=lambda: runtime.click_mouse('left', hold_s=0.05),
+            click=lambda: runtime.click_mouse('left', hold_s=0.06),
             active=_active_ui(runtime),
             focus_check=lambda _s: True,
-            tolerance=8.0,
-            max_steps=20,
-            budget=max(3.5, min(5.0, deadline - runtime.clock())),
+            tolerance=45.0,
+            max_steps=32,
+            budget=max(4.0, min(6.0, deadline - runtime.clock())),
             strip_nudge=_strip_nudge(runtime),
             clock=runtime.clock,
             sleep=runtime.sleep,
         )
-        runtime.sleep(0.25)
+        rec['drop_ok'] = bool(getattr(drop_res, 'ok', False))
+        rec['drop_reason'] = getattr(drop_res, 'reason', None)
+        runtime.sleep(0.30)
 
-        popup_res, _popup_attempts = _click_static_popup_accept(runtime, budget=2.0)
+        popup_res, popup_attempts = _click_static_popup_accept(runtime, budget=2.0)
         confirm_ok = bool(popup_res and popup_res.get('ok'))
+        if not confirm_ok:
+            rec['popup_attempts'] = popup_attempts[:4]
+            try:
+                if hasattr(runtime, 'telemetry') and runtime.telemetry is not None:
+                    runtime.telemetry.capture().save(Path(__file__).resolve().parents[2] / '.cache' / 'desktop-check' / 'hr001_popup_debug.png')
+            except Exception:
+                pass
 
         if opened_here and runtime.clock() < deadline:
             _close_bag_frame(
