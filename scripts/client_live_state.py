@@ -555,7 +555,14 @@ def _attempt(pixels, image, y, x, pitch):
             result['cast_remaining_ms'] = int.from_bytes(data[start:start + size], 'little')
             start, size = V20_OFFSETS['gcd_remaining_ms']
             result['gcd_remaining_ms'] = int.from_bytes(data[start:start + size], 'little')
-            result['fire_blast_in_range'] = data[V20_OFFSETS['fire_blast_in_range'][0]]
+            fb_raw = data[V20_OFFSETS['fire_blast_in_range'][0]]
+            result['fire_blast_in_range'] = fb_raw & 3
+            if fb_raw & 8:
+                result['nameplate_cvar_telemetry'] = True
+                result['enemy_nameplates_on'] = bool(fb_raw & 4)
+            else:
+                result['nameplate_cvar_telemetry'] = False
+                result['enemy_nameplates_on'] = None
             result['frostbolt_cast_ms'] = data[V20_OFFSETS['frostbolt_cast_time_20ms'][0]] * 20
         return version, result
     if version == 15:

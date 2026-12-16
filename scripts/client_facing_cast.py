@@ -18,7 +18,8 @@ def cast_feedback(before, after, guid, spell):
         return 'identity'
     events = [e for e in after['events']
               if 0 < (e['serial'] - before['event_serial']) % 65536 < 32768]
-    latest_cast = max((e for e in events if e['spell'] == spell and e['kind'] in (1, 2, 3, 4)),
+    cast_kinds = (1, 3, 4) if before.get('casting') else (1, 2, 3, 4)
+    latest_cast = max((e for e in events if e['spell'] == spell and e['kind'] in cast_kinds),
                       key=lambda e: (e['serial']-before['event_serial']) % 65536, default=None)
     if latest_cast and latest_cast['kind'] in (1, 2):
         return 'started'

@@ -15408,23 +15408,23 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
 
         now = 200.0
         cfg = CombatKiteConfig()
-        self.assertEqual(cfg.second_mob_engage_min_mana_pct, 40)
+        self.assertEqual(cfg.second_mob_engage_min_mana_pct, 25)
         nova_ready = NovaTracker(25.0)
         blink_ready = BlinkTracker(15.5)
 
-        # 1) Mana 42% (>= 40%) + safe HP (70%) -> prioritizes double kill!
-        st_ok = make_state(level=23, health=700, max_health=1000, power=760, max_power=1800, combat=True)
+        # 1) Mana 38.1% (>= 25%) + safe HP (100%) -> prioritizes double kill (Block 15 regression)!
+        st_ok = make_state(level=44, health=1535, max_health=1535, power=1339, max_power=3513, combat=True)
         d_ok = decide_second_mob_action(
             st_ok, remaining_attackers=1, combat_config=cfg,
             nova_tracker=nova_ready, blink_tracker=blink_ready, now=now,
         )
         self.assertEqual(d_ok['decision'], 'kite_kill_second')
         self.assertEqual(d_ok['reason'], 'hp_and_mana_ready')
-        self.assertGreaterEqual(d_ok['mana_pct'], 40.0)
+        self.assertGreaterEqual(d_ok['mana_pct'], 25.0)
 
-        # 2) Mana 35% (< 40%) even with safe HP + Nova/Blink ready -> retreats cleanly with reason='low_mana_pct'
+        # 2) Mana 20% (< 25%) even with safe HP + Nova/Blink ready -> retreats cleanly with reason='low_mana_pct'
         st_low_mp = make_state(
-            level=23, health=750, max_health=1000, power=630, max_power=1800, combat=True,
+            level=23, health=750, max_health=1000, power=360, max_power=1800, combat=True,
             target_guid='0xMOB2', target_exists=True, target_attackable=True, target_dead=False,
             target_health=450, target_max_health=500,
         )
@@ -15434,10 +15434,10 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         )
         self.assertEqual(d_low['decision'], 'safe_retreat')
         self.assertEqual(d_low['reason'], 'low_mana_pct')
-        self.assertLess(d_low['mana_pct'], 40.0)
+        self.assertLess(d_low['mana_pct'], 25.0)
 
-        # 3) Mana 25% (< 40%) BUT Mob #2 already in execute range (25% HP) -> still commits execute kill!
-        st_exec = dict(st_low_mp, power=450, target_health=125)
+        # 3) Mana 20% (< 25%) BUT Mob #2 already in execute range (25% HP) -> still commits execute kill!
+        st_exec = dict(st_low_mp, power=360, target_health=125)
         d_exec = decide_second_mob_action(
             st_exec, remaining_attackers=1, combat_config=cfg,
             nova_tracker=nova_ready, blink_tracker=blink_ready, now=now,

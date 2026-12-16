@@ -61,6 +61,7 @@ def _state(**kw):
         casting=False,
         speed=0.0,
         target_guid='0xF13000112A000001',
+        player_guid='0x0000000000000008',
         target_exists=True,
         target_attackable=True,
         target_dead=False,
@@ -138,18 +139,36 @@ class TestCastTimerAndAimd(unittest.TestCase):
         clk = _Clock(10.0)
         ct = CastTimer('mage_frost_lv40', clock=clk)
         self.assertEqual(ct.lead_ms, 25.0)
+        self.assertEqual(ct.profile.aimd.max_lead_ms, 220.0)
+        self.assertEqual(ct.profile.aimd.inc_ms, 5.0)
+        self.assertEqual(ct.profile.aimd.dec_factor, 0.80)
         # Record cast finish at game_ms=10000, next cast starts at 10120 (120ms gap > 35ms target)
         ct.record_cast_finish({'game_ms': 10000, 'events': [{'kind': 2, 'spell': 116, 'at': 10000}]}, 116)
         ct.start_cast('frostbolt', {'events': [{'kind': 1, 'spell': 116, 'at': 10120}]}, now=clk())
-        self.assertEqual(ct.lead_ms, 27.0)
+        self.assertEqual(ct.lead_ms, 30.0)
         self.assertEqual(ct.stats()['avg_cast_gap_ms'], 120.0)
 
-        # Collision with REASON_IN_PROGRESS -> multiplicative decrease (*0.7) + 25ms RETRY_FAST
+        # Collision with REASON_IN_PROGRESS -> multiplicative decrease (*0.80) + 25ms RETRY_FAST
         retry_s = ct.on_in_progress_collision()
         self.assertAlmostEqual(retry_s, 0.025, places=4)
-        self.assertAlmostEqual(ct.lead_ms, 27.0 * 0.7, places=2)
+        self.assertAlmostEqual(ct.lead_ms, 30.0 * 0.80, places=2)
+        # Verify AIMD can climb past 80ms up to 220ms cap, and calibrates exact server gap
+        # from kind=2 in the event ring even after early_lead_release (casting=True)!
+        for i in range(50):
+            base = 20000 + i * 3000
+            ct.record_cast_finish({'casting': True, 'game_ms': base - 100, 'events': []}, 116)
+            ct.start_cast(
+                'frostbolt',
+                {'events': [
+                    {'kind': 2, 'spell': 116, 'at': base},
+                    {'kind': 1, 'spell': 116, 'at': base + 90},
+                ]},
+                now=clk(),
+            )
+        self.assertEqual(ct.lead_ms, 220.0)
+        self.assertEqual(ct.cast_gaps_ms[-1], 90)
         # Clamp floor at 5ms
-        for _ in range(20):
+        for _ in range(30):
             ct.on_in_progress_collision()
         self.assertEqual(ct.lead_ms, 5.0)
 
@@ -174,10 +193,10 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         from wowclient.rotation import CombatContext
 
         ctx = CombatContext(guid='0x1', start_hp=2000, deadline=999.0)
-        # First hit is a normal Lv44 Frostbolt (330 dmg)
+        # First hit is a normal Lv44 Frostbolt (330 dmg) -> 0.85 conservative kill factor
         ctx.record_damage_sample(330)
-        self.assertEqual(ctx.dynamic_overkill_limit(), int(round(330 * 1.05)))
-        self.assertGreater(ctx.dynamic_overkill_limit(), 300)
+        self.assertEqual(ctx.dynamic_overkill_limit(), int(round(330 * 0.85)))
+        self.assertEqual(ctx.dynamic_overkill_limit(), 280)
         # Second hit is a Shatter crit (660 dmg > 1.40 * 330) -> ignored so EMA stays ~330!
         ctx.record_damage_sample(660)
         self.assertAlmostEqual(ctx.ema_frostbolt_dmg, 330.0, places=1)
@@ -249,39 +268,224 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         st_fof = _state(target_health=1500, target_max_health=1800, fire_blast_in_range=1, fingers_of_frost=True)
         self.assertEqual(mod.trigger_mode(st_fof, ctx, 100.0), 'shatter_combo')
 
-    def test_mana_gem_triggers_at_65pct_with_observed_max_power_and_deficit(self):
-        from wowclient.combat import engage_single_target
-        from wowclient.constants import ActionBarConfig, VK_3, VK_6
+    def test_mana_gem_emergency_only_policy_all_four_scenarios(self):
+        from wowclient.combat import engage_single_target, should_use_mana_gem
+        from wowclient.constants import ActionBarConfig, VK_3, VK_6, VK_9, VK_F7, load_live_action_bar_config
+        from wowclient.targeting import ensure_mage_ready, rest_until_ready
 
-        clk = _Clock(200.0)
+        # Live profile & ActionBarConfig default to emergency-only Mana Gem mode (HR-009).
+        live_bar = load_live_action_bar_config()
+        self.assertTrue(ActionBarConfig().mana_gem_enabled)
+        self.assertTrue(ActionBarConfig().mana_gem_emergency_only)
+        self.assertTrue(live_bar.mana_gem_enabled)
+        self.assertTrue(live_bar.mana_gem_emergency_only)
+        self.assertEqual(live_bar.mana_gem_add_mp_pct, 28)
+        self.assertEqual(live_bar.mana_gem_add_mp_abs, 650)
+        self.assertEqual(live_bar.mana_gem_oom_mp_pct, 18)
+
+        # (1) Startup prep: conjures 1 backup gem when missing, spell 759 known, bag has free slot.
+        clk = _Clock(100.0)
+        tapped_startup = []
+
+        class _StartupRT:
+            running = True
+
+            def __init__(self, *, has_gem, bag_items):
+                self.st = _state(
+                    sequence=1, level=45, combat=False, health=1535, max_health=1535,
+                    power=3300, max_power=3400, consumables_telemetry=True,
+                    extra_buff_telemetry=True, has_water=True, has_food=True,
+                    frost_armor=True, arcane_intellect=True, has_mana_gem=has_gem,
+                    bag_items=bag_items, known_spells=(116, 168, 759, 1459),
+                )
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def phase(self, _name):
+                pass
+
+            def read(self):
+                self.st = dict(self.st, sequence=self.st['sequence'] + 1)
+                return self.st
+
+            def send_key(self, _k, _d):
+                pass
+
+            def tap_key(self, vk):
+                tapped_startup.append(vk)
+                if vk == VK_F7:
+                    self.st = dict(self.st, power=2300, has_mana_gem=True, bag_items=self.st['bag_items'] + 1)
+
+        startup_bar = ActionBarConfig(
+            mana_gem_enabled=True, mana_gem_emergency_only=True,
+            conjure_mana_gem_key=VK_F7, mana_gem_key=VK_6, water_key=VK_9,
+            evocation_key=None,
+        )
+        rt_need = _StartupRT(has_gem=False, bag_items=79)
+        prep = ensure_mage_ready(
+            rt_need, rt_need.st, action_bar=startup_bar, bag_full_slots=80,
+            timeout=15.0, lease_type=_FakeLease,
+        )
+        self.assertTrue(prep['conjured_mana_gem'])
+        self.assertTrue(prep['after']['has_mana_gem'])
+        self.assertEqual(tapped_startup.count(VK_F7), 1)
+
+        # Already has gem -> does NOT conjure again; full bag (80/80) -> skips safely.
+        tapped_startup.clear()
+        rt_have = _StartupRT(has_gem=True, bag_items=79)
+        prep_have = ensure_mage_ready(
+            rt_have, rt_have.st, action_bar=startup_bar, bag_full_slots=80,
+            timeout=15.0, lease_type=_FakeLease,
+        )
+        self.assertFalse(prep_have['conjured_mana_gem'])
+        self.assertEqual(tapped_startup, [])
+
+        rt_full = _StartupRT(has_gem=False, bag_items=80)
+        prep_full = ensure_mage_ready(
+            rt_full, rt_full.st, action_bar=startup_bar, bag_full_slots=80,
+            timeout=15.0, lease_type=_FakeLease,
+        )
+        self.assertFalse(prep_full['conjured_mana_gem'])
+        self.assertEqual(tapped_startup, [])
+
+        # (2) Routine healthy single-mob combat (50% MP = 1700/3400, no ADD): NEVER consumes gem!
         guid = '0xF13000112A000001'
-        sent = []
-        bar = ActionBarConfig(
+        bar_combat = ActionBarConfig(
+            mana_gem_enabled=True, mana_gem_emergency_only=True,
             prefer_frostbolt=True, frostbolt_key=VK_3, mana_gem_key=VK_6,
-            mana_gem_mp_pct=65, mana_gem_min_deficit=450,
             icy_veins_key=None, fire_blast_key=None, ice_barrier_key=None,
         )
-        # Note: live telemetry omits `max_power`! `observed_max_power` in session_cooldowns supplies 4000.
-        start = _state(power=2200, combat=True, ice_barrier=True)  # 55% < 65%, deficit 1800 >= 450
-        step = [0]
-
-        def fake_read():
-            step[0] += 1
-            if step[0] == 1:
-                return _state(sequence=2, power=2200, combat=True, ice_barrier=True, has_mana_gem=True)
-            if step[0] == 2:
-                return _state(sequence=3, power=2800, combat=True, ice_barrier=True, has_mana_gem=False)
-            return _state(sequence=4, power=2800, combat=False, target_dead=True, target_health=0)
-
-        sc = {'observed_max_power': 4000}
-        res = engage_single_target(
-            start, guid, read=fake_read, send=lambda k, d: sent.append((k, d)),
-            running=lambda: True, multiple=lambda _s, _g: False, action_bar=bar,
-            session_cooldowns=sc, clock=clk, sleep=clk.sleep, lease_type=_FakeLease,
+        ok_routine, reason_routine = should_use_mana_gem(
+            _state(power=1700, max_power=3400, combat=True, has_mana_gem=True),
+            max_power=3400, is_multi_add=False, action_bar=bar_combat,
         )
-        self.assertEqual(res.skill_stats.get('mana_gem_attempts'), 1)
-        self.assertEqual(res.skill_stats.get('mana_gem_succeeded'), 1)
-        self.assertIn((VK_6, True), sent)
+        self.assertFalse(ok_routine)
+        self.assertEqual(reason_routine, 'healthy_combat')
+
+        sent_routine = []
+        step_r = [0]
+
+        def read_routine():
+            step_r[0] += 1
+            if step_r[0] == 1:
+                return _state(sequence=2, power=1700, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True)
+            return _state(sequence=3, power=1700, max_power=3400, combat=False, target_dead=True, target_health=0)
+
+        res_routine = engage_single_target(
+            _state(power=1700, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True),
+            guid, read=read_routine, send=lambda k, d: sent_routine.append((k, d)),
+            running=lambda: True, multiple=lambda _s, _g: False, action_bar=bar_combat,
+            session_cooldowns={'observed_max_power': 3400}, clock=clk, sleep=clk.sleep, lease_type=_FakeLease,
+        )
+        self.assertEqual(res_routine.skill_stats.get('mana_gem_attempts', 0), 0)
+        self.assertNotIn((VK_6, True), sent_routine)
+
+        # (3a) 2-mob ADD combat at low mana (<28% MP = 900/3400): pops 0-GCD gem immediately!
+        ok_add, reason_add = should_use_mana_gem(
+            _state(power=900, max_power=3400, combat=True, has_mana_gem=True),
+            max_power=3400, is_multi_add=True, action_bar=bar_combat,
+        )
+        self.assertTrue(ok_add)
+        self.assertEqual(reason_add, 'emergency_multi_add')
+
+        sent_add = []
+        step_a = [0]
+
+        def read_add():
+            step_a[0] += 1
+            if step_a[0] == 1:
+                return _state(sequence=2, power=900, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True)
+            if step_a[0] == 2:
+                return _state(sequence=3, power=1650, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=False)
+            return _state(sequence=4, power=1650, max_power=3400, combat=False, target_dead=True, target_health=0)
+
+        res_add = engage_single_target(
+            _state(power=900, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True),
+            guid, read=read_add, send=lambda k, d: sent_add.append((k, d)),
+            running=lambda: True, multiple=lambda _s, _g: False, kite_mode=True,
+            action_bar=bar_combat, session_cooldowns={'observed_max_power': 3400},
+            clock=clk, sleep=clk.sleep, lease_type=_FakeLease,
+        )
+        self.assertEqual(res_add.skill_stats.get('mana_gem_attempts'), 1)
+        self.assertEqual(res_add.skill_stats.get('mana_gem_succeeded'), 1)
+        self.assertIn((VK_6, True), sent_add)
+
+        # (3b) Single-mob OOM crisis (<18% MP = 580/3400): pops 0-GCD gem immediately!
+        sent_oom = []
+        step_o = [0]
+
+        def read_oom():
+            step_o[0] += 1
+            if step_o[0] == 1:
+                return _state(sequence=2, power=580, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True)
+            if step_o[0] == 2:
+                return _state(sequence=3, power=1330, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=False)
+            return _state(sequence=4, power=1330, max_power=3400, combat=False, target_dead=True, target_health=0)
+
+        res_oom = engage_single_target(
+            _state(power=580, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True),
+            guid, read=read_oom, send=lambda k, d: sent_oom.append((k, d)),
+            running=lambda: True, multiple=lambda _s, _g: False, action_bar=bar_combat,
+            session_cooldowns={'observed_max_power': 3400}, clock=clk, sleep=clk.sleep, lease_type=_FakeLease,
+        )
+        self.assertEqual(res_oom.skill_stats.get('mana_gem_attempts'), 1)
+        self.assertEqual(res_oom.skill_stats.get('mana_gem_succeeded'), 1)
+        self.assertIn((VK_6, True), sent_oom)
+
+        # (4) Post-use OOC replenishment: starts OOM (500 MP < 1000), drinks first, then conjures 1 gem!
+        tapped_rest = []
+
+        class _PostUseRestRT:
+            running = True
+
+            def __init__(self):
+                self.st = _state(
+                    sequence=1, level=45, combat=False, health=1535, max_health=1535,
+                    power=500, max_power=3400, consumables_telemetry=True,
+                    extra_buff_telemetry=True, has_water=True, has_food=True,
+                    has_mana_gem=False, drinking=False, eating=False,
+                    bag_items=79, known_spells=(116, 759),
+                )
+                self._drink_ticks = 0
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def phase(self, _name):
+                pass
+
+            def read(self):
+                if self.st.get('drinking'):
+                    self._drink_ticks += 1
+                    new_mp = min(3400, self.st['power'] + 1400)
+                    still_dr = new_mp < 3100
+                    self.st = dict(self.st, power=new_mp, drinking=still_dr)
+                self.st = dict(self.st, sequence=self.st['sequence'] + 1)
+                return self.st
+
+            def tap_key(self, vk):
+                tapped_rest.append(vk)
+                if vk == VK_9:
+                    self.st = dict(self.st, drinking=True)
+                elif vk == VK_F7:
+                    self.st = dict(self.st, drinking=False, power=max(0, self.st['power'] - 960), has_mana_gem=True, bag_items=80)
+
+        rt_post = _PostUseRestRT()
+        after_rest = rest_until_ready(
+            rt_post, min_hp_pct=75, min_mana=260, min_mana_pct=48, target_mana_pct=88,
+            bag_full_slots=80, action_bar=startup_bar, timeout=20.0,
+        )
+        self.assertIn(VK_9, tapped_rest)
+        self.assertEqual(tapped_rest.count(VK_F7), 1)
+        self.assertTrue(after_rest['has_mana_gem'])
+        self.assertGreater(tapped_rest.index(VK_F7), tapped_rest.index(VK_9))
 
     def test_melee_pushback_nova_sidestep_only_when_unshielded_and_high_target_hp(self):
         from wowclient.combat import engage_single_target
@@ -415,6 +619,197 @@ class TestTalentBuildProfileAndRestDefaults(unittest.TestCase):
         st = tr.read(use_roi=True)
         self.assertEqual(st['protocol'], 20)
         self.assertGreaterEqual(tr.roi_fallbacks, 2)
+
+
+class TestV20SecondaryTuningAndP0Fixes(unittest.TestCase):
+    def test_block15_second_mob_full_hp_38pct_mana_continues_kill_not_retreat(self):
+        from wowclient.combat import NovaTracker, decide_second_mob_action
+        from wowclient.config import CombatKiteConfig
+        from wowclient.rotation import BlinkTracker
+
+        cfg = CombatKiteConfig()
+        self.assertEqual(cfg.second_mob_engage_min_mana_pct, 25)
+        # Exact Block 15 2865.08s incident: hp=1535/1535 (100.0%), power=1339/3513 (38.1%), remaining_attackers=0
+        st_b15 = _state(
+            health=1535, max_health=1535, power=1339, max_power=3513,
+            combat=True, target_health=1600, target_max_health=1800,
+        )
+        dec = decide_second_mob_action(
+            st_b15,
+            remaining_attackers=0,
+            combat_config=cfg,
+            nova_tracker=NovaTracker(25.0),
+            blink_tracker=BlinkTracker(15.5),
+            now=2865.08,
+        )
+        self.assertEqual(dec['decision'], 'kite_kill_second')
+        self.assertEqual(dec['reason'], 'hp_and_mana_ready')
+        self.assertAlmostEqual(dec['mana_pct'], 38.1, places=1)
+
+        # True low mana (< 25%) non-execute -> safe_retreat(low_mana_pct)
+        st_oom = dict(st_b15, power=700)  # 19.9%
+        dec_oom = decide_second_mob_action(
+            st_oom, remaining_attackers=1, combat_config=cfg,
+            nova_tracker=NovaTracker(25.0), blink_tracker=BlinkTracker(15.5), now=2865.08,
+        )
+        self.assertEqual(dec_oom['decision'], 'safe_retreat')
+        self.assertEqual(dec_oom['reason'], 'low_mana_pct')
+
+        # 3+ total mobs (remaining_attackers >= 2) -> always safe_retreat
+        dec_3 = decide_second_mob_action(
+            st_b15, remaining_attackers=2, combat_config=cfg,
+            nova_tracker=NovaTracker(25.0), blink_tracker=BlinkTracker(15.5), now=2865.08,
+        )
+        self.assertEqual(dec_3['decision'], 'safe_retreat')
+        self.assertEqual(dec_3['reason'], 'too_many_remaining_adds')
+
+    def test_on_demand_ice_barrier_policy(self):
+        from wowclient.combat import should_cast_ice_barrier
+        from wowclient.constants import ActionBarConfig, VK_5, load_live_action_bar_config
+
+        live = load_live_action_bar_config()
+        self.assertEqual(live.ice_barrier_ooc_min_mana_pct, 80)
+        self.assertEqual(live.ice_barrier_low_hp_pct, 80)
+        bar = ActionBarConfig(ice_barrier_key=VK_5, ice_barrier_min_mana=305)
+
+        # OOC mid-mana (60% MP) + full HP (100%) -> skip! (No more 30s spam draining mana)
+        st_mid = _state(combat=False, ice_barrier=False, health=2000, max_health=2000, power=2100)
+        self.assertFalse(should_cast_ice_barrier(st_mid, max_power=3500, in_combat=False, action_bar=bar))
+        # OOC high-mana opener (85% MP) -> cast!
+        st_full = _state(combat=False, ice_barrier=False, health=2000, max_health=2000, power=3000)
+        self.assertTrue(should_cast_ice_barrier(st_full, max_power=3500, in_combat=False, action_bar=bar))
+        # OOC low HP (75% HP) even at mid-mana -> cast!
+        st_low_hp = _state(combat=False, ice_barrier=False, health=1500, max_health=2000, power=2100)
+        self.assertTrue(should_cast_ice_barrier(st_low_hp, max_power=3500, in_combat=False, action_bar=bar))
+        # In-combat safe ranged (full HP, single mob, no hit) -> skip!
+        st_c_safe = _state(combat=True, ice_barrier=False, health=2000, max_health=2000, power=2100)
+        self.assertFalse(should_cast_ice_barrier(st_c_safe, max_power=3500, in_combat=True, melee_hit=False, multi_add=False, action_bar=bar))
+        # In-combat melee hit or 2-mob ADD -> cast!
+        self.assertTrue(should_cast_ice_barrier(st_c_safe, max_power=3500, in_combat=True, melee_hit=True, multi_add=False, action_bar=bar))
+        self.assertTrue(should_cast_ice_barrier(st_c_safe, max_power=3500, in_combat=True, melee_hit=False, multi_add=True, action_bar=bar))
+
+    def test_early_lead_cast_feedback_ignores_old_kind2_and_requires_kind1(self):
+        from client_facing_cast import cast_feedback
+
+        guid = '0xF13000112A000001'
+        before_casting = _state(casting=True, event_serial=10, ui_errors=0)
+        # Only old cast completion (kind=2) arrived -> MUST NOT misclassify as new cast started!
+        after_only_k2 = _state(
+            casting=False, event_serial=11, ui_errors=0,
+            events=[{'serial': 11, 'kind': 2, 'spell': 116, 'at': 10000, 'reason': 0}],
+        )
+        self.assertIsNone(cast_feedback(before_casting, after_only_k2, guid, 116))
+        # New cast UNIT_SPELLCAST_START (kind=1) arrived -> 'started'!
+        after_k1 = _state(
+            casting=True, event_serial=12, ui_errors=0,
+            events=[
+                {'serial': 11, 'kind': 2, 'spell': 116, 'at': 10000, 'reason': 0},
+                {'serial': 12, 'kind': 1, 'spell': 116, 'at': 10030, 'reason': 0},
+            ],
+        )
+        self.assertEqual(cast_feedback(before_casting, after_k1, guid, 116), 'started')
+        # Collision while still casting -> 'error_7' (REASON_IN_PROGRESS)!
+        after_err7 = _state(
+            casting=True, event_serial=11, ui_errors=1, last_error_reason=7,
+            events=[{'serial': 11, 'kind': 5, 'spell': 0, 'at': 9950, 'reason': 7}],
+        )
+        self.assertEqual(cast_feedback(before_casting, after_err7, guid, 116), 'error_7')
+
+    def test_fire_blast_instant_executes_mid_low_hp_within_20yd_without_overkill_wait(self):
+        from wowclient.constants import ActionBarConfig, VK_8
+        from wowclient.rotation import CombatContext, FireBlastCombatSkill, _default_combat_specs
+
+        bar = ActionBarConfig(fire_blast_key=VK_8, fire_blast_weave_require_close=True)
+        mod = FireBlastCombatSkill(_default_combat_specs(bar)['fire_blast'])
+        ctx = CombatContext(guid='0x1', start_hp=2000, deadline=999.0)
+        ctx.record_damage_sample(330)
+        ctx.casts.append({'spell': 'frostbolt', 'result': 'started'})
+        # 33% HP (600/1800) within 20yd (fire_blast_in_range=1) -> immediate execute!
+        st_mid_low = _state(target_health=600, target_max_health=1800, fire_blast_in_range=1, casting=False)
+        self.assertEqual(mod.trigger_mode(st_mid_low, ctx, 100.0), 'execute')
+        # While early-lead casting frame is active -> suppressed so Fire Blast doesn't collide
+        st_casting = _state(target_health=600, target_max_health=1800, fire_blast_in_range=1, casting=True)
+        self.assertIsNone(mod.trigger_mode(st_casting, ctx, 100.0))
+
+    def test_patrol_cvar_nameplate_self_heal_never_blind_toggles_off(self):
+        from wowclient.patrol import PatrolConfig, run_patrol
+        from wowclient.targeting import TargetPolicy
+
+        # Case A: enemy_nameplates_on == False out of combat -> presses V (0x56) once and verifies True!
+        clk = _Clock(50.0)
+        keys = []
+        np_on = [False]
+        seq = [1]
+
+        class _MockRT:
+            running = True
+            last_image = Image.new('RGB', (320, 180), (0, 0, 0))
+            report = {}
+            latest = None
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def phase(self, _p):
+                pass
+
+            def persist(self, force=False):
+                pass
+
+            def wait_ready(self, **_kw):
+                return self.read()
+
+            def send_key(self, vk, down):
+                keys.append((vk, down))
+                if vk == 0x56 and down:
+                    np_on[0] = not np_on[0]
+
+            def read(self):
+                seq[0] += 1
+                clk.sleep(0.2)
+                st = _state(
+                    sequence=seq[0], game_ms=10000 + seq[0] * 100, combat=False,
+                    pos_x=0.50, pos_y=0.50, map_id=0, zone_hash=42, subzone_hash=1,
+                    target_exists=False, target_guid='0x0000000000000000',
+                    enemy_nameplates_on=np_on[0], nameplate_cvar_telemetry=True,
+                )
+                self.latest = st
+                return st
+
+        rt = _MockRT()
+        cfg = PatrolConfig(
+            waypoints=((0.50, 0.50), (0.51, 0.50)),
+            bounds_box=(0.45, 0.55, 0.45, 0.55),
+            bounds_polygon=None,
+            bounds_exclusions=(),
+            zone_hash=42,
+            allowed_subzones=None,
+            time_budget_s=2.0,
+            enable_nameplate_scan=True,
+            use_consumables=False,
+            target_policy=TargetPolicy(min_level=1, max_level=60),
+        )
+        summary = run_patrol(rt, cfg, lease_type=_FakeLease)
+        v_presses = [k for k in keys if k == (0x56, True)]
+        self.assertEqual(len(v_presses), 1)
+        self.assertTrue(np_on[0])
+        self.assertTrue(summary['enemy_nameplates_on'])
+        self.assertEqual(summary['nameplate_v_heals'], 1)
+
+        # Case B: enemy_nameplates_on == True with blank image (0 visual plates) -> NEVER presses V!
+        keys.clear()
+        np_on[0] = True
+        clk2 = _Clock(100.0)
+        rt.clock = clk2
+        rt.sleep = clk2.sleep
+        summary2 = run_patrol(rt, cfg, lease_type=_FakeLease)
+        self.assertEqual([k for k in keys if k == (0x56, True)], [])
+        self.assertTrue(np_on[0])
+        self.assertTrue(summary2['enemy_nameplates_on'])
+        self.assertEqual(summary2['nameplate_v_heals'], 0)
 
 
 if __name__ == '__main__':

@@ -24,6 +24,8 @@ from .combat import (
     ensure_ice_barrier,
     handle_ambush,
     retreat_with_nova,
+    should_cast_ice_barrier,
+    try_emergency_mana_gem,
 )
 from .config import BotPolicyConfig, RestPolicyConfig
 from .constants import (
@@ -722,6 +724,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         nameplate_hits_yellow=0,
         nameplate_ineligible=0,
         nameplate_v_auto_enabled=False,
+        nameplate_v_heals=0,
+        enemy_nameplates_on=None,
         loot_attempts=0,
         loot_succeeded=0,
         loot_rate=0.0,
@@ -1286,6 +1290,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             use_consumables=cfg.use_consumables,
             auto_conjure=True,
             evocation_tracker=evocation_tracker,
+            bag_full_slots=cfg.max_bag_slots,
             action_bar=cfg.action_bar,
             timeout=min(120.0, max(1.0, total_deadline - runtime.clock())),
             lease_type=lease_type,
@@ -1296,6 +1301,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             conjured_water=prep.get('conjured_water', False),
             conjured_water_casts=prep.get('conjured_water_casts', 0),
             conjured_food=prep.get('conjured_food', False),
+            conjured_mana_gem=prep.get('conjured_mana_gem', False),
             rested=prep.get('rested', False),
         )
         if prep.get('armor') is not None:
@@ -1339,6 +1345,55 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     nameplate_ignored_xy = []
     nameplate_v_verified = False
     nameplate_v_toggled = False
+    last_nameplate_v_toggle_mono = -1e9
+
+    def ensure_enemy_nameplates_cvar(cur_state):
+        """CVar-backed enemy nameplate self-healing (Protocol v20+ `enemy_nameplates_on`).
+
+        When the probe exposes `enemy_nameplates_on` (read-only `GetCVar("nameplateShowEnemies")`),
+        blind V-key guessing is completely disabled: V is ONLY pressed when `enemy_nameplates_on`
+        is explicitly False out-of-combat with no chat/menu open, then verified to flip True.
+        """
+        nonlocal nameplate_v_verified, last_nameplate_v_toggle_mono
+        if not cfg.enable_nameplate_scan:
+            return cur_state
+        np_on = cur_state.get('enemy_nameplates_on')
+        if np_on is None:
+            return cur_state
+        summary['enemy_nameplates_on'] = bool(np_on)
+        if np_on is True:
+            nameplate_v_verified = True
+            summary['nameplate_v_zero_streak'] = 0
+            return cur_state
+        now_v = runtime.clock()
+        if (cur_state.get('combat') or cur_state.get('dead')
+                or cur_state.get('chat_open') or cur_state.get('game_menu')
+                or not runtime.running
+                or (now_v - last_nameplate_v_toggle_mono) < 1.5):
+            return cur_state
+        last_nameplate_v_toggle_mono = now_v
+        summary['nameplate_v_heals'] = int(summary.get('nameplate_v_heals', 0)) + 1
+        summary['nameplate_v_auto_enabled'] = True
+        with lease_type(lambda down: runtime.send_key(0x56, down), 0.05):
+            runtime.sleep(0.05)
+        verify_until = min(deadline(), runtime.clock() + 0.45)
+        latest_v = cur_state
+        while runtime.running and runtime.clock() < verify_until:
+            runtime.sleep(0.05)
+            try:
+                latest_v = runtime.read()
+            except (ValueError, RuntimeError):
+                break
+            if latest_v.get('dead') or latest_v.get('combat'):
+                break
+            if latest_v.get('enemy_nameplates_on') is True:
+                nameplate_v_verified = True
+                summary['enemy_nameplates_on'] = True
+                summary['nameplate_v_zero_streak'] = 0
+                return latest_v
+        summary['enemy_nameplates_on'] = latest_v.get('enemy_nameplates_on')
+        nameplate_v_verified = bool(latest_v.get('enemy_nameplates_on'))
+        return latest_v
 
     def record_tab_sample(frame):
         ts = summary['tab_stats']
@@ -1728,6 +1783,26 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 if hasattr(runtime, 'active_attackers')
                 else []
             )
+            if after.get('combat') and not after.get('dead') and runtime.running:
+                gem2 = try_emergency_mana_gem(
+                    after,
+                    max_power=effective_max_power(runtime, after),
+                    is_multi_add=True,
+                    min_cast_mana=policy_cfg.combat.min_cast_mana,
+                    action_bar=cfg.action_bar,
+                    cooldowns=session_cooldowns,
+                    read=runtime.read,
+                    send=runtime.send_key,
+                    allow_dead_target=True,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                    lease_type=lease_type,
+                )
+                if gem2.get('submitted'):
+                    after = gem2.get('after', after)
+                    summary['combat_skills']['mana_gem_attempts'] += 1
+                    if gem2.get('succeeded'):
+                        summary['combat_skills']['mana_gem_succeeded'] += 1
             dec2 = decide_second_mob_action(
                 after,
                 remaining_attackers=rem_count,
@@ -1951,6 +2026,26 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     if hasattr(runtime, 'active_attackers')
                     else []
                 )
+                if after.get('combat') and not after.get('dead') and runtime.running:
+                    gem2 = try_emergency_mana_gem(
+                        after,
+                        max_power=effective_max_power(runtime, after),
+                        is_multi_add=True,
+                        min_cast_mana=policy_cfg.combat.min_cast_mana,
+                        action_bar=cfg.action_bar,
+                        cooldowns=session_cooldowns,
+                        read=runtime.read,
+                        send=runtime.send_key,
+                        allow_dead_target=True,
+                        clock=runtime.clock,
+                        sleep=runtime.sleep,
+                        lease_type=lease_type,
+                    )
+                    if gem2.get('submitted'):
+                        after = gem2.get('after', after)
+                        summary['combat_skills']['mana_gem_attempts'] += 1
+                        if gem2.get('succeeded'):
+                            summary['combat_skills']['mana_gem_succeeded'] += 1
                 dec2 = decide_second_mob_action(
                     after,
                     remaining_attackers=rem_count,
@@ -2030,6 +2125,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 return finalize_metrics(state)
             continue
         reset_ambush_if_peaceful(state)
+        state = ensure_enemy_nameplates_cvar(state)
+        if state['dead'] or state['combat'] or not runtime.running:
+            continue
 
         if cfg.zone_hash == HASH_ZONE_DUSKWOOD and needs_duskwood_east_bank_return(state):
             state = ensure_duskwood_east_bank(state, 'post_escape')
@@ -2102,6 +2200,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             rest_config=eff_rest_cfg,
             use_consumables=cfg.use_consumables,
             evocation_tracker=evocation_tracker,
+            bag_full_slots=cfg.max_bag_slots,
+            session_cooldowns=session_cooldowns,
             action_bar=cfg.action_bar,
             timeout=min(rest_timeout, max(1.0, deadline() - runtime.clock())),
         )
@@ -2116,7 +2216,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             reset_ambush_if_peaceful(state)
             cleared_trail.record(state, in_bounds=escape_bounds_fn)
             state = maybe_auto_spend_talents(state, reason='level_up')
-            if (cfg.action_bar.ice_barrier_key is not None and not state.get('ice_barrier') and not state['dead'] and not state['combat'] and state.get('power', 0) >= cfg.action_bar.ice_barrier_min_mana + 150):
+            if should_cast_ice_barrier(state, max_power=effective_max_power(runtime, state), in_combat=False, action_bar=cfg.action_bar, min_cast_mana=150):
                 from .rotation import SkillCooldownTracker
                 ib_tr = session_cooldowns.setdefault('ice_barrier', SkillCooldownTracker(cfg.action_bar.ice_barrier_cooldown_s))
                 ib_ref = ensure_ice_barrier(state, read=runtime.read, send=runtime.send_key, allowed=lambda st: runtime.running and not st['dead'] and not st['combat'] and not st['chat_open'] and not st['game_menu'], action_bar=cfg.action_bar, tracker=ib_tr, clock=runtime.clock, sleep=runtime.sleep, lease_type=lease_type)
@@ -2243,6 +2343,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     continue
                 token = cur_token
                 cleared_trail.record(t, in_bounds=escape_bounds_fn)
+                if cfg.enable_nameplate_scan and t.get('enemy_nameplates_on') is False:
+                    t = ensure_enemy_nameplates_cvar(t)
+                    if not runtime.running or t['dead'] or t['combat']:
+                        break
 
                 if awaiting_tab_sample:
                     record_tab_sample(t)
@@ -2254,10 +2358,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         summary['chase_rng0_hits'] += 1
                     eligible_guids.add(t['target_guid'])
                     found_candidate = t
-                    # Auto-verify enemy nameplates (V key) safely: ONLY toggle V once if 3 separate
-                    # in-range targets all show 0 red/yellow nameplates (prevents turning V OFF when
-                    # a single distant or tree-occluded mob has no visible nameplate).
-                    if (cfg.enable_nameplate_scan
+                    # Nameplate V verification: when Protocol v20+ exposes `enemy_nameplates_on`
+                    # CVar telemetry, NEVER use blind V-key guessing (use CVar self-healing only).
+                    if cfg.enable_nameplate_scan and t.get('enemy_nameplates_on') is not None:
+                        ensure_enemy_nameplates_cvar(t)
+                    elif (cfg.enable_nameplate_scan
                             and not nameplate_v_verified
                             and getattr(runtime, 'last_image', None) is not None):
                         from .targeting import detect_enemy_nameplates
@@ -2328,6 +2433,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     if plates:
                         nameplate_candidate = plates[0]
                         break
+                    _tel = getattr(runtime, 'telemetry', None)
+                    if _tel is not None and not _tel.is_fresh():
+                        t = runtime.read()
+                        if not runtime.running or t['dead'] or t['combat'] or not in_field(t):
+                            break
 
                 if now >= next_progress_check:
                     if world_dist(progress_pos, xy(t), ELWYNN_XY_RATIO) < 0.00004:

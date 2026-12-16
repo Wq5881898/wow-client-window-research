@@ -734,6 +734,25 @@ def effective_conjure_water_min_mana(player_level, conjure_min_mana=60):
     return base
 
 
+def effective_conjure_mana_gem_min_mana(player_level, base_min=350):
+    """Return conservative minimum mana needed to cast Conjure Mana Gem at `player_level` (3.3.5a)."""
+    floor = int(base_min or 350)
+    lvl = int(player_level or 0)
+    if lvl >= 77:
+        return max(floor, 2500)
+    if lvl >= 68:
+        return max(floor, 1850)
+    if lvl >= 58:
+        return max(floor, 1500)
+    if lvl >= 48:
+        return max(floor, 1200)
+    if lvl >= 38:
+        return max(floor, 1000)
+    if lvl >= 28:
+        return max(floor, 560)
+    return floor
+
+
 def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=None,
                        deadline=None, trigger_mana_pct=None, channel_s=None,
                        confirm_timeout=0.50, read_fn=None):
@@ -865,6 +884,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                      evocation_tracker=None,
                      bag_full_slots=80,
                      free_bag_slot_fn=None,
+                     session_cooldowns=None,
                      action_bar=None, timeout=45.0, max_transient_recoveries=3):
     """Recover HP/MP via conjured water/food while staying immediately interruptible by combat or death.
 
@@ -951,7 +971,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
 
     def _conjure_and_wait(key, *, kind=None):
         runtime.tap_key(key)
-        cast_end = min(deadline, runtime.clock() + 3.4)
+        cast_end = min(deadline, runtime.clock() + (3.8 if kind == 'mana_gem' else 3.4))
         saw_cast = False
         st = _read_resilient()
         while runtime.running and runtime.clock() < cast_end:
@@ -960,9 +980,16 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                 return st
             if st.get('casting'):
                 saw_cast = True
-            elif saw_cast:
+            elif saw_cast or (kind == 'mana_gem' and st.get('has_mana_gem')):
                 break
             runtime.sleep(0.10)
+        if kind == 'mana_gem' and st.get('extra_buff_telemetry') and not st.get('has_mana_gem'):
+            settle_end = min(deadline, runtime.clock() + 0.35)
+            while runtime.running and runtime.clock() < settle_end and not st.get('has_mana_gem'):
+                runtime.sleep(0.05)
+                st = _read_resilient()
+                if st['dead'] or st['combat']:
+                    return st
         if kind in ('water', 'food') and st.get('consumables_telemetry'):
             tel_field = 'has_water' if kind == 'water' else 'has_food'
             if not st.get(tel_field) and not st.get('dead') and not st.get('combat'):
@@ -985,6 +1012,28 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
         return state
     init_max_mp = _effective_max_power(state)
     init_water_min_mp = effective_conjure_water_min_mana(state.get('level', 0), conjure_min_mana)
+    init_gem_min_mp = effective_conjure_mana_gem_min_mana(
+        state.get('level', 0),
+        getattr(bar, 'conjure_mana_gem_min_mana', 350),
+    )
+    init_gem_bag_ok = (bag_full_slots <= 0) or (int(state.get('bag_items', 0) or 0) < bag_full_slots)
+    init_gem_backoff_ok = (
+        not isinstance(session_cooldowns, dict)
+        or runtime.clock() >= float(session_cooldowns.get('mana_gem_conjure_backoff_until', -1e9))
+    )
+    init_need_mana_gem = bool(
+        use_consumables
+        and auto_conjure
+        and getattr(bar, 'mana_gem_enabled', False)
+        and state.get('extra_buff_telemetry')
+        and not state.get('has_mana_gem')
+        and bar.conjure_mana_gem_key is not None
+        and hasattr(runtime, 'tap_key')
+        and (not state.get('known_spells') or bar.conjure_mana_gem_spell in state.get('known_spells', ()))
+        and init_gem_bag_ok
+        and init_gem_backoff_ok
+        and state['power'] >= init_gem_min_mp
+    )
     init_min_mp_abs = (
         max(min_mana, int(min_mana_pct * init_max_mp / 100))
         if (min_mana_pct and init_max_mp > 0)
@@ -1008,6 +1057,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
     if (sync_mode == 'any_floor'
             and not force_rest_to_target
             and not need_cold_conjure_mp
+            and not init_need_mana_gem
             and _any_floor_satisfied(
                 state,
                 max_mp=init_max_mp,
@@ -1016,7 +1066,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                 any_floor_min_hp_pct=any_floor_min_hp_pct,
             )):
         return state
-    if state['health'] * 100 >= min_hp_pct * state['max_health'] and state['power'] >= init_mp_gate:
+    if (state['health'] * 100 >= min_hp_pct * state['max_health']
+            and state['power'] >= init_mp_gate
+            and not init_need_mana_gem):
         return state
 
     # Trigger-reason routing according to `rest_sync_mode`:
@@ -1154,6 +1206,31 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
         )
         max_mp = _effective_max_power(state)
         water_min_mp = effective_conjure_water_min_mana(state.get('level', 0), conjure_min_mana)
+        gem_min_mp = effective_conjure_mana_gem_min_mana(
+            state.get('level', 0),
+            getattr(bar, 'conjure_mana_gem_min_mana', 350),
+        )
+        gem_bag_ok = (bag_full_slots <= 0) or (int(state.get('bag_items', 0) or 0) < bag_full_slots)
+        gem_backoff_ok = (
+            not isinstance(session_cooldowns, dict)
+            or now_loop >= float(session_cooldowns.get('mana_gem_conjure_backoff_until', -1e9))
+        )
+        need_conjure_mana_gem = bool(
+            use_consumables
+            and auto_conjure
+            and getattr(bar, 'mana_gem_enabled', False)
+            and state.get('extra_buff_telemetry')
+            and not state.get('has_mana_gem')
+            and not conjured_mana_gem
+            and bar.conjure_mana_gem_key is not None
+            and hasattr(runtime, 'tap_key')
+            and (not state.get('known_spells') or bar.conjure_mana_gem_spell in state.get('known_spells', ()))
+            and gem_bag_ok
+            and gem_backoff_ok
+        )
+        can_replenish_gem = bool(
+            need_conjure_mana_gem and (state['power'] >= gem_min_mp or not water_unavailable)
+        )
         need_conjure_water = bool(
             require_full_mana
             and use_consumables
@@ -1186,6 +1263,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
         if (sync_mode == 'any_floor'
                 and not force_rest_to_target
                 and not need_conjure_water
+                and not can_replenish_gem
                 and _any_floor_satisfied(
                     state,
                     max_mp=max_mp,
@@ -1194,13 +1272,33 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                     any_floor_min_hp_pct=any_floor_min_hp_pct,
                 )):
             return state
-        if not need_hp and not need_mp and not need_conjure_water:
+        if not need_hp and not need_mp and not need_conjure_water and not can_replenish_gem:
             return state
 
         now = runtime.clock()
         if (use_consumables and hasattr(runtime, 'tap_key')
                 and not state['speed'] and not state['casting']
                 and not state.get('chat_open') and not state.get('game_menu')):
+            # --- Backup Mana Gem replenishment (HR-009: keep 1 gem stocked; conjure OOC after use) ---
+            if (need_conjure_mana_gem
+                    and state['power'] >= gem_min_mp
+                    and (
+                        (not drank and not state.get('drinking') and not state.get('eating'))
+                        or (not need_mp and not need_hp)
+                    )):
+                conjured_mana_gem = True
+                state = _conjure_and_wait(bar.conjure_mana_gem_key, kind='mana_gem')
+                if state['dead'] or state['combat']:
+                    return state
+                if state.get('extra_buff_telemetry') and not state.get('has_mana_gem') and isinstance(session_cooldowns, dict):
+                    session_cooldowns['mana_gem_conjure_backoff_until'] = runtime.clock() + 30.0
+                if state['power'] < target_mp:
+                    deadline = max(deadline, runtime.clock() + 25.0)
+                drank = False
+                drink_tapped_at = None
+                drink_tap_retries = 0
+                drink_finished_at = None
+                continue
             # --- Evocation (Bar 2 F1, 0 mana, 240s session CD): fast 8s channel when mana <= 58% ---
             if (need_mp or need_conjure_water) and not drank and not state.get('drinking'):
                 evoked, _evo_reason, state = try_evocation_rest(
@@ -1259,14 +1357,18 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                     if _wc > 0:
                         fresh_rest = max(35.0, float(post_conjure_rest_budget_s or 40.0))
                         deadline = max(deadline, runtime.clock() + fresh_rest)
-                        # Also conjure a backup Mana Gem while conjuring water if configured and mana permits.
+                        # Also conjure a backup Mana Gem while conjuring water if missing and bag has space.
                         _need_gem_now = (not state.get('has_mana_gem')) if state.get('extra_buff_telemetry') else True
-                        if (bar.conjure_mana_gem_key is not None
+                        if (getattr(bar, 'mana_gem_enabled', False)
+                                and bar.conjure_mana_gem_key is not None
                                 and _need_gem_now
                                 and not conjured_mana_gem
+                                and gem_bag_ok
+                                and gem_backoff_ok
                                 and not state['dead']
                                 and not state['combat']
-                                and state['power'] >= bar.conjure_mana_gem_min_mana):
+                                and (not state.get('known_spells') or bar.conjure_mana_gem_spell in state.get('known_spells', ()))
+                                and state['power'] >= gem_min_mp):
                             conjured_mana_gem = True
                             state = _conjure_and_wait(bar.conjure_mana_gem_key, kind='mana_gem')
                             if state['dead'] or state['combat']:
@@ -1606,6 +1708,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
                       target_water_bottles=20,
                       post_conjure_rest_budget_s=None,
                       evocation_tracker=None,
+                      bag_full_slots=80,
                       action_bar=None, timeout=45.0,
                       allow_ui_open=False, in_water_fn=None,
                       lease_type=TimedKey):
@@ -1679,6 +1782,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
         conjured_water=False,
         conjured_water_casts=0,
         conjured_food=False,
+        conjured_mana_gem=False,
         rested=False,
         post_conjure_rested=False,
         post_conjure_rest_budget_s=0.0,
@@ -1714,7 +1818,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
 
     def _conjure_supply(key, expect_field):
         runtime.tap_key(key)
-        cast_end = min(deadline, runtime.clock() + 3.4)
+        cast_end = min(deadline, runtime.clock() + (3.8 if expect_field == 'has_mana_gem' else 3.4))
         saw_cast = False
         st = _read()
         while runtime.running and runtime.clock() < cast_end:
@@ -1726,69 +1830,85 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
             elif saw_cast or (expect_field and st.get(expect_field)):
                 break
             runtime.sleep(0.10)
+        if expect_field == 'has_mana_gem' and st.get('extra_buff_telemetry') and not st.get('has_mana_gem'):
+            settle_end = min(deadline, runtime.clock() + 0.35)
+            while runtime.running and runtime.clock() < settle_end and not st.get('has_mana_gem'):
+                runtime.sleep(0.05)
+                st = _read()
+                if st.get('dead') or st.get('combat'):
+                    return st
         return st
 
     def _ensure_dual_supplies(cur):
-        if not (use_consumables and auto_conjure and cur.get('consumables_telemetry') and hasattr(runtime, 'tap_key')):
+        if not (use_consumables and auto_conjure and hasattr(runtime, 'tap_key')):
             return cur
-        water_min_mp = effective_conjure_water_min_mana(cur.get('level', 0), conjure_min_mana)
-        if (not rec['conjured_water']
-                and _can_prep(cur)
-                and not cur.get('casting')
-                and not cur.get('has_water')
-                and not cur.get('drinking')
-                and bar.conjure_water_key is not None
-                and cur.get('power', 0) >= water_min_mp
-                and runtime.clock() < deadline):
-            rec['conjured_water'] = True
-            cur, wc, _wb = conjure_water_batch(
-                runtime,
-                cur,
-                action_bar=bar,
-                target_bottles=target_water_bottles,
-                conjure_min_mana=water_min_mp,
-                deadline=deadline,
-                allow_ui_open=allow_ui_open,
-                in_water_fn=water_check,
-            )
-            rec['conjured_water_casts'] = wc
-            if cur.get('dead') or cur.get('combat') or not runtime.running:
-                return cur
-        if (not rec['conjured_food']
-                and _can_prep(cur)
-                and not cur.get('casting')
-                and not cur.get('has_food')
-                and not cur.get('eating')
-                and bar.conjure_food_key is not None
-                and cur.get('power', 0) >= conjure_min_mana
-                and runtime.clock() < deadline):
-            rec['conjured_food'] = True
-            cur = _conjure_supply(bar.conjure_food_key, 'has_food')
-            if (cur.get('consumables_telemetry') and not cur.get('has_food')
-                    and not cur.get('dead') and not cur.get('combat')):
-                from .spellbook import sync_conjured_consumables_to_bar
-                sync_rec = sync_conjured_consumables_to_bar(
+        if cur.get('consumables_telemetry'):
+            water_min_mp = effective_conjure_water_min_mana(cur.get('level', 0), conjure_min_mana)
+            if (not rec['conjured_water']
+                    and _can_prep(cur)
+                    and not cur.get('casting')
+                    and not cur.get('has_water')
+                    and not cur.get('drinking')
+                    and bar.conjure_water_key is not None
+                    and cur.get('power', 0) >= water_min_mp
+                    and runtime.clock() < deadline):
+                rec['conjured_water'] = True
+                cur, wc, _wb = conjure_water_batch(
                     runtime,
                     cur,
-                    sync_water=False,
-                    sync_food=True,
+                    action_bar=bar,
+                    target_bottles=target_water_bottles,
+                    conjure_min_mana=water_min_mp,
+                    deadline=deadline,
+                    allow_ui_open=allow_ui_open,
+                    in_water_fn=water_check,
                 )
-                rec['synced_food_bar'] = bool(sync_rec.get('synced_food'))
-                if sync_rec.get('after') is not None:
-                    cur = sync_rec['after']
-        # Conjure backup Mana Gem (HR-009) during supply prep if missing (v20) and mana suffices.
+                rec['conjured_water_casts'] = wc
+                if cur.get('dead') or cur.get('combat') or not runtime.running:
+                    return cur
+            if (not rec['conjured_food']
+                    and _can_prep(cur)
+                    and not cur.get('casting')
+                    and not cur.get('has_food')
+                    and not cur.get('eating')
+                    and bar.conjure_food_key is not None
+                    and cur.get('power', 0) >= conjure_min_mana
+                    and runtime.clock() < deadline):
+                rec['conjured_food'] = True
+                cur = _conjure_supply(bar.conjure_food_key, 'has_food')
+                if (cur.get('consumables_telemetry') and not cur.get('has_food')
+                        and not cur.get('dead') and not cur.get('combat')):
+                    from .spellbook import sync_conjured_consumables_to_bar
+                    sync_rec = sync_conjured_consumables_to_bar(
+                        runtime,
+                        cur,
+                        sync_water=False,
+                        sync_food=True,
+                    )
+                    rec['synced_food_bar'] = bool(sync_rec.get('synced_food'))
+                    if sync_rec.get('after') is not None:
+                        cur = sync_rec['after']
+        # Startup backup Mana Gem (HR-009): conjure 1 emergency gem if missing, spell known,
+        # bag has a free slot, and mana suffices.
         _need_mana_gem = (
             not cur.get('has_mana_gem')
             if cur.get('extra_buff_telemetry')
             else bool(rec.get('conjured_water'))
         )
-        if (not rec.get('conjured_mana_gem')
+        _gem_min_mp = effective_conjure_mana_gem_min_mana(
+            cur.get('level', 0),
+            getattr(bar, 'conjure_mana_gem_min_mana', 350),
+        )
+        _has_bag_slot = (bag_full_slots <= 0) or (int(cur.get('bag_items', 0) or 0) < bag_full_slots)
+        if (getattr(bar, 'mana_gem_enabled', False)
+                and not rec.get('conjured_mana_gem')
                 and _need_mana_gem
+                and _has_bag_slot
                 and _can_prep(cur)
                 and not cur.get('casting')
                 and bar.conjure_mana_gem_key is not None
                 and (not cur.get('known_spells') or bar.conjure_mana_gem_spell in cur.get('known_spells', ()))
-                and cur.get('power', 0) >= bar.conjure_mana_gem_min_mana
+                and cur.get('power', 0) >= _gem_min_mp
                 and runtime.clock() < deadline):
             rec['conjured_mana_gem'] = True
             cur = _conjure_supply(bar.conjure_mana_gem_key, 'has_mana_gem')

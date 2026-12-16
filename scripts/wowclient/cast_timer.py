@@ -47,9 +47,9 @@ class SpellTimingSpec:
 class AimdConfig:
     initial_lead_ms: float = 25.0
     min_lead_ms: float = 5.0
-    max_lead_ms: float = 80.0
-    inc_ms: float = 2.0
-    dec_factor: float = 0.70
+    max_lead_ms: float = 220.0
+    inc_ms: float = 5.0
+    dec_factor: float = 0.80
     target_gap_ms: float = 35.0
     retry_fast_ms: float = 25.0
     max_fast_retries: int = 2
@@ -102,9 +102,9 @@ def load_spell_timing_profile(profile_name=None, profile_path=None) -> SpellTimi
     aimd = AimdConfig(
         initial_lead_ms=float(aimd_raw.get('initial_lead_ms', 25.0)),
         min_lead_ms=float(aimd_raw.get('min_lead_ms', 5.0)),
-        max_lead_ms=float(aimd_raw.get('max_lead_ms', 80.0)),
-        inc_ms=float(aimd_raw.get('inc_ms', 2.0)),
-        dec_factor=float(aimd_raw.get('dec_factor', 0.70)),
+        max_lead_ms=float(aimd_raw.get('max_lead_ms', 220.0)),
+        inc_ms=float(aimd_raw.get('inc_ms', 5.0)),
+        dec_factor=float(aimd_raw.get('dec_factor', 0.80)),
         target_gap_ms=float(aimd_raw.get('target_gap_ms', 35.0)),
         retry_fast_ms=float(aimd_raw.get('retry_fast_ms', 25.0)),
         max_fast_retries=int(aimd_raw.get('max_fast_retries', 2)),
@@ -224,18 +224,33 @@ class CastTimer:
                 at = int(ev.get('at') or 0)
                 if at > start_at:
                     start_at = at
-        if start_at > 0 and self.last_cast_end_at_ms > 0:
-            gap_ms = (start_at - self.last_cast_end_at_ms) % (1 << 32)
-            if 0 <= gap_ms <= 1500:
-                self.cast_gaps_ms.append(gap_ms)
-                if len(self.cast_gaps_ms) > 200:
-                    self.cast_gaps_ms.pop(0)
-                if gap_ms > self.profile.aimd.target_gap_ms:
-                    self.lead_ms = self._clamp_lead(self.lead_ms + self.profile.aimd.inc_ms)
-            self.last_cast_end_at_ms = 0
+        if start_at > 0:
+            # Prefer exact server UNIT_SPELLCAST_SUCCEEDED (kind=2) in the event ring
+            # immediately preceding start_at (accurate even when early_lead_release fired
+            # before the previous cast emitted kind=2).
+            ring_end_at = 0
+            for ev in events:
+                if ev.get('kind') == 2 and (not spell_id or ev.get('spell') in (0, spell_id)):
+                    at = int(ev.get('at') or 0)
+                    if at > 0 and 0 <= ((start_at - at) % (1 << 32)) <= 1500 and at > ring_end_at:
+                        ring_end_at = at
+            ref_end_at = ring_end_at or self.last_cast_end_at_ms
+            if ref_end_at > 0:
+                gap_ms = (start_at - ref_end_at) % (1 << 32)
+                if 0 <= gap_ms <= 1500:
+                    self.cast_gaps_ms.append(gap_ms)
+                    if len(self.cast_gaps_ms) > 200:
+                        self.cast_gaps_ms.pop(0)
+                    if gap_ms > self.profile.aimd.target_gap_ms:
+                        self.lead_ms = self._clamp_lead(self.lead_ms + self.profile.aimd.inc_ms)
+                self.last_cast_end_at_ms = 0
 
     def record_cast_finish(self, state: dict, spell_id: int = 0):
         """Record the server `events[].at` timestamp of cast completion for gap tracking."""
+        if state.get('casting'):
+            # Released early before cast finished; wait for exact kind=2 in next cast's event ring.
+            self.last_cast_end_at_ms = 0
+            return
         events = state.get('events') or ()
         end_at = 0
         for ev in events:

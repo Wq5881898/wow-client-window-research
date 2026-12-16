@@ -254,14 +254,31 @@ local function gcd_remaining_ms()
   return rem
 end
 
+local function has_enemy_nameplates_on()
+  if not GetCVar then return 0 end
+  local v = GetCVar("nameplateShowEnemies")
+  if v == "1" or v == 1 then return 1 end
+  return 0
+end
+
+-- Packed 1-byte v20 field (zero byte increment, keeps DATA_BYTES=201):
+--   bits 0..1 (mask 3): Fire Blast 20yd range (0=OOR, 1=in_range, 2=unknown/no_target)
+--   bit 2 (4):          enemy_nameplates_on (GetCVar("nameplateShowEnemies") == "1")
+--   bit 3 (8):          nameplate_cvar_telemetry capability bit (always 1)
 local function fire_blast_in_range()
-  if not UnitExists("target") then return 2 end
-  local fb = GetSpellInfo(2136)
-  if not fb then return 2 end
-  local r = IsSpellInRange(fb, "target")
-  if r == 1 then return 1 end
-  if r == 0 then return 0 end
-  return 2
+  local base = 2
+  if UnitExists("target") then
+    local fb = GetSpellInfo(2136)
+    if fb then
+      local r = IsSpellInRange(fb, "target")
+      if r == 1 then
+        base = 1
+      elseif r == 0 then
+        base = 0
+      end
+    end
+  end
+  return base + has_enemy_nameplates_on() * 4 + 8
 end
 
 local function frostbolt_cast_time_20ms()

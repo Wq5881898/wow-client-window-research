@@ -623,7 +623,9 @@ class TestPhase2P0(unittest.TestCase):
         clk = _FakeClock()
         guid = '0xF1300002AB000003'
         sent = []
-        bar = ActionBarConfig(mana_gem_key=VK_F6, mana_gem_mp_pct=5)
+        self.assertTrue(ActionBarConfig().mana_gem_enabled)
+        self.assertTrue(ActionBarConfig().mana_gem_emergency_only)
+        bar = ActionBarConfig(mana_gem_enabled=True, mana_gem_emergency_only=True, mana_gem_key=VK_F6)
         frames = [
             _frame(sequence=1, game_ms=1000, combat=True, target_guid=guid, target_attackable=True,
                    target_dead=False, target_health=100, target_max_health=500, spell_range=1,
@@ -697,6 +699,7 @@ class TestPhase2P0(unittest.TestCase):
 
         rt = _FakeRT()
         bar = ActionBarConfig(
+            mana_gem_enabled=True,
             conjure_water_key=VK_F4,
             conjure_mana_gem_key=VK_F5,
             conjure_mana_gem_min_mana=300,
@@ -719,6 +722,68 @@ class TestPhase2P0(unittest.TestCase):
                 timeout=10.0,
             )
         self.assertIn(VK_F5, tapped)
+
+    def test_rest_replenishes_depleted_mana_gem_ooc_and_respects_full_bag(self):
+        from wowclient.targeting import rest_until_ready
+        from wowclient.constants import ActionBarConfig, VK_F7
+
+        clk = _FakeClock()
+        tapped = []
+
+        class _FakeRT:
+            running = True
+
+            def __init__(self, bag_items):
+                self.st = _frame(
+                    sequence=1, game_ms=1000, level=45, health=1535, max_health=1535,
+                    power=2600, max_power=3400, consumables_telemetry=True,
+                    extra_buff_telemetry=True, has_water=True, has_food=True,
+                    has_mana_gem=False, drinking=False, eating=False,
+                    bag_items=bag_items, known_spells=(116, 759),
+                )
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def read(self):
+                self.st = dict(self.st, sequence=self.st['sequence'] + 1)
+                return self.st
+
+            def tap_key(self, vk):
+                tapped.append(vk)
+                if vk == VK_F7:
+                    self.st = dict(self.st, power=1650, has_mana_gem=True, bag_items=self.st['bag_items'] + 1)
+
+        bar = ActionBarConfig(
+            mana_gem_enabled=True,
+            mana_gem_emergency_only=True,
+            conjure_mana_gem_key=VK_F7,
+            evocation_key=None,
+        )
+        # Bag has 1 free slot (79/80) -> replenishes 1 gem OOC even with full water/HP/MP
+        rt_ok = _FakeRT(bag_items=79)
+        res = rest_until_ready(
+            rt_ok, min_hp_pct=75, min_mana=260, min_mana_pct=48,
+            bag_full_slots=80, action_bar=bar, timeout=10.0,
+        )
+        self.assertEqual(tapped.count(VK_F7), 1)
+        self.assertTrue(res['has_mana_gem'])
+
+        # Bag completely full (80/80) -> skips conjuring safely
+        tapped.clear()
+        rt_full = _FakeRT(bag_items=80)
+        res_full = rest_until_ready(
+            rt_full, min_hp_pct=75, min_mana=260, min_mana_pct=48,
+            bag_full_slots=80, action_bar=bar, timeout=10.0,
+        )
+        self.assertEqual(tapped, [])
+        self.assertFalse(res_full['has_mana_gem'])
 
     def test_wall_follow_detour_switches_right_clears_obstacle_and_realigns(self):
         from wowclient.detour import attempt_wall_follow_detour

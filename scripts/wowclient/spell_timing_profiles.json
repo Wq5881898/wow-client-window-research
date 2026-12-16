@@ -13,9 +13,9 @@
       "aimd": {
         "initial_lead_ms": 25.0,
         "min_lead_ms": 5.0,
-        "max_lead_ms": 80.0,
-        "inc_ms": 2.0,
-        "dec_factor": 0.70,
+        "max_lead_ms": 220.0,
+        "inc_ms": 5.0,
+        "dec_factor": 0.80,
         "target_gap_ms": 35.0,
         "retry_fast_ms": 25.0,
         "max_fast_retries": 2
@@ -93,9 +93,9 @@
       "aimd": {
         "initial_lead_ms": 25.0,
         "min_lead_ms": 5.0,
-        "max_lead_ms": 80.0,
-        "inc_ms": 2.0,
-        "dec_factor": 0.70,
+        "max_lead_ms": 220.0,
+        "inc_ms": 5.0,
+        "dec_factor": 0.80,
         "target_gap_ms": 35.0,
         "retry_fast_ms": 25.0,
         "max_fast_retries": 2
@@ -122,9 +122,9 @@
       "aimd": {
         "initial_lead_ms": 25.0,
         "min_lead_ms": 5.0,
-        "max_lead_ms": 80.0,
-        "inc_ms": 2.0,
-        "dec_factor": 0.70,
+        "max_lead_ms": 220.0,
+        "inc_ms": 5.0,
+        "dec_factor": 0.80,
         "target_gap_ms": 35.0,
         "retry_fast_ms": 25.0,
         "max_fast_retries": 2

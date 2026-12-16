@@ -174,7 +174,7 @@ class CombatKiteConfig:
     max_adds_to_fight: int = 2
     second_mob_engage_min_hp_pct: int = 60
     second_mob_engage_min_mana: int = 100
-    second_mob_engage_min_mana_pct: int = 40
+    second_mob_engage_min_mana_pct: int = 25
     second_mob_kite_skill_min_hp_pct: int = 40
     second_mob_execute_target_hp_pct: int = 35
     second_mob_execute_player_min_hp_pct: int = 30

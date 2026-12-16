@@ -490,16 +490,23 @@ class ActionBarConfig:
     ice_barrier_spell: int = SPELL_ICE_BARRIER
     ice_barrier_cooldown_s: float = 30.5
     ice_barrier_min_mana: int = 305
+    ice_barrier_ooc_min_mana_pct: int = 80
+    ice_barrier_low_hp_pct: int = 80
     mana_shield_key: Any = None
     mana_shield_spell: int = SPELL_MANA_SHIELD
     mana_shield_hp_pct: int = 20
     mana_shield_min_mana: int = 260
+    mana_gem_enabled: bool = True
+    mana_gem_emergency_only: bool = True
     conjure_mana_gem_key: Any = None
     conjure_mana_gem_spell: int = SPELL_CONJURE_MANA_GEM
     conjure_mana_gem_min_mana: int = 350
     mana_gem_key: Any = None
     mana_gem_mp_pct: int = 65
     mana_gem_min_deficit: int = 450
+    mana_gem_add_mp_pct: int = 28
+    mana_gem_add_mp_abs: int = 650
+    mana_gem_oom_mp_pct: int = 18
     mana_gem_cooldown_s: float = 120.0
     spell_timing_profile: str = 'mage_frost_lv40'
     counterspell_key: Any = None
@@ -529,13 +536,21 @@ def load_live_action_bar_config(profile_path=None, **overrides):
             'prefer_frostbolt',
             'cone_of_cold_single_target_enabled',
             'fire_blast_weave_require_close',
+            'mana_gem_enabled',
+            'mana_gem_emergency_only',
         ):
             if bool_field in data:
                 kwargs[bool_field] = bool(data[bool_field])
         for int_field in (
             'mana_gem_mp_pct',
             'mana_gem_min_deficit',
+            'mana_gem_add_mp_pct',
+            'mana_gem_add_mp_abs',
+            'mana_gem_oom_mp_pct',
+            'conjure_mana_gem_min_mana',
             'ice_barrier_min_mana',
+            'ice_barrier_ooc_min_mana_pct',
+            'ice_barrier_low_hp_pct',
         ):
             if int_field in data:
                 kwargs[int_field] = int(data[int_field])

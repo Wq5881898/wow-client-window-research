@@ -214,10 +214,40 @@ class LiveStateTests(unittest.TestCase):
         self.assertEqual(v20_state['cast_remaining_ms'], 1420)
         self.assertEqual(v20_state['gcd_remaining_ms'], 830)
         self.assertEqual(v20_state['fire_blast_in_range'], 1)
+        self.assertFalse(v20_state['nameplate_cvar_telemetry'])
+        self.assertIsNone(v20_state['enemy_nameplates_on'])
         self.assertEqual(v20_state['frostbolt_cast_ms'], 2500)
         self.assertIn(11426, v20_state['known_spells'])
         self.assertIn(759, v20_state['known_spells'])
         self.assertIn(11958, v20_state['known_spells'])
+
+        # Protocol v20 packed enemy_nameplates_on CVar bits (zero byte increment in fire_blast_in_range byte):
+        # bit 2 (4) = enemy_nameplates_on, bit 3 (8) = nameplate_cvar_telemetry capability bit.
+        np_on_data = build_payload(V20_LAYOUT, {
+            'protocol': 20, 'length': 201, 'sequence': 14, 'game_ms': 42066,
+            'health': 2200, 'max_health': 2200, 'power': 3100, 'spell_range': 1,
+            'spell_learned': 1, 'spell_bits': v20_bits, 'frost_armor': 1,
+            'extra_buff_bits': eb, 'cast_remaining_ms': 0, 'gcd_remaining_ms': 0,
+            'fire_blast_in_range': 1 | 4 | 8, 'frostbolt_cast_time_20ms': 125,
+        })
+        np_on_state = decode(build_strip(np_on_data, pitch=8.0, trailer=True))
+        self.assertEqual(np_on_state['fire_blast_in_range'], 1)
+        self.assertTrue(np_on_state['nameplate_cvar_telemetry'])
+        self.assertTrue(np_on_state['enemy_nameplates_on'])
+
+        np_off_data = build_payload(V20_LAYOUT, {
+            'protocol': 20, 'length': 201, 'sequence': 15, 'game_ms': 42099,
+            'health': 2200, 'max_health': 2200, 'power': 3100, 'spell_range': 1,
+            'spell_learned': 1, 'spell_bits': v20_bits, 'frost_armor': 1,
+            'extra_buff_bits': eb, 'cast_remaining_ms': 0, 'gcd_remaining_ms': 0,
+            'fire_blast_in_range': 0 | 8, 'frostbolt_cast_time_20ms': 125,
+        })
+        np_off_state = decode(build_strip(np_off_data, pitch=8.0, trailer=True))
+        self.assertEqual(np_off_state['fire_blast_in_range'], 0)
+        self.assertTrue(np_off_state['nameplate_cvar_telemetry'])
+        self.assertFalse(np_off_state['enemy_nameplates_on'])
+        # v19 compatibility: no enemy_nameplates_on key
+        self.assertIsNone(state.get('enemy_nameplates_on'))
 
     def test_probe_live_static_guard_passes_and_rejects_p11_regressions(self):
         from probe_wotlk_static_check import LIVE_PROBE, check_live_source

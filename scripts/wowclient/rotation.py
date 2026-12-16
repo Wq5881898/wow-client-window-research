@@ -240,11 +240,11 @@ class CombatContext:
             self.ema_frostbolt_dmg = 0.70 * self.ema_frostbolt_dmg + 0.30 * float(dmg)
 
     def dynamic_overkill_limit(self):
-        """Return dynamic overkill threshold (`ema_frostbolt_dmg * 1.05`, no 115 HP cap)."""
+        """Return dynamic overkill threshold (`ema_frostbolt_dmg * 0.85`, no 115 HP cap)."""
         if self.ema_frostbolt_dmg > 0.0:
-            return int(round(self.ema_frostbolt_dmg * 1.05))
+            return int(round(self.ema_frostbolt_dmg * 0.85))
         if self.observed_hit > 0:
-            return int(round(self.observed_hit * 1.05))
+            return int(round(self.observed_hit * 0.85))
         return 0
 
     def primary_casts_started(self):
@@ -395,6 +395,8 @@ class FireBlastCombatSkill(CombatSkillModule):
         sp = self.spec
         if not sp.enabled or sp.key is None:
             return None
+        if state.get('casting'):
+            return None
         if state.get('power', 0) < sp.min_mana:
             return None
         tr = ctx.tracker_for(sp.name, sp.cooldown_s)
@@ -428,7 +430,15 @@ class FireBlastCombatSkill(CombatSkillModule):
             low_pct = sp.execute_hp_pct > 0 and t_max > 0 and hp_pct <= sp.execute_hp_pct
             low_abs = sp.execute_hp_abs > 0 and t_hp <= int(sp.execute_hp_abs) and hp_pct <= 0.40
             low_one_hit = ctx.observed_hit > 0 and t_hp <= int(ctx.observed_hit) and hp_pct <= 0.30
-            if low_pct or low_abs or low_one_hit:
+            # Mid-low HP instant execute when target is confirmed within 20yd Fire Blast range.
+            mid_low_close = bool(
+                known_close
+                and (
+                    (t_max > 0 and hp_pct <= 0.35)
+                    or (ctx.ema_frostbolt_dmg > 0.0 and t_hp <= int(round(ctx.ema_frostbolt_dmg * 1.15)) and hp_pct <= 0.40)
+                )
+            )
+            if low_pct or low_abs or low_one_hit or mid_low_close:
                 return 'execute'
 
         # Shatter double-crit combo: immediately follow a completed Frostbolt with instant
@@ -765,13 +775,30 @@ class PrimaryCastSkill(CombatSkillModule):
                 timer.pre_decided = True
                 pre_overkill_limit = ctx.dynamic_overkill_limit()
 
+            fb_tr = ctx.cooldowns.get('fire_blast')
+            fb_ready_close = bool(
+                t.get('fire_blast_in_range') == 1
+                and (fb_tr is None or fb_tr.ready(t, now_t, min_mana=46, spell_id=SPELL_FIRE_BLAST, require_known=False))
+            )
+            t_hp_now = int(t.get('target_health') or 0)
+            t_max_now = int(t.get('target_max_health') or 0)
+            fb_instant_pending = bool(
+                fb_ready_close
+                and t_hp_now > 0
+                and (
+                    t.get('target_frozen')
+                    or t.get('fingers_of_frost')
+                    or (t_max_now > 0 and t_hp_now * 100 <= 35 * t_max_now)
+                )
+            )
             early_lead_release = (
                 timer is not None
                 and has_v20_rem
                 and saw_casting
                 and t.get('casting')
                 and 0.0 < rem_ms <= timer.lead_ms
-                and not (0 < t.get('target_health', 0) <= pre_overkill_limit)
+                and not (0 < t_hp_now <= pre_overkill_limit)
+                and not fb_instant_pending
             )
             cast_ended = (not t['casting']) and (saw_casting or (now_t - cast_start) > fallback_cast_s)
             if early_lead_release or cast_ended:
@@ -781,11 +808,17 @@ class PrimaryCastSkill(CombatSkillModule):
                     timer.record_cast_finish(t, sp.spell_id)
                 hp_at_finish = t.get('target_health', 0)
                 # Dynamic projectile-in-flight overkill settle:
-                # Uses sliding non-crit EMA (`ema_frostbolt_dmg * 1.05`, no 115 HP cap!)
-                # so Lv44 mobs at 120-330 HP let the in-flight Frostbolt finish instead of
-                # wasting a full 2.5s extra cast.
+                # Uses sliding non-crit EMA (`ema_frostbolt_dmg * 0.85`, no 115 HP cap!)
+                # so only guaranteed-kill low-HP targets wait up to 0.22s; mid-low HP targets
+                # with Fire Blast ready in 20yd range skip waiting and instant-execute immediately.
                 overkill_limit = ctx.dynamic_overkill_limit()
+                skip_wait_for_fb_exec = bool(
+                    fb_ready_close
+                    and ctx.ema_frostbolt_dmg > 0.0
+                    and hp_at_finish > int(round(ctx.ema_frostbolt_dmg * 0.55))
+                )
                 if (cast_ended
+                        and not skip_wait_for_fb_exec
                         and overkill_limit > 0
                         and t.get('combat')
                         and not t.get('dead')
@@ -801,7 +834,7 @@ class PrimaryCastSkill(CombatSkillModule):
                             and 0 < cur.get('target_health', 0) <= overkill_limit
                             and cur.get('target_health', 0) == hp_at_finish):
                         ctx.skill_counts['overkill_waits'] += 1
-                        flight_until = min(ctx.finish_deadline or ctx.deadline, clock() + 0.35)
+                        flight_until = min(ctx.finish_deadline or ctx.deadline, clock() + 0.22)
                         while running() and clock() < flight_until:
                             sleep(0.03)
                             cur = read()
