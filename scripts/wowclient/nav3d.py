@@ -465,7 +465,8 @@ class Detour3DNavigator:
             not best['slope_ok']
             and allow_lateral_bypass
             and _depth < _max_depth
-            and best.get('bypass_used') is not None
+            and isinstance(best.get('bypass_used'), (tuple, list))
+            and len(best['bypass_used']) == 3
         ):
             bx, by, bz = best['bypass_used']
             p1 = self.plan_path_world(
