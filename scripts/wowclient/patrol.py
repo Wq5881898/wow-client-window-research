@@ -596,6 +596,7 @@ class PatrolConfig:
     ai_refresh_s: float = 1440.0
     hazard_avoid_s: float = 45.0
     stop_at_level: int = None
+    max_laps: int = 0
     bag_full_limit: int = 0
     max_bag_slots: int = 80
     reserve_consumable_slots: int = 2
@@ -704,6 +705,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         arcane_intellect=None,
         ai_refreshes=0,
         level_up_milestones=[],
+        lap_milestones=[],
         legs=[],
         weaves=0,
         cautious_scans=0,
@@ -2089,7 +2091,18 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             advances += 1
             if advances > 1 and (advances - 1) % len(corners) == 0:
                 summary['laps'] += 1
+                lap_el = max(1e-3, runtime.clock() - started)
+                lap_kills = len(summary['gains'])
+                summary['lap_milestones'].append(dict(
+                    lap=summary['laps'],
+                    elapsed_s=round(lap_el, 2),
+                    kills=lap_kills,
+                    kpm=round(lap_kills / (lap_el / 60.0), 2),
+                ))
                 runtime.persist(force=True)
+                if cfg.max_laps > 0 and summary['laps'] >= cfg.max_laps:
+                    summary['result'] = 'max_laps_complete'
+                    return finalize_metrics(state)
             dest = corners[corner_idx]
 
         runtime.phase('patrol_leg')

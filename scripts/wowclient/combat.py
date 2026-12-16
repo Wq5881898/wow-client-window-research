@@ -3182,8 +3182,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             lease_type=lease_type,
         )
         _, guid, reason = acquired
-        fast_binding[0] = guid if reason in (
-            'attacker_bound_by_threat', 'attacker_bound_by_range_combat') else None
+        fast_binding[0] = guid if (guid and str(reason or '').startswith('attacker_bound')) else None
         return acquired
 
     last_fight = [None]

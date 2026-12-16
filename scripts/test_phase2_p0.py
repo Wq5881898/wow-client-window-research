@@ -1277,6 +1277,52 @@ class TestPhase2P0(unittest.TestCase):
         self.assertTrue(events, 'Expected free_bag_slot exception to be explicitly logged on runtime')
         self.assertEqual(events[0]['result'], 'exception')
 
+    def test_handle_ambush_does_not_false_retreat_on_attacker_bound_after_180_with_stale_attacker_guid(self):
+        from wowclient.combat import AmbushResponse, handle_ambush
+
+        clk = _FakeClock()
+        mob_guid = '0xF13000113C0087BD'
+        stale_guid = '0xF1300010F8008692'
+        st = [
+            _frame(
+                sequence=1, game_ms=1000, level=42, health=1346, max_health=1427, power=2400,
+                combat=True, dead=False, speed=0.0,
+                target_guid=mob_guid, target_exists=True, target_attackable=True, target_dead=False,
+                target_class=1, target_level=38, target_health=1605, target_max_health=1605,
+                spell_range=1, attacker_guid=stale_guid, attacker_serial=10,
+            )
+        ]
+
+        def fake_read():
+            st[0] = dict(st[0], sequence=st[0]['sequence'] + 1, game_ms=st[0]['game_ms'] + 100)
+            return st[0]
+
+        def fake_acquire(*_a, **_kw):
+            return st[0], mob_guid, 'attacker_bound_after_180'
+
+        def fake_engage(s, guid, **kw):
+            self.assertFalse(kw.get('require_attacker'), 'attacker_bound_after_180 must not trip attacker_gate_rejected')
+            done = dict(s, combat=False, target_dead=True, target_health=0, xp=s.get('xp', 0) + 176)
+            return mock.MagicMock(outcome='out_of_combat', xp_gain=176, after=done, skill_stats={})
+
+        with mock.patch('wowclient.combat.acquire_wilderness_attacker', side_effect=fake_acquire), \
+             mock.patch('wowclient.combat.engage_single_target', side_effect=fake_engage):
+            out = handle_ambush(
+                st[0],
+                'patrol_after_fight',
+                ambush_state=AmbushResponse(clock=clk),
+                read=fake_read,
+                send=lambda *_: None,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                clock=clk,
+                sleep=clk.sleep,
+                lease_type=FakeLease,
+            )
+        self.assertEqual(out['decision'], 'attacker_bound_after_180')
+        self.assertEqual(out['actions'], ['fight'])
+        self.assertEqual(out['fight'].outcome, 'out_of_combat')
+
 
 if __name__ == '__main__':
     unittest.main()
