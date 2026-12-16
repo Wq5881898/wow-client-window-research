@@ -96,6 +96,9 @@ def check_display_ready(hwnd, pid=None, expected_rect=(0, 0, 1920, 1080),
     return dict(ready=ready, foreground=describe(fg), game=game, hits=hits)
 
 
+DEFAULT_TELEMETRY_ROI = (0, 646, 1920, 48)
+
+
 def decode_live_frame(image, rows=DEFAULT_TELEMETRY_ROWS):
     """Decode telemetry strip using fast known rows first, falling back to full-frame search."""
     if image.size == (1920, 1080) and rows is not None:
@@ -104,6 +107,21 @@ def decode_live_frame(image, rows=DEFAULT_TELEMETRY_ROWS):
         except ValueError:
             pass
     return decode(image)
+
+
+def decode_live_roi_frame(image):
+    """Decode telemetry strip from a cropped ROI image (e.g. 1920x48 around y=646..694).
+
+    The 7-unit telemetry strip renders ~9px tall at 1080p, so a stride-4 coarse sweep
+    checks at most 12 rows (<0.5ms) before falling back to a full ROI row scan.
+    """
+    h = image.height
+    if h <= 0:
+        raise ValueError('empty ROI image')
+    try:
+        return decode(image, rows=range(2, h, 4))
+    except ValueError:
+        return decode(image, rows=range(0, h))
 
 
 def classify_world_state(state):
@@ -168,12 +186,15 @@ class TelemetryReader:
     """Validated live telemetry reader with occlusion check, freshness gate, and failure evidence."""
 
     def __init__(self, *, capture, display_check, decode_fn=decode_live_frame,
+                 roi_capture=None, roi_decode_fn=decode_live_roi_frame,
                  frame_guard=None, expected_player_guid=PLAYER_GUID_PROBEHUMAN,
                  clock=time.monotonic, on_failure=None, on_interrupt=None,
                  on_frame=None, decode_retries=0, on_decode_retry=None):
         self.capture = capture
         self.display_check = display_check
         self.decode_fn = decode_fn
+        self.roi_capture = roi_capture
+        self.roi_decode_fn = roi_decode_fn
         self.frame_guard = frame_guard or FrameGuard()
         self.expected_player_guid = expected_player_guid
         self.clock = clock
@@ -185,6 +206,9 @@ class TelemetryReader:
 
         self.latest = None
         self.last_image = None
+        self.last_roi_image = None
+        self.roi_reads = 0
+        self.roi_fallbacks = 0
         self.failure_open = False
         self.failure_count = 0
         self.observed_at = 0.0
@@ -196,21 +220,42 @@ class TelemetryReader:
             and (self.clock() - self.frame_guard.changed) <= max_age
         )
 
-    def read(self):
-        """Capture one frame, validate display/checksum/identity/freshness, and return state dict."""
+    def read(self, *, use_roi=False):
+        """Capture one frame, validate display/checksum/identity/freshness, and return state dict.
+
+        When `use_roi=True` and `self.roi_capture` is configured, captures only the 1920x48
+        telemetry strip ROI for <5ms combat polling and transparently falls back to full-frame
+        capture if ROI decoding fails.
+        """
         image = None
+        used_roi_frame = False
         before = self.display_check()
         after = None
         started = self.clock()
         try:
             attempt = 0
             while True:
+                if use_roi and self.roi_capture is not None and attempt == 0:
+                    try:
+                        roi_img = assert_real_frame(self.roi_capture())
+                        after = self.display_check()
+                        if not (before['ready'] and after['ready']):
+                            raise RuntimeError('game foreground, geometry or coverage invalid during capture')
+                        state = self.roi_decode_fn(roi_img)
+                        image = roi_img
+                        used_roi_frame = True
+                        self.roi_reads += 1
+                        break
+                    except ValueError:
+                        # Strip moved or partially occluded in ROI -> seamless full-frame fallback
+                        self.roi_fallbacks += 1
                 image = assert_real_frame(self.capture())
                 after = self.display_check()
                 if not (before['ready'] and after['ready']):
                     raise RuntimeError('game foreground, geometry or coverage invalid during capture')
                 try:
                     state = self.decode_fn(image)
+                    used_roi_frame = False
                     break
                 except ValueError:
                     if attempt >= self.decode_retries:
@@ -252,7 +297,10 @@ class TelemetryReader:
 
         self.failure_open = False
         self.latest = state
-        self.last_image = image
+        if used_roi_frame:
+            self.last_roi_image = image
+        else:
+            self.last_image = image
         self.observed_at = now
         if self.on_frame:
             self.on_frame(image, state, now)

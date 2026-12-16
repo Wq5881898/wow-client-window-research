@@ -484,6 +484,7 @@ class TestPhase2P0(unittest.TestCase):
             frostbolt_key=VK_3,
             cone_of_cold_key=VK_OEM_PLUS,
             cone_of_cold_min_mana=200,
+            cone_of_cold_single_target_enabled=True,
         )
         # First frame: mob hits us in melee (attacker_serial increments 0 -> 1 AND attacker_guid == guid).
         frames = [

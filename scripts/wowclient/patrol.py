@@ -21,6 +21,7 @@ from .combat import (
     engage_single_target,
     ensure_arcane_intellect,
     ensure_frost_armor,
+    ensure_ice_barrier,
     handle_ambush,
     retreat_with_nova,
 )
@@ -596,6 +597,8 @@ class PatrolConfig:
     ai_refresh_s: float = 1440.0
     hazard_avoid_s: float = 45.0
     stop_at_level: int = None
+    auto_spend_talents: bool = True
+    talent_build_name: str = 'mage_frost_dps'
     max_laps: int = 0
     bag_full_limit: int = 0
     max_bag_slots: int = 80
@@ -733,9 +736,15 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             fireball_started=0,
             icy_veins_attempts=0,
             icy_veins_succeeded=0,
+            ice_barrier_attempts=0,
+            ice_barrier_succeeded=0,
+            mana_gem_attempts=0,
+            mana_gem_succeeded=0,
+            cone_of_cold_attempts=0,
             fire_blast_attempts=0,
             fire_blast_succeeded=0,
             fire_blast_executes=0,
+            fire_blast_shatter_combos=0,
             fire_blast_out_of_range=0,
             fire_blast_target_gone=0,
             frost_nova_attempts=0,
@@ -752,6 +761,11 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             second_mob_execute_commits=0,
             kite_blink_attempts=0,
             kite_blink_succeeded=0,
+            pushback_nova_attempts=0,
+            pushback_nova_succeeded=0,
+            pushback_sidestep_attempts=0,
+            pushback_sidestep_succeeded=0,
+            in_progress_fast_retries=0,
             cast_spell_failed_retries=0,
             out_of_range_recoveries=0,
             out_of_range_close_steps=0,
@@ -759,6 +773,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             combat_frame_read_recoveries=0,
             combat_frame_read_failures=0,
         ),
+        talent_allocations=[],
+        cast_timer={},
         escape_skills=dict(
             nova_casts=0,
             blink_attempts=0,
@@ -896,6 +912,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     hazard_pos = None
     hazard_avoid_until = -1e9
     start_level = None
+    pending_talent_spend_level = None
+    last_talent_spend_attempt_mono = -1e9
     start_xp = None
     start_xp_max = None
     consecutive_stalls = 0
@@ -978,7 +996,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         return min(total_deadline, no_gain_deadline)
 
     def check_level_milestone(cur_state):
-        nonlocal start_level
+        nonlocal start_level, pending_talent_spend_level
         if start_level is None:
             start_level = cur_state.get('level', 0)
             return False
@@ -994,9 +1012,32 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 pos=list(xy(cur_state)),
             )
             summary['level_up_milestones'].append(milestone)
+            if cfg.auto_spend_talents:
+                pending_talent_spend_level = cur_lvl
             runtime.io.capture(runtime.telemetry.capture, f'level_{cur_lvl}_milestone.png')
             runtime.persist(force=True)
         return bool(cfg.stop_at_level is not None and cur_lvl >= cfg.stop_at_level)
+
+    def maybe_auto_spend_talents(cur_state, *, reason='level_up'):
+        nonlocal pending_talent_spend_level, last_talent_spend_attempt_mono
+        if not cfg.auto_spend_talents or cur_state.get('combat') or cur_state.get('dead') or not runtime.running:
+            return cur_state
+        now_t = runtime.clock()
+        if (now_t - last_talent_spend_attempt_mono) < 20.0:
+            return cur_state
+        if not (pending_talent_spend_level is not None or (cur_state.get('extra_buff_telemetry') and cur_state.get('has_unspent_talents'))):
+            return cur_state
+        max_hp = int(cur_state.get('max_health') or 0)
+        if max_hp > 0 and int(cur_state.get('health') or 0) * 100 < 75 * max_hp:
+            return cur_state
+        last_talent_spend_attempt_mono = now_t
+        from .talents import auto_spend_talents_if_safe
+        rec = auto_spend_talents_if_safe(runtime, cur_state, build_name=cfg.talent_build_name, reason=reason, close_after=True, audit_chat=False)
+        summary['talent_allocations'].append(dict(reason=reason, level=rec.get('level'), result=rec.get('result'), planned_count=rec.get('planned_count', 0), applied_count=rec.get('applied_count', 0), elapsed_s=round(runtime.clock() - started, 2)))
+        if rec.get('result') in ('applied', 'already_up_to_date', 'no_unspent_talents'):
+            pending_talent_spend_level = None
+        runtime.persist(force=True)
+        return rec.get('final') or runtime.read()
 
     def ensure_duskwood_east_bank(cur_state, source):
         """After Duskwood NW west-river escape, swim due East back onto Duskwood dry land."""
@@ -1271,6 +1312,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         if bag_rec_ev:
             summary['bag_slot_recovery'] = list(bag_rec_ev)
         state = prep['after']
+        if not state['combat'] and not state['dead']:
+            state = maybe_auto_spend_talents(state, reason='startup')
     if state['dead']:
         summary['result'] = 'player_dead'
         return finalize_metrics(state)
@@ -1546,11 +1589,12 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             and not kite_mode
             and not force_retreat
         )
+        session_cooldowns['observed_max_power'] = effective_max_power(runtime, cur_state)
         out = handle_ambush(
             cur_state,
             source,
             ambush_state=ambush,
-            read=runtime.read,
+            read=getattr(runtime, 'read_fast', runtime.read),
             send=runtime.send_key,
             running=lambda: getattr(runtime, 'running_for_combat', runtime.running),
             multiple=runtime.multiple_attackers,
@@ -1789,10 +1833,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         began = runtime.clock()
         blacklist[guid] = runtime.clock() + cfg.blacklist_ttl_s
         runtime.phase('patrol_fight')
+        session_cooldowns['observed_max_power'] = effective_max_power(runtime, cur_state)
         res = engage_single_target(
             cur_state,
             guid,
-            read=runtime.read,
+            read=getattr(runtime, 'read_fast', runtime.read),
             send=runtime.send_key,
             running=lambda: getattr(runtime, 'running_for_combat', runtime.running),
             multiple=runtime.multiple_attackers,
@@ -1863,6 +1908,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             if starts:
                 fight_rec['first_fireball_start_elapsed_est_s'] = round(began - started + min(starts), 3)
                 break
+        ct_obj = session_cooldowns.get('cast_timer')
+        if ct_obj is not None:
+            summary['cast_timer'] = ct_obj.stats()
+            if isinstance(getattr(runtime, 'report', None), dict):
+                runtime.report['cast_timer'] = summary['cast_timer']
         summary['fight_log'].append(fight_rec)
         if res.xp_gain > 0:
             now = runtime.clock()
@@ -2065,6 +2115,16 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         if not state['dead'] and not state['combat']:
             reset_ambush_if_peaceful(state)
             cleared_trail.record(state, in_bounds=escape_bounds_fn)
+            state = maybe_auto_spend_talents(state, reason='level_up')
+            if (cfg.action_bar.ice_barrier_key is not None and not state.get('ice_barrier') and not state['dead'] and not state['combat'] and state.get('power', 0) >= cfg.action_bar.ice_barrier_min_mana + 150):
+                from .rotation import SkillCooldownTracker
+                ib_tr = session_cooldowns.setdefault('ice_barrier', SkillCooldownTracker(cfg.action_bar.ice_barrier_cooldown_s))
+                ib_ref = ensure_ice_barrier(state, read=runtime.read, send=runtime.send_key, allowed=lambda st: runtime.running and not st['dead'] and not st['combat'] and not st['chat_open'] and not st['game_menu'], action_bar=cfg.action_bar, tracker=ib_tr, clock=runtime.clock, sleep=runtime.sleep, lease_type=lease_type)
+                state = ib_ref.get('after', state)
+                if ib_ref.get('submitted'):
+                    summary['combat_skills']['ice_barrier_attempts'] += 1
+                    if ib_ref.get('succeeded'):
+                        summary['combat_skills']['ice_barrier_succeeded'] += 1
         if state['dead'] or state['combat'] or not runtime.running:
             continue
         if not in_field(state):

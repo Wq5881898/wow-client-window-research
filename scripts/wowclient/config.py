@@ -118,15 +118,15 @@ class RestPolicyConfig:
     """Pull readiness & out-of-combat rest/recovery thresholds."""
     min_hp_pct: int = 85
     min_mana: int = 260
-    min_mana_pct: int = 70
+    min_mana_pct: int = 48
     target_hp_pct: int = 87
-    target_mana_pct: int = 80
+    target_mana_pct: int = 88
     rest_sync_mode: str = 'decoupled'
     any_floor_pct: int = 85
     any_floor_min_hp_pct: int = 40
     eat_when_sitting_hp_pct: int = 95
-    hp_only_min_mp_pct: int = 70
-    mp_trigger_pct: int = 70
+    hp_only_min_mp_pct: int = 48
+    mp_trigger_pct: int = 48
     conjure_min_mana: int = 60
     buff_min_mana: int = 60
     post_conjure_rest_budget_s: float = 40.0
@@ -188,6 +188,9 @@ class CombatKiteConfig:
     min_cast_mana: int = 25
     max_target_level_delta: int = DEFAULT_MAX_TARGET_LEVEL_DELTA
     counterattack_max_hp: Optional[int] = None
+    melee_pushback_nova_sidestep_enabled: bool = True
+    melee_pushback_min_target_hp_pct: int = 35
+    melee_pushback_sidestep_s: float = 0.78
 
     def __post_init__(self):
         self.max_adds_to_fight = _clamp_int(self.max_adds_to_fight, 1, 5, 'max_adds_to_fight')
@@ -228,6 +231,13 @@ class CombatKiteConfig:
             self.counterattack_max_hp = _clamp_int(
                 self.counterattack_max_hp, 1, 1000000, 'counterattack_max_hp'
             )
+        self.melee_pushback_nova_sidestep_enabled = bool(self.melee_pushback_nova_sidestep_enabled)
+        self.melee_pushback_min_target_hp_pct = _clamp_int(
+            self.melee_pushback_min_target_hp_pct, 1, 99, 'melee_pushback_min_target_hp_pct'
+        )
+        self.melee_pushback_sidestep_s = _clamp_float(
+            self.melee_pushback_sidestep_s, 0.1, 3.0, 'melee_pushback_sidestep_s'
+        )
 
     def to_dict(self):
         return asdict(self)

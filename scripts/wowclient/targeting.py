@@ -5,7 +5,7 @@ import time
 from client_frame_guard import FrameGuard
 from client_timed_key import TimedKey
 
-from .combat import ensure_arcane_intellect, ensure_frost_armor
+from .combat import ensure_arcane_intellect, ensure_frost_armor, ensure_ice_barrier
 from .config import (
     DEFAULT_MAX_TARGET_LEVEL_DELTA,
     RestPolicyConfig,
@@ -1260,7 +1260,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         fresh_rest = max(35.0, float(post_conjure_rest_budget_s or 40.0))
                         deadline = max(deadline, runtime.clock() + fresh_rest)
                         # Also conjure a backup Mana Gem while conjuring water if configured and mana permits.
+                        _need_gem_now = (not state.get('has_mana_gem')) if state.get('extra_buff_telemetry') else True
                         if (bar.conjure_mana_gem_key is not None
+                                and _need_gem_now
                                 and not conjured_mana_gem
                                 and not state['dead']
                                 and not state['combat']
@@ -1774,6 +1776,22 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
                 rec['synced_food_bar'] = bool(sync_rec.get('synced_food'))
                 if sync_rec.get('after') is not None:
                     cur = sync_rec['after']
+        # Conjure backup Mana Gem (HR-009) during supply prep if missing (v20) and mana suffices.
+        _need_mana_gem = (
+            not cur.get('has_mana_gem')
+            if cur.get('extra_buff_telemetry')
+            else bool(rec.get('conjured_water'))
+        )
+        if (not rec.get('conjured_mana_gem')
+                and _need_mana_gem
+                and _can_prep(cur)
+                and not cur.get('casting')
+                and bar.conjure_mana_gem_key is not None
+                and (not cur.get('known_spells') or bar.conjure_mana_gem_spell in cur.get('known_spells', ()))
+                and cur.get('power', 0) >= bar.conjure_mana_gem_min_mana
+                and runtime.clock() < deadline):
+            rec['conjured_mana_gem'] = True
+            cur = _conjure_supply(bar.conjure_mana_gem_key, 'has_mana_gem')
         return cur
 
     # 1. Frost Armor

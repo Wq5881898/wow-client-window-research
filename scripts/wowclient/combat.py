@@ -50,10 +50,12 @@ from .constants import (
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_WESTFALL,
     REASON_FACING,
+    REASON_IN_PROGRESS,
     REASON_MANA,
     REASON_NOT_READY,
     REASON_RANGE,
     SPELL_BLINK,
+    SPELL_ICE_BARRIER,
     SPELL_ICY_VEINS,
     VK_A,
     VK_D,
@@ -62,6 +64,7 @@ from .constants import (
     zone_xy_ratio,
     zone_yd_scale,
 )
+from .cast_timer import CastTimer
 from .navigation import (
     LAND_RUN_SPEED_MIN,
     WESTFALL_EAST_DRY_LAND_X,
@@ -181,15 +184,18 @@ def _wrap_combat_read(read, *, running=None, clock=time.monotonic, sleep=time.sl
 def cast_spell_guarded(key, spell_id, guid, *, read, send, can_cast,
                        deadline=None, tap_s=0.065, wait_s=0.85,
                        error_grace_s=0.22, retreat_health_fn=None,
+                       initial_state=None,
                        clock=time.monotonic,
                        sleep=time.sleep, lease_type=TimedKey):
     """Press action-bar hotkey `key` for `spell_id` and classify new cast feedback.
 
     Waits briefly (`error_grace_s`) after `UNIT_SPELLCAST_FAILED` so a trailing
     `UI_ERROR_MESSAGE` (e.g. `error_5` facing) is not lost as generic `spell_failed`.
+    When `initial_state` is supplied (already freshly read by caller), skips the
+    redundant pre-tap full `read()`.
     """
     retreat_check = retreat_health_fn or below_retreat_health
-    before = read()
+    before = initial_state if initial_state is not None else read()
     if deadline is not None and clock() >= deadline:
         return 'facing_budget', before
     if not can_cast(before):
@@ -328,6 +334,49 @@ def ensure_arcane_intellect(state, *, read, send, allowed, action_bar=None,
         sleep=sleep,
         lease_type=lease_type,
     )
+
+
+def ensure_ice_barrier(state, *, read, send, allowed, action_bar=None,
+                       tracker=None, min_mana=None, allow_in_combat=False,
+                       clock=time.monotonic, sleep=time.sleep,
+                       lease_type=TimedKey):
+    """Pre-cast Ice Barrier (spell 11426, 30s CD, 60s absorb + 100% pushback immunity)."""
+    bar = action_bar or ActionBarConfig()
+    if state.get('ice_barrier'):
+        return dict(submitted=False, succeeded=True, reason='already_active', before=state, after=state)
+    eff_min_mana = int(bar.ice_barrier_min_mana if min_mana is None else min_mana)
+    known = state.get('known_spells', ())
+    if (bar.ice_barrier_key is None
+            or (known and bar.ice_barrier_spell not in known)
+            or state.get('power', 0) < eff_min_mana
+            or state.get('dead')
+            or (state.get('combat') and not allow_in_combat)
+            or state.get('casting')
+            or state.get('chat_open')
+            or state.get('game_menu')):
+        return dict(submitted=False, succeeded=False, reason='not_ready', before=state, after=state)
+    now = clock()
+    if tracker is not None and not tracker.ready(
+        state, now, min_mana=eff_min_mana, spell_id=bar.ice_barrier_spell, require_known=False
+    ):
+        return dict(submitted=False, succeeded=False, reason='cooldown', before=state, after=state)
+    res = cast_instant_hotkey(
+        bar.ice_barrier_key,
+        bar.ice_barrier_spell,
+        read=read,
+        send=send,
+        allowed=allowed,
+        clock=clock,
+        sleep=sleep,
+        lease_type=lease_type,
+    )
+    if res.get('succeeded') or res.get('after', {}).get('ice_barrier'):
+        res['succeeded'] = True
+        if tracker is not None:
+            tracker.record_success(clock())
+    elif res.get('submitted') and tracker is not None:
+        tracker.record_backoff(clock(), 4.0)
+    return res
 
 
 def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
@@ -1196,11 +1245,18 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         if hasattr(tr, 'range_retry_after_mono'):
             tr.range_retry_after_mono = -1e9
 
+    cast_timer = cooldowns.get('cast_timer')
+    if cast_timer is None:
+        cast_timer = CastTimer(getattr(bar, 'spell_timing_profile', 'mage_frost_lv40'), clock=clock)
+        cooldowns['cast_timer'] = cast_timer
+
     ctx = CombatContext(
         guid=guid,
         start_hp=state.get('health', 0),
         deadline=clock() + budget_s,
         last_target_hp=state['target_health'],
+        ema_frostbolt_dmg=float(cooldowns.get('ema_frostbolt_dmg') or 0.0),
+        cast_timer=cast_timer,
         cooldowns=cooldowns,
     )
     read = _wrap_combat_read(
@@ -1218,6 +1274,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     coc_used_on_melee = False
     mana_shield_used = False
     mana_gem_used = False
+    ice_barrier_pre_checked = False
+    melee_pushback_sidestep_used = False
     two_mob_burst_active = False
     two_mob_close_steps = 0
     oor_total_close_steps = 0
@@ -1265,8 +1323,11 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             or _xp_gained_now(t)
         )
 
+    need_loop_read = True
     while True:
-        state = read()
+        if need_loop_read:
+            state = read()
+        need_loop_read = True
         if not running():
             outcome = 'interrupted'
             break
@@ -1674,9 +1735,53 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             break
 
         if 0 < state['target_health'] < ctx.last_target_hp:
-            ctx.observed_hit = ctx.last_target_hp - state['target_health']
+            ctx.record_damage_sample(ctx.last_target_hp - state['target_health'])
+            cooldowns['ema_frostbolt_dmg'] = ctx.ema_frostbolt_dmg
             ctx.last_target_hp = state['target_health']
             ctx.hit_at = clock()
+
+        # Pre-pull Ice Barrier (HR-009): cast before opening Frostbolt when out of combat,
+        # Ice Barrier is learned & off 30s CD, shield is missing, and mana permits.
+        if (not ice_barrier_pre_checked
+                and bar.ice_barrier_key is not None
+                and not state.get('combat')
+                and not state.get('ice_barrier')
+                and not state.get('casting')
+                and state.get('power', 0) >= bar.ice_barrier_min_mana + min_cast_mp):
+            ice_barrier_pre_checked = True
+            ib_tr = ctx.tracker_for('ice_barrier', bar.ice_barrier_cooldown_s)
+            ib_res = ensure_ice_barrier(
+                state,
+                read=read,
+                send=send,
+                allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                action_bar=bar,
+                tracker=ib_tr,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            state = ib_res.get('after', state)
+            if ib_res.get('submitted'):
+                ctx.skill_counts['ice_barrier_attempts'] = ctx.skill_counts.get('ice_barrier_attempts', 0) + 1
+                ctx.casts.append(dict(spell='ice_barrier', mode='pre_pull', result='succeeded' if ib_res.get('succeeded') else ib_res.get('reason'), state=state))
+                if ib_res.get('succeeded'):
+                    ctx.skill_counts['ice_barrier_succeeded'] = ctx.skill_counts.get('ice_barrier_succeeded', 0) + 1
+                    ib_gcd_until = clock() + 1.50
+                    while clock() < ib_gcd_until:
+                        t_ib = read()
+                        state = t_ib
+                        if t_ib['dead'] or not running() or t_ib['target_guid'] != guid or t_ib['target_dead']:
+                            break
+                        if int(t_ib.get('gcd_remaining_ms') or 0) > 0:
+                            if int(t_ib.get('gcd_remaining_ms') or 0) <= (ctx.cast_timer.lead_ms if ctx.cast_timer else 25.0):
+                                break
+                        sleep(0.03)
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+                need_loop_read = False
+                continue
 
         # Emergency Mana Shield when HP drops strictly below `mana_shield_hp_pct` (default 20%)
         # and mana is sufficient to absorb lethal damage before retreating or finishing.
@@ -1697,13 +1802,20 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 outcome = 'player_dead'
                 break
 
-        # Emergency Mana Gem when MP drops strictly below `mana_gem_mp_pct` (default 5%),
-        # checked BEFORE the `low_mana` exit gate so the gem actually saves the fight.
+        # 0-GCD Mana Gem on cooldown when MP < `mana_gem_mp_pct` (default 65%) and mana deficit
+        # >= `mana_gem_min_deficit` (default 450) — checked BEFORE `low_mana` exit gate.
+        _eff_max_mp = max(
+            int(state.get('max_power') or 0),
+            int(cooldowns.get('observed_max_power') or 0),
+        )
+        _gem_stock_ok = (not state.get('extra_buff_telemetry')) or bool(state.get('has_mana_gem'))
         if (bar.mana_gem_key is not None
                 and not mana_gem_used
+                and _gem_stock_ok
                 and not state.get('casting')
-                and state.get('max_power', 0) > 0
-                and state['power'] * 100 < bar.mana_gem_mp_pct * state['max_power']):
+                and _eff_max_mp > 0
+                and state['power'] * 100 < bar.mana_gem_mp_pct * _eff_max_mp
+                and (_eff_max_mp - state['power']) >= int(getattr(bar, 'mana_gem_min_deficit', 450))):
             gem_ready_at = cooldowns.get('mana_gem_ready_at', -1e9)
             if clock() >= gem_ready_at:
                 mana_gem_used = True
@@ -1765,16 +1877,17 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             sleep(0.04)
             continue
 
-        # Cone of Cold on first hit from our current target: purely triggered after our
-        # current target (`guid`) actually attacks us (`attacker_serial` advanced AND
-        # `attacker_guid == guid` AND player HP dropped below `initial_player_hp`).
-        # No `target_distance` gate — honors the user-defined "受攻击后再放" rule.
+        # Cone of Cold (HR-002 updated 2026-12-17 by user authorization):
+        # Single-target CoC costs ~25% base mana (~2.27x Frostbolt) for lower damage (~3.9x worse DPM),
+        # so it is disabled by default on single targets (`cone_of_cold_single_target_enabled=False`)
+        # while keeping the configurable switch AND proper 1.5s GCD wait for multi-mob / opt-in use.
         _coc_target_hit = (
             int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial
             and state.get('attacker_guid') == guid
             and int(state.get('health', 0) or 0) < initial_player_hp
         )
-        if (bar.cone_of_cold_key is not None
+        if (getattr(bar, 'cone_of_cold_single_target_enabled', False)
+                and bar.cone_of_cold_key is not None
                 and not coc_used_on_melee
                 and state.get('combat')
                 and not state.get('speed')
@@ -1785,17 +1898,157 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             coc_ready_at = cooldowns.get('cone_of_cold_ready_at', -1e9)
             if clock() >= coc_ready_at:
                 coc_used_on_melee = True
+                coc_started = clock()
                 ctx.skill_counts['cone_of_cold_attempts'] = ctx.skill_counts.get('cone_of_cold_attempts', 0) + 1
                 with lease_type(lambda down: send(bar.cone_of_cold_key, down), 0.06):
                     pass
-                sleep(0.12)
+                sleep(0.10)
                 state = read()
                 cooldowns['cone_of_cold_ready_at'] = clock() + float(bar.cone_of_cold_cooldown_s)
                 ctx.casts.append(dict(spell='cone_of_cold', mode='first_melee_hit', result='tapped', state=state))
                 if state.get('dead'):
                     outcome = 'player_dead'
                     break
+                # Proper 1.5s GCD tracking (haste-adjusted / v20 gcd_remaining_ms) so Frostbolt
+                # never collides with Cone of Cold's GCD for `error_3` (`REASON_NOT_READY`).
+                iv_now = ctx.icy_veins_active(state, coc_started)
+                coc_gcd_s = round(1.55 / 1.2, 2) if iv_now else 1.55
+                coc_gcd_until = coc_started + coc_gcd_s
+                saw_coc_gcd = int(state.get('gcd_remaining_ms') or 0) > 0
+                while clock() < coc_gcd_until:
+                    t_coc = read()
+                    state = t_coc
+                    if (t_coc['dead'] or not running() or multiple(t_coc, guid)
+                            or _effective_below_retreat(t_coc)
+                            or t_coc['target_guid'] != guid or t_coc['target_dead']
+                            or not t_coc['combat']):
+                        break
+                    grem = int(t_coc.get('gcd_remaining_ms') or 0)
+                    if grem > 0:
+                        saw_coc_gcd = True
+                    lead_ms = ctx.cast_timer.lead_ms if ctx.cast_timer is not None else 25.0
+                    if saw_coc_gcd and grem <= lead_ms:
+                        break
+                    sleep(0.02 if (coc_gcd_until - clock()) <= 0.20 else 0.035)
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+                need_loop_read = False
                 continue
+
+        # Anti-pushback micro-kite: when unshielded (no Ice Barrier) & no Icy Veins,
+        # a melee mob is actively hitting/pushing back our cast while target HP is still high
+        # (> melee_pushback_min_target_hp_pct, default 35%), freeze (if not already frozen by
+        # Shattered Barrier/Frostbite) and strafe ~5-6yd sideways for pushback-free Shatter nuking.
+        _pb_t_hp = int(state.get('target_health') or 0)
+        _pb_t_max = int(state.get('target_max_health') or 0)
+        _pb_melee_hit = (
+            (int(state.get('health', 0) or 0) < initial_player_hp
+             and state.get('attacker_guid') == guid
+             and int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial)
+            or (ctx.cast_timer is not None and ctx.cast_timer.pushback_ms_this_cast > 0)
+        )
+        if (c_cfg.melee_pushback_nova_sidestep_enabled
+                and not melee_pushback_sidestep_used
+                and not kite_mode
+                and not two_mob_burst_active
+                and state.get('combat')
+                and not state.get('speed')
+                and not state.get('casting')
+                and not state.get('ice_barrier')
+                and not ctx.icy_veins_active(state, clock())
+                and not _effective_below_retreat(state)
+                and not multiple(state, guid)
+                and _pb_melee_hit
+                and _pb_t_max > 0
+                and _pb_t_hp * 100 > int(c_cfg.melee_pushback_min_target_hp_pct) * _pb_t_max):
+            already_frozen = bool(state.get('target_frozen'))
+            nova_ready_pb = bool(
+                not already_frozen
+                and bar.frost_nova_key is not None
+                and state.get('power', 0) >= bar.nova_min_mana + min_cast_mp
+                and combat_nova_tracker.ready(
+                    state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell
+                )
+            )
+            if already_frozen or nova_ready_pb:
+                melee_pushback_sidestep_used = True
+                pb_can_strafe = already_frozen
+                if not already_frozen:
+                    ctx.skill_counts['pushback_nova_attempts'] = ctx.skill_counts.get('pushback_nova_attempts', 0) + 1
+                    ctx.skill_counts['frost_nova_attempts'] += 1
+                    pb_nres = try_hotkey_nova(
+                        state,
+                        read=read,
+                        send=send,
+                        allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                        tracker=combat_nova_tracker,
+                        action_bar=bar,
+                        clock=clock,
+                        sleep=sleep,
+                        lease_type=lease_type,
+                    )
+                    state = pb_nres.get('after', state)
+                    if pb_nres.get('succeeded') or state.get('target_frozen'):
+                        ctx.skill_counts['pushback_nova_succeeded'] = ctx.skill_counts.get('pushback_nova_succeeded', 0) + 1
+                        ctx.skill_counts['frost_nova_succeeded'] += 1
+                        pb_can_strafe = True
+                    ctx.casts.append(dict(
+                        spell='frost_nova',
+                        mode='pushback_sidestep',
+                        result='succeeded' if pb_can_strafe else str(pb_nres.get('reason', 'failed')),
+                    ))
+                if (pb_can_strafe and running() and not state.get('dead')
+                        and not _effective_below_retreat(state)
+                        and not multiple(state, guid)
+                        and state.get('target_guid') == guid
+                        and not state.get('target_dead')):
+                    ctx.skill_counts['pushback_sidestep_attempts'] = ctx.skill_counts.get('pushback_sidestep_attempts', 0) + 1
+                    start_pos = (float(state.get('pos_x', 0.0)), float(state.get('pos_y', 0.0)))
+                    strafe_s = float(c_cfg.melee_pushback_sidestep_s)
+                    # Try strafe left (A) first; if blocked by obstacle (speed stays 0 after 0.22s),
+                    # switch immediately to strafe right (D) so we never stall against a tree/rock.
+                    for strafe_idx, strafe_vk in enumerate((VK_A, VK_D)):
+                        st_began = clock()
+                        blocked = False
+                        with lease_type(lambda down, k=strafe_vk: send(k, down), strafe_s) as st_lease:
+                            while not st_lease.expired.wait(0.03):
+                                t_st = read()
+                                state = t_st
+                                if (t_st['dead'] or not running() or multiple(t_st, guid)
+                                        or _effective_below_retreat(t_st)
+                                        or t_st['target_guid'] != guid or t_st['target_dead']
+                                        or not t_st['combat']):
+                                    break
+                                if in_bounds is not None and not in_bounds(t_st):
+                                    blocked = True
+                                    break
+                                if (clock() - st_began) >= 0.22 and not t_st.get('speed'):
+                                    blocked = True
+                                    break
+                        if not blocked or strafe_idx == 1 or state.get('dead') or not running():
+                            break
+                    # Wait briefly for speed==0 settle so Frostbolt never fails with "moving".
+                    settle_end = clock() + 0.18
+                    while clock() < settle_end and state.get('speed') and running() and not state.get('dead'):
+                        sleep(0.025)
+                        state = read()
+                    end_pos = (float(state.get('pos_x', 0.0)), float(state.get('pos_y', 0.0)))
+                    moved = (abs(end_pos[0] - start_pos[0]) + abs(end_pos[1] - start_pos[1])) > 1e-5
+                    if moved or not state.get('dead'):
+                        ctx.skill_counts['pushback_sidestep_succeeded'] = ctx.skill_counts.get('pushback_sidestep_succeeded', 0) + 1
+                    if ctx.cast_timer is not None:
+                        ctx.cast_timer.pushback_ms_this_cast = 0.0
+                    ctx.casts.append(dict(
+                        spell='pushback_sidestep',
+                        mode='shattered_barrier' if already_frozen else 'frost_nova',
+                        result='succeeded' if moved else 'attempted',
+                    ))
+                    if state.get('dead'):
+                        outcome = 'player_dead'
+                        break
+                    need_loop_read = False
+                    continue
 
         # Kite discipline (e.g. fighting Mob #2 after killing primary): whenever Mob #2 closes into
         # melee / lands a hit, root + back off along `cleared_trail` (+ Blink if ready), OR if Frost
@@ -1970,8 +2223,11 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
 
         def exec_primary_cast(cur_s, spec, c_ctx):
             observed_holder = [cur_s]
+            first_try = [True]
 
             def do_cast(key, spell, target_guid, *, deadline=None):
+                init_s = cur_s if first_try[0] else None
+                first_try[0] = False
                 res, st = cast_spell_guarded(
                     key,
                     spell,
@@ -1982,6 +2238,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     deadline=deadline,
                     error_grace_s=error_grace_s,
                     retreat_health_fn=_effective_below_retreat,
+                    initial_state=init_s,
                     clock=clock,
                     sleep=sleep,
                     lease_type=lease_type,
@@ -2063,6 +2320,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             outcome = 'two_mob_primary_killed' if state.get('combat') else 'target_dead_or_gone'
             break
         if action == 'continue':
+            need_loop_read = False
             continue
         if action.startswith('break:'):
             outcome = action.split(':', 1)[1]

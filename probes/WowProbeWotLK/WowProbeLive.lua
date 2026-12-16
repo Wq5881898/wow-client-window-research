@@ -12,9 +12,9 @@ text:SetPoint("TOPLEFT", 0, -18)
 text:SetJustifyH("LEFT")
 
 local CELL = 7
-local PROTOCOL = 19
+local PROTOCOL = 20
 local QUEUE = 4
-local DATA_BYTES = 194
+local DATA_BYTES = 201
 local CELLS = 3 + DATA_BYTES + 1
 local cells = {}
 for i = 1, CELLS do
@@ -59,6 +59,10 @@ local function spell_id(name)
   s = GetSpellInfo(1953); if s and name == s then return 1953 end  -- Blink
   s = GetSpellInfo(12472); if s and name == s then return 12472 end -- Icy Veins
   s = GetSpellInfo(12051); if s and name == s then return 12051 end -- Evocation
+  s = GetSpellInfo(11426); if s and name == s then return 11426 end -- Ice Barrier
+  s = GetSpellInfo(759);   if s and name == s then return 759 end   -- Conjure Mana Gem
+  s = GetSpellInfo(11958); if s and name == s then return 11958 end -- Cold Snap
+  s = GetSpellInfo(1463);  if s and name == s then return 1463 end  -- Mana Shield
   return 0
 end
 
@@ -146,8 +150,131 @@ local function reason_code(message)
   if string.find(lowered, "line of sight", 1, true) then return 6 end
   if string.find(lowered, "range", 1, true) then return 1 end
   if string.find(lowered, "mana", 1, true) then return 2 end
+  if string.find(lowered, "another action is in progress", 1, true)
+     or string.find(lowered, "in progress", 1, true) then return 7 end
   if string.find(lowered, "not ready", 1, true) or string.find(lowered, "cooldown", 1, true) then return 3 end
   return 0
+end
+
+-- Protocol v20 extra buff & status bitmask (1 byte):
+--   bit 0 (1):   Ice Barrier active (11426)
+--   bit 1 (2):   Target frozen (Frost Nova 122 / Frostbite 12494 / Shattered Barrier 55080 / Freeze 33395 / Deep Freeze 44572)
+--   bit 2 (4):   Fingers of Frost active (44544 / 74396)
+--   bit 3 (8):   Brain Freeze active (57761)
+--   bit 4 (16):  Mana Shield active (1463)
+--   bit 5 (32):  Unspent talent points > 0
+--   bit 6 (64):  Mana Gem item count > 0 in bags
+--   bit 7 (128): Protocol v20 extra_buff_bits capability bit (always 1)
+local function has_ice_barrier()
+  local ib = GetSpellInfo(11426)
+  if ib and UnitBuff("player", ib) then return 1 end
+  return 0
+end
+
+local function has_target_frozen()
+  if not UnitExists("target") then return 0 end
+  local freeze_ids = {122, 12494, 55080, 33395, 44572}
+  for i = 1, #freeze_ids do
+    local fn = GetSpellInfo(freeze_ids[i])
+    if fn and UnitDebuff("target", fn) then return 1 end
+  end
+  return 0
+end
+
+local function has_fingers_of_frost()
+  local f1 = GetSpellInfo(44544)
+  if f1 and UnitBuff("player", f1) then return 1 end
+  local f2 = GetSpellInfo(74396)
+  if f2 and UnitBuff("player", f2) then return 1 end
+  return 0
+end
+
+local function has_brain_freeze()
+  local bf = GetSpellInfo(57761)
+  if bf and UnitBuff("player", bf) then return 1 end
+  return 0
+end
+
+local function has_mana_shield()
+  local ms = GetSpellInfo(1463)
+  if ms and UnitBuff("player", ms) then return 1 end
+  return 0
+end
+
+local function has_unspent_talents()
+  if not GetUnspentTalentPoints then return 0 end
+  local ok, pts = pcall(GetUnspentTalentPoints)
+  if ok and pts and pts > 0 then return 1 end
+  return 0
+end
+
+local function has_mana_gem_item()
+  if not GetItemCount then return 0 end
+  local gem_ids = {5514, 5513, 8007, 8008, 22044, 33312}
+  for i = 1, #gem_ids do
+    if (GetItemCount(gem_ids[i]) or 0) > 0 then return 1 end
+  end
+  return 0
+end
+
+local function extra_buff_bits()
+  return has_ice_barrier()
+    + has_target_frozen() * 2
+    + has_fingers_of_frost() * 4
+    + has_brain_freeze() * 8
+    + has_mana_shield() * 16
+    + has_unspent_talents() * 32
+    + has_mana_gem_item() * 64
+    + 128
+end
+
+local function cast_remaining_ms()
+  local now_ms = GetTime() * 1000
+  local name, _, _, _, _, end_ms = UnitCastingInfo("player")
+  if not name and UnitChannelInfo then
+    name, _, _, _, _, end_ms = UnitChannelInfo("player")
+  end
+  if not name or not end_ms then return 0 end
+  local rem = math.floor(end_ms - now_ms)
+  if rem < 0 then return 0 end
+  if rem > 65535 then return 65535 end
+  return rem
+end
+
+local function gcd_remaining_ms()
+  if not GetSpellCooldown then return 0 end
+  local ref = GetSpellInfo(116) or GetSpellInfo(133)
+  if not ref then return 0 end
+  local start, dur, enabled = GetSpellCooldown(ref)
+  if not start or not dur or start <= 0 or dur <= 0 or enabled == 0 then return 0 end
+  if dur > 2.0 then return 0 end
+  local rem = math.floor((start + dur - GetTime()) * 1000)
+  if rem < 0 then return 0 end
+  if rem > 65535 then return 65535 end
+  return rem
+end
+
+local function fire_blast_in_range()
+  if not UnitExists("target") then return 2 end
+  local fb = GetSpellInfo(2136)
+  if not fb then return 2 end
+  local r = IsSpellInRange(fb, "target")
+  if r == 1 then return 1 end
+  if r == 0 then return 0 end
+  return 2
+end
+
+local function frostbolt_cast_time_20ms()
+  local fn = GetSpellInfo(116)
+  if not fn then return 0 end
+  local _, _, _, _, _, _, ct = GetSpellInfo(fn)
+  if not ct or ct <= 0 then
+    _, _, _, _, _, _, ct = GetSpellInfo(116)
+  end
+  local v = math.floor(((ct or 0) / 20) + 0.5)
+  if v < 0 then return 0 end
+  if v > 255 then return 255 end
+  return v
 end
 
 -- The chat edit box being open proves the typed text reached the client.
@@ -361,6 +488,9 @@ local KNOWN_SPELLS = {
   [1953]  = 8,  -- Blink
   [12472] = 9,  -- Icy Veins
   [12051] = 10, -- Evocation
+  [11426] = 11, -- Ice Barrier
+  [759]   = 12, -- Conjure Mana Gem
+  [11958] = 13, -- Cold Snap
 }
 
 local function corpse_popup(focus)
@@ -519,7 +649,7 @@ local function update()
   -- The number of items in the bags and the name of the creature under the
   -- cursor, which is how a merchant is found.
   bag_tick = bag_tick + 1
-  if bag_tick >= 10 then
+  if bag_tick >= 30 then
     bag_tick = 0
     bag_count = count_bag_items()
   end
@@ -554,6 +684,12 @@ local function update()
   number(popup_x, 2)
   number(popup_y, 2)
   number(popup_focused, 1)
+  -- Protocol v20 (+7 bytes): extra buffs/procs, cast/GCD remaining ms, Fire Blast range, dynamic Frostbolt cast time.
+  number(extra_buff_bits(), 1)
+  number(cast_remaining_ms(), 2)
+  number(gcd_remaining_ms(), 2)
+  number(fire_blast_in_range(), 1)
+  number(frostbolt_cast_time_20ms(), 1)
   local checksum = 0
   local weighted = 0
   for j = 1, #bytes do
@@ -601,5 +737,5 @@ end
 
 frame:SetScript("OnUpdate", function(_, delta)
   elapsed = elapsed + delta
-  if elapsed >= 0.1 then elapsed = 0; update() end
+  if elapsed >= 0.033 then elapsed = 0; update() end
 end)

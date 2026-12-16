@@ -20,6 +20,7 @@ from client_forward_escape import angle_error
 
 from .constants import (
     ActionBarConfig,
+    REASON_IN_PROGRESS,
     REASON_NOT_READY,
     REASON_RANGE,
     SPELL_BLINK,
@@ -28,6 +29,7 @@ from .constants import (
     SPELL_FIRE_BLAST,
     SPELL_FROSTBOLT,
     SPELL_FROST_NOVA,
+    SPELL_ICE_BARRIER,
     SPELL_ICY_VEINS,
 )
 
@@ -166,16 +168,19 @@ class CombatContext:
     deadline: float
     finish_deadline: float = None
     observed_hit: int = 0
+    ema_frostbolt_dmg: float = 0.0
     hit_at: float = 0.0
     last_target_hp: int = 0
     turns_used: int = 0
     not_ready_retries: int = 0
+    in_progress_fast_retries: int = 0
     oor_cast_retries: int = 0
     spell_failed_retries: int = 0
     last_error_reason: int = 0
     multi_harvest_used: bool = False
     two_mob_kite_used: bool = False
     last_fb_oor_primary_casts: int = -999
+    cast_timer: object = None
     casts: list = field(default_factory=list)
     facing_turns: list = field(default_factory=list)
     cooldowns: dict = field(default_factory=dict)
@@ -184,9 +189,12 @@ class CombatContext:
         fireball_started=0,
         icy_veins_attempts=0,
         icy_veins_succeeded=0,
+        ice_barrier_attempts=0,
+        ice_barrier_succeeded=0,
         fire_blast_attempts=0,
         fire_blast_succeeded=0,
         fire_blast_executes=0,
+        fire_blast_shatter_combos=0,
         fire_blast_out_of_range=0,
         fire_blast_target_gone=0,
         frost_nova_attempts=0,
@@ -203,6 +211,11 @@ class CombatContext:
         second_mob_execute_commits=0,
         kite_blink_attempts=0,
         kite_blink_succeeded=0,
+        pushback_nova_attempts=0,
+        pushback_nova_succeeded=0,
+        pushback_sidestep_attempts=0,
+        pushback_sidestep_succeeded=0,
+        in_progress_fast_retries=0,
         cast_spell_failed_retries=0,
         out_of_range_recoveries=0,
         out_of_range_close_steps=0,
@@ -210,6 +223,29 @@ class CombatContext:
         combat_frame_read_recoveries=0,
         combat_frame_read_failures=0,
     ))
+
+    def record_damage_sample(self, delta_hp):
+        """Update `observed_hit` and non-crit sliding EMA of primary spell damage."""
+        dmg = int(delta_hp or 0)
+        if dmg <= 0:
+            return
+        self.observed_hit = dmg
+        if self.ema_frostbolt_dmg <= 0.0:
+            self.ema_frostbolt_dmg = float(dmg)
+        elif dmg < self.ema_frostbolt_dmg * 0.72:
+            # First observed sample was likely a crit; snap EMA down to real non-crit hit.
+            self.ema_frostbolt_dmg = float(dmg)
+        elif dmg <= self.ema_frostbolt_dmg * 1.40:
+            # Ignore crits (>1.40x EMA) so overkill_limit stays calibrated to non-crit average.
+            self.ema_frostbolt_dmg = 0.70 * self.ema_frostbolt_dmg + 0.30 * float(dmg)
+
+    def dynamic_overkill_limit(self):
+        """Return dynamic overkill threshold (`ema_frostbolt_dmg * 1.05`, no 115 HP cap)."""
+        if self.ema_frostbolt_dmg > 0.0:
+            return int(round(self.ema_frostbolt_dmg * 1.05))
+        if self.observed_hit > 0:
+            return int(round(self.observed_hit * 1.05))
+        return 0
 
     def primary_casts_started(self):
         return sum(
@@ -364,6 +400,11 @@ class FireBlastCombatSkill(CombatSkillModule):
         tr = ctx.tracker_for(sp.name, sp.cooldown_s)
         if not tr.ready(state, now, min_mana=sp.min_mana, spell_id=sp.spell_id, require_known=False):
             return None
+        # Protocol v20 exact 20yd Fire Blast range check (`IsSpellInRange`):
+        # 0 = definitely out of range -> skip immediately (zero wasted blind OOR probes!).
+        fb_range_v20 = state.get('fire_blast_in_range')
+        if fb_range_v20 == 0:
+            return None
         # WoW 3.3.5a probe lacks UnitDistance and encodes unknown distance as 0.0 or a
         # uint16/10 sentinel (~6552.6 / 6553.5 yd). Only skip when a real finite yard
         # distance (< 1000 yd) exceeds max_range_yd.
@@ -375,7 +416,7 @@ class FireBlastCombatSkill(CombatSkillModule):
         t_hp = int(state.get('target_health') or 0)
         t_max = int(state.get('target_max_health') or 0)
         took_hit = state.get('health', 0) < ctx.start_hp
-        known_close = 0 < dist < 1000.0 and dist <= sp.max_range_yd
+        known_close = (fb_range_v20 == 1) or (0 < dist < 1000.0 and dist <= sp.max_range_yd)
         engaged = (
             primary_n >= sp.execute_min_casts
             or took_hit
@@ -389,6 +430,14 @@ class FireBlastCombatSkill(CombatSkillModule):
             low_one_hit = ctx.observed_hit > 0 and t_hp <= int(ctx.observed_hit) and hp_pct <= 0.30
             if low_pct or low_abs or low_one_hit:
                 return 'execute'
+
+        # Shatter double-crit combo: immediately follow a completed Frostbolt with instant
+        # Fire Blast while target is frozen or Fingers of Frost is active (both spells get +50% crit).
+        if (primary_n >= 1
+                and t_hp > 0
+                and (known_close or took_hit)
+                and (state.get('target_frozen') or state.get('fingers_of_frost'))):
+            return 'shatter_combo'
 
         if primary_n >= max(0, int(sp.min_primary_casts)):
             # Suppress mid-fight weave probes while a chilled 30yd pull hasn't closed to <=20yd yet:
@@ -440,9 +489,12 @@ class FireBlastCombatSkill(CombatSkillModule):
             ctx.skill_counts['fire_blast_succeeded'] += 1
             if mode == 'execute':
                 ctx.skill_counts['fire_blast_executes'] += 1
+            elif mode == 'shatter_combo':
+                ctx.skill_counts['fire_blast_shatter_combos'] = ctx.skill_counts.get('fire_blast_shatter_combos', 0) + 1
             iv_active = ctx.icy_veins_active(state, fb_started)
             eff_gcd_s = min(sp.gcd_s, round(sp.gcd_s / 1.2, 2)) if iv_active else sp.gcd_s
             gcd_until = fb_started + eff_gcd_s
+            saw_gcd_nonzero = int(state.get('gcd_remaining_ms') or 0) > 0
             while clock() < gcd_until:
                 t = read()
                 state = t
@@ -451,7 +503,13 @@ class FireBlastCombatSkill(CombatSkillModule):
                         or t['target_guid'] != ctx.guid or t['target_dead']
                         or not t['combat']):
                     break
-                sleep(0.04)
+                gcd_rem = int(t.get('gcd_remaining_ms') or 0)
+                if gcd_rem > 0:
+                    saw_gcd_nonzero = True
+                lead_ms = ctx.cast_timer.lead_ms if ctx.cast_timer is not None else 25.0
+                if saw_gcd_nonzero and gcd_rem <= lead_ms:
+                    break
+                sleep(0.015 if (gcd_until - clock()) <= 0.20 else 0.035)
             return 'continue', state
         if fb_res == 'out_of_range':
             ctx.skill_counts['fire_blast_out_of_range'] += 1
@@ -561,7 +619,7 @@ class PrimaryCastSkill(CombatSkillModule):
             ctx.turns_used += len(corrections)
 
         if result != 'started':
-            after = read()
+            after = observed_state if (observed_state is not None and result == f'error_{REASON_IN_PROGRESS}') else read()
             err_code = int(
                 (observed_state or {}).get('last_error_reason', 0)
                 or after.get('last_error_reason', 0)
@@ -569,6 +627,21 @@ class PrimaryCastSkill(CombatSkillModule):
             )
             if err_code:
                 ctx.last_error_reason = err_code
+            # WotLK 3.3.5a RETRY_FAST path for `REASON_IN_PROGRESS` (7):
+            # AIMD multiplicative decrease on CastTimer.lead_ms + 25ms fast retry (never 0.47s penalty).
+            max_fast = ctx.cast_timer.profile.aimd.max_fast_retries if ctx.cast_timer is not None else 2
+            if ((result == f'error_{REASON_IN_PROGRESS}' or err_code == REASON_IN_PROGRESS)
+                    and ctx.in_progress_fast_retries < max_fast
+                    and running() and not after['dead']
+                    and not below_retreat_health(after)
+                    and not multiple(after, ctx.guid)
+                    and after['target_guid'] == ctx.guid and not after['target_dead']
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.in_progress_fast_retries += 1
+                ctx.skill_counts['in_progress_fast_retries'] = ctx.skill_counts.get('in_progress_fast_retries', 0) + 1
+                retry_s = ctx.cast_timer.on_in_progress_collision() if ctx.cast_timer is not None else 0.025
+                sleep(retry_s)
+                return 'continue', read()
             if (result == f'error_{REASON_NOT_READY}' and ctx.not_ready_retries < 2
                     and running() and not after['dead']
                     and not below_retreat_health(after)
@@ -648,6 +721,7 @@ class PrimaryCastSkill(CombatSkillModule):
             return f'break:cast_{result}', after
 
         ctx.not_ready_retries = 0
+        ctx.in_progress_fast_retries = 0
         ctx.oor_cast_retries = 0
         ctx.spell_failed_retries = 0
         count_key = 'frostbolt_started' if sp.name == 'frostbolt' else 'fireball_started'
@@ -656,27 +730,63 @@ class PrimaryCastSkill(CombatSkillModule):
 
         cast_start = clock()
         iv_active = ctx.icy_veins_active(observed_state, cast_start)
-        cast_until = cast_start + (2.6 if iv_active else 3.2)
+        timer = ctx.cast_timer
+        if timer is not None:
+            exp_ms = timer.start_cast(
+                sp.name,
+                observed_state,
+                now=cast_start,
+                extra_haste=1.20 if (iv_active and not observed_state.get('icy_veins')) else 1.0,
+            )
+            cast_until = cast_start + max(2.2, (exp_ms / 1000.0) + 1.2)
+        else:
+            cast_until = cast_start + (2.6 if iv_active else 3.2)
         fallback_cast_s = 1.45 if iv_active else 1.8
         saw_casting = bool(observed_state.get('casting'))
+        has_v20_rem = bool(observed_state.get('protocol', 0) >= 20 or int(observed_state.get('cast_remaining_ms') or 0) > 0)
         cur = observed_state
         hp_at_finish = cur.get('target_health', 0)
+        pre_overkill_limit = ctx.dynamic_overkill_limit()
         while clock() < cast_until:
             t = read()
             cur = t
+            now_t = clock()
             if t['casting']:
                 saw_casting = True
+            if int(t.get('cast_remaining_ms') or 0) > 0:
+                has_v20_rem = True
+            # Stage 2: Hard safety preemption on every frame (HP/ADD/dead/target/OOR/stop).
             if (t['dead'] or multiple(t, ctx.guid) or below_retreat_health(t)
                     or not running() or t['target_dead'] or t['target_guid'] != ctx.guid):
                 break
-            if not t['casting'] and (saw_casting or (clock() - cast_start) > fallback_cast_s):
+            rem_ms = timer.update_from_frame(t, now=now_t) if timer is not None else (9999.0 if t['casting'] else 0.0)
+            # Stage 3: T_rem <= 180ms pre-decision window (dynamic overkill & damage tracking).
+            if timer is not None and timer.in_pre_decision_window(rem_ms) and not timer.pre_decided:
+                timer.pre_decided = True
+                pre_overkill_limit = ctx.dynamic_overkill_limit()
+
+            early_lead_release = (
+                timer is not None
+                and has_v20_rem
+                and saw_casting
+                and t.get('casting')
+                and 0.0 < rem_ms <= timer.lead_ms
+                and not (0 < t.get('target_health', 0) <= pre_overkill_limit)
+            )
+            cast_ended = (not t['casting']) and (saw_casting or (now_t - cast_start) > fallback_cast_s)
+            if early_lead_release or cast_ended:
+                if early_lead_release and timer is not None:
+                    timer.lead_release_count += 1
+                if timer is not None:
+                    timer.record_cast_finish(t, sp.spell_id)
                 hp_at_finish = t.get('target_health', 0)
-                # Smart projectile-in-flight overkill settle:
-                # Only pause briefly when remaining target HP is within ~1 Frostbolt hit
-                # (<= min(115, 1.10 * observed_hit)) so crit/FireBlast-inflated observed_hit
-                # never triggers futile waits on high-HP targets; chain-cast with zero pause otherwise.
-                overkill_limit = min(115, int(ctx.observed_hit * 1.10)) if ctx.observed_hit > 0 else 0
-                if (overkill_limit > 0
+                # Dynamic projectile-in-flight overkill settle:
+                # Uses sliding non-crit EMA (`ema_frostbolt_dmg * 1.05`, no 115 HP cap!)
+                # so Lv44 mobs at 120-330 HP let the in-flight Frostbolt finish instead of
+                # wasting a full 2.5s extra cast.
+                overkill_limit = ctx.dynamic_overkill_limit()
+                if (cast_ended
+                        and overkill_limit > 0
                         and t.get('combat')
                         and not t.get('dead')
                         and not t.get('target_dead')
@@ -693,7 +803,7 @@ class PrimaryCastSkill(CombatSkillModule):
                         ctx.skill_counts['overkill_waits'] += 1
                         flight_until = min(ctx.finish_deadline or ctx.deadline, clock() + 0.35)
                         while running() and clock() < flight_until:
-                            sleep(0.04)
+                            sleep(0.03)
                             cur = read()
                             if (cur['dead'] or multiple(cur, ctx.guid) or below_retreat_health(cur)
                                     or cur['target_dead'] or cur['target_guid'] != ctx.guid
@@ -704,7 +814,7 @@ class PrimaryCastSkill(CombatSkillModule):
                             if cur.get('target_health', 0) < hp_at_finish:
                                 break
                 break
-            sleep(0.04)
+            sleep(0.012 if (timer is not None and rem_ms <= 260.0) else 0.035)
         return 'continue', cur
 
 

@@ -32,7 +32,14 @@ from .constants import (
     ZERO_GUID,
     is_forbidden_chord,
 )
-from .telemetry import TelemetryReader, check_display_ready, decode_live_frame, wait_advancing_frames
+from .telemetry import (
+    DEFAULT_TELEMETRY_ROI,
+    TelemetryReader,
+    check_display_ready,
+    decode_live_frame,
+    decode_live_roi_frame,
+    wait_advancing_frames,
+)
 
 
 def _report_json_default(value):
@@ -294,7 +301,7 @@ class ClientRuntime:
         """Construct a live Session-1 owner attached to the active WoW 3.3.5a client."""
         import win32process
         import lab_driver5 as d
-        from client_capture import grab_desktop
+        from client_capture import grab_desktop, grab_desktop_roi
 
         root = Path(__file__).resolve().parents[2]
         cache_dir = Path(base_dir) if base_dir else (root / '.cache' / 'desktop-check')
@@ -329,8 +336,10 @@ class ClientRuntime:
 
             telemetry = TelemetryReader(
                 capture=grab_desktop,
+                roi_capture=lambda: grab_desktop_roi(*DEFAULT_TELEMETRY_ROI),
                 display_check=lambda: check_display_ready(hwnd, pid),
                 decode_fn=decode_live_frame,
+                roi_decode_fn=decode_live_roi_frame,
                 frame_guard=FrameGuard(),
                 expected_player_guid=expected_player_guid,
                 on_failure=save_failure,
@@ -414,12 +423,15 @@ class ClientRuntime:
             return False
         return True
 
-    def read(self, *, allow_ui_open=False, retry_decode_s=0.0):
+    def read(self, *, allow_ui_open=False, retry_decode_s=0.0, use_roi=False):
         """Read one validated advancing frame and update attacker/death trackers."""
         deadline = self.clock() + retry_decode_s
         while True:
             try:
-                state = self.telemetry.read()
+                if use_roi and getattr(self.telemetry, 'roi_capture', None) is not None:
+                    state = self.telemetry.read(use_roi=True)
+                else:
+                    state = self.telemetry.read()
                 break
             except ValueError:
                 if self.clock() >= deadline:
@@ -442,6 +454,10 @@ class ClientRuntime:
         if not (allow_ui_open or self.handed_off) and (state.get('chat_open') or state.get('game_menu')):
             raise RuntimeError('focus')
         return state
+
+    def read_fast(self, *, allow_ui_open=False, retry_decode_s=0.0):
+        """Read one validated frame via fast 1920x48 ROI strip capture (falls back to full screen)."""
+        return self.read(allow_ui_open=allow_ui_open, retry_decode_s=retry_decode_s, use_roi=True)
 
     def wait_ready(self, *, count=2, timeout=3.5, allow_ui_open=False, running=None):
         """Prime FrameGuard on a fresh runtime (or return immediately if already fresh).

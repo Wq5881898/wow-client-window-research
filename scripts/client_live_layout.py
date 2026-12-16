@@ -262,7 +262,17 @@ V19_LAYOUT = V18_LAYOUT[:-2] + [
     ('corpse_popup_state', 1), ('corpse_popup_x', 2), ('corpse_popup_y', 2),
     ('corpse_popup_focused', 1),
 ] + V18_LAYOUT[-2:]
-CURRENT_LAYOUT = V19_LAYOUT
+# Protocol v20: +7 bytes before checksum for combat cast-timer & Frost Mage procs:
+# extra_buff_bits (1), cast_remaining_ms (2), gcd_remaining_ms (2),
+# fire_blast_in_range (1), frostbolt_cast_time_20ms (1).
+V20_LAYOUT = V19_LAYOUT[:-2] + [
+    ('extra_buff_bits', 1),
+    ('cast_remaining_ms', 2),
+    ('gcd_remaining_ms', 2),
+    ('fire_blast_in_range', 1),
+    ('frostbolt_cast_time_20ms', 1),
+] + V19_LAYOUT[-2:]
+CURRENT_LAYOUT = V20_LAYOUT
 
 EXPRESSION_NAMES = {
     'UnitExists("mouseover") and 1 or 0': 'mouseover_exists',
@@ -342,6 +352,11 @@ EXPRESSION_NAMES = {
     'popup_x': 'corpse_popup_x',
     'popup_y': 'corpse_popup_y',
     'popup_focused': 'corpse_popup_focused',
+    'extra_buff_bits()': 'extra_buff_bits',
+    'cast_remaining_ms()': 'cast_remaining_ms',
+    'gcd_remaining_ms()': 'gcd_remaining_ms',
+    'fire_blast_in_range()': 'fire_blast_in_range',
+    'frostbolt_cast_time_20ms()': 'frostbolt_cast_time_20ms',
 }
 
 GUID_LOOP = re.compile(r'for j = 3, 18, 2 do.*?end', re.S)

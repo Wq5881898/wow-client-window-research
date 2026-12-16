@@ -4,7 +4,8 @@ from PIL import Image
 from client_live_layout import (V3_LAYOUT, V4_LAYOUT, V5_LAYOUT, V6_LAYOUT,
                                  V7_LAYOUT, V8_LAYOUT, V9_LAYOUT,
                                  V10_LAYOUT, V11_LAYOUT, V12_LAYOUT,
-                                   V13_LAYOUT, V14_LAYOUT, V15_LAYOUT, V16_LAYOUT, V17_LAYOUT, V18_LAYOUT, V19_LAYOUT, offsets)
+                                 V13_LAYOUT, V14_LAYOUT, V15_LAYOUT, V16_LAYOUT,
+                                 V17_LAYOUT, V18_LAYOUT, V19_LAYOUT, V20_LAYOUT, offsets)
 
 UI_BASE_HEIGHT = 768
 LEGACY_CELL_UNITS = 12
@@ -29,6 +30,7 @@ V16_OFFSETS, V16_TOTAL = offsets(V16_LAYOUT)
 V17_OFFSETS, V17_TOTAL = offsets(V17_LAYOUT)
 V18_OFFSETS, V18_TOTAL = offsets(V18_LAYOUT)
 V19_OFFSETS, V19_TOTAL = offsets(V19_LAYOUT)
+V20_OFFSETS, V20_TOTAL = offsets(V20_LAYOUT)
 V3_CELLS = 107            # 3 markers + payload + end marker
 V4_CELLS = 110
 V5_CELLS = 111
@@ -68,7 +70,7 @@ V14_OFFSETS, V14_TOTAL = offsets(V14_LAYOUT)
 
 # Canonical 3.3.5a Mage spells reported in the 16-bit spell_bits field
 # (synchronized with KNOWN_SPELLS in probes/WowProbeWotLK/WowProbeLive.lua).
-SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051)
+SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958)
 SPELL_BITS = {
     116: 'Frostbolt',
     120: 'Cone of Cold',
@@ -81,6 +83,9 @@ SPELL_BITS = {
     1953: 'Blink',
     12472: 'Icy Veins',
     12051: 'Evocation',
+    11426: 'Ice Barrier',
+    759: 'Conjure Mana Gem',
+    11958: 'Cold Snap',
 }
 
 # The classification of the target as reported by the client.
@@ -509,8 +514,8 @@ def _attempt(pixels, image, y, x, pitch):
         if data is None or not _checksum_ok(data, V13_DATA_BYTES):
             return None
         return version, _decode_v13(data)
-    if version in (16, 17, 18, 19):
-        total = {16: V16_TOTAL, 17: V17_TOTAL, 18: V18_TOTAL, 19: V19_TOTAL}[version]
+    if version in (16, 17, 18, 19, 20):
+        total = {16: V16_TOTAL, 17: V17_TOTAL, 18: V18_TOTAL, 19: V19_TOTAL, 20: V20_TOTAL}[version]
         if header[1] != total:
             return None
         data = _read_cells(pixels, y, x, pitch, total, image.width)
@@ -530,11 +535,28 @@ def _attempt(pixels, image, y, x, pitch):
                 start, size = V18_OFFSETS[key]
                 result[key] = int.from_bytes(data[start:start + size], 'little')
             result['target_attacking_player'] = bool(data[V18_OFFSETS['target_attacking_player'][0]])
-        if version == 19:
+        if version >= 19:
             for key in ('corpse_popup_state', 'corpse_popup_x', 'corpse_popup_y'):
                 start, size = V19_OFFSETS[key]
                 result[key] = int.from_bytes(data[start:start + size], 'little')
             result['corpse_popup_focused'] = data[V19_OFFSETS['corpse_popup_focused'][0]] == 1
+        if version >= 20:
+            eb = data[V20_OFFSETS['extra_buff_bits'][0]]
+            result['extra_buff_bits'] = eb
+            result['extra_buff_telemetry'] = bool(eb & 128)
+            result['ice_barrier'] = bool(eb & 1)
+            result['target_frozen'] = bool(eb & 2)
+            result['fingers_of_frost'] = bool(eb & 4)
+            result['brain_freeze'] = bool(eb & 8)
+            result['mana_shield'] = bool(eb & 16)
+            result['has_unspent_talents'] = bool(eb & 32)
+            result['has_mana_gem'] = bool(eb & 64)
+            start, size = V20_OFFSETS['cast_remaining_ms']
+            result['cast_remaining_ms'] = int.from_bytes(data[start:start + size], 'little')
+            start, size = V20_OFFSETS['gcd_remaining_ms']
+            result['gcd_remaining_ms'] = int.from_bytes(data[start:start + size], 'little')
+            result['fire_blast_in_range'] = data[V20_OFFSETS['fire_blast_in_range'][0]]
+            result['frostbolt_cast_ms'] = data[V20_OFFSETS['frostbolt_cast_time_20ms'][0]] * 20
         return version, result
     if version == 15:
         if header[1] != V15_DATA_BYTES:
@@ -560,7 +582,7 @@ def decode(image, rows=None):
         trio_pitch = (blue - x) / 2
         # The trailing marker fixes the exact cell pitch for the whole strip.
         for trailer_left in _yellow_runs(pixels, y, blue, image.width):
-            for offset in (V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
+            for offset in (V20_TOTAL + 3, V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
                            V12_TRAILER_OFFSET,
                            V11_TRAILER_OFFSET,
                            V10_TRAILER_OFFSET,

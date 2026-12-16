@@ -214,6 +214,7 @@ REASON_NOT_READY = 3
 REASON_NO_TARGET = 4
 REASON_FACING = 5
 REASON_LINE_OF_SIGHT = 6
+REASON_IN_PROGRESS = 7
 
 # Probe spell IDs observed on 3.3.5a build 12340 (ACT-02 verified).
 SPELL_FROSTBOLT = 116
@@ -234,6 +235,7 @@ SPELL_CONJURE_WATER = 5504
 SPELL_CONJURE_FOOD = 587
 SPELL_FROST_WARD = 6143
 SPELL_ICE_BARRIER = 11426
+SPELL_COLD_SNAP = 11958
 SPELL_EVOCATION = 12051   # Channeled 8s mana restore (60% max mana, 240s CD, Lv20 Mage).
 SPELL_ICY_VEINS = 12472   # Instant 0-GCD +20% spell haste for 20s (180s CD, Lv20 Frost Mage).
 
@@ -453,7 +455,7 @@ class ActionBarConfig:
     fire_blast_execute_hp_abs: int = 0
     fire_blast_execute_min_casts: int = 2
     fire_blast_weave_close_casts: int = 0
-    fire_blast_weave_require_close: bool = False
+    fire_blast_weave_require_close: bool = True
     prefer_frostbolt: bool = False
     water_key: Any = VK_9
     food_key: Any = VK_0
@@ -483,6 +485,11 @@ class ActionBarConfig:
     cone_of_cold_spell: int = SPELL_CONE_OF_COLD
     cone_of_cold_cooldown_s: float = 10.0
     cone_of_cold_min_mana: int = 210
+    cone_of_cold_single_target_enabled: bool = False
+    ice_barrier_key: Any = None
+    ice_barrier_spell: int = SPELL_ICE_BARRIER
+    ice_barrier_cooldown_s: float = 30.5
+    ice_barrier_min_mana: int = 305
     mana_shield_key: Any = None
     mana_shield_spell: int = SPELL_MANA_SHIELD
     mana_shield_hp_pct: int = 20
@@ -491,8 +498,10 @@ class ActionBarConfig:
     conjure_mana_gem_spell: int = SPELL_CONJURE_MANA_GEM
     conjure_mana_gem_min_mana: int = 350
     mana_gem_key: Any = None
-    mana_gem_mp_pct: int = 5
+    mana_gem_mp_pct: int = 65
+    mana_gem_min_deficit: int = 450
     mana_gem_cooldown_s: float = 120.0
+    spell_timing_profile: str = 'mage_frost_lv40'
     counterspell_key: Any = None
     polymorph_key: Any = None
     frost_ward_key: Any = None
@@ -516,8 +525,29 @@ def load_live_action_bar_config(profile_path=None, **overrides):
     kwargs = {}
     if path.is_file():
         data = json.loads(path.read_text(encoding='utf-8'))
-        if 'prefer_frostbolt' in data:
-            kwargs['prefer_frostbolt'] = bool(data['prefer_frostbolt'])
+        for bool_field in (
+            'prefer_frostbolt',
+            'cone_of_cold_single_target_enabled',
+            'fire_blast_weave_require_close',
+        ):
+            if bool_field in data:
+                kwargs[bool_field] = bool(data[bool_field])
+        for int_field in (
+            'mana_gem_mp_pct',
+            'mana_gem_min_deficit',
+            'ice_barrier_min_mana',
+        ):
+            if int_field in data:
+                kwargs[int_field] = int(data[int_field])
+        for float_field in (
+            'ice_barrier_cooldown_s',
+            'icy_veins_cooldown_s',
+            'mana_gem_cooldown_s',
+        ):
+            if float_field in data:
+                kwargs[float_field] = float(data[float_field])
+        if 'spell_timing_profile' in data:
+            kwargs['spell_timing_profile'] = str(data['spell_timing_profile'])
         for field_name, key_spec in (data.get('keys') or {}).items():
             kwargs[field_name] = parse_key_spec(key_spec)
     kwargs.update(overrides)

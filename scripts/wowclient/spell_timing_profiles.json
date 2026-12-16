@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "description": "Generic caster spell-timing profiles for CastTimer (WotLK 3.3.5a, no native 400ms spell queue). Reusable across Mage, Warlock, Priest, Shaman, Druid without code changes.",
+  "default_profile": "mage_frost_lv40",
+  "profiles": {
+    "mage_frost_lv40": {
+      "class": "MAGE",
+      "spec": "Frost",
+      "min_level": 40,
+      "description": "Frost Mage Lv40+ with Improved Frostbolt 5/5 (2.5s base) and Icy Veins (+20% haste).",
+      "gcd_base_ms": 1500,
+      "pre_decision_window_ms": 180,
+      "aimd": {
+        "initial_lead_ms": 25.0,
+        "min_lead_ms": 5.0,
+        "max_lead_ms": 80.0,
+        "inc_ms": 2.0,
+        "dec_factor": 0.70,
+        "target_gap_ms": 35.0,
+        "retry_fast_ms": 25.0,
+        "max_fast_retries": 2
+      },
+      "haste_buffs": {
+        "icy_veins": 1.20
+      },
+      "spells": {
+        "frostbolt": {
+          "spell_id": 116,
+          "base_cast_ms": 3000,
+          "talent_reduction_ms": 500,
+          "is_instant": false,
+          "gcd_ms": 1500,
+          "pushback_sensitive": true,
+          "telemetry_cast_ms_field": "frostbolt_cast_ms"
+        },
+        "fireball": {
+          "spell_id": 133,
+          "base_cast_ms": 3500,
+          "talent_reduction_ms": 0,
+          "is_instant": false,
+          "gcd_ms": 1500,
+          "pushback_sensitive": true
+        },
+        "fire_blast": {
+          "spell_id": 2136,
+          "base_cast_ms": 0,
+          "talent_reduction_ms": 0,
+          "is_instant": true,
+          "gcd_ms": 1500,
+          "pushback_sensitive": false
+        },
+        "cone_of_cold": {
+          "spell_id": 120,
+          "base_cast_ms": 0,
+          "talent_reduction_ms": 0,
+          "is_instant": true,
+          "gcd_ms": 1500,
+          "pushback_sensitive": false
+        },
+        "frost_nova": {
+          "spell_id": 122,
+          "base_cast_ms": 0,
+          "talent_reduction_ms": 0,
+          "is_instant": true,
+          "gcd_ms": 1500,
+          "pushback_sensitive": false
+        },
+        "ice_barrier": {
+          "spell_id": 11426,
+          "base_cast_ms": 0,
+          "talent_reduction_ms": 0,
+          "is_instant": true,
+          "gcd_ms": 1500,
+          "pushback_sensitive": false
+        },
+        "icy_veins": {
+          "spell_id": 12472,
+          "base_cast_ms": 0,
+          "talent_reduction_ms": 0,
+          "is_instant": true,
+          "gcd_ms": 0,
+          "pushback_sensitive": false
+        }
+      }
+    },
+    "warlock_affliction_lv40": {
+      "class": "WARLOCK",
+      "spec": "Affliction",
+      "min_level": 40,
+      "description": "Extensible template for Warlock Shadow Bolt / Drain Life chaining.",
+      "gcd_base_ms": 1500,
+      "pre_decision_window_ms": 180,
+      "aimd": {
+        "initial_lead_ms": 25.0,
+        "min_lead_ms": 5.0,
+        "max_lead_ms": 80.0,
+        "inc_ms": 2.0,
+        "dec_factor": 0.70,
+        "target_gap_ms": 35.0,
+        "retry_fast_ms": 25.0,
+        "max_fast_retries": 2
+      },
+      "haste_buffs": {},
+      "spells": {
+        "shadow_bolt": {
+          "spell_id": 686,
+          "base_cast_ms": 3000,
+          "talent_reduction_ms": 500,
+          "is_instant": false,
+          "gcd_ms": 1500,
+          "pushback_sensitive": true
+        }
+      }
+    },
+    "priest_shadow_lv40": {
+      "class": "PRIEST",
+      "spec": "Shadow",
+      "min_level": 40,
+      "description": "Extensible template for Shadow Priest Mind Blast / Mind Flay chaining.",
+      "gcd_base_ms": 1500,
+      "pre_decision_window_ms": 180,
+      "aimd": {
+        "initial_lead_ms": 25.0,
+        "min_lead_ms": 5.0,
+        "max_lead_ms": 80.0,
+        "inc_ms": 2.0,
+        "dec_factor": 0.70,
+        "target_gap_ms": 35.0,
+        "retry_fast_ms": 25.0,
+        "max_fast_retries": 2
+      },
+      "haste_buffs": {},
+      "spells": {
+        "mind_blast": {
+          "spell_id": 8092,
+          "base_cast_ms": 1500,
+          "talent_reduction_ms": 0,
+          "is_instant": false,
+          "gcd_ms": 1500,
+          "pushback_sensitive": true
+        }
+      }
+    }
+  }
+}

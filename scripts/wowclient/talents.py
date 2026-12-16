@@ -70,26 +70,27 @@ UIPARENT_TALENT_LEARN_CANDIDATES = (
 )
 
 UIPARENT_TALENT_SCROLL_DOWN_CANDIDATES = (
+    (330, 496),
+    (328, 488),
+    (332, 504),
     (304, 486),
-    (304, 476),
-    (304, 496),
-    (312, 486),
+    (318, 492),
 )
 
 UIPARENT_TALENT_SCROLL_UP_CANDIDATES = (
+    (330, 196),
+    (328, 204),
     (304, 210),
-    (304, 200),
-    (304, 220),
-    (312, 210),
+    (318, 200),
 )
 
 # Blizzard_TalentUI grid geometry in UIParent space (top-left origin):
-# 4 columns (col 0..3), 63px stride; rows 0..5 visible at scroll top.
+# 4 columns (col 0..3), 63px stride; rows 0..4 (5 rows) fully visible at scroll top.
 TALENT_GRID_ORIGIN_X = 74
 TALENT_GRID_ORIGIN_Y = 216
 TALENT_GRID_STEP_X = 63
 TALENT_GRID_STEP_Y = 63
-TALENT_VISIBLE_ROWS = 6
+TALENT_VISIBLE_ROWS = 5
 
 
 @dataclass(frozen=True)
@@ -292,55 +293,82 @@ class TalentTreePlan:
         return total_points
 
 
-# Outdoor solo survivability + grinding efficiency Frost Mage tree (Lv10–Lv80, 71/71 pts).
-# Matches Probehuman's verified 11 spent points at Lv24 (Improved Frostbolt 5/5,
-# Frostbite 3/3, Precision 2/3, Icy Veins 1/1), spends remaining 4 points at Lv24
-# into Precision 3/3 + Permafrost 3/3 (reaching 15 pts to unlock Tier 4), then
-# immediately picks Arctic Reach 2/2 at Lv25–26 (+6 yd Frostbolt/Nova range),
-# Shatter 3/3, Cold Snap, Frost Channeling 3/3, Ice Barrier, Shattered Barrier,
-# Water Elemental, Enduring Winter, and Deep Freeze.
-FROST_LEVELING_TALENT_TREE = TalentTreePlan(
-    name='frost-outdoor-survival-efficiency-v1',
-    class_name='Mage',
-    spec='Frost',
-    description=(
-        'WotLK 3.3.5a outdoor solo Frost Mage leveling tree (Lv10-Lv80, 0/0/71) '
-        'prioritizing zero-resist reliability, maximum chill slow/range kiting, '
-        'mana sustainability, and anti-ADD survival cooldowns.'
-    ),
-    steps=(
-        TalentAllocationStep('Improved Frostbolt', 5, 3, 'Lv10-14: -0.5s Frostbolt cast time (core DPS + faster snare)'),
-        TalentAllocationStep('Frostbite', 3, 3, 'Lv15-17: 15% chill root for free kiting & Shatter setup'),
-        TalentAllocationStep('Precision', 2, 3, 'Lv18-19: +2% spell hit / -2% mana; reaches 10 pts to unlock Tier 3'),
-        TalentAllocationStep('Icy Veins', 1, 3, 'Lv20: +20% spell haste 20s burst & pushback immunity'),
-        TalentAllocationStep('Precision', 3, 3, 'Lv21/Lv24: cap +3% spell hit / -3% mana to prevent resist wipes'),
-        TalentAllocationStep('Permafrost', 3, 3, 'Lv22-24: +3s chill duration & +10% slow (reaches 15 pts -> unlocks Tier 4)'),
-        TalentAllocationStep('Arctic Reach', 2, 3, 'Lv25-26: +20% range (+6 yd Frostbolt/Nova = 1-2 extra free casts)'),
-        TalentAllocationStep('Shatter', 3, 3, 'Lv27-29: +50% crit vs frozen (synergizes with Frostbite 3/3 + Frost Nova)'),
-        TalentAllocationStep('Cold Snap', 1, 3, 'Lv30: resets Frost Nova, Icy Veins, Ice Block, Ice Barrier'),
-        TalentAllocationStep('Frost Channeling', 3, 3, 'Lv31-33: -10% Frost mana cost (major drink-downtime reduction)'),
-        TalentAllocationStep('Piercing Ice', 3, 3, 'Lv34-36: +6% Frost damage across all spells'),
-        TalentAllocationStep('Ice Shards', 3, 3, 'Lv37-39: +100% Frost crit damage bonus (amplifies Shatter)'),
-        TalentAllocationStep('Ice Barrier', 1, 3, 'Lv40: signature absorb shield + zero spell pushback'),
-        TalentAllocationStep('Shattered Barrier', 2, 3, 'Lv41-42: 100% auto Frost Nova on barrier break (anti-ADD lifesaver)'),
-        TalentAllocationStep('Cold as Ice', 2, 3, 'Lv43-44: -20% CD on Cold Snap, Icy Veins, and Water Elemental'),
-        TalentAllocationStep('Empowered Frostbolt', 2, 3, 'Lv45-46: +10% SP coeff & +4% Frostbolt crit'),
-        TalentAllocationStep('Fingers of Frost', 2, 3, 'Lv47-48: 15% proc to treat target as Frozen for Shatter crits'),
-        TalentAllocationStep('Arctic Winds', 1, 3, 'Lv49: +1% Frost dmg & -1% enemy hit chance (unlocks Tier 9 at 40 pts)'),
-        TalentAllocationStep('Summon Water Elemental', 1, 3, 'Lv50: pet Freeze + extra DPS'),
-        TalentAllocationStep('Enduring Winter', 3, 3, 'Lv51-53: Replenishment mana regen + longer Water Elemental'),
-        TalentAllocationStep('Brain Freeze', 3, 3, 'Lv54-56: instant free Fireball procs from chills'),
-        TalentAllocationStep('Chilled to the Bone', 3, 3, 'Lv57-59: +3% Frostbolt dmg & +6% chill slow (unlocks Tier 11 at 50 pts)'),
-        TalentAllocationStep('Deep Freeze', 1, 3, 'Lv60: 5s stun on frozen targets'),
-        TalentAllocationStep('Chilled to the Bone', 5, 3, 'Lv61-62: max +5% Frostbolt dmg & +10% chill slow'),
-        TalentAllocationStep('Arctic Winds', 5, 3, 'Lv63-66: max +5% Frost dmg & -5% chance to be hit'),
-        TalentAllocationStep('Frozen Core', 3, 3, 'Lv67-69: -6% all damage taken (outdoor tankiness)'),
-        TalentAllocationStep('Ice Floes', 3, 3, 'Lv70-72: -20% CD on Frost Nova, Cone of Cold, Ice Block, Icy Veins'),
-        TalentAllocationStep("Winter's Chill", 3, 3, 'Lv73-75: stacking +5% spell crit debuff'),
-        TalentAllocationStep('Improved Cone of Cold', 3, 3, 'Lv76-78: +35% Cone of Cold burst for multi-mob kiting'),
-        TalentAllocationStep('Frost Warding', 2, 3, 'Lv79-80: +50% Frost Armor armor & resist bonus'),
-    ),
-)
+DEFAULT_TALENT_BUILD_PROFILE_PATH = Path(__file__).resolve().with_name('talent_build_profile.json')
+
+
+def load_talent_build_profile(build_name=None, profile_path=None):
+    """Load and validate a multi-class `TalentTreePlan` from `talent_build_profile.json`."""
+    path = Path(profile_path) if profile_path is not None else DEFAULT_TALENT_BUILD_PROFILE_PATH
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    builds = raw.get('builds') or {}
+    chosen = build_name or raw.get('default_build') or 'mage_frost_dps'
+    if chosen not in builds:
+        raise ValueError(f'unknown talent build profile: {chosen!r}')
+    entry = builds[chosen]
+    plan = TalentTreePlan(
+        name=str(entry.get('name', chosen)),
+        class_name=str(entry.get('class', 'Mage')).title(),
+        spec=str(entry.get('spec', 'Frost')),
+        description=str(entry.get('description', '')),
+        steps=tuple(TalentAllocationStep.from_dict(s) for s in entry['steps']),
+    )
+    if plan.class_name.lower() == 'mage' and plan.spec.lower() == 'frost':
+        plan.validate()
+    return plan
+
+
+# DPS-optimal Frost Mage solo leveling tree (Lv10–Lv80, 0/0/71) loaded from
+# `talent_build_profile.json` (with inline fallback if file is absent):
+#   Lv10-40 (31pt): 0/0/31 -> Improved Frostbolt 5/5, Frostbite 3/3, Precision 3/3,
+#     Permafrost 3/3, Ice Shards 3/3, Piercing Ice 3/3, Icy Veins 1/1, Arctic Reach 2/2,
+#     Frost Channeling 3/3, Shatter 3/3, Cold Snap 1/1, Ice Barrier 1/1
+#   Lv41-42: Cold as Ice 2/2 (Icy Veins CD 180s->144s, highest DPS)
+#   Lv43-44: Shattered Barrier 2/2 (35pt tier unlock + free Frost Nova on shield break)
+#   Lv45-46: Fingers of Frost 2/2 (Shatter proc, highest Lv45 DPS)
+#   Lv47-48: Empowered Frostbolt 2/2
+#   Lv49:    Arctic Winds 1/5
+#   Lv50:    Summon Water Elemental 1/1
+#   Lv51-53: Enduring Winter 3/3
+#   Lv54-56: Brain Freeze 3/3
+if DEFAULT_TALENT_BUILD_PROFILE_PATH.is_file():
+    FROST_LEVELING_TALENT_TREE = load_talent_build_profile('mage_frost_dps')
+else:
+    FROST_LEVELING_TALENT_TREE = TalentTreePlan(
+        name='frost_leveling_dps_optimal_335a',
+        class_name='Mage',
+        spec='Frost',
+        description='WotLK 3.3.5a Frost Mage DPS-optimal solo leveling build (0/0/71).',
+        steps=(
+            TalentAllocationStep('Improved Frostbolt', 5, 3, 'Lv10-14: -0.5s Frostbolt cast time'),
+            TalentAllocationStep('Frostbite', 3, 3, 'Lv15-17: 15% chill freeze'),
+            TalentAllocationStep('Precision', 3, 3, 'Lv18-20: +3% hit & -3% mana'),
+            TalentAllocationStep('Permafrost', 3, 3, 'Lv21-23: +3s chill & +10% slow'),
+            TalentAllocationStep('Ice Shards', 3, 3, 'Lv24-26: +100% Frost crit dmg'),
+            TalentAllocationStep('Piercing Ice', 3, 3, 'Lv27-29: +6% Frost damage'),
+            TalentAllocationStep('Icy Veins', 1, 3, 'Lv30: +20% spell haste'),
+            TalentAllocationStep('Arctic Reach', 2, 3, 'Lv31-32: +20% range'),
+            TalentAllocationStep('Frost Channeling', 3, 3, 'Lv33-35: -10% Frost mana cost'),
+            TalentAllocationStep('Shatter', 3, 3, 'Lv36-38: +50% crit vs frozen'),
+            TalentAllocationStep('Cold Snap', 1, 3, 'Lv39: Reset Frost CDs'),
+            TalentAllocationStep('Ice Barrier', 1, 3, 'Lv40: Absorb shield + zero pushback'),
+            TalentAllocationStep('Cold as Ice', 2, 3, 'Lv41-42: -20% Icy Veins CD'),
+            TalentAllocationStep('Shattered Barrier', 2, 3, 'Lv43-44: Free Frost Nova on break'),
+            TalentAllocationStep('Fingers of Frost', 2, 3, 'Lv45-46: 15% Shatter proc'),
+            TalentAllocationStep('Empowered Frostbolt', 2, 3, 'Lv47-48: +10% SP & +4% crit'),
+            TalentAllocationStep('Arctic Winds', 1, 3, 'Lv49: +1% Frost dmg'),
+            TalentAllocationStep('Summon Water Elemental', 1, 3, 'Lv50: Water Elemental'),
+            TalentAllocationStep('Enduring Winter', 3, 3, 'Lv51-53: Replenishment'),
+            TalentAllocationStep('Brain Freeze', 3, 3, 'Lv54-56: Instant Fireball proc'),
+            TalentAllocationStep('Chilled to the Bone', 5, 3, 'Lv57-61: +5% Frostbolt dmg'),
+            TalentAllocationStep('Deep Freeze', 1, 3, 'Lv62: 5s stun'),
+            TalentAllocationStep('Arctic Winds', 5, 3, 'Lv63-66: max +5% Frost dmg'),
+            TalentAllocationStep('Frozen Core', 3, 3, 'Lv67-69: -6% dmg taken'),
+            TalentAllocationStep('Ice Floes', 3, 3, 'Lv70-72: -20% CD'),
+            TalentAllocationStep("Winter's Chill", 3, 3, 'Lv73-75: +5% spell crit debuff'),
+            TalentAllocationStep('Improved Cone of Cold', 3, 3, 'Lv76-78: +35% CoC dmg'),
+            TalentAllocationStep('Frost Warding', 2, 3, 'Lv79-80: +50% armor/resist'),
+        ),
+    )
 
 
 def total_talent_points_for_level(level):
@@ -493,7 +521,14 @@ def talent_button_candidates(row, col, *, scroll_rows=0):
         (-28, 16),
         (28, 16),
     )
-    return tuple((cx + dx, cy + dy) for dx, dy in offsets)
+    pts = [(cx + dx, cy + dy) for dx, dy in offsets]
+    # Add vertical column sweep across visible talent viewport (y=215..485) so scrolled
+    # deep-tier buttons (rows 5..10) are always discovered regardless of exact scroll offset.
+    for sy in range(215, 490, 32):
+        cand = (cx, sy)
+        if cand not in pts:
+            pts.append(cand)
+    return tuple(pts)
 
 
 def _click_first_focused(runtime, candidates, button_name, *, budget=3.0):
@@ -707,3 +742,79 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
     rec['final'] = _read_advancing(runtime)
     rec['result'] = 'applied'
     return rec
+
+
+def expected_ranks_for_level(level, *, plan=FROST_LEVELING_TALENT_TREE):
+    """Compute the cumulative talent ranks dict expected after spending all points up to `level`."""
+    allocs = compute_next_talent_allocations(current_ranks={}, level=int(level), plan=plan)
+    ranks = {}
+    for a in allocs:
+        ranks[a['talent_name']] = max(ranks.get(a['talent_name'], 0), int(a['to_rank']))
+    return ranks
+
+
+def auto_spend_talents_if_safe(runtime, state=None, *, plan=None, build_name=None,
+                               current_ranks=None, current_spell_ids=None,
+                               assumed_spent_level=None, min_hp_pct=75,
+                               reason='level_up', close_after=True,
+                               audit_chat=False, max_points=None):
+    """Safely auto-allocate unspent talent points out of combat and record to `runtime.report`.
+
+    Guards:
+      - Never opens Talent UI while `combat`, `dead`, `chat_open`, `game_menu`, or `hp < min_hp_pct%`.
+      - When Protocol v20 `extra_buff_telemetry` is active and `has_unspent_talents` is False,
+        exits immediately without touching the keyboard/mouse (`result='no_unspent_talents'`).
+      - Writes every real allocation attempt into `runtime.report['talent_allocations']`.
+    """
+    eff_plan = plan
+    if eff_plan is None:
+        eff_plan = load_talent_build_profile(build_name) if build_name else FROST_LEVELING_TALENT_TREE
+    cur = state if state is not None else _read_advancing(runtime)
+    lvl = int(cur.get('level') or 0)
+    if not getattr(runtime, 'running', True):
+        return dict(result='stopped', reason=reason, level=lvl, applied_count=0)
+    if cur.get('dead') or cur.get('combat') or cur.get('chat_open') or cur.get('game_menu'):
+        return dict(result='unsafe_state', reason=reason, level=lvl, applied_count=0)
+    max_hp = int(cur.get('max_health') or 0)
+    if max_hp > 0 and int(cur.get('health') or 0) * 100 < int(min_hp_pct) * max_hp:
+        return dict(result='low_hp', reason=reason, level=lvl, applied_count=0)
+    if lvl < 10:
+        return dict(result='below_level_10', reason=reason, level=lvl, applied_count=0)
+    if (cur.get('extra_buff_telemetry')
+            and not cur.get('has_unspent_talents')
+            and current_ranks is None
+            and current_spell_ids is None):
+        return dict(result='no_unspent_talents', reason=reason, level=lvl, applied_count=0)
+
+    eff_ranks = current_ranks
+    if eff_ranks is None and current_spell_ids is None:
+        prev_lvl = int(assumed_spent_level) if assumed_spent_level is not None else max(9, lvl - 1)
+        eff_ranks = expected_ranks_for_level(prev_lvl, plan=eff_plan)
+
+    rec = apply_talents(
+        runtime,
+        plan=eff_plan,
+        current_ranks=eff_ranks,
+        current_spell_ids=current_spell_ids,
+        level=lvl,
+        max_points=max_points,
+        close_after=close_after,
+        audit_chat=audit_chat,
+    )
+    rec['reason'] = reason
+    if hasattr(runtime, 'report') and isinstance(runtime.report, dict):
+        log_list = runtime.report.setdefault('talent_allocations', [])
+        log_list.append(dict(
+            reason=reason,
+            level=lvl,
+            plan_name=eff_plan.name,
+            result=rec.get('result'),
+            planned_count=rec.get('planned_count', 0),
+            applied_count=rec.get('applied_count', 0),
+            applied=[
+                dict(talent_name=a['talent_name'], from_rank=a['from_rank'], to_rank=a['to_rank'], ok=a['ok'])
+                for a in (rec.get('applied') or ())
+            ],
+        ))
+    return rec
+

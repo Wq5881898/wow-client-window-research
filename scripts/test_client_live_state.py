@@ -164,11 +164,14 @@ class LiveStateTests(unittest.TestCase):
             decode(Image.new('RGB', (1920, 1080)))
 
     def test_v19_spell_bits_and_fire_blast_event_decode(self):
-        from client_live_layout import V19_LAYOUT
+        from client_live_layout import V19_LAYOUT, V20_LAYOUT
         from client_live_state import SPELL_BIT_ORDER, SPELL_BITS
 
-        # Verify bit order matches canonical 3.3.5a Mage spell IDs.
-        self.assertEqual(SPELL_BIT_ORDER, (116, 120, 122, 133, 168, 2136, 1459, 6143))
+        # Verify bit order matches canonical 3.3.5a Mage spell IDs (including v20 additions).
+        self.assertEqual(
+            SPELL_BIT_ORDER,
+            (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958),
+        )
         self.assertEqual(set(SPELL_BITS.keys()), set(SPELL_BIT_ORDER))
 
         # Encode Frostbolt(116), Frost Nova(122), Fireball(133), Frost Armor(168),
@@ -188,6 +191,33 @@ class LiveStateTests(unittest.TestCase):
         self.assertEqual(state['known_spells'], [116, 122, 133, 168, 1459, 2136])
         self.assertEqual(state['event_kind'], 2)
         self.assertEqual(state['event_spell'], 2136)
+
+        # Protocol v20 decode test (+7 bytes: extra_buff_bits, cast/gcd rem, FB range, Frostbolt cast ms)
+        v20_bits = bits | (1 << 11) | (1 << 12) | (1 << 13)
+        eb = 1 | 2 | 4 | 32 | 64 | 128  # ice_barrier, target_frozen, FoF, unspent_talents, has_mana_gem, cap
+        v20_data = build_payload(V20_LAYOUT, {
+            'protocol': 20, 'length': 201, 'sequence': 13, 'game_ms': 42033,
+            'health': 2200, 'max_health': 2200, 'power': 3100, 'spell_range': 1,
+            'spell_learned': 1, 'spell_bits': v20_bits, 'frost_armor': 1,
+            'extra_buff_bits': eb, 'cast_remaining_ms': 1420, 'gcd_remaining_ms': 830,
+            'fire_blast_in_range': 1, 'frostbolt_cast_time_20ms': 125,
+        })
+        v20_state = decode(build_strip(v20_data, pitch=8.0, trailer=True))
+        self.assertEqual(v20_state['protocol'], 20)
+        self.assertTrue(v20_state['extra_buff_telemetry'])
+        self.assertTrue(v20_state['ice_barrier'])
+        self.assertTrue(v20_state['target_frozen'])
+        self.assertTrue(v20_state['fingers_of_frost'])
+        self.assertFalse(v20_state['brain_freeze'])
+        self.assertTrue(v20_state['has_unspent_talents'])
+        self.assertTrue(v20_state['has_mana_gem'])
+        self.assertEqual(v20_state['cast_remaining_ms'], 1420)
+        self.assertEqual(v20_state['gcd_remaining_ms'], 830)
+        self.assertEqual(v20_state['fire_blast_in_range'], 1)
+        self.assertEqual(v20_state['frostbolt_cast_ms'], 2500)
+        self.assertIn(11426, v20_state['known_spells'])
+        self.assertIn(759, v20_state['known_spells'])
+        self.assertIn(11958, v20_state['known_spells'])
 
     def test_probe_live_static_guard_passes_and_rejects_p11_regressions(self):
         from probe_wotlk_static_check import LIVE_PROBE, check_live_source

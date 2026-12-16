@@ -1,21 +1,32 @@
 {
   "character": "Probehuman",
-  "description": "Single source of truth for live WoW 3.3.5a Bar 1 + Bar 2 keybindings. Update THIS file whenever any spell slot or keybind changes.",
+  "description": "Single source of truth for live WoW 3.3.5a Bar 1 + Bar 2 keybindings and Frost Mage combat flags. Update THIS file whenever any spell slot or keybind changes.",
   "prefer_frostbolt": true,
+  "cone_of_cold_single_target_enabled": false,
+  "fire_blast_weave_require_close": true,
+  "icy_veins_cooldown_s": 144.0,
+  "ice_barrier_cooldown_s": 30.5,
+  "ice_barrier_min_mana": 305,
+  "mana_gem_mp_pct": 65,
+  "mana_gem_min_deficit": 450,
+  "spell_timing_profile": "mage_frost_lv40",
   "keys": {
     "frostbolt_key": "3",
+    "icy_veins_key": "4",
+    "ice_barrier_key": "5",
+    "mana_gem_key": "6",
     "frost_nova_key": "7",
-    "cone_of_cold_key": "=",
     "fire_blast_key": "8",
     "water_key": "9",
     "food_key": "0",
     "blink_key": "-",
-    "icy_veins_key": "4",
+    "cone_of_cold_key": "=",
     "evocation_key": "F1",
     "frost_armor_key": "F2",
     "arcane_intellect_key": "F3",
     "conjure_water_key": "F4",
     "conjure_food_key": "F5",
-    "fireball_key": "F6"
+    "fireball_key": "F6",
+    "conjure_mana_gem_key": "F7"
   }
 }
