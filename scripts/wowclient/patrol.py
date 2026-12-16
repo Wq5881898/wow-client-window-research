@@ -2377,10 +2377,30 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 lease_type=lease_type,
             )
             if np_outcome == 'hit_far' and runtime.running and not state['combat'] and not state['dead']:
-                # Mob is at 36-40 yd nameplate edge: close in 1.0s to enter 30-36 yd cast range.
-                with lease_type(lambda down: runtime.send_key(VK_W, down), 1.0):
-                    runtime.sleep(1.0)
+                # Mob is at 36-40 yd nameplate edge: close in up to 1.0s (~7 yd), keeping a 0.25s
+                # (~1.7 yd) buffer past spell_range == 1, then settle stationary before casting.
+                far_guid = state.get('target_guid')
+                in_rng_at = None
+                with lease_type(lambda down: runtime.send_key(VK_W, down), 1.0) as np_close:
+                    while not np_close.expired.wait(0.03):
+                        state = read_patrol_resilient('patrol_nameplate_close_in')
+                        if (not runtime.running or state['combat'] or state['dead']
+                                or not in_field(state)
+                                or state.get('target_guid') != far_guid
+                                or state.get('target_dead')):
+                            break
+                        if state.get('spell_range') == 1:
+                            if in_rng_at is None:
+                                in_rng_at = runtime.clock()
+                            elif (runtime.clock() - in_rng_at) >= 0.25:
+                                break
                 state = read_patrol_resilient('patrol_nameplate_close_in')
+                settle_end = min(deadline(), runtime.clock() + 0.45)
+                while (runtime.running and state.get('speed', 0) > 0
+                        and not state['combat'] and not state['dead']
+                        and runtime.clock() < settle_end):
+                    runtime.sleep(0.025)
+                    state = read_patrol_resilient('patrol_nameplate_close_in')
                 if is_eligible_target(state, cfg.target_policy, blacklist=blacklist, now=runtime.clock(), require_in_range=True, max_level_delta=getattr(cfg.target_policy, 'max_target_level_delta', None)):
                     np_outcome = 'hit'
             if np_outcome == 'hit':

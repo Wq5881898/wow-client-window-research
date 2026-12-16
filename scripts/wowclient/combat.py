@@ -1185,7 +1185,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     rot = rotation or build_combat_rotation(bar)
     before = state
     if (state['target_guid'] != guid or state['dead'] or state['speed']
-            or state['spell_range'] != 1 or state['target_dead']
+            or state['spell_range'] not in (0, 1) or state['target_dead']
             or not state['target_attackable']):
         return FightResult('precondition_rejected', guid, 0, before, state, rotation_skills=rot.names())
     if require_attacker and (attacker_binding(state) != guid or multiple(state, guid)):
@@ -1220,6 +1220,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     mana_gem_used = False
     two_mob_burst_active = False
     two_mob_close_steps = 0
+    oor_total_close_steps = 0
     second_mob_execute_committed = False
     outcome = 'completed'
     defense_result = None
@@ -1537,36 +1538,70 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         if require_attacker and not two_mob_burst_active and (not state['combat'] or attacker_binding(state) != guid):
             outcome = 'attacker_cleared_or_changed'
             break
+        def _step_forward_close_in(cur_s, *, step_s=0.75, margin_s=0.22, force_full_step=False, require_combat=False):
+            """Walk forward ~5 yd (`0.75s` at 7 yd/s) to clear max-range boundary before re-casting.
+
+            If `spell_range == 1` is reached mid-step (when `force_full_step=False`), keeps
+            advancing an extra `margin_s` (~1.5 yd buffer) so we do not stop on the 35.9 yd
+            edge and immediately re-trigger `Out of range`. Always aborts immediately on
+            danger/death/multi-add/target loss and waits briefly for `speed == 0` settle.
+            """
+            in_range_since = None
+            with lease_type(lambda down: send(VK_W, down), step_s) as step_lease:
+                while not step_lease.expired.wait(0.04):
+                    cur_s = read()
+                    if (cur_s['dead'] or not running()
+                            or (require_combat and not cur_s['combat'])
+                            or _primary_down(cur_s)
+                            or not cur_s['target_attackable']
+                            or _effective_below_retreat(cur_s)
+                            or (not two_mob_burst_active and multiple(cur_s, guid))
+                            or (not two_mob_burst_active and cur_s['combat'] and attacker_binding(cur_s) not in (guid, None))):
+                        break
+                    td = float(cur_s.get('target_distance') or 0.0)
+                    if td > 0.0 and td <= 22.0:
+                        break
+                    if not force_full_step and cur_s['spell_range'] == 1:
+                        if in_range_since is None:
+                            in_range_since = clock()
+                        elif (clock() - in_range_since) >= margin_s:
+                            break
+            cur_s = read()
+            settle_end = min(ctx.deadline, clock() + 0.35)
+            while running() and clock() < settle_end and cur_s.get('speed'):
+                sleep(0.03)
+                cur_s = read()
+            return cur_s
+
         if state['spell_range'] != 1:
             if (two_mob_burst_active or kite_mode) and two_mob_close_steps < 2 and not _effective_below_retreat(state):
-                # Blink may occasionally open >30yd; take one short bounded step toward the target.
+                # Blink may occasionally open >30yd; take one bounded ~4.5yd step toward the target.
                 two_mob_close_steps += 1
-                with lease_type(lambda down: send(VK_W, down), 0.35) as step_lease:
-                    while not step_lease.expired.wait(0.04):
-                        state = read()
-                        if (state['dead'] or not state['combat'] or not running()
-                                or _primary_down(state) or state['spell_range'] == 1
-                                or _effective_below_retreat(state)):
-                            break
-                state = read()
+                ctx.skill_counts['out_of_range_close_steps'] += 1
+                state = _step_forward_close_in(state, step_s=0.65, margin_s=0.20, require_combat=True)
                 if state['spell_range'] == 1 or _primary_down(state):
                     continue
-            already_pulled = (
-                any(c.get('result') == 'started' for c in ctx.casts)
-                and state['target_guid'] == guid
+            can_close_single = (
+                state['target_guid'] == guid
                 and not state['target_dead']
                 and state['target_attackable']
+                and not _effective_below_retreat(state)
+                and (two_mob_burst_active or not multiple(state, guid))
+                and oor_total_close_steps < 3
             )
-            if already_pulled and not _effective_below_retreat(state):
+            if can_close_single:
                 wait_start = clock()
-                close_deadline = min(ctx.deadline, wait_start + 3.5)
+                close_deadline = min(ctx.deadline, wait_start + 5.5)
                 saw_combat = bool(state['combat'])
                 close_steps = 0
-                next_close_step = wait_start + 1.0
+                # If already in combat (mob charging in), give 0.30s for it to enter range;
+                # otherwise step forward 5 yd immediately instead of standing idle.
+                next_close_step = wait_start + (0.30 if saw_combat else 0.0)
                 while running() and clock() < close_deadline:
                     if (close_steps < 2
+                            and oor_total_close_steps < 3
                             and not two_mob_burst_active and not kite_mode
-                            and clock() + 0.35 <= close_deadline
+                            and clock() + 0.50 <= close_deadline
                             and clock() >= next_close_step
                             and not state['speed']
                             and not state['casting']
@@ -1577,22 +1612,10 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                             and not _effective_below_retreat(state)
                             and (two_mob_burst_active or not multiple(state, guid))):
                         close_steps += 1
+                        oor_total_close_steps += 1
                         ctx.skill_counts['out_of_range_close_steps'] += 1
-                        with lease_type(lambda down: send(VK_W, down), 0.35) as step_lease:
-                            while not step_lease.expired.wait(0.04):
-                                state = read()
-                                if (state['dead'] or not running()
-                                        or _primary_down(state) or state['spell_range'] == 1
-                                        or _effective_below_retreat(state)
-                                        or (not two_mob_burst_active and multiple(state, guid))
-                                        or (not two_mob_burst_active and state['combat'] and attacker_binding(state) not in (guid, None))):
-                                    break
-                        state = read()
-                        settle_end = min(close_deadline, clock() + 0.35)
-                        while running() and clock() < settle_end and state.get('speed'):
-                            sleep(0.03)
-                            state = read()
-                        next_close_step = clock() + 0.85
+                        state = _step_forward_close_in(state, step_s=0.75, margin_s=0.22)
+                        next_close_step = clock() + 0.25
                         if state['combat']:
                             saw_combat = True
                         if (state['dead'] or not running()
@@ -1605,6 +1628,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                                 or state['spell_range'] == 1):
                             break
                         continue
+                    if close_steps >= 2 or oor_total_close_steps >= 3:
+                        break
                     sleep(0.06)
                     state = read()
                     if state['combat']:
@@ -2010,6 +2035,14 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             )
             return confirmed, rec
 
+        def exec_step_forward_oor(cur_s, _c_ctx):
+            nonlocal oor_total_close_steps
+            if oor_total_close_steps >= 3:
+                return cur_s
+            oor_total_close_steps += 1
+            ctx.skill_counts['out_of_range_close_steps'] += 1
+            return _step_forward_close_in(cur_s, step_s=0.75, margin_s=0.22, force_full_step=True)
+
         executors = dict(
             clock=clock,
             sleep=sleep,
@@ -2022,6 +2055,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             frost_nova=exec_frost_nova,
             primary_cast=exec_primary_cast,
             adjust_facing=exec_adjust_facing,
+            step_forward_out_of_range=exec_step_forward_oor,
         )
         action, state = rot.step(state, ctx, executors)
         if two_mob_burst_active and _primary_down(state):

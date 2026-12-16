@@ -21,6 +21,7 @@ from client_forward_escape import angle_error
 from .constants import (
     ActionBarConfig,
     REASON_NOT_READY,
+    REASON_RANGE,
     SPELL_BLINK,
     SPELL_EVOCATION,
     SPELL_FIREBALL,
@@ -169,6 +170,7 @@ class CombatContext:
     last_target_hp: int = 0
     turns_used: int = 0
     not_ready_retries: int = 0
+    oor_cast_retries: int = 0
     spell_failed_retries: int = 0
     last_error_reason: int = 0
     multi_harvest_used: bool = False
@@ -576,6 +578,24 @@ class PrimaryCastSkill(CombatSkillModule):
                 ctx.not_ready_retries += 1
                 sleep(0.25)
                 return 'continue', read()
+            step_oor = executors.get('step_forward_out_of_range')
+            if (result == f'error_{REASON_RANGE}'
+                    and step_oor is not None
+                    and ctx.oor_cast_retries < 2
+                    and running() and not after['dead']
+                    and not after.get('chat_open') and not after.get('game_menu')
+                    and not below_retreat_health(after)
+                    and not multiple(after, ctx.guid)
+                    and after['target_guid'] == ctx.guid
+                    and not after['target_dead']
+                    and after.get('target_attackable', True)
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.oor_cast_retries += 1
+                after = step_oor(after, ctx)
+                if (after.get('spell_range') == 1 and not after['dead']
+                        and not below_retreat_health(after)):
+                    ctx.skill_counts['out_of_range_recoveries'] += 1
+                return 'continue', after
             if result == 'spell_failed':
                 max_hp = int(after.get('max_health') or 0)
                 hp_safe = (
@@ -628,6 +648,7 @@ class PrimaryCastSkill(CombatSkillModule):
             return f'break:cast_{result}', after
 
         ctx.not_ready_retries = 0
+        ctx.oor_cast_retries = 0
         ctx.spell_failed_retries = 0
         count_key = 'frostbolt_started' if sp.name == 'frostbolt' else 'fireball_started'
         if count_key in ctx.skill_counts:

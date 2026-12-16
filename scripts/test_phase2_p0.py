@@ -1323,6 +1323,121 @@ class TestPhase2P0(unittest.TestCase):
         self.assertEqual(out['actions'], ['fight'])
         self.assertEqual(out['fight'].outcome, 'out_of_combat')
 
+    def test_engage_out_of_range_steps_forward_5yd_with_margin_instead_of_abandoning(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import VK_W
+
+        clk = _FakeClock()
+        mob_guid = '0xF130001129009901'
+        lease_durations = []
+
+        class _RecordLease(FakeLease):
+            def __init__(self, send_fn, duration):
+                lease_durations.append(float(duration))
+                super().__init__(send_fn, duration)
+
+        in_range = [False]
+        killed = [False]
+        seq = [1]
+
+        def fake_read():
+            seq[0] += 1
+            return _frame(
+                sequence=seq[0], game_ms=1000 + seq[0] * 100, level=42,
+                health=1427, max_health=1427, power=3000,
+                combat=not killed[0], dead=False, speed=0.0,
+                target_guid=mob_guid, target_exists=True, target_attackable=True,
+                target_dead=killed[0], target_class=1, target_level=40,
+                target_health=0 if killed[0] else 1500, target_max_health=1500,
+                spell_range=1 if in_range[0] else 0,
+            )
+
+        def fake_send(vk, down):
+            if vk == VK_W and down:
+                in_range[0] = True
+
+        def fake_cast_with_facing(cur_s, key, spell_id, **_kw):
+            killed[0] = True
+            done = dict(cur_s, combat=False, target_dead=True, target_health=0, xp=cur_s['xp'] + 215)
+            return 'started', [dict(spell='frostbolt', result='started', state=done)], []
+
+        with mock.patch('wowclient.combat.cast_with_facing', side_effect=fake_cast_with_facing):
+            res = engage_single_target(
+                fake_read(),
+                mob_guid,
+                read=fake_read,
+                send=fake_send,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                clock=clk,
+                sleep=clk.sleep,
+                lease_type=_RecordLease,
+            )
+        self.assertGreaterEqual(max(lease_durations or [0.0]), 0.70, f'Expected ~5yd (0.75s) W lease, got {lease_durations}')
+        self.assertGreaterEqual(res.skill_stats['out_of_range_close_steps'], 1)
+        self.assertGreaterEqual(res.skill_stats['out_of_range_recoveries'], 1)
+        self.assertNotEqual(res.outcome, 'out_of_range')
+
+    def test_engage_cast_error_1_steps_forward_5yd_and_retries_instead_of_abandoning(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import REASON_RANGE, VK_W
+
+        clk = _FakeClock()
+        mob_guid = '0xF130001129009902'
+        w_leases = []
+        w_steps = [0]
+        cast_calls = [0]
+        killed = [False]
+        seq = [1]
+
+        def fake_read():
+            seq[0] += 1
+            return _frame(
+                sequence=seq[0], game_ms=1000 + seq[0] * 100, level=42,
+                health=1427, max_health=1427, power=3000,
+                combat=not killed[0], dead=False, speed=0.0,
+                target_guid=mob_guid, target_exists=True, target_attackable=True,
+                target_dead=killed[0], target_class=1, target_level=41,
+                target_health=0 if killed[0] else 1800, target_max_health=1800,
+                spell_range=1,
+            )
+
+        def fake_send(vk, down):
+            if vk == VK_W and down:
+                w_steps[0] += 1
+
+        def fake_cast_with_facing(cur_s, key, spell_id, **_kw):
+            cast_calls[0] += 1
+            if cast_calls[0] == 1:
+                err_s = dict(cur_s, last_error_reason=REASON_RANGE)
+                return f'error_{REASON_RANGE}', [dict(spell='frostbolt', result=f'error_{REASON_RANGE}', state=err_s)], []
+            killed[0] = True
+            done = dict(cur_s, combat=False, target_dead=True, target_health=0, xp=cur_s['xp'] + 235)
+            return 'started', [dict(spell='frostbolt', result='started', state=done)], []
+
+        class _DurLease(FakeLease):
+            def __init__(self, send_fn, duration):
+                w_leases.append(float(duration))
+                super().__init__(send_fn, duration)
+
+        with mock.patch('wowclient.combat.cast_with_facing', side_effect=fake_cast_with_facing):
+            res = engage_single_target(
+                fake_read(),
+                mob_guid,
+                read=fake_read,
+                send=fake_send,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                clock=clk,
+                sleep=clk.sleep,
+                lease_type=_DurLease,
+            )
+        self.assertGreaterEqual(w_steps[0], 1, 'Expected VK_W forward step after cast_error_1')
+        self.assertGreaterEqual(max(w_leases or [0.0]), 0.70, f'Expected ~5yd (0.75s) W lease, got {w_leases}')
+        self.assertEqual(cast_calls[0], 2, 'Expected second cast retry after stepping forward 5 yd')
+        self.assertGreaterEqual(res.skill_stats['out_of_range_close_steps'], 1)
+        self.assertNotEqual(res.outcome, f'cast_error_{REASON_RANGE}')
+
 
 if __name__ == '__main__':
     unittest.main()
