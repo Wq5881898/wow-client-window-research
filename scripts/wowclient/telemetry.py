@@ -206,6 +206,7 @@ class TelemetryReader:
 
         self.latest = None
         self.last_image = None
+        self.last_image_at = 0.0
         self.last_roi_image = None
         self.roi_reads = 0
         self.roi_fallbacks = 0
@@ -218,6 +219,13 @@ class TelemetryReader:
             not self.frame_guard.blocked
             and self.frame_guard.changed is not None
             and (self.clock() - self.frame_guard.changed) <= max_age
+        )
+
+    def last_image_fresh(self, max_age=0.7):
+        return (
+            self.last_image is not None
+            and self.last_image_at > 0.0
+            and (self.clock() - self.last_image_at) <= max_age
         )
 
     def read(self, *, use_roi=False):
@@ -301,6 +309,7 @@ class TelemetryReader:
             self.last_roi_image = image
         else:
             self.last_image = image
+            self.last_image_at = now
         self.observed_at = now
         if self.on_frame:
             self.on_frame(image, state, now)

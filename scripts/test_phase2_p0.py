@@ -1504,6 +1504,301 @@ class TestPhase2P0(unittest.TestCase):
         self.assertGreaterEqual(res.skill_stats['out_of_range_close_steps'], 1)
         self.assertNotEqual(res.outcome, f'cast_error_{REASON_RANGE}')
 
+    def test_detect_enemy_nameplates_rejects_sunrise_sky_and_keeps_flank_and_edge_plates(self):
+        import numpy as np
+        from wowclient.targeting import detect_enemy_nameplates
+
+        img = np.full((1080, 1920, 3), 50, dtype=np.uint8)
+        # Real live-calibrated 1080p red nameplate on left flank (173x5 pure red [195,0,0])
+        img[420:425, 220:393] = (195, 0, 0)
+        # Real yellow neutral nameplate on right flank (173x5 [225,215,15])
+        img[390:395, 1420:1593] = (225, 215, 15)
+        # Edge-clipped far-left flank red nameplate (48x5 touching x=0, 30-35 yd edge)
+        img[310:315, 0:48] = (205, 35, 35)
+        # Edge-clipped far-right flank yellow nameplate (48x5 touching x=1920)
+        img[310:315, 1872:1920] = (220, 210, 20)
+
+        # False positive 1: Sunrise red-orange sky gap through canopy (51x17 [255,75,35])
+        img[60:77, 925:976] = (255, 75, 35)
+        # False positive 2: Sunrise peach-gold horizon sky (28x11 [250,188,94])
+        img[368:379, 521:549] = (250, 188, 94)
+        # False positive 3: Spell fire / ember patch in extra_region (55x9 [214,85,9])
+        img[744:753, 1304:1359] = (214, 85, 9)
+        # False positive 4: Textured wide red UI/button banner (110x8 with strong horizontal variance)
+        for col in range(110):
+            img[500:508, 700 + col] = (240, 10, 10) if (col % 4 < 2) else (180, 50, 50)
+
+        plates = detect_enemy_nameplates(img, max_results=8)
+        self.assertEqual(len(plates), 4, f'Expected 4 true plates and 0 false positives, got {plates}')
+        xs = sorted(p['x'] for p in plates)
+        self.assertEqual(xs, [23, 306, 1506, 1895])
+
+    def test_classify_target_ineligibility_buckets_all_reasons(self):
+        from wowclient.constants import HASH_WILD_TURKEY, ZERO_GUID
+        from wowclient.targeting import TargetPolicy, classify_target_ineligibility
+
+        pol = TargetPolicy(min_level=35, max_level=46, max_health=2800, require_ordinary=True, allow_rare=True)
+        base = _frame(
+            level=45, target_exists=True, target_attackable=True, target_dead=False,
+            target_guid='0xF13000112900AAAA', target_class=1, target_level=40,
+            target_health=1800, target_max_health=1800, spell_range=1, target_name_hash=50919,
+        )
+        self.assertIsNone(classify_target_ineligibility(base, pol))
+        self.assertEqual(classify_target_ineligibility(dict(base, target_exists=False), pol), 'no_target')
+        self.assertEqual(classify_target_ineligibility(dict(base, target_guid=ZERO_GUID), pol), 'no_target')
+        self.assertEqual(classify_target_ineligibility(dict(base, target_dead=True, target_health=0), pol), 'dead')
+        self.assertEqual(classify_target_ineligibility(dict(base, target_attackable=False), pol), 'not_attackable')
+        self.assertEqual(
+            classify_target_ineligibility(base, pol, blacklist={'0xF13000112900AAAA': 999.0}, now=100.0),
+            'blacklisted',
+        )
+        self.assertEqual(classify_target_ineligibility(dict(base, target_class=2), pol), 'non_ordinary')
+        self.assertEqual(classify_target_ineligibility(dict(base, target_name_hash=HASH_WILD_TURKEY), pol), 'excluded_name')
+        self.assertEqual(classify_target_ineligibility(dict(base, target_level=1), pol), 'level')
+        self.assertEqual(classify_target_ineligibility(dict(base, target_max_health=5000), pol), 'max_hp')
+        self.assertEqual(classify_target_ineligibility(dict(base, spell_range=0), pol), 'range')
+
+    def test_acquire_target_from_nameplate_does_not_misclassify_residual_dead_corpse(self):
+        from wowclient.constants import VK_TAB
+        from wowclient.cursor import screen_to_raw_ui
+        from wowclient.targeting import TargetPolicy, acquire_target_from_nameplate
+
+        pol = TargetPolicy(min_level=35, max_level=46, max_health=2800)
+        plate = dict(x=1350, y=420, w=173, h=5, kind='red', side='right', score=650.0)
+        tx, ty = screen_to_raw_ui(plate['x'], plate['y'])
+
+        # Case 1: Dead corpse remains targeted across missed Path A click AND Path B Tab -> MUST return
+        # ('missed', st, 'unchanged_target'), NEVER 'ineligible', and MUST have attempted Path B Tab!
+        clk = _FakeClock()
+        corpse_guid = '0xF13000112900DEAD'
+        keys = []
+        clicks = []
+        seq = [1]
+
+        class _CorpseRT:
+            running = True
+            latest = None
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def can_send_input(self):
+                return True
+
+            def move_mouse_rel(self, dx, dy, require_fresh=True):
+                pass
+
+            def click_mouse(self, btn='left', hold_s=0.05):
+                clicks.append(btn)
+
+            def send_key(self, vk, down):
+                if down:
+                    keys.append(vk)
+
+            def read(self):
+                seq[0] += 1
+                st = _frame(
+                    sequence=seq[0], game_ms=1000 + seq[0] * 100, level=45,
+                    health=1500, max_health=1500, power=3200,
+                    target_exists=True, target_attackable=True, target_dead=True,
+                    target_guid=corpse_guid, target_class=1, target_level=40,
+                    target_health=0, target_max_health=1800, spell_range=2,
+                    ui_cursor_x=tx, ui_cursor_y=ty, facing=1.0,
+                )
+                self.latest = st
+                return st
+
+        rt1 = _CorpseRT()
+        outcome, _st, reason = acquire_target_from_nameplate(
+            rt1, plate, pol, blacklist={}, now=clk(), budget_s=1.2, lease_type=FakeLease, return_reason=True,
+        )
+        self.assertEqual(outcome, 'missed')
+        self.assertEqual(reason, 'unchanged_target')
+        self.assertIn(VK_TAB, keys, 'Path B yaw+Tab fallback must run when Path A leaves old corpse targeted')
+
+        # Case 2: Path A locks a genuinely NEW living Lv1 critter -> immediate ('ineligible', st, 'level')
+        # without wasting time on Path B Tab!
+        keys2 = []
+        clicked2 = [False]
+        seq2 = [1]
+
+        class _CritterRT(_CorpseRT):
+            def click_mouse(self, btn='left', hold_s=0.05):
+                clicked2[0] = True
+
+            def send_key(self, vk, down):
+                if down:
+                    keys2.append(vk)
+
+            def read(self):
+                seq2[0] += 1
+                if not clicked2[0]:
+                    st = _frame(
+                        sequence=seq2[0], game_ms=1000 + seq2[0] * 100, level=45,
+                        health=1500, max_health=1500, power=3200,
+                        target_exists=False, ui_cursor_x=tx, ui_cursor_y=ty, facing=1.0,
+                    )
+                else:
+                    st = _frame(
+                        sequence=seq2[0], game_ms=1000 + seq2[0] * 100, level=45,
+                        health=1500, max_health=1500, power=3200,
+                        target_exists=True, target_attackable=True, target_dead=False,
+                        target_guid='0xF130000001001111', target_class=1, target_level=1,
+                        target_health=10, target_max_health=10, spell_range=1,
+                        ui_cursor_x=tx, ui_cursor_y=ty, facing=1.0,
+                    )
+                self.latest = st
+                return st
+
+        rt2 = _CritterRT()
+        outcome2, _st2, reason2 = acquire_target_from_nameplate(
+            rt2, plate, pol, blacklist={}, now=clk(), budget_s=1.2, lease_type=FakeLease, return_reason=True,
+        )
+        self.assertEqual(outcome2, 'ineligible')
+        self.assertEqual(reason2, 'level')
+        self.assertNotIn(VK_TAB, keys2, 'Genuine new ineligible target should short-circuit before Path B')
+
+    def test_patrol_records_nameplate_ineligible_reasons_and_roi_last_image_freshness(self):
+        import numpy as np
+        from PIL import Image
+        from wowclient.patrol import PatrolConfig, run_patrol
+        from wowclient.targeting import TargetPolicy
+        from wowclient.telemetry import TelemetryReader
+
+        # 1. TelemetryReader: ROI reads must NOT refresh last_image_at, so stale full image is detected.
+        t_clk = _FakeClock(100.0)
+        full_img = Image.new('RGB', (1920, 1080), (20, 30, 40))
+        roi_img = Image.new('RGB', (1920, 48), (20, 30, 40))
+        f_seq = [1]
+
+        def _dec(_img):
+            f_seq[0] += 1
+            return _frame(sequence=f_seq[0], game_ms=1000 + f_seq[0] * 100, player_guid='0x0000000000000008')
+
+        tel = TelemetryReader(
+            capture=lambda: full_img,
+            roi_capture=lambda: roi_img,
+            display_check=lambda: dict(ready=True),
+            decode_fn=_dec,
+            roi_decode_fn=_dec,
+            expected_player_guid='0x0000000000000008',
+            clock=t_clk,
+        )
+        # Prime FrameGuard (first frame observes baseline, second frame advances)
+        try:
+            tel.read(use_roi=False)
+        except RuntimeError:
+            pass
+        t_clk.sleep(0.05)
+        tel.read(use_roi=False)
+        self.assertTrue(tel.last_image_fresh(max_age=0.7))
+        # Simulate 1.5s of fast combat ROI polling: telemetry stays fresh, full last_image ages out!
+        for _ in range(10):
+            t_clk.sleep(0.15)
+            tel.read(use_roi=True)
+        self.assertTrue(tel.is_fresh(max_age=0.7))
+        self.assertFalse(tel.last_image_fresh(max_age=0.7), 'ROI read must not mark stale full last_image fresh')
+
+        # 2. run_patrol records nameplate_ineligible_reasons buckets and separates missed vs ineligible.
+        clk = _FakeClock()
+        plate_img = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        plate_img[420:425, 1300:1473] = (225, 215, 15)
+        seq = [1]
+        pos_y = [0.500]
+        acq_calls = [0]
+
+        class _PatrolNPRT:
+            running = True
+            latest = None
+            last_image = plate_img
+            observed_max_power = 3200
+            report = {}
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def phase(self, _p):
+                pass
+
+            def persist(self, force=False):
+                pass
+
+            def can_send_input(self):
+                return True
+
+            def send_key(self, vk, down):
+                if vk == 0x57 and down:
+                    pos_y[0] += 0.002
+
+            def tap_key(self, _vk):
+                pass
+
+            def multiple_attackers(self, _s, _g):
+                return False
+
+            def wait_ready(self, **_kw):
+                return self.read()
+
+            def read(self):
+                seq[0] += 1
+                clk.sleep(0.05)
+                st = _frame(
+                    sequence=seq[0], game_ms=1000 + seq[0] * 100, level=45,
+                    health=1500, max_health=1500, power=3200, max_power=3200,
+                    pos_x=0.500, pos_y=pos_y[0], facing=3.14159, speed=7.0 if seq[0] % 2 == 0 else 0.0,
+                    combat=False, dead=False, zone_hash=400, frost_armor=True, arcane_intellect=True,
+                    enemy_nameplates_on=True,
+                )
+                self.latest = st
+                return st
+
+        rt = _PatrolNPRT()
+
+        def _fake_acq(_rt, _plate, _pol, **kw):
+            acq_calls[0] += 1
+            st_ret = dict(
+                rt.latest,
+                target_exists=True,
+                target_attackable=True,
+                target_dead=False,
+                target_guid='0xF130000001009999',
+                target_level=1,
+                target_health=10,
+                target_max_health=10,
+                speed=0.0,
+            )
+            rt.running = False
+            if kw.get('return_reason'):
+                return 'ineligible', st_ret, 'level'
+            return 'ineligible', st_ret
+
+        cfg = PatrolConfig(
+            waypoints=((0.500, 0.520),),
+            bounds_box=(0.40, 0.60, 0.40, 0.60),
+            zone_hash=400,
+            allowed_subzones=None,
+            time_budget_s=15.0,
+            enable_nameplate_scan=True,
+            nameplate_scan_interval_s=0.0,
+            enable_cautious_scan=False,
+            use_consumables=False,
+            auto_spend_talents=False,
+            target_policy=TargetPolicy(min_level=35, max_level=46, max_health=2800),
+        )
+        with mock.patch('wowclient.targeting.acquire_target_from_nameplate', side_effect=_fake_acq), \
+             mock.patch('wowclient.patrol.ensure_mage_ready', side_effect=lambda _r, s, **_k: dict(after=s)):
+            summary = run_patrol(rt, cfg, lease_type=FakeLease)
+
+        self.assertEqual(acq_calls[0], 1)
+        self.assertEqual(summary['nameplate_ineligible'], 1)
+        self.assertEqual(summary['nameplate_ineligible_reasons'].get('level'), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

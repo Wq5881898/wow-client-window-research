@@ -621,8 +621,10 @@ class PatrolConfig:
     cautious_scan_close_in_s: float = 2.2
     enable_nameplate_scan: bool = False
     nameplate_scan_interval_s: float = 0.35
+    nameplate_miss_backoff_s: float = 0.85
     nameplate_ignore_guid_s: float = 15.0
     nameplate_ignore_xy_s: float = 5.0
+    nameplate_ignore_radius: float = 85.0
     skip_arrival_settle: bool = False
     walk_y_rate: float = DEFAULT_WALK_Y_RATE
     fight_budget_s: float = 24.0
@@ -723,6 +725,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         nameplate_hits_red=0,
         nameplate_hits_yellow=0,
         nameplate_ineligible=0,
+        nameplate_missed=0,
+        nameplate_ineligible_reasons=dict(),
         nameplate_v_auto_enabled=False,
         nameplate_v_heals=0,
         enemy_nameplates_on=None,
@@ -2410,10 +2414,20 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     cautious_scan_due = True
                     break
 
+                _tel_np = getattr(runtime, 'telemetry', None)
+                _np_img_fresh = (
+                    getattr(runtime, 'last_image', None) is not None
+                    and (
+                        _tel_np is None
+                        or not hasattr(_tel_np, 'last_image_fresh')
+                        or getattr(_tel_np, 'last_image_at', 0.0) <= 0.0
+                        or _tel_np.last_image_fresh(max_age=0.7)
+                    )
+                )
                 if (cfg.enable_nameplate_scan
                         and chase_rng0_guid is None
                         and (now - last_nameplate_scan_mono) >= cfg.nameplate_scan_interval_s
-                        and getattr(runtime, 'last_image', None) is not None
+                        and _np_img_fresh
                         and player_ready_to_pull(t, cfg.target_policy, max_power=effective_max_power(runtime, t), rest_config=eff_rest_cfg)):
                     last_nameplate_scan_mono = now
                     summary['nameplate_scans'] += 1
@@ -2428,6 +2442,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     plates = detect_enemy_nameplates(
                         runtime.last_image,
                         ignored_points=active_ignored_xy,
+                        ignore_radius=cfg.nameplate_ignore_radius,
                         prefer_side=pref_side,
                     )
                     if plates:
@@ -2535,8 +2550,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 and not state['dead']
                 and in_field(state)
                 and runtime.clock() < deadline()):
-            from .targeting import acquire_target_from_nameplate
-            np_outcome, state = acquire_target_from_nameplate(
+            from .targeting import acquire_target_from_nameplate, classify_target_ineligibility
+            np_outcome, state, np_reason = acquire_target_from_nameplate(
                 runtime,
                 nameplate_candidate,
                 cfg.target_policy,
@@ -2545,6 +2560,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 budget_s=1.2,
                 max_level_delta=getattr(cfg.target_policy, 'max_target_level_delta', None),
                 lease_type=lease_type,
+                return_reason=True,
             )
             if np_outcome == 'hit_far' and runtime.running and not state['combat'] and not state['dead']:
                 # Mob is at 36-40 yd nameplate edge: close in up to 1.0s (~7 yd), keeping a 0.25s
@@ -2571,8 +2587,20 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         and runtime.clock() < settle_end):
                     runtime.sleep(0.025)
                     state = read_patrol_resilient('patrol_nameplate_close_in')
-                if is_eligible_target(state, cfg.target_policy, blacklist=blacklist, now=runtime.clock(), require_in_range=True, max_level_delta=getattr(cfg.target_policy, 'max_target_level_delta', None)):
+                close_reason = classify_target_ineligibility(
+                    state,
+                    cfg.target_policy,
+                    blacklist=blacklist,
+                    now=runtime.clock(),
+                    require_in_range=True,
+                    max_level_delta=getattr(cfg.target_policy, 'max_target_level_delta', None),
+                )
+                if close_reason is None:
                     np_outcome = 'hit'
+                    np_reason = None
+                else:
+                    np_outcome = 'missed'
+                    np_reason = close_reason
             if np_outcome == 'hit':
                 summary['nameplate_hits'] += 1
                 if nameplate_candidate.get('kind') == 'yellow':
@@ -2582,10 +2610,18 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 found_candidate = state
                 eligible_guids.add(state['target_guid'])
             else:
-                nameplate_ignored_xy.append(((nameplate_candidate['x'], nameplate_candidate['y']), runtime.clock() + cfg.nameplate_ignore_xy_s))
-                if np_outcome == 'ineligible' and state.get('target_exists') and state.get('target_guid'):
-                    blacklist[state['target_guid']] = runtime.clock() + cfg.nameplate_ignore_guid_s
+                now_after_np = runtime.clock()
+                nameplate_ignored_xy.append(((nameplate_candidate['x'], nameplate_candidate['y']), now_after_np + cfg.nameplate_ignore_xy_s))
+                backoff_delta = max(0.0, float(cfg.nameplate_miss_backoff_s) - float(cfg.nameplate_scan_interval_s))
+                last_nameplate_scan_mono = max(last_nameplate_scan_mono, now_after_np + backoff_delta)
+                reason_key = str(np_reason or ('ineligible' if np_outcome == 'ineligible' else 'no_target'))
+                reasons_map = summary['nameplate_ineligible_reasons']
+                reasons_map[reason_key] = int(reasons_map.get(reason_key, 0)) + 1
+                if np_outcome == 'ineligible' and state.get('target_exists') and state.get('target_guid') and not state.get('target_dead'):
+                    blacklist[state['target_guid']] = now_after_np + cfg.nameplate_ignore_guid_s
                     summary['nameplate_ineligible'] += 1
+                else:
+                    summary['nameplate_missed'] += 1
         if (cfg.enable_cautious_scan
                 and leg_capture_err is None
                 and found_candidate is None

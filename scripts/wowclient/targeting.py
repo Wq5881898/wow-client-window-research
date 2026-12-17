@@ -87,35 +87,50 @@ def effective_max_target_level(policy_max, player_level, max_level_delta=DEFAULT
     return int(policy_max)
 
 
-def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_in_range=None,
-                       max_level_delta=None):
-    """True when `state`'s currently selected unit satisfies `policy` and is not blacklisted."""
+def classify_target_ineligibility(state, policy=None, *, blacklist=None, now=None, require_in_range=None,
+                                  max_level_delta=None):
+    """Return `None` if `state`'s target satisfies `policy`, else a canonical rejection reason string."""
     p = policy or TargetPolicy()
     guid = state.get('target_guid', ZERO_GUID)
-    if not guid or guid == ZERO_GUID:
-        return False
+    if not state.get('target_exists') or not guid or guid == ZERO_GUID:
+        return 'no_target'
+    if state.get('target_dead') or state.get('target_health', 0) <= 0:
+        return 'dead'
+    if not state.get('target_attackable'):
+        return 'not_attackable'
     if blacklist is not None:
         t = time.monotonic() if now is None else now
         if blacklist.get(guid, -1e9) > t:
-            return False
-    if not (state.get('target_exists') and state.get('target_attackable') and not state.get('target_dead')):
-        return False
+            return 'blacklisted'
     allowed_classes = (1, 5) if p.allow_rare else (1,)
     if p.require_ordinary and state.get('target_class') not in allowed_classes:
-        return False
+        return 'non_ordinary'
+    if state.get('target_name_hash') in p.excluded_name_hashes:
+        return 'excluded_name'
     player_lvl = int(state.get('level') or 0)
     eff_delta = p.max_target_level_delta if max_level_delta is None else max(0, int(max_level_delta))
     eff_max_level = effective_max_target_level(p.max_level, player_lvl, max_level_delta=eff_delta)
     if not (p.min_level <= state.get('target_level', 0) <= eff_max_level):
-        return False
+        return 'level'
     if not (0 < state.get('target_health', 0) <= state.get('target_max_health', 0) <= p.max_health):
-        return False
+        return 'max_hp'
     need_range = p.require_in_range if require_in_range is None else bool(require_in_range)
     if need_range and state.get('spell_range') != 1:
-        return False
-    if state.get('target_name_hash') in p.excluded_name_hashes:
-        return False
-    return True
+        return 'range'
+    return None
+
+
+def is_eligible_target(state, policy=None, *, blacklist=None, now=None, require_in_range=None,
+                       max_level_delta=None):
+    """True when `state`'s currently selected unit satisfies `policy` and is not blacklisted."""
+    return classify_target_ineligibility(
+        state,
+        policy,
+        blacklist=blacklist,
+        now=now,
+        require_in_range=require_in_range,
+        max_level_delta=max_level_delta,
+    ) is None
 
 
 def _any_floor_satisfied(state, *, max_mp, min_mana, any_floor_pct, any_floor_min_hp_pct):
@@ -264,13 +279,17 @@ def detect_enemy_nameplates(
     *,
     region=(0, 60, 1920, 658),
     extra_regions=((1150, 740, 1920, 900),),
-    min_width=24,
+    min_width=72,
+    edge_min_width=42,
     max_width=220,
     min_height=5,
     max_height=18,
     min_fill_ratio=0.65,
+    min_aspect_ratio=5.5,
+    edge_min_aspect_ratio=3.5,
+    max_row_std=16.0,
     ignored_points=(),
-    ignore_radius=50.0,
+    ignore_radius=85.0,
     prefer_side=None,
     max_results=4,
 ):
@@ -278,6 +297,9 @@ def detect_enemy_nameplates(
 
     Scans `region` above the 7px telemetry strip (`y <= 658`) plus clean lower-right world space
     (`extra_regions`, avoiding left chat/telemetry and bottom action bars), excluding green friendly bars.
+    Uses calibrated UI StatusBar color purity, rectangular aspect ratio (with edge-clip allowance so
+    far-left/right 30-35 yd flank bars are never dropped), and horizontal row color uniformity
+    (`max_row_std`) to reject sunrise/sunset orange sky gaps, fire, foliage, and textured UI widgets.
     Returns list of dicts sorted by priority (closer & more centered first, with `prefer_side` tie-break
     when left and right flanks both show nameplates within 80 score points).
     """
@@ -290,6 +312,7 @@ def detect_enemy_nameplates(
     if arr.ndim != 3 or arr.shape[2] < 3:
         return []
     h_img, w_img = arr.shape[:2]
+    eff_scan_min_w = max(1, min(int(min_width), int(edge_min_width)))
     all_regions = [region] + list(extra_regions or ())
     candidates = []
     for reg in all_regions:
@@ -297,21 +320,31 @@ def detect_enemy_nameplates(
         y0 = max(0, min(h_img, int(reg[1])))
         x1 = max(x0, min(w_img, int(reg[2])))
         y1 = max(y0, min(h_img, int(reg[3])))
-        if x1 - x0 < min_width or y1 - y0 < min_height:
+        if x1 - x0 < eff_scan_min_w or y1 - y0 < min_height:
             continue
 
         crop = arr[y0:y1, x0:x1, :3].astype(np.int16)
         r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
 
-        # WoW 3.3.5a nameplate health bar RGB signatures calibrated on live 1920x1080 frames
-        # (accounts for the glossy highlight sheen where red bars have G/B in 47..78 and yellow
-        # bars have B up to ~95, while strictly excluding green friendly bars & brown swamp terrain).
-        red_mask = (r >= 175) & (g <= 95) & (b <= 95) & ((r - g) >= 115) & ((r - b) >= 115)
-        yellow_mask = (r >= 180) & (g >= 165) & (b <= 105) & ((r - b) >= 95) & ((g - b) >= 85)
+        # WoW 3.3.5a nameplate health bar RGB signatures calibrated on live 1920x1080 frames:
+        # - Red hostile UI bars have G ~= B (pure red [195,0,0] or white-sheen highlight), whereas
+        #   sunrise sky / fire / lava are orange with G >> B (e.g. [255,75,35], [214,85,9]).
+        # - Yellow neutral UI bars have R ~= G (|R-G| <= 35) and low B (<= 75), whereas sunrise
+        #   horizon sky & torches are peach-orange with R - G >= 50 and B >= 80.
+        red_mask = (
+            (r >= 175) & (g <= 65) & (b <= 65)
+            & ((r - g) >= 120) & ((r - b) >= 120)
+            & (np.abs(g - b) <= 30)
+        )
+        yellow_mask = (
+            (r >= 180) & (g >= 165) & (b <= 75)
+            & ((r - b) >= 115) & ((g - b) >= 105)
+            & (np.abs(r - g) <= 35)
+        )
 
         for kind, mask in (('red', red_mask), ('yellow', yellow_mask)):
             row_counts = mask.sum(axis=1)
-            active_rows = np.where(row_counts >= min_width)[0]
+            active_rows = np.where(row_counts >= eff_scan_min_w)[0]
             if active_rows.size == 0:
                 continue
             # Group contiguous active rows into vertical bands (potential nameplate bars).
@@ -334,7 +367,7 @@ def detect_enemy_nameplates(
                 band_slice = mask[by0:by1 + 1, :]
                 col_hits = band_slice.sum(axis=0) >= max(2, int(bh * 0.5))
                 active_cols = np.where(col_hits)[0]
-                if active_cols.size < min_width:
+                if active_cols.size < eff_scan_min_w:
                     continue
                 # Split into horizontal runs so two side-by-side nameplates on the same row are separated.
                 runs = []
@@ -351,11 +384,27 @@ def detect_enemy_nameplates(
 
                 for rx0, rx1 in runs:
                     bw = rx1 - rx0 + 1
-                    if not (min_width <= bw <= max_width):
+                    is_edge_clipped = (x0 + rx0) <= 4 or (x0 + rx1) >= (w_img - 5)
+                    req_min_w = edge_min_width if is_edge_clipped else min_width
+                    if not (req_min_w <= bw <= max_width):
+                        continue
+                    req_ar = edge_min_aspect_ratio if is_edge_clipped else min_aspect_ratio
+                    if (bw / float(bh)) < req_ar:
                         continue
                     fill = float(band_slice[:, rx0:rx1 + 1].mean())
                     if fill < min_fill_ratio:
                         continue
+                    # Horizontal uniformity check: WoW StatusBar textures are horizontally flat
+                    # per row (live max channel std ~1.1..3.9) while sky/foliage/fire/UI patches
+                    # exhibit strong horizontal variance (25..98).
+                    if max_row_std is not None:
+                        px0 = rx0 + 1 if bw >= 6 else rx0
+                        px1 = rx1 if bw >= 6 else rx1 + 1
+                        patch = crop[by0:by1 + 1, px0:px1, :].astype(np.float32)
+                        if patch.shape[1] >= 2:
+                            med_row_std = float(np.median(patch.std(axis=1), axis=0).max())
+                            if med_row_std > max_row_std:
+                                continue
                     sc_x = x0 + int((rx0 + rx1) * 0.5)
                     sc_y = y0 + int((by0 + by1) * 0.5)
                     # Exclude only top-left unit frames (player/target HP bars) and top-right minimap.
@@ -391,16 +440,25 @@ def acquire_target_from_nameplate(
     budget_s=1.2,
     max_level_delta=None,
     lease_type=TimedKey,
+    return_reason=False,
 ):
     """Lock onto a detected enemy nameplate: left-click nameplate first, yaw-nudge + Tab fallback.
 
-    Returns `(outcome, state)` where `outcome` is one of:
+    Returns `(outcome, state)` (or `(outcome, state, reason)` when `return_reason=True`) where
+    `outcome` is one of:
       - `'hit'`       : eligible target locked and in spell_range == 1
       - `'hit_far'`   : eligible target locked at 36-40 yd (spell_range == 0, needs brief close-in)
-      - `'ineligible'`: locked a target that failed `TargetPolicy` (caller should blacklist GUID)
-      - `'missed'`    : failed to lock any target within `budget_s`
+      - `'ineligible'`: locked a NEW living target that failed `TargetPolicy` (caller should blacklist GUID)
+      - `'missed'`    : failed to lock a new living target within `budget_s` (e.g. `no_target`,
+                        `unchanged_target`, or `dead` residual corpse — must NOT be misclassified
+                        as `'ineligible'` or prematurely abort Path B fallback)
     """
     from .navigation import turn_to
+
+    def _ret(outcome, st_val, reason=None):
+        if return_reason:
+            return outcome, st_val, reason
+        return outcome, st_val
 
     def _read_safe():
         for _i in range(6):
@@ -418,16 +476,48 @@ def acquire_target_from_nameplate(
     cur_now = runtime.clock() if now is None else now
     st0 = _read_safe()
     if st0.get('dead') or st0.get('combat') or st0.get('chat_open') or st0.get('game_menu'):
-        return 'missed', st0
+        return _ret('missed', st0, 'gate_closed')
 
-    def _classify(s):
-        if not s.get('target_exists'):
-            return None
-        if is_eligible_target(s, policy, blacklist=blacklist, now=cur_now, require_in_range=True, max_level_delta=max_level_delta):
-            return 'hit'
-        if is_eligible_target(s, policy, blacklist=blacklist, now=cur_now, require_in_range=False, max_level_delta=max_level_delta):
-            return 'hit_far'
-        return 'ineligible'
+    prev_guid = st0.get('target_guid', ZERO_GUID) if st0.get('target_exists') else ZERO_GUID
+    prev_reason0 = classify_target_ineligibility(
+        st0,
+        policy,
+        blacklist=blacklist,
+        now=cur_now,
+        require_in_range=False,
+        max_level_delta=max_level_delta,
+    )
+    if prev_reason0 is None:
+        if st0.get('spell_range') == 1:
+            return _ret('hit', st0, None)
+        return _ret('hit_far', st0, None)
+    prev_was_ineligible = bool(prev_guid and prev_guid != ZERO_GUID)
+
+    def _classify(s, *, allow_fallback):
+        reason_any = classify_target_ineligibility(
+            s,
+            policy,
+            blacklist=blacklist,
+            now=cur_now,
+            require_in_range=False,
+            max_level_delta=max_level_delta,
+        )
+        if reason_any is None:
+            if s.get('spell_range') == 1:
+                return 'hit', None
+            return 'hit_far', None
+        if reason_any == 'no_target':
+            return None, 'no_target'
+        cur_guid = s.get('target_guid', ZERO_GUID)
+        if prev_was_ineligible and cur_guid == prev_guid:
+            # Click / Tab did not switch off the pre-existing corpse or rejected target.
+            return (None if allow_fallback else 'missed'), 'unchanged_target'
+        if reason_any == 'dead':
+            # Dead corpses never have live enemy nameplates.
+            return (None if allow_fallback else 'missed'), 'dead'
+        return 'ineligible', reason_any
+
+    last_reason = 'no_target'
 
     # Path A: Direct left-click on the detected nameplate center via relative cursor servo.
     tx, ty = screen_to_raw_ui(plate['x'], plate['y'])
@@ -448,17 +538,28 @@ def acquire_target_from_nameplate(
         sleep=runtime.sleep,
     )
     st = res.state
-    if runtime.running and not st.get('dead') and not st.get('combat'):
+    aim_err_x = abs(float(st.get('ui_cursor_x', -9999)) - tx)
+    aim_err_y = abs(float(st.get('ui_cursor_y', -9999)) - ty)
+    aim_close_enough = bool(res.ok or (aim_err_x <= 55.0 and aim_err_y <= 32.0))
+    if runtime.running and aim_close_enough and not st.get('dead') and not st.get('combat'):
         runtime.click_mouse('left', hold_s=0.05)
-        runtime.sleep(0.14)
+        runtime.sleep(0.06)
         st = _read_safe()
-        verdict = _classify(st)
+        verdict, last_reason = _classify(st, allow_fallback=True)
         if verdict is not None:
-            return verdict, st
+            return _ret(verdict, st, last_reason)
+        if (runtime.running and not st.get('dead') and not st.get('combat')
+                and runtime.clock() < deadline
+                and (st.get('target_guid', ZERO_GUID) == prev_guid or not st.get('target_exists'))):
+            runtime.sleep(0.08)
+            st = _read_safe()
+            verdict, last_reason = _classify(st, allow_fallback=True)
+            if verdict is not None:
+                return _ret(verdict, st, last_reason)
 
     # Path B: Click missed a moving nameplate -> nudge yaw toward plate X and tap Tab once.
     rem = deadline - runtime.clock()
-    if runtime.running and rem > 0.25 and not st.get('dead') and not st.get('combat'):
+    if runtime.running and rem > 0.22 and not st.get('dead') and not st.get('combat'):
         dx = float(plate['x']) - 960.0
         delta_yaw = max(-0.75, min(0.75, -(dx / 960.0) * 0.65))
         if abs(delta_yaw) >= 0.08:
@@ -476,13 +577,23 @@ def acquire_target_from_nameplate(
             )
         with lease_type(lambda down: runtime.send_key(VK_TAB, down), 0.05):
             runtime.sleep(0.05)
-        runtime.sleep(0.12)
-        st = runtime.read()
-        verdict = _classify(st)
+        runtime.sleep(0.06)
+        st = _read_safe()
+        verdict, last_reason = _classify(st, allow_fallback=False)
+        if verdict in ('hit', 'hit_far', 'ineligible'):
+            return _ret(verdict, st, last_reason)
+        if (runtime.running and not st.get('dead') and not st.get('combat')
+                and runtime.clock() < deadline
+                and last_reason in ('no_target', 'unchanged_target')):
+            runtime.sleep(0.06)
+            st = _read_safe()
+            verdict, last_reason = _classify(st, allow_fallback=False)
+            if verdict is not None:
+                return _ret(verdict, st, last_reason)
         if verdict is not None:
-            return verdict, st
+            return _ret(verdict, st, last_reason)
 
-    return 'missed', st
+    return _ret('missed', st, last_reason)
 
 
 def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_POINTS,
