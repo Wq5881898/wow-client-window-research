@@ -278,11 +278,11 @@ def detect_enemy_nameplates(
     image,
     *,
     region=(0, 60, 1920, 658),
-    extra_regions=((1150, 740, 1920, 900),),
+    extra_regions=((620, 740, 1920, 900),),
     min_width=72,
     edge_min_width=42,
     max_width=220,
-    min_height=5,
+    min_height=4,
     max_height=18,
     min_fill_ratio=0.65,
     min_aspect_ratio=5.5,
@@ -327,13 +327,15 @@ def detect_enemy_nameplates(
         r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
 
         # WoW 3.3.5a nameplate health bar RGB signatures calibrated on live 1920x1080 frames:
-        # - Red hostile UI bars have G ~= B (pure red [195,0,0] or white-sheen highlight), whereas
-        #   sunrise sky / fire / lava are orange with G >> B (e.g. [255,75,35], [214,85,9]).
+        # - Red hostile UI bars have vertical shading (100% alpha core [154..210,0,0]) AND when
+        #   non-targeted (alpha ~0.60) over bright Tanaris desert sand [205,185,145], blend to
+        #   [149..208, 74..85, 58..68] with |G-B| <= 20, whereas sunrise sky / fire / lava are
+        #   orange with G >> B (|G-B| >= 40, e.g. [255,75,35], [214,85,9]).
         # - Yellow neutral UI bars have R ~= G (|R-G| <= 35) and low B (<= 75), whereas sunrise
         #   horizon sky & torches are peach-orange with R - G >= 50 and B >= 80.
         red_mask = (
-            (r >= 175) & (g <= 65) & (b <= 65)
-            & ((r - g) >= 120) & ((r - b) >= 120)
+            (r >= 140) & (g <= 96) & (b <= 88)
+            & ((r - g) >= 92) & ((r - b) >= 102)
             & (np.abs(g - b) <= 30)
         )
         yellow_mask = (
@@ -407,8 +409,12 @@ def detect_enemy_nameplates(
                                 continue
                     sc_x = x0 + int((rx0 + rx1) * 0.5)
                     sc_y = y0 + int((by0 + by1) * 0.5)
-                    # Exclude only top-left unit frames (player/target HP bars) and top-right minimap.
-                    if (sc_x < 540 and sc_y < 125) or (sc_x > 1680 and sc_y < 230):
+                    # Exclude top-left unit frames (player/target HP bars), top-right minimap, and
+                    # clickable Quest Tracker titles (`Objectives` at x in [1640..1860], y in [230..385])
+                    # without blocking far-right edge-clipped flank nameplates (x > 1860).
+                    if ((sc_x < 540 and sc_y < 125)
+                            or (sc_x > 1680 and sc_y < 230)
+                            or (1640 <= sc_x <= 1860 and 230 <= sc_y <= 385)):
                         continue
                     if any(math.hypot(sc_x - ix, sc_y - iy) <= ignore_radius for ix, iy in ignored_points):
                         continue
@@ -427,6 +433,213 @@ def detect_enemy_nameplates(
                     ))
 
     candidates.sort(key=lambda c: c['score'])
+    return candidates[:max_results]
+
+
+DEFAULT_FRIENDLY_CLICK_Y_OFFSETS = (32, 52, 72)
+
+
+def _friendly_bar_click_points(sc_x, sc_y, *, w_img, h_img,
+                               click_y_offsets=DEFAULT_FRIENDLY_CLICK_Y_OFFSETS,
+                               avoid_telemetry_band=True):
+    """Build recommended right-click screen points directly below a friendly green nameplate bar."""
+    cx = max(0, min(w_img - 1, int(sc_x)))
+    max_safe_y = min(h_img - 1, 895) if (avoid_telemetry_band and h_img >= 1000) else (h_img - 1)
+    pts = []
+    seen = set()
+    for dy in (click_y_offsets or DEFAULT_FRIENDLY_CLICK_Y_OFFSETS):
+        cy = max(0, min(max_safe_y, int(sc_y) + int(dy)))
+        if avoid_telemetry_band and h_img >= 1000 and 637 <= cy <= 742:
+            continue
+        pt = (cx, cy)
+        if pt not in seen:
+            seen.add(pt)
+            pts.append(pt)
+    if not pts:
+        if avoid_telemetry_band and h_img >= 1000:
+            fallback_y = 634 if int(sc_y) < 637 else min(max_safe_y, 748)
+        else:
+            fallback_y = max(0, min(h_img - 1, int(sc_y) + 32))
+        pts.append((cx, fallback_y))
+    return tuple(pts)
+
+
+def scan_friendly_nameplate_bars(
+    image,
+    *,
+    region=(0, 60, 1920, 658),
+    extra_regions=((620, 740, 1920, 900),),
+    min_width=72,
+    edge_min_width=42,
+    max_width=220,
+    min_height=4,
+    max_height=18,
+    min_fill_ratio=0.65,
+    min_aspect_ratio=5.5,
+    edge_min_aspect_ratio=3.5,
+    max_row_std=16.0,
+    ignored_points=(),
+    ignore_radius=85.0,
+    click_y_offsets=DEFAULT_FRIENDLY_CLICK_Y_OFFSETS,
+    sort_by='center',
+    exclude_hud=True,
+    max_results=6,
+):
+    """Detect green friendly NPC nameplate bars in an already-captured 1920x1080 frame.
+
+    Strictly masks out HUD regions that also draw green bars or UI chrome:
+      - Top-left player/target/pet unit frames (`x < 560, y < 145` and `x < 280, y < 185`)
+      - Top-right minimap (`x > 1680, y < 230`)
+      - Right-side Quest Tracker (`1640 <= x <= 1860, 230 <= y <= 385`)
+      - 7px telemetry strip band (`656 <= y <= 738`) and bottom-left chat/telemetry (`x < 620, y >= 656`)
+      - Bottom action bars / XP bar (`y >= 900`)
+
+    Reuses the calibrated WoW 3.3.5a StatusBar geometry, edge-clip allowance, and horizontal
+    uniformity (`max_row_std`) filters from `detect_enemy_nameplates`. Returns candidate dicts
+    sorted by `'center'` (distance to screen center, default) or `'area'` (largest bar first),
+    each including `click_points` below the bar (default offsets `+32 / +52 / +72` px).
+    """
+    if image is None:
+        return []
+    import math
+    import numpy as np
+
+    arr = np.asarray(image)
+    if arr.ndim != 3 or arr.shape[2] < 3:
+        return []
+    h_img, w_img = arr.shape[:2]
+    eff_scan_min_w = max(1, min(int(min_width), int(edge_min_width)))
+    all_regions = [region] + list(extra_regions or ())
+    candidates = []
+    seen_centers = []
+    cx_img = w_img * 0.5
+    cy_img = h_img * 0.5
+
+    for reg in all_regions:
+        x0 = max(0, min(w_img, int(reg[0])))
+        y0 = max(0, min(h_img, int(reg[1])))
+        x1 = max(x0, min(w_img, int(reg[2])))
+        y1 = max(y0, min(h_img, int(reg[3])))
+        if x1 - x0 < eff_scan_min_w or y1 - y0 < min_height:
+            continue
+
+        crop = arr[y0:y1, x0:x1, :3].astype(np.int16)
+        r, g, b = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+
+        # WoW 3.3.5a friendly NPC nameplate health bars are pure green StatusBars:
+        # - 100% alpha targeted core: ~[0..35, 145..235, 0..35]
+        # - ~60% alpha non-targeted over bright stone/sand: ~[30..90, 130..210, 20..75]
+        # Strong green dominance over both R and B plus bounded |R-B| rejects red/yellow enemy
+        # bars, blue friendly player bars, cyan water, and desaturated grass/foliage.
+        green_mask = (
+            (g >= 120) & (r <= 110) & (b <= 105)
+            & ((g - r) >= 75) & ((g - b) >= 80)
+            & (np.abs(r - b) <= 45)
+        )
+
+        row_counts = green_mask.sum(axis=1)
+        active_rows = np.where(row_counts >= eff_scan_min_w)[0]
+        if active_rows.size == 0:
+            continue
+        bands = []
+        b_start = int(active_rows[0])
+        b_prev = b_start
+        for ry in active_rows[1:]:
+            ry_i = int(ry)
+            if ry_i <= b_prev + 2:
+                b_prev = ry_i
+            else:
+                bands.append((b_start, b_prev))
+                b_start = b_prev = ry_i
+        bands.append((b_start, b_prev))
+
+        for by0, by1 in bands:
+            bh = by1 - by0 + 1
+            if not (min_height <= bh <= max_height):
+                continue
+            band_slice = green_mask[by0:by1 + 1, :]
+            col_hits = band_slice.sum(axis=0) >= max(2, int(bh * 0.5))
+            active_cols = np.where(col_hits)[0]
+            if active_cols.size < eff_scan_min_w:
+                continue
+            runs = []
+            c_start = int(active_cols[0])
+            c_prev = c_start
+            for cx in active_cols[1:]:
+                cx_i = int(cx)
+                if cx_i <= c_prev + 4:
+                    c_prev = cx_i
+                else:
+                    runs.append((c_start, c_prev))
+                    c_start = c_prev = cx_i
+            runs.append((c_start, c_prev))
+
+            for rx0, rx1 in runs:
+                bw = rx1 - rx0 + 1
+                is_edge_clipped = (x0 + rx0) <= 4 or (x0 + rx1) >= (w_img - 5)
+                req_min_w = edge_min_width if is_edge_clipped else min_width
+                if not (req_min_w <= bw <= max_width):
+                    continue
+                req_ar = edge_min_aspect_ratio if is_edge_clipped else min_aspect_ratio
+                if (bw / float(bh)) < req_ar:
+                    continue
+                fill = float(band_slice[:, rx0:rx1 + 1].mean())
+                if fill < min_fill_ratio:
+                    continue
+                if max_row_std is not None:
+                    px0 = rx0 + 1 if bw >= 6 else rx0
+                    px1 = rx1 if bw >= 6 else rx1 + 1
+                    patch = crop[by0:by1 + 1, px0:px1, :].astype(np.float32)
+                    if patch.shape[1] >= 2:
+                        med_row_std = float(np.median(patch.std(axis=1), axis=0).max())
+                        if med_row_std > max_row_std:
+                            continue
+                sc_x = x0 + int((rx0 + rx1) * 0.5)
+                sc_y = y0 + int((by0 + by1) * 0.5)
+                if exclude_hud and h_img >= 1000 and w_img >= 1600:
+                    if (
+                        (sc_x < 560 and sc_y < 145)
+                        or (sc_x < 280 and sc_y < 185)
+                        or (sc_x > 1680 and sc_y < 230)
+                        or (1640 <= sc_x <= 1860 and 230 <= sc_y <= 385)
+                        or (656 <= sc_y <= 738)
+                        or (sc_x < 620 and sc_y >= 656)
+                        or (sc_y >= 900)
+                    ):
+                        continue
+                if any(math.hypot(sc_x - ix, sc_y - iy) <= ignore_radius for ix, iy in ignored_points):
+                    continue
+                if any(abs(sc_x - sx) <= 12 and abs(sc_y - sy) <= 10 for sx, sy in seen_centers):
+                    continue
+                seen_centers.append((sc_x, sc_y))
+                area = int(bw * bh)
+                center_dist = math.hypot(sc_x - cx_img, sc_y - cy_img)
+                side = 'left' if sc_x < cx_img else 'right'
+                click_pts = _friendly_bar_click_points(
+                    sc_x, sc_y, w_img=w_img, h_img=h_img,
+                    click_y_offsets=click_y_offsets,
+                    avoid_telemetry_band=exclude_hud,
+                )
+                score = round(-float(area), 1) if sort_by == 'area' else round(center_dist, 1)
+                candidates.append(dict(
+                    x=sc_x,
+                    y=sc_y,
+                    w=bw,
+                    h=bh,
+                    area=area,
+                    kind='friendly_green',
+                    side=side,
+                    center_dist=round(center_dist, 1),
+                    score=score,
+                    click_x=click_pts[0][0],
+                    click_y=click_pts[0][1],
+                    click_points=click_pts,
+                ))
+
+    if sort_by == 'area':
+        candidates.sort(key=lambda c: (-c['area'], c['center_dist']))
+    else:
+        candidates.sort(key=lambda c: (c['center_dist'], -c['area']))
     return candidates[:max_results]
 
 

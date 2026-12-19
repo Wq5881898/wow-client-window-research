@@ -27,6 +27,7 @@ from .constants import (
     MOVEMENT_KEYS,
     PLAYER_GUID_PROBEHUMAN,
     VK_CONTROL,
+    VK_ESCAPE,
     VK_MENU,
     VK_SHIFT,
     ZERO_GUID,
@@ -468,16 +469,25 @@ class ClientRuntime:
         if self.telemetry.is_fresh():
             return self.read(allow_ui_open=allow_ui_open)
         nudged = [False]
+        esc_taps = [0]
 
         def read_with_strip_recovery():
             try:
                 return self.read(allow_ui_open=allow_ui_open)
             except RuntimeError as exc:
-                if str(exc) == 'capture interrupted' and not nudged[0] and self.telemetry.display_check()['ready']:
-                    nudged[0] = True
-                    self.input_backend.move_mouse_rel(0, -60)
-                    self.sleep(0.08)
-                    return self.read(allow_ui_open=allow_ui_open)
+                if str(exc) == 'capture interrupted' and self.telemetry.display_check()['ready']:
+                    if not nudged[0]:
+                        nudged[0] = True
+                        self.input_backend.move_mouse_rel(0, -60)
+                        self.sleep(0.08)
+                        return self.read(allow_ui_open=allow_ui_open)
+                    if esc_taps[0] < 2:
+                        esc_taps[0] += 1
+                        self.input_backend.send_key(VK_ESCAPE, True)
+                        self.sleep(0.06)
+                        self.input_backend.send_key(VK_ESCAPE, False)
+                        self.sleep(0.25)
+                        return self.read(allow_ui_open=allow_ui_open)
                 raise
 
         frames, err = wait_advancing_frames(

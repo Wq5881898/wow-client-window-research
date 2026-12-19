@@ -187,6 +187,7 @@ class CombatKiteConfig:
     two_mob_burst_extend_s: float = 12.0
     min_cast_mana: int = 25
     max_target_level_delta: int = DEFAULT_MAX_TARGET_LEVEL_DELTA
+    ambush_max_target_level_delta: Optional[int] = None
     counterattack_max_hp: Optional[int] = None
     melee_pushback_nova_sidestep_enabled: bool = True
     melee_pushback_min_target_hp_pct: int = 35
@@ -227,6 +228,10 @@ class CombatKiteConfig:
         self.max_target_level_delta = _clamp_int(
             self.max_target_level_delta, 0, 10, 'max_target_level_delta'
         )
+        if self.ambush_max_target_level_delta is not None:
+            self.ambush_max_target_level_delta = _clamp_int(
+                self.ambush_max_target_level_delta, 0, 10, 'ambush_max_target_level_delta'
+            )
         if self.counterattack_max_hp is not None:
             self.counterattack_max_hp = _clamp_int(
                 self.counterattack_max_hp, 1, 1000000, 'counterattack_max_hp'
@@ -238,6 +243,12 @@ class CombatKiteConfig:
         self.melee_pushback_sidestep_s = _clamp_float(
             self.melee_pushback_sidestep_s, 0.1, 3.0, 'melee_pushback_sidestep_s'
         )
+
+    def effective_ambush_level_delta(self) -> int:
+        """Level delta ceiling for ambush/blocking counterattack (falls back to `max_target_level_delta`)."""
+        if self.ambush_max_target_level_delta is not None:
+            return int(self.ambush_max_target_level_delta)
+        return int(self.max_target_level_delta)
 
     def to_dict(self):
         return asdict(self)
@@ -350,6 +361,10 @@ class BotPolicyConfig:
     @property
     def max_target_level_delta(self) -> int:
         return self.combat.max_target_level_delta
+
+    @property
+    def ambush_max_target_level_delta(self) -> Optional[int]:
+        return self.combat.ambush_max_target_level_delta
 
     @property
     def counterattack_max_hp(self) -> Optional[int]:

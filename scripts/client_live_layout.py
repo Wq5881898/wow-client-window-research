@@ -272,7 +272,23 @@ V20_LAYOUT = V19_LAYOUT[:-2] + [
     ('fire_blast_in_range', 1),
     ('frostbolt_cast_time_20ms', 1),
 ] + V19_LAYOUT[-2:]
-CURRENT_LAYOUT = V20_LAYOUT
+# Protocol v21: +14 bytes before checksum for read-only TaxiFrame carousel &
+# GossipFrame taxi button coordinates (zero-chat flight boarding):
+# taxi_flags (1), taxi_node_count (1), taxi_slot_index (1),
+# taxi_slot_name_hash (2), taxi_slot_x (2), taxi_slot_y (2),
+# gossip_taxi_index (1), gossip_taxi_x (2), gossip_taxi_y (2).
+V21_LAYOUT = V20_LAYOUT[:-2] + [
+    ('taxi_flags', 1),
+    ('taxi_node_count', 1),
+    ('taxi_slot_index', 1),
+    ('taxi_slot_name_hash', 2),
+    ('taxi_slot_x', 2),
+    ('taxi_slot_y', 2),
+    ('gossip_taxi_index', 1),
+    ('gossip_taxi_x', 2),
+    ('gossip_taxi_y', 2),
+] + V20_LAYOUT[-2:]
+CURRENT_LAYOUT = V21_LAYOUT
 
 EXPRESSION_NAMES = {
     'UnitExists("mouseover") and 1 or 0': 'mouseover_exists',
@@ -357,6 +373,15 @@ EXPRESSION_NAMES = {
     'gcd_remaining_ms()': 'gcd_remaining_ms',
     'fire_blast_in_range()': 'fire_blast_in_range',
     'frostbolt_cast_time_20ms()': 'frostbolt_cast_time_20ms',
+    'tx_flags': 'taxi_flags',
+    'tx_count': 'taxi_node_count',
+    'tx_slot': 'taxi_slot_index',
+    'tx_hash': 'taxi_slot_name_hash',
+    'tx_x': 'taxi_slot_x',
+    'tx_y': 'taxi_slot_y',
+    'tx_gidx': 'gossip_taxi_index',
+    'tx_gx': 'gossip_taxi_x',
+    'tx_gy': 'gossip_taxi_y',
 }
 
 GUID_LOOP = re.compile(r'for j = 3, 18, 2 do.*?end', re.S)

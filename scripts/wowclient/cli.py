@@ -872,7 +872,7 @@ def cmd_unlock_flight_master(args):
                     npc_name=args.npc or None,
                     face_heading=args.face_heading,
                     close_after=not args.keep_open,
-                    audit_taxi=not args.no_audit,
+                    audit_taxi=bool(getattr(args, 'audit_taxi', False)) and not args.no_audit,
                 )
                 service_ok = rec['service']['result'].startswith('unlocked')
                 if not args.skip_walk_out and profile.walk_out:
@@ -915,7 +915,8 @@ def cmd_fly(args):
         restore_foreground=args.restore_foreground,
     ) as rt:
         rec = fly_to_taxi_node(rt, from_node=args.from_node, dest_name=args.dest_name,
-                               wait_for_arrival=args.wait_for_arrival)
+                               wait_for_arrival=args.wait_for_arrival,
+                               allow_chat_probe=bool(getattr(args, 'allow_chat_probe', False)))
         rt.report['fly'] = rec
         _emit(rec, args.out)
         return 0 if rec['result'] in ('takeoff_confirmed', 'arrival_confirmed') else 1
@@ -1816,7 +1817,8 @@ def build_parser():
     p_fm.add_argument('--skip-walk-in', action='store_true')
     p_fm.add_argument('--skip-walk-out', action='store_true')
     p_fm.add_argument('--keep-open', action='store_true', help='Do not attempt to close TaxiFrame after unlocking')
-    p_fm.add_argument('--no-audit', action='store_true', help='Skip read-only /run print("TAXI",...) audit')
+    p_fm.add_argument('--audit-taxi', action='store_true', help='Enable legacy read-only /run print("TAXI",...) audit (default: off / zero-chat)')
+    p_fm.add_argument('--no-audit', action='store_true', help='Skip read-only /run print("TAXI",...) audit (now default)')
     p_fm.add_argument('--walk-timeout', type=float, default=120.0)
     p_fm.set_defaults(func=cmd_unlock_flight_master)
 
@@ -1825,6 +1827,8 @@ def build_parser():
     p_fly.add_argument('--dest-name', required=True, help='Exact destination label from the taxi map')
     p_fly.add_argument('--wait-for-arrival', action='store_true',
                        help='Wait for a zone change and sustained stop')
+    p_fly.add_argument('--allow-chat-probe', action='store_true',
+                       help='Allow fallback to legacy chat_run _TaxiControlProbe if v21/map_ui_xy unavailable')
     p_fly.set_defaults(func=cmd_fly)
 
     p_tal = sub.add_parser('apply-talents', help='Apply Frost leveling talent tree points via external Talent UI clicks')

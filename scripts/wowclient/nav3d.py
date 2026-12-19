@@ -246,23 +246,25 @@ class Detour3DNavigator:
         self._z_cache[key] = None
         return None
 
-    def _detour_around_exclusions(self, raw_path, *, map_id, slope_limit):
-        """Locally push segments that clip .vmap trees/obstacles outside their exclusion circles.
+    def _detour_around_exclusions(self, raw_path, *, map_id, slope_limit, exclusions=None):
+        """Locally push segments that clip .vmap trees/obstacles or dynamic hazard circles.
 
-        Iteratively takes the first exclusion hit on `raw_path`, inserts a tangent bypass anchor
-        outside that circle (trying both sides and picking the shorter/cleaner .mmap stitch),
-        and repeats up to 8 times so a long transit smoothly weaves around multiple trees.
+        Iteratively takes the first exclusion hit on `raw_path`, tries single-point tangent
+        anchors (and 2-point shoulder arcs for large circles such as 35-45 yd mob hazards)
+        outside that circle on both sides, picks the shortest/cleanest .mmap stitch, and
+        repeats up to 20 times so a transit smoothly weaves around multiple obstacles.
         """
-        if not raw_path or len(raw_path) < 2 or not self.exclusions:
+        eff_exclusions = self.exclusions if exclusions is None else list(exclusions)
+        if not raw_path or len(raw_path) < 2 or not eff_exclusions:
             return None
         excl_by_id = {
-            e.get('id', 'exclusion'): e
-            for e in self.exclusions
+            e.get('id', f'exclusion_{idx}'): e
+            for idx, e in enumerate(eff_exclusions)
             if int(e.get('map_id', -1)) == int(map_id)
         }
         cur = list(raw_path)
         for _step in range(20):
-            ehits = path_exclusion_hits(cur, map_id, self.exclusions)
+            ehits = path_exclusion_hits(cur, map_id, eff_exclusions)
             if not ehits:
                 return cur
             edge_idx, eid, hit_pt = ehits[0]
@@ -276,7 +278,8 @@ class Detour3DNavigator:
             dlen = math.hypot(dx, dy)
             if dlen < 1e-3:
                 return cur
-            px, py = -dy / dlen, dx / dlen
+            ux, uy = dx / dlen, dy / dlen
+            px, py = -uy, ux
             # Re-anchor vertices before/after the colliding edge cleanly outside the circle
             i_prev = edge_idx
             while i_prev > 0 and math.hypot(cur[i_prev][0] - ex, cur[i_prev][1] - ey) < er + 10.0:
@@ -286,38 +289,63 @@ class Detour3DNavigator:
                 i_next += 1
             a = cur[i_prev]
             b = cur[i_next]
+
+            def _point_clear(pt_x, pt_y):
+                return not any(
+                    math.hypot(pt_x - float(o['wx']), pt_y - float(o['wy'])) <= float(o.get('radius_yd', 0.0)) + 1.0
+                    for o in excl_by_id.values()
+                )
+
+            def _try_stitch(anchor_xy_list):
+                pts_3d = []
+                for ax, ay in anchor_xy_list:
+                    if not _point_clear(ax, ay):
+                        return None
+                    az = self.estimate_ground_z(ax, ay, map_id=map_id)
+                    if az is None:
+                        return None
+                    pts_3d.append((ax, ay, az))
+                sub = None
+                prev_pt = a
+                for mid_pt in pts_3d:
+                    seg = self.query_raw(prev_pt, mid_pt, map_id=map_id)
+                    if not seg:
+                        return None
+                    sub = seg if sub is None else (sub + seg[1:])
+                    prev_pt = seg[-1]
+                tail = self.query_raw(prev_pt, b, map_id=map_id)
+                if not tail or sub is None:
+                    return None
+                sub = sub + tail[1:]
+                ms_sub, _ = compute_max_uphill_slope(sub, max_slope_deg=slope_limit)
+                eh_sub = path_exclusion_hits(sub, map_id, eff_exclusions)
+                score = (len(eh_sub), 0 if ms_sub <= slope_limit else 1, ms_sub, path_length_2d(sub))
+                return (score, sub)
+
             best_stitch = None
             for extra in (4.0, 8.5, 14.0):
                 clear_r = er + extra
                 for sign in (1.0, -1.0):
                     mx = ex + px * clear_r * sign
                     my = ey + py * clear_r * sign
-                    if any(
-                        math.hypot(mx - float(o['wx']), my - float(o['wy'])) <= float(o.get('radius_yd', 0.0)) + 1.0
-                        for o in excl_by_id.values()
-                    ):
-                        continue
-                    mz = self.estimate_ground_z(mx, my, map_id=map_id)
-                    if mz is None:
-                        continue
-                    s1 = self.query_raw(a, (mx, my, mz), map_id=map_id)
-                    if not s1:
-                        continue
-                    s2 = self.query_raw(s1[-1], b, map_id=map_id)
-                    if not s2:
-                        continue
-                    sub = s1 + s2[1:]
-                    ms_sub, _ = compute_max_uphill_slope(sub, max_slope_deg=slope_limit)
-                    eh_sub = path_exclusion_hits(sub, map_id, self.exclusions)
-                    score = (len(eh_sub), 0 if ms_sub <= slope_limit else 1, ms_sub, path_length_2d(sub))
-                    if best_stitch is None or score < best_stitch[0]:
-                        best_stitch = (score, sub)
+                    cand = _try_stitch([(mx, my)])
+                    if cand is not None and (best_stitch is None or cand[0] < best_stitch[0]):
+                        best_stitch = cand
+                    # For large exclusion circles (e.g. 35-45 yd mob aggro zones), a single midpoint
+                    # chord often clips the circle; try a tight 2-point shoulder arc around the rim.
+                    if er >= 15.0 and (best_stitch is None or best_stitch[0][0] > 0 or best_stitch[0][1] > 0):
+                        shoulder = er * 0.65
+                        m1 = (ex - ux * shoulder + px * clear_r * sign, ey - uy * shoulder + py * clear_r * sign)
+                        m2 = (ex + ux * shoulder + px * clear_r * sign, ey + uy * shoulder + py * clear_r * sign)
+                        cand2 = _try_stitch([m1, m2])
+                        if cand2 is not None and (best_stitch is None or cand2[0] < best_stitch[0]):
+                            best_stitch = cand2
                 if best_stitch is not None and best_stitch[0][0] == 0 and best_stitch[0][1] == 0:
                     break
             if best_stitch is None:
                 break
             new_cur = cur[:i_prev] + best_stitch[1] + cur[i_next + 1:]
-            if len(path_exclusion_hits(new_cur, map_id, self.exclusions)) >= len(ehits):
+            if len(path_exclusion_hits(new_cur, map_id, eff_exclusions)) >= len(ehits):
                 break
             cur = new_cur
         return cur
@@ -332,20 +360,32 @@ class Detour3DNavigator:
         epsilon_yd=2.0,
         allow_lateral_bypass=True,
         lateral_offsets=(90.0, 180.0, 300.0),
+        extra_exclusions=None,
         _depth=0,
         _max_depth=1,
     ):
         """Plan a slope-validated 3D Detour path from `start_xyz` to `goal_xyz`.
 
+        `extra_exclusions` optionally appends temporary dynamic exclusion circles
+        (e.g. active blocking-mob hazard zones) without mutating `self.exclusions`.
+
         Returns dict with keys: `ok`, `waypoints_world`, `max_slope_deg`, `length_yd`,
         `bypass_used`, `slope_ok`, `bad_edge_count`.
         """
         slope_limit = self.max_slope_deg if max_slope_deg is None else float(max_slope_deg)
+        eff_exclusions = (
+            list(self.exclusions) + list(extra_exclusions)
+            if extra_exclusions
+            else self.exclusions
+        )
+        eff_lateral_offsets = lateral_offsets
+        if extra_exclusions and lateral_offsets == (90.0, 180.0, 300.0):
+            eff_lateral_offsets = (55.0, 90.0, 140.0, 220.0)
         direct = self.query_raw(start_xyz, goal_xyz, map_id=map_id)
         best = None
         if direct:
             ms, bad = compute_max_uphill_slope(direct, max_slope_deg=slope_limit)
-            ehits = path_exclusion_hits(direct, map_id, self.exclusions)
+            ehits = path_exclusion_hits(direct, map_id, eff_exclusions)
             best = dict(
                 ok=True,
                 raw=direct,
@@ -360,12 +400,14 @@ class Detour3DNavigator:
                 simp = rdp_simplify_3d(direct, epsilon_yd=epsilon_yd)
                 return {**best, 'waypoints_world': simp}
 
-            # If direct path is low-slope and only clips .vmap trees/obstacles, weave smoothly around them first
+            # If direct path is low-slope and only clips .vmap trees/obstacles or dynamic hazards, weave smoothly around them first
             if best['exclusion_hits'] > 0 and best['max_slope_deg'] <= slope_limit:
-                woven = self._detour_around_exclusions(direct, map_id=map_id, slope_limit=slope_limit)
+                woven = self._detour_around_exclusions(
+                    direct, map_id=map_id, slope_limit=slope_limit, exclusions=eff_exclusions
+                )
                 if woven:
                     ms_w, bad_w = compute_max_uphill_slope(woven, max_slope_deg=slope_limit)
-                    eh_w = path_exclusion_hits(woven, map_id, self.exclusions)
+                    eh_w = path_exclusion_hits(woven, map_id, eff_exclusions)
                     cand_w = dict(
                         ok=True,
                         raw=woven,
@@ -383,7 +425,7 @@ class Detour3DNavigator:
                         best = cand_w
 
         # Direct path either failed, crossed a steep cliff (> slope_limit up OR down),
-        # or entered a forbidden tree/pit/bridge exclusion zone:
+        # or entered a forbidden tree/pit/bridge/dynamic-hazard exclusion zone:
         # search perpendicular bypass corridors around the first violation (or midpoint).
         dx = goal_xyz[0] - start_xyz[0]
         dy = goal_xyz[1] - start_xyz[1]
@@ -398,7 +440,7 @@ class Detour3DNavigator:
             pivots = [mid_pivot]
             if direct:
                 _, bad = compute_max_uphill_slope(direct, max_slope_deg=slope_limit)
-                ehits = path_exclusion_hits(direct, map_id, self.exclusions)
+                ehits = path_exclusion_hits(direct, map_id, eff_exclusions)
                 if ehits:
                     ep = ehits[0][2]
                     if math.hypot(ep[0] - mid_pivot[0], ep[1] - mid_pivot[1]) > 25.0:
@@ -410,7 +452,7 @@ class Detour3DNavigator:
 
             best_ok_cand = None
             for pivot in pivots:
-                for offset in lateral_offsets:
+                for offset in eff_lateral_offsets:
                     for sign in (1.0, -1.0):
                         mx = pivot[0] + px * offset * sign
                         my = pivot[1] + py * offset * sign
@@ -428,7 +470,7 @@ class Detour3DNavigator:
                             continue
                         combined = seg1 + seg2[1:]
                         ms_c, bad_c = compute_max_uphill_slope(combined, max_slope_deg=slope_limit)
-                        eh_c = path_exclusion_hits(combined, map_id, self.exclusions)
+                        eh_c = path_exclusion_hits(combined, map_id, eff_exclusions)
                         cand = dict(
                             ok=True,
                             raw=combined,
@@ -472,19 +514,21 @@ class Detour3DNavigator:
             p1 = self.plan_path_world(
                 start_xyz, (bx, by, bz),
                 map_id=map_id, max_slope_deg=slope_limit, epsilon_yd=epsilon_yd,
-                allow_lateral_bypass=True, lateral_offsets=(90.0, 180.0, 300.0),
+                allow_lateral_bypass=True, lateral_offsets=eff_lateral_offsets,
+                extra_exclusions=extra_exclusions,
                 _depth=_depth + 1, _max_depth=_max_depth,
             )
             p2 = self.plan_path_world(
                 (bx, by, bz), goal_xyz,
                 map_id=map_id, max_slope_deg=slope_limit, epsilon_yd=epsilon_yd,
-                allow_lateral_bypass=True, lateral_offsets=(90.0, 180.0, 300.0),
+                allow_lateral_bypass=True, lateral_offsets=eff_lateral_offsets,
+                extra_exclusions=extra_exclusions,
                 _depth=_depth + 1, _max_depth=_max_depth,
             )
             if p1.get('ok') and p2.get('ok'):
                 merged = p1['waypoints_world'] + p2['waypoints_world'][1:]
                 ms_m = max(p1['max_slope_deg'], p2['max_slope_deg'])
-                eh_m = path_exclusion_hits(merged, map_id, self.exclusions)
+                eh_m = path_exclusion_hits(merged, map_id, eff_exclusions)
                 if (len(eh_m), ms_m) < (best.get('exclusion_hits', 0), best['max_slope_deg']):
                     return dict(
                         ok=True,
@@ -496,12 +540,14 @@ class Detour3DNavigator:
                         bypass_used=best['bypass_used'],
                         slope_ok=(ms_m <= slope_limit and len(eh_m) == 0),
                     )
-        # Final tree-weave pass on whichever corridor won (direct or lateral bypass) so remaining tree clips are cleared
+        # Final weave pass on whichever corridor won (direct or lateral bypass) so remaining exclusion clips are cleared
         if allow_lateral_bypass and best.get('exclusion_hits', 0) > 0 and best.get('raw'):
-            woven = self._detour_around_exclusions(best['raw'], map_id=map_id, slope_limit=slope_limit)
+            woven = self._detour_around_exclusions(
+                best['raw'], map_id=map_id, slope_limit=slope_limit, exclusions=eff_exclusions
+            )
             if woven:
                 ms_w, bad_w = compute_max_uphill_slope(woven, max_slope_deg=slope_limit)
-                eh_w = path_exclusion_hits(woven, map_id, self.exclusions)
+                eh_w = path_exclusion_hits(woven, map_id, eff_exclusions)
                 if (len(eh_w), ms_w) < (best.get('exclusion_hits', 0), best['max_slope_deg']):
                     best = dict(
                         ok=True,
@@ -527,6 +573,7 @@ class Detour3DNavigator:
         max_slope_deg=None,
         epsilon_yd=2.0,
         allow_lateral_bypass=True,
+        extra_exclusions=None,
     ):
         """Plan a slope-validated 3D Detour route in normalized zone coordinates."""
         if zone_hash not in ZONE_WORLD_MAP_BOUNDS:
@@ -545,6 +592,7 @@ class Detour3DNavigator:
             max_slope_deg=max_slope_deg,
             epsilon_yd=epsilon_yd,
             allow_lateral_bypass=allow_lateral_bypass,
+            extra_exclusions=extra_exclusions,
         )
         res['waypoints_norm'] = [
             world_to_zone_norm(wx, wy, zone_hash)
@@ -562,12 +610,14 @@ class Detour3DNavigator:
         max_slope_deg=None,
         epsilon_yd=2.0,
         escape_radii=(22.0, 45.0),
+        extra_exclusions=None,
     ):
         """Live 3D stall recovery: find a walkable low-slope 3D Detour bypass from `cur_norm` to `goal_norm`.
 
-        Checks cached learned bypasses first (within 15 yd of a previously solved stall),
-        then tries direct slope-validated 3D Detour, and if `cur_norm` is wedged in a cliff/tree
-        pocket, probes 8 radial escape anchors around `cur_norm` to find an open `< max_slope` exit.
+        Checks cached learned bypasses first (within 15 yd of a previously solved stall) when no
+        temporary `extra_exclusions` are active, then tries direct slope-validated 3D Detour, and
+        if `cur_norm` is wedged in a cliff/tree pocket, probes 8 radial escape anchors around
+        `cur_norm` to find an open `< max_slope` exit.
         """
         if zone_hash not in ZONE_WORLD_MAP_BOUNDS or not self.available():
             return dict(ok=False, reason='nav3d_unavailable', waypoints_norm=[])
@@ -577,15 +627,16 @@ class Detour3DNavigator:
         gx, gy = zone_norm_to_world(goal_norm[0], goal_norm[1], zone_hash)
 
         cache_key = f'{int(zone_hash)}:{int(round(sx / 15.0))},{int(round(sy / 15.0))}->{int(round(gx / 25.0))},{int(round(gy / 25.0))}'
-        cached = self._learned.get(cache_key)
-        if cached and cached.get('waypoints_norm'):
-            return dict(
-                ok=True,
-                reason='cached_3d_bypass',
-                waypoints_norm=[tuple(p) for p in cached['waypoints_norm']],
-                max_slope_deg=cached.get('max_slope_deg', 0.0),
-                slope_ok=True,
-            )
+        if not extra_exclusions:
+            cached = self._learned.get(cache_key)
+            if cached and cached.get('waypoints_norm'):
+                return dict(
+                    ok=True,
+                    reason='cached_3d_bypass',
+                    waypoints_norm=[tuple(p) for p in cached['waypoints_norm']],
+                    max_slope_deg=cached.get('max_slope_deg', 0.0),
+                    slope_ok=True,
+                )
 
         res = self.plan_path_norm(
             cur_norm,
@@ -594,14 +645,16 @@ class Detour3DNavigator:
             max_slope_deg=slope_limit,
             epsilon_yd=epsilon_yd,
             allow_lateral_bypass=True,
+            extra_exclusions=extra_exclusions,
         )
         if res.get('ok') and res.get('slope_ok') and len(res.get('waypoints_norm', ())) >= 2:
             out_wps = res['waypoints_norm'][1:]
-            self._learned[cache_key] = {
-                'waypoints_norm': [list(p) for p in out_wps],
-                'max_slope_deg': res['max_slope_deg'],
-            }
-            self._save_cache()
+            if not extra_exclusions:
+                self._learned[cache_key] = {
+                    'waypoints_norm': [list(p) for p in out_wps],
+                    'max_slope_deg': res['max_slope_deg'],
+                }
+                self._save_cache()
             return dict(
                 ok=True,
                 reason='detour3d_replan',
@@ -615,6 +668,11 @@ class Detour3DNavigator:
         gz = self.estimate_ground_z(gx, gy, map_id=mid, thorough=True)
         if sz is None or gz is None:
             return dict(ok=False, reason='ground_z_unavailable', waypoints_norm=[])
+        eff_exclusions = (
+            list(self.exclusions) + list(extra_exclusions)
+            if extra_exclusions
+            else self.exclusions
+        )
         best_escape = None
         for rad in escape_radii:
             for k in range(8):
@@ -628,7 +686,7 @@ class Detour3DNavigator:
                 if not seg_out:
                     continue
                 ms_out, _ = compute_max_uphill_slope(seg_out, max_slope_deg=slope_limit)
-                if ms_out > slope_limit:
+                if ms_out > slope_limit or path_exclusion_hits(seg_out, mid, eff_exclusions):
                     continue
                 tail = self.plan_path_world(
                     seg_out[-1],
@@ -637,6 +695,7 @@ class Detour3DNavigator:
                     max_slope_deg=slope_limit,
                     epsilon_yd=epsilon_yd,
                     allow_lateral_bypass=True,
+                    extra_exclusions=extra_exclusions,
                 )
                 if tail.get('ok') and tail.get('slope_ok'):
                     combined = rdp_simplify_3d(seg_out, epsilon_yd=epsilon_yd) + tail['waypoints_world'][1:]
@@ -651,11 +710,12 @@ class Detour3DNavigator:
                 world_to_zone_norm(wx, wy, zone_hash)
                 for wx, wy, _wz in best_escape[2][1:]
             ]
-            self._learned[cache_key] = {
-                'waypoints_norm': [list(p) for p in out_wps],
-                'max_slope_deg': best_escape[1],
-            }
-            self._save_cache()
+            if not extra_exclusions:
+                self._learned[cache_key] = {
+                    'waypoints_norm': [list(p) for p in out_wps],
+                    'max_slope_deg': best_escape[1],
+                }
+                self._save_cache()
             return dict(
                 ok=True,
                 reason='detour3d_radial_escape',

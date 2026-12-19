@@ -5,7 +5,9 @@ Separates patrol geometry (`PatrolConfig`) from targeting (`TargetPolicy`), comb
 recovery (`logout_via_menu`) — eliminating flag-soup monkey patching.
 """
 from dataclasses import dataclass, field, replace
+import json
 import math
+from pathlib import Path
 import time
 
 from client_ambush_response import AmbushResponse
@@ -53,7 +55,13 @@ from .constants import (
     WETLANDS_WALK_Y_RATE,
     WETLANDS_XY_RATIO,
     ZERO_GUID,
+    ZONE_WORLD_MAP_BOUNDS,
+    world_to_zone_norm,
+    yards_to_norm_radius,
+    zone_map_id,
+    zone_norm_to_world,
     zone_xy_ratio,
+    zone_yd_scale,
 )
 from .navigation import (
     ClearedTrail,
@@ -69,6 +77,7 @@ from .navigation import (
     duskwood_nw_safe_start_corridor,
     eastvale_safe_escape_bounds,
     eastvale_safe_escape_heading,
+    forward_vector,
     heading_to,
     needs_duskwood_east_bank_return,
     north_east_dry_lane,
@@ -550,23 +559,492 @@ def make_polygon_bounds(polygon, zone_hash=HASH_ZONE_ELWYNN_FOREST,
 
 
 def make_box_bounds(box, zone_hash=HASH_ZONE_ELWYNN_FOREST,
-                    allowed_subzones=(HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA)):
+                    allowed_subzones=(HASH_EMPTY, HASH_SUBZONE_TOWER_OF_AZORA),
+                    exclusion_boxes=()):
     xmin, xmax, ymin, ymax = box
     subzones = None if allowed_subzones is None else (
         (allowed_subzones,) if isinstance(allowed_subzones, int) else tuple(allowed_subzones)
     )
+    excl = tuple(tuple(float(v) for v in eb) for eb in (exclusion_boxes or ()))
 
     def in_bounds(state):
-        return (
+        px = state['pos_x']
+        py = state['pos_y']
+        if not (
             state.get('map_id') == 0
             and state.get('zone_hash') == zone_hash
             and (subzones is None or state.get('subzone_hash') in subzones)
-            and xmin <= state['pos_x'] <= xmax
-            and ymin <= state['pos_y'] <= ymax
-        )
+            and xmin <= px <= xmax
+            and ymin <= py <= ymax
+        ):
+            return False
+        for ex0, ex1, ey0, ey1 in excl:
+            if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                return False
+        return True
 
     in_bounds.bounds_box = (xmin, xmax, ymin, ymax)
+    in_bounds.exclusion_boxes = excl
     return in_bounds
+
+
+def load_strategic_exclusion_boxes(exclusions_path, zone_hash, *, buffer_yd=20.0,
+                                   skip_prefixes=('tanaris_m2_', 'tanaris_wmo_', 'tanaris_town_')):
+    """Load named strategic danger zones from a vmap exclusions JSON as normalized AABBs.
+
+    Excludes fine-grained M2/WMO/town obstacle props (entries with `model` or matching
+    `skip_prefixes`) and expands each named strategic camp/ruin/hive circle by `buffer_yd`.
+    Covers each circle tightly with 3 overlapping axis-aligned boxes (`(r, 0.63r)`,
+    `(0.63r, r)`, `(0.78r, 0.78r)`) so 100% of the buffered circle is enforced while
+    avoiding phantom square-corner overshoot onto legal nearby route waypoints.
+    """
+    raw = json.loads(Path(exclusions_path).read_text(encoding='utf-8'))
+    prefixes = tuple(skip_prefixes or ())
+    boxes = []
+    for entry in (raw.get('exclusions') or ()):
+        if entry.get('model'):
+            continue
+        eid = str(entry.get('id', ''))
+        if prefixes and eid.startswith(prefixes):
+            continue
+        if any(tok in eid for tok in ('_m2_', '_wmo_', '_town_')):
+            continue
+        wx = float(entry['wx'])
+        wy = float(entry['wy'])
+        r = float(entry['radius_yd']) + float(buffer_yd)
+        if r <= 0.0:
+            continue
+        for rx, ry in ((r, 0.63 * r), (0.63 * r, r), (0.78 * r, 0.78 * r)):
+            a = world_to_zone_norm(wx - rx, wy - ry, zone_hash)
+            b = world_to_zone_norm(wx + rx, wy + ry, zone_hash)
+            boxes.append((
+                min(a[0], b[0]),
+                max(a[0], b[0]),
+                min(a[1], b[1]),
+                max(a[1], b[1]),
+            ))
+    return tuple(boxes)
+
+
+DEFAULT_HAZARD_AVOID_DURATIONS_S = (90.0, 180.0, 300.0)
+DEFAULT_HAZARD_AVOID_RADII_YD = (38.0, 42.0, 45.0)
+
+
+@dataclass
+class DynamicHazard:
+    """Temporary bounded exclusion zone around an ineligible/blocking mob encounter."""
+    pos: tuple
+    radius_yd: float
+    radius_norm: float
+    expires_at: float
+    strikes: int = 1
+    reason: str = 'blocking_mob'
+    created_at: float = 0.0
+    last_hit_at: float = 0.0
+    target_level: int = 0
+    target_class: int = 0
+
+    def to_dict(self, *, now=None):
+        rem = None if now is None else round(max(0.0, self.expires_at - now), 2)
+        return dict(
+            pos=[round(float(self.pos[0]), 6), round(float(self.pos[1]), 6)],
+            radius_yd=round(float(self.radius_yd), 1),
+            radius_norm=round(float(self.radius_norm), 6),
+            strikes=int(self.strikes),
+            reason=str(self.reason),
+            remaining_s=rem,
+            target_level=int(self.target_level),
+            target_class=int(self.target_class),
+        )
+
+
+def segment_min_dist_to_point(a, b, pt, xy_ratio=ELWYNN_XY_RATIO):
+    """Return `(min_dist_norm, t_star)` from `pt` to segment `a -> b` in aspect-corrected coords."""
+    ax, ay = float(a[0]) / xy_ratio, float(a[1])
+    bx, by = float(b[0]) / xy_ratio, float(b[1])
+    px, py = float(pt[0]) / xy_ratio, float(pt[1])
+    dx, dy = bx - ax, by - ay
+    seg2 = dx * dx + dy * dy
+    if seg2 <= 1e-12:
+        return math.hypot(px - ax, py - ay), 0.0
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy)), t
+
+
+def segment_hits_hazard(a, b, hazard, xy_ratio=ELWYNN_XY_RATIO):
+    """Return True if walking segment `a -> b` enters or fails to escape `hazard`.
+
+    When `a` is already inside `hazard`, segments moving strictly outward (`t_star <= 1e-4`)
+    to an endpoint outside `hazard.radius_norm` are allowed so the character can escape.
+    """
+    d_end = world_dist(b, hazard.pos, xy_ratio)
+    if d_end < hazard.radius_norm:
+        return True
+    d_start = world_dist(a, hazard.pos, xy_ratio)
+    min_d, t_star = segment_min_dist_to_point(a, b, hazard.pos, xy_ratio)
+    if d_start < hazard.radius_norm:
+        return t_star > 1e-4
+    return min_d < hazard.radius_norm
+
+
+def point_in_any_hazard(pt, hazards, xy_ratio=ELWYNN_XY_RATIO):
+    """Return active hazards containing normalized point `pt`."""
+    return [h for h in hazards if world_dist(pt, h.pos, xy_ratio) < h.radius_norm]
+
+
+def segment_blocking_hazards(a, b, hazards, xy_ratio=ELWYNN_XY_RATIO):
+    """Return active hazards intersecting or blocking segment `a -> b`."""
+    return [h for h in hazards if segment_hits_hazard(a, b, h, xy_ratio)]
+
+
+def prune_dynamic_hazards(hazards, now):
+    """In-place remove expired DynamicHazard entries."""
+    if not hazards:
+        return hazards
+    hazards[:] = [h for h in hazards if h.expires_at > now]
+    return hazards
+
+
+def _segment_hits_exclusion_boxes(a, b, exclusion_boxes, samples=8):
+    if not exclusion_boxes:
+        return False
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    for i in range(1, samples + 1):
+        t = i / float(samples)
+        px = ax + (bx - ax) * t
+        py = ay + (by - ay) * t
+        for ex0, ex1, ey0, ey1 in exclusion_boxes:
+            if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                return True
+    return False
+
+
+def record_dynamic_hazard(
+    hazards,
+    pos,
+    *,
+    now,
+    zone_hash,
+    severe=True,
+    reason='blocking_mob',
+    target_level=0,
+    target_class=0,
+    approach_facing=None,
+    forward_lead_yd=12.0,
+    base_avoid_s=90.0,
+    durations_s=DEFAULT_HAZARD_AVOID_DURATIONS_S,
+    radii_yd=DEFAULT_HAZARD_AVOID_RADII_YD,
+    non_severe_first_s=30.0,
+    max_hazards=12,
+):
+    """Record or escalate a bounded DynamicHazard around `pos`.
+
+    When `approach_facing` is supplied, projects the hazard center `forward_lead_yd`
+    (default 12 yd) ahead along the player's travel heading so the exclusion circle
+    covers the actual mob standing 15-22 yd ahead of the aggro trigger point — preventing
+    tight lateral detours from cutting back into the far half of the mob's aggro radius.
+
+    Repeat encounters within the merge radius of an existing active hazard increment
+    `strikes`, step up avoidance duration (`90s -> 180s -> 300s` by default), and expand
+    radius (`38 yd -> 42 yd -> 45 yd` by default) to guarantee loop-free avoidance.
+    """
+    prune_dynamic_hazards(hazards, now)
+    xy_ratio = zone_xy_ratio(zone_hash)
+    yd_scale = float(zone_yd_scale(zone_hash))
+    dur_ladder = tuple(float(d) for d in (durations_s or DEFAULT_HAZARD_AVOID_DURATIONS_S))
+    rad_ladder = tuple(float(r) for r in (radii_yd or DEFAULT_HAZARD_AVOID_RADII_YD))
+    if not dur_ladder:
+        dur_ladder = DEFAULT_HAZARD_AVOID_DURATIONS_S
+    if not rad_ladder:
+        rad_ladder = DEFAULT_HAZARD_AVOID_RADII_YD
+    scale = (float(base_avoid_s) / dur_ladder[0]) if (base_avoid_s > 0 and dur_ladder[0] > 0) else 1.0
+    eff_durs = tuple(max(5.0, d * scale) for d in dur_ladder)
+
+    px, py = float(pos[0]), float(pos[1])
+    if approach_facing is not None and forward_lead_yd > 0:
+        vx, vy = forward_vector(float(approach_facing), xy_ratio)
+        lead_norm = yards_to_norm_radius(forward_lead_yd, zone_hash)
+        px = px + vx * lead_norm
+        py = py + vy * lead_norm
+    merge_yd = max(rad_ladder) + 6.0
+    merge_norm = yards_to_norm_radius(merge_yd, zone_hash)
+
+    nearest = None
+    nearest_d = 1e9
+    for h in hazards:
+        d = world_dist((px, py), h.pos, xy_ratio)
+        if d <= max(merge_norm, h.radius_norm * 1.15) and d < nearest_d:
+            nearest = h
+            nearest_d = d
+
+    if nearest is not None:
+        nearest.strikes += 1
+        idx_d = min(nearest.strikes - 1, len(eff_durs) - 1)
+        idx_r = min(nearest.strikes - 1, len(rad_ladder) - 1)
+        ttl_s = eff_durs[idx_d]
+        sep_yd = nearest_d * yd_scale
+        # Blend center so both aggro trigger points remain well inside the escalated circle
+        blend_pos = ((nearest.pos[0] + px) * 0.5, (nearest.pos[1] + py) * 0.5)
+        new_r_yd = max(rad_ladder[idx_r], min(55.0, sep_yd * 0.5 + rad_ladder[0]))
+        nearest.pos = blend_pos
+        nearest.radius_yd = new_r_yd
+        nearest.radius_norm = yards_to_norm_radius(new_r_yd, zone_hash)
+        nearest.expires_at = max(nearest.expires_at, now + ttl_s)
+        nearest.last_hit_at = now
+        if severe or nearest.reason == 'retreat_escape':
+            nearest.reason = str(reason)
+        if target_level:
+            nearest.target_level = max(int(nearest.target_level), int(target_level))
+        if target_class:
+            nearest.target_class = int(target_class)
+        return nearest, True, ttl_s
+
+    ttl_s = eff_durs[0] if severe else min(eff_durs[0], max(5.0, float(non_severe_first_s)))
+    r_yd = rad_ladder[0]
+    entry = DynamicHazard(
+        pos=(px, py),
+        radius_yd=r_yd,
+        radius_norm=yards_to_norm_radius(r_yd, zone_hash),
+        expires_at=now + ttl_s,
+        strikes=1,
+        reason=str(reason),
+        created_at=now,
+        last_hit_at=now,
+        target_level=int(target_level or 0),
+        target_class=int(target_class or 0),
+    )
+    hazards.append(entry)
+    cap = max(1, int(max_hazards or 12))
+    if len(hazards) > cap:
+        hazards.sort(key=lambda h: (h.strikes, h.expires_at), reverse=True)
+        del hazards[cap:]
+    return entry, False, ttl_s
+
+
+def dynamic_hazards_to_nav3d_exclusions(hazards, zone_hash):
+    """Convert active normalized DynamicHazards into Detour3DNavigator world-XY exclusions."""
+    if not hazards or zone_hash not in ZONE_WORLD_MAP_BOUNDS:
+        return []
+    mid = zone_map_id(zone_hash)
+    out = []
+    for i, h in enumerate(hazards):
+        wx, wy = zone_norm_to_world(h.pos[0], h.pos[1], zone_hash)
+        out.append(dict(
+            id=f'dyn_hazard_{i}',
+            map_id=mid,
+            wx=wx,
+            wy=wy,
+            radius_yd=float(h.radius_yd),
+        ))
+    return out
+
+
+def plan_hazard_avoidance(
+    cur_pos,
+    corners,
+    corner_idx,
+    hazards,
+    *,
+    zone_hash,
+    in_field_point_fn=None,
+    exclusion_boxes=(),
+    nav3d=None,
+):
+    """Compute a hazard-free forward skip, 3D Detour bypass, lateral arc bypass, or fallback.
+
+    Checks BOTH waypoint containment AND segment intersection (`cur_pos -> candidate`)
+    against all active `hazards` so a retreat to one side of a blocking mob never walks
+    straight back through the mob toward a far corner on the opposite side.
+    """
+    if not hazards or not corners:
+        return dict(action='clear', corner_idx=corner_idx, detour_waypoints=[], reason='no_active_hazards')
+    xy_ratio = zone_xy_ratio(zone_hash)
+    n = len(corners)
+    target_pt = corners[corner_idx]
+    if (not point_in_any_hazard(target_pt, hazards, xy_ratio)
+            and not segment_blocking_hazards(cur_pos, target_pt, hazards, xy_ratio)
+            and not _segment_hits_exclusion_boxes(cur_pos, target_pt, exclusion_boxes)):
+        return dict(action='clear', corner_idx=corner_idx, detour_waypoints=[], reason='direct_safe')
+
+    def _pt_ok(pt):
+        if in_field_point_fn is not None and not in_field_point_fn(pt):
+            return False
+        if point_in_any_hazard(pt, hazards, xy_ratio):
+            return False
+        return True
+
+    def _poly_clear(poly):
+        for p, q in zip(poly, poly[1:]):
+            if segment_blocking_hazards(p, q, hazards, xy_ratio):
+                return False
+            if _segment_hits_exclusion_boxes(p, q, exclusion_boxes):
+                return False
+        return True
+
+    def _poly_len(poly):
+        return sum(world_dist(p, q, xy_ratio) for p, q in zip(poly, poly[1:]))
+
+    # 1. Forward safe skip: if skipping 1..K occluded waypoints yields a direct hazard-free chord
+    forward_skip_limit = min(n - 1, max(3, min(6, n // 3)))
+    for offset in range(1, forward_skip_limit + 1):
+        cand_idx = (corner_idx + offset) % n
+        cand_pt = corners[cand_idx]
+        if (not point_in_any_hazard(cand_pt, hazards, xy_ratio)
+                and not segment_blocking_hazards(cur_pos, cand_pt, hazards, xy_ratio)
+                and not _segment_hits_exclusion_boxes(cur_pos, cand_pt, exclusion_boxes)):
+            return dict(
+                action='skip_forward',
+                corner_idx=cand_idx,
+                skipped=offset,
+                detour_waypoints=[],
+                reason='forward_segment_clear',
+            )
+
+    # Collect nearest unoccluded forward rejoin corners on the main loop
+    rejoin_limit = min(n, max(4, min(10, n // 2 + 1)))
+    rejoin_candidates = []
+    for offset in range(rejoin_limit):
+        cand_idx = (corner_idx + offset) % n
+        if not point_in_any_hazard(corners[cand_idx], hazards, xy_ratio):
+            rejoin_candidates.append(cand_idx)
+            if len(rejoin_candidates) >= 2:
+                break
+
+    # 2A. 3D Detour temporary-exclusion bypass (respects bidirectional slope <= 44 deg & .vmap obstacles)
+    # Skip expensive nav3d multi-subprocess exclusion weaving if cur_pos is ALREADY inside an
+    # active hazard circle: any path starting inside the circle triggers exclusion_hits >= 1,
+    # wasting ~25s before falling back to 2B geometry bypass (which cleanly handles exiting outward).
+    if (nav3d is not None
+            and zone_hash in ZONE_WORLD_MAP_BOUNDS
+            and hasattr(nav3d, 'plan_path_norm')
+            and not point_in_any_hazard(cur_pos, hazards, xy_ratio)):
+        nav_ready = getattr(nav3d, 'available', None)
+        if nav_ready is None or nav_ready():
+            extra_excl = dynamic_hazards_to_nav3d_exclusions(hazards, zone_hash)
+            nav_deadline = time.monotonic() + 2.0
+            for rejoin_idx in rejoin_candidates:
+                if time.monotonic() >= nav_deadline:
+                    break
+                rejoin_pt = corners[rejoin_idx]
+                try:
+                    res = nav3d.plan_path_norm(
+                        cur_pos,
+                        rejoin_pt,
+                        zone_hash,
+                        allow_lateral_bypass=True,
+                        extra_exclusions=extra_excl,
+                    )
+                except TypeError:
+                    res = None
+                if not res or not res.get('ok') or not res.get('slope_ok') or res.get('exclusion_hits', 0) > 0:
+                    continue
+                wps_norm = [tuple(p) for p in (res.get('waypoints_norm') or ())]
+                if len(wps_norm) < 2:
+                    continue
+                mid_wps = wps_norm[1:-1]
+                poly = [cur_pos, *mid_wps, rejoin_pt]
+                if all(_pt_ok(mp) for mp in mid_wps) and _poly_clear(poly):
+                    return dict(
+                        action='detour_nav3d',
+                        corner_idx=rejoin_idx,
+                        detour_waypoints=mid_wps,
+                        max_slope_deg=res.get('max_slope_deg'),
+                        reason='nav3d_dynamic_exclusion_bypass',
+                    )
+
+    # 2B. Universal geometry-based lateral tangent / 2-point shoulder arc bypass
+    ax_i, ay_i = float(cur_pos[0]) / xy_ratio, float(cur_pos[1])
+    best_geom = None
+    for rejoin_idx in rejoin_candidates:
+        rejoin_pt = corners[rejoin_idx]
+        blocking = segment_blocking_hazards(cur_pos, rejoin_pt, hazards, xy_ratio)
+        if not blocking:
+            return dict(
+                action='skip_forward',
+                corner_idx=rejoin_idx,
+                skipped=(rejoin_idx - corner_idx) % n,
+                detour_waypoints=[],
+                reason='rejoin_segment_clear',
+            )
+        bx_i, by_i = float(rejoin_pt[0]) / xy_ratio, float(rejoin_pt[1])
+        dx, dy = bx_i - ax_i, by_i - ay_i
+        seg_len = math.hypot(dx, dy)
+        if seg_len <= 1e-6:
+            continue
+        ux, uy = dx / seg_len, dy / seg_len
+        px, py = -uy, ux
+
+        # Anchor on centroid & bounding radius covering all hazards blocking cur -> rejoin
+        cx_i = sum(float(h.pos[0]) / xy_ratio for h in blocking) / len(blocking)
+        cy_i = sum(float(h.pos[1]) for h in blocking) / len(blocking)
+        cover_r = max(
+            math.hypot(float(h.pos[0]) / xy_ratio - cx_i, float(h.pos[1]) - cy_i) + h.radius_norm
+            for h in blocking
+        )
+        for extra_yd in (6.0, 12.0, 20.0, 32.0):
+            clear_r = cover_r + yards_to_norm_radius(extra_yd, zone_hash)
+            for sign, side_name in ((1.0, 'left'), (-1.0, 'right')):
+                # Single-point tangent bypass
+                m_single = ((cx_i + px * clear_r * sign) * xy_ratio, cy_i + py * clear_r * sign)
+                # 2-point shoulder arc around large hazard circles (prevents chord clipping)
+                shoulder = cover_r * 0.65
+                m1 = (
+                    (cx_i - ux * shoulder + px * clear_r * sign) * xy_ratio,
+                    cy_i - uy * shoulder + py * clear_r * sign,
+                )
+                m2 = (
+                    (cx_i + ux * shoulder + px * clear_r * sign) * xy_ratio,
+                    cy_i + uy * shoulder + py * clear_r * sign,
+                )
+                for mid_pts in ([m_single], [m1, m2]):
+                    if not all(_pt_ok(mp) for mp in mid_pts):
+                        continue
+                    poly = [cur_pos, *mid_pts, rejoin_pt]
+                    if not _poly_clear(poly):
+                        continue
+                    score = (_poly_len(poly), len(mid_pts))
+                    if best_geom is None or score < best_geom[0]:
+                        best_geom = (score, rejoin_idx, mid_pts, side_name)
+            if best_geom is not None:
+                break
+        if best_geom is not None:
+            break
+
+    if best_geom is not None:
+        _, rejoin_idx, mid_pts, side_name = best_geom
+        return dict(
+            action='detour_lateral',
+            corner_idx=rejoin_idx,
+            detour_waypoints=mid_pts,
+            side=side_name,
+            reason='geometry_lateral_bypass',
+        )
+
+    # 3. Orderly fallback: pick the safest directly reachable corner anywhere on the loop
+    safe_corners = []
+    for idx in range(n):
+        pt = corners[idx]
+        if (not point_in_any_hazard(pt, hazards, xy_ratio)
+                and not segment_blocking_hazards(cur_pos, pt, hazards, xy_ratio)
+                and not _segment_hits_exclusion_boxes(cur_pos, pt, exclusion_boxes)):
+            min_h_dist = min(world_dist(pt, h.pos, xy_ratio) for h in hazards)
+            safe_corners.append((min_h_dist, idx))
+    if safe_corners:
+        _, safe_idx = max(safe_corners, key=lambda item: item[0])
+        return dict(
+            action='fallback_safe_corner',
+            corner_idx=safe_idx,
+            detour_waypoints=[],
+            reason='corridor_blocked_fallback_corner',
+        )
+
+    return dict(
+        action='blocked',
+        corner_idx=corner_idx,
+        detour_waypoints=[],
+        reason='corridor_fully_blocked',
+    )
 
 
 @dataclass
@@ -597,7 +1075,14 @@ class PatrolConfig:
     return_to_field_radius: float = 0.055
     armor_refresh_s: float = 1440.0
     ai_refresh_s: float = 1440.0
-    hazard_avoid_s: float = 45.0
+    hazard_avoid_s: float = 90.0
+    hazard_avoid_durations_s: tuple = DEFAULT_HAZARD_AVOID_DURATIONS_S
+    hazard_avoid_radii_yd: tuple = DEFAULT_HAZARD_AVOID_RADII_YD
+    hazard_non_severe_avoid_s: float = 30.0
+    max_dynamic_hazards: int = 12
+    max_hazard_same_zone_strikes: int = 4
+    max_consecutive_hazard_retreats: int = 5
+    nav3d: object = None
     stop_at_level: int = None
     auto_spend_talents: bool = True
     talent_build_name: str = 'mage_frost_dps'
@@ -605,6 +1090,7 @@ class PatrolConfig:
     bag_full_limit: int = 0
     max_bag_slots: int = 80
     reserve_consumable_slots: int = 2
+    skip_loot_when_bags_full: bool = False
     max_consecutive_stalls: int = 4
     max_transient_recoveries: int = 3
     enable_weave: bool = False
@@ -629,10 +1115,25 @@ class PatrolConfig:
     walk_y_rate: float = DEFAULT_WALK_Y_RATE
     fight_budget_s: float = 24.0
 
+    def __post_init__(self):
+        if self.target_policy is not None and self.policy_config is not None:
+            default_delta = TargetPolicy().max_target_level_delta
+            tp_delta = self.target_policy.max_target_level_delta
+            combat_delta = self.policy_config.combat.max_target_level_delta
+            eff_delta = tp_delta if tp_delta != default_delta else combat_delta
+            if tp_delta != eff_delta:
+                self.target_policy = replace(self.target_policy, max_target_level_delta=eff_delta)
+            if combat_delta != eff_delta:
+                self.policy_config = replace(
+                    self.policy_config,
+                    combat=replace(self.policy_config.combat, max_target_level_delta=eff_delta),
+                )
+
 
 def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_heading,
                escape_bounds_fn=eastvale_safe_escape_bounds, cleared_trail=None,
-               lease_type=TimedKey):
+               dynamic_hazards=None, shared_cast_timer=None,
+               nova_tracker=None, blink_tracker=None, lease_type=TimedKey):
     """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
     cfg = config or PatrolConfig()
     policy_cfg = cfg.policy_config or BotPolicyConfig()
@@ -642,10 +1143,17 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         if cfg.target_policy.max_target_level_delta != default_tp.max_target_level_delta
         else policy_cfg.combat.max_target_level_delta
     )
-    if cfg.target_policy.max_target_level_delta != eff_max_level_delta:
+    if policy_cfg.combat.max_target_level_delta != eff_max_level_delta:
+        policy_cfg = replace(
+            policy_cfg,
+            combat=replace(policy_cfg.combat, max_target_level_delta=eff_max_level_delta),
+        )
+    if (cfg.target_policy.max_target_level_delta != eff_max_level_delta
+            or cfg.policy_config is not policy_cfg):
         cfg = replace(
             cfg,
             target_policy=replace(cfg.target_policy, max_target_level_delta=eff_max_level_delta),
+            policy_config=policy_cfg,
         )
     eff_rest_cfg = RestPolicyConfig(
         min_hp_pct=(
@@ -793,6 +1301,16 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             attempts=0,
             succeeded=0,
         ),
+        dynamic_hazards=[],
+        hazard_avoidance=dict(
+            recorded=0,
+            escalations=0,
+            skips=0,
+            detours_nav3d=0,
+            detours_lateral=0,
+            fallback_corners=0,
+            corridor_blocks=0,
+        ),
         started_mono=started,
     )
     if isinstance(getattr(runtime, 'report', None), dict):
@@ -826,6 +1344,10 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             escape_heading_fn=escape_heading_fn,
             escape_bounds_fn=escape_bounds_fn,
             cleared_trail=cleared_trail,
+            dynamic_hazards=dynamic_hazards,
+            shared_cast_timer=shared_cast_timer,
+            nova_tracker=nova_tracker,
+            blink_tracker=blink_tracker,
             lease_type=lease_type,
         )
     except BaseException as exc:
@@ -850,7 +1372,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                      policy_cfg=None, eff_rest_cfg=None,
                      escape_heading_fn=eastvale_safe_escape_heading,
                      escape_bounds_fn=eastvale_safe_escape_bounds,
-                     cleared_trail=None, lease_type=TimedKey):
+                     cleared_trail=None, dynamic_hazards=None,
+                     shared_cast_timer=None, nova_tracker=None,
+                     blink_tracker=None, lease_type=TimedKey):
     policy_cfg = policy_cfg or cfg.policy_config or BotPolicyConfig()
     eff_rest_cfg = eff_rest_cfg or policy_cfg.rest
     eff_cautious_interval_s = (
@@ -893,15 +1417,30 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             exclusion_boxes=cfg.bounds_exclusions,
         )
     else:
-        in_field = make_box_bounds(cfg.bounds_box, zone_hash=cfg.zone_hash, allowed_subzones=cfg.allowed_subzones)
+        in_field = make_box_bounds(
+            cfg.bounds_box,
+            zone_hash=cfg.zone_hash,
+            allowed_subzones=cfg.allowed_subzones,
+            exclusion_boxes=cfg.bounds_exclusions,
+        )
     ambush = AmbushResponse(clock=runtime.clock)
-    nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
-    blink_tracker = BlinkTracker(cfg.action_bar.blink_cooldown_s)
+    nova = nova_tracker if nova_tracker is not None else NovaTracker(cfg.action_bar.nova_cooldown_s)
+    blink_tracker = blink_tracker if blink_tracker is not None else BlinkTracker(cfg.action_bar.blink_cooldown_s)
     icy_veins_tracker = IcyVeinsTracker(
         cfg.action_bar.icy_veins_cooldown_s,
         duration_s=cfg.action_bar.icy_veins_duration_s,
     )
     session_cooldowns = {'icy_veins': icy_veins_tracker}
+    if shared_cast_timer is not None:
+        # Preserve converged AIMD lead_ms & cumulative stats across run_patrol restarts
+        # while clearing stale inter-cast timestamp from prior patrol session.
+        if hasattr(shared_cast_timer, 'last_cast_end_at_ms'):
+            shared_cast_timer.last_cast_end_at_ms = 0
+        session_cooldowns['cast_timer'] = shared_cast_timer
+        if hasattr(shared_cast_timer, 'stats'):
+            summary['cast_timer'] = shared_cast_timer.stats()
+            if isinstance(getattr(runtime, 'report', None), dict):
+                runtime.report['cast_timer'] = summary['cast_timer']
     evocation_tracker = EvocationTracker(cfg.action_bar.evocation_cooldown_s)
     if escape_bounds_fn is eastvale_safe_escape_bounds and cfg.zone_hash != HASH_ZONE_ELWYNN_FOREST:
         # Never filter non-Elwynn zones (e.g. Dustwallow/STV/Wetlands) with Elwynn Forest bounds,
@@ -915,11 +1454,95 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     no_gain_deadline = started + cfg.no_gain_limit_s
 
     corners = tuple(cfg.waypoints)
+    patrol_xy_ratio = zone_xy_ratio(cfg.zone_hash)
     last_armor_mono = -1e9
     last_ai_mono = -1e9
     hazard_pos = None
     hazard_avoid_until = -1e9
+    dynamic_hazards = dynamic_hazards if isinstance(dynamic_hazards, list) else []
+    detour_queue = []
+    consecutive_hazard_retreats = 0
+    hazard_corridor_blocked_reason = None
     start_level = None
+
+    def _in_field_xy(pt):
+        px, py = float(pt[0]), float(pt[1])
+        if cfg.bounds_polygon:
+            if not point_in_polygon((px, py), cfg.bounds_polygon):
+                return False
+        elif cfg.bounds_box is not None:
+            xmin, xmax, ymin, ymax = cfg.bounds_box
+            if not (xmin <= px <= xmax and ymin <= py <= ymax):
+                return False
+        for ex0, ex1, ey0, ey1 in (cfg.bounds_exclusions or ()):
+            if ex0 <= px <= ex1 and ey0 <= py <= ey1:
+                return False
+        return True
+
+    def _sync_hazard_summary(now_ts=None):
+        now_val = runtime.clock() if now_ts is None else now_ts
+        prune_dynamic_hazards(dynamic_hazards, now_val)
+        summary['dynamic_hazards'] = [h.to_dict(now=now_val) for h in dynamic_hazards]
+
+    def _apply_hazard_plan(cur_pos, *, trigger='patrol_leg'):
+        nonlocal corner_idx, hazard_corridor_blocked_reason
+        now_val = runtime.clock()
+        prune_dynamic_hazards(dynamic_hazards, now_val)
+        _sync_hazard_summary(now_val)
+        if not dynamic_hazards:
+            return None
+        from_corner = corner_idx
+        plan = plan_hazard_avoidance(
+            cur_pos,
+            corners,
+            corner_idx,
+            dynamic_hazards,
+            zone_hash=cfg.zone_hash,
+            in_field_point_fn=_in_field_xy,
+            exclusion_boxes=cfg.bounds_exclusions or (),
+            nav3d=cfg.nav3d,
+        )
+        act = plan.get('action')
+        if act == 'clear':
+            return plan
+        if act == 'skip_forward':
+            corner_idx = plan['corner_idx']
+            detour_queue.clear()
+            summary['hazard_avoidance']['skips'] += 1
+        elif act == 'detour_nav3d':
+            corner_idx = plan['corner_idx']
+            detour_queue[:] = list(plan.get('detour_waypoints') or ())
+            summary['hazard_avoidance']['detours_nav3d'] += 1
+        elif act == 'detour_lateral':
+            corner_idx = plan['corner_idx']
+            detour_queue[:] = list(plan.get('detour_waypoints') or ())
+            summary['hazard_avoidance']['detours_lateral'] += 1
+        elif act == 'fallback_safe_corner':
+            corner_idx = plan['corner_idx']
+            detour_queue.clear()
+            summary['hazard_avoidance']['fallback_corners'] += 1
+        elif act == 'blocked':
+            detour_queue.clear()
+            summary['hazard_avoidance']['corridor_blocks'] += 1
+            hazard_corridor_blocked_reason = plan.get('reason') or 'corridor_fully_blocked'
+        done_val = runtime.clock()
+        summary['incidents'].append(dict(
+            kind='hazard_avoidance_planned' if act != 'blocked' else 'hazard_corridor_blocked',
+            trigger=trigger,
+            action=act,
+            reason=plan.get('reason'),
+            from_corner=from_corner,
+            to_corner=corner_idx,
+            detour_waypoints=[[round(p[0], 6), round(p[1], 6)] for p in detour_queue],
+            cur_pos=[round(cur_pos[0], 6), round(cur_pos[1], 6)],
+            active_hazards=[h.to_dict(now=done_val) for h in dynamic_hazards],
+            consecutive_hazard_retreats=consecutive_hazard_retreats,
+            plan_ms=round(max(0.0, (done_val - now_val) * 1000.0), 1),
+            at_elapsed_s=round(done_val - started, 2),
+        ))
+        return plan
+
+    _sync_hazard_summary(started)
     pending_talent_spend_level = None
     last_talent_spend_attempt_mono = -1e9
     start_xp = None
@@ -1146,8 +1769,21 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 or not bounds_ok):
             return False, cur_state
         safety_started = runtime.clock()
+        prune_dynamic_hazards(dynamic_hazards, safety_started)
+        reachable = [
+            (i, pt) for i, pt in enumerate(corners)
+            if world_dist(xy(cur_state), pt, xy_ratio) <= effective_return_radius
+        ]
+        safe_reachable = [
+            (i, pt) for i, pt in reachable
+            if (not point_in_any_hazard(pt, dynamic_hazards, xy_ratio)
+                and not segment_blocking_hazards(xy(cur_state), pt, dynamic_hazards, xy_ratio))
+        ] if dynamic_hazards else reachable
         if hazard_pos is not None and runtime.clock() < hazard_avoid_until:
-            wait_until = min(hazard_avoid_until, total_deadline)
+            # When a hazard-free entry corner is already reachable, cap passive wait to a brief
+            # 15s settle instead of idling outside bounds for 90-300s.
+            max_wait_s = 15.0 if safe_reachable else 45.0
+            wait_until = min(hazard_avoid_until, total_deadline, safety_started + max_wait_s)
             runtime.phase('patrol_hazard_cooldown')
             while runtime.running and runtime.clock() < wait_until:
                 cur_state = read_patrol_resilient('patrol_hazard_cooldown')
@@ -1157,22 +1793,35 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     no_gain_deadline += max(0.0, runtime.clock() - safety_started)
                     return (in_field(cur_state) or cur_state['combat']), cur_state
                 runtime.sleep(0.25)
-        reachable = [
-            (i, pt) for i, pt in enumerate(corners)
-            if world_dist(xy(cur_state), pt, xy_ratio) <= effective_return_radius
-        ]
+            prune_dynamic_hazards(dynamic_hazards, runtime.clock())
+            reachable = [
+                (i, pt) for i, pt in enumerate(corners)
+                if world_dist(xy(cur_state), pt, xy_ratio) <= effective_return_radius
+            ]
+            safe_reachable = [
+                (i, pt) for i, pt in reachable
+                if (not point_in_any_hazard(pt, dynamic_hazards, xy_ratio)
+                    and not segment_blocking_hazards(xy(cur_state), pt, dynamic_hazards, xy_ratio))
+            ] if dynamic_hazards else reachable
         if not reachable:
             no_gain_deadline += max(0.0, runtime.clock() - safety_started)
             return False, cur_state
-        if hazard_pos is not None:
+        entry_pool = safe_reachable or reachable
+        if dynamic_hazards:
             chosen_idx, target_corner = max(
-                reachable,
+                entry_pool,
+                key=lambda item: min(world_dist(h.pos, item[1], xy_ratio) for h in dynamic_hazards),
+            )
+            corner_idx = chosen_idx
+        elif hazard_pos is not None:
+            chosen_idx, target_corner = max(
+                entry_pool,
                 key=lambda item: world_dist(hazard_pos, item[1], xy_ratio),
             )
             corner_idx = chosen_idx
         else:
             chosen_idx, target_corner = min(
-                reachable,
+                entry_pool,
                 key=lambda item: world_dist(xy(cur_state), item[1], xy_ratio),
             )
         runtime.phase('patrol_return_to_field')
@@ -1185,6 +1834,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             arrival_radius=cfg.arrival_radius,
             stop_if=lambda s: s['dead'] or s['combat'] or in_field(s),
             exclusion_boxes=cfg.bounds_exclusions,
+            nav3d=cfg.nav3d,
+            zone_hash=cfg.zone_hash,
             timeout=min(25.0, max(1.0, total_deadline - runtime.clock())),
             xy_ratio=xy_ratio,
             clock=runtime.clock,
@@ -1195,7 +1846,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         summary['legs'].append(dict(
             kind='return_to_field',
             goal=list(target_corner),
-            hazard_avoided=hazard_pos is not None,
+            hazard_avoided=bool(dynamic_hazards or hazard_pos is not None),
             safe_start_corridor=safe_start_corridor,
             reason=walk.reason,
             reached=walk.reached,
@@ -1596,9 +2247,15 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
 
     def safe_loot_after_kill(guid, cur_after):
         """Loot corpse while isolating transient cursor strip-occlusion errors from patrol crash."""
+        bag_items = int(cur_after.get('bag_items', 0) or 0)
+        if (cfg.skip_loot_when_bags_full
+                and cfg.max_bag_slots > 0
+                and bag_items >= cfg.max_bag_slots):
+            summary['loot_results']['skipped_bags_full'] = summary['loot_results'].get('skipped_bags_full', 0) + 1
+            return 'skipped_bags_full', cur_after
         if (cfg.reserve_consumable_slots > 0
                 and cfg.max_bag_slots > 0
-                and int(cur_after.get('bag_items', 0) or 0) >= (cfg.max_bag_slots - cfg.reserve_consumable_slots)):
+                and bag_items >= (cfg.max_bag_slots - cfg.reserve_consumable_slots)):
             summary['loot_results']['skipped_bag_reserve'] = summary['loot_results'].get('skipped_bag_reserve', 0) + 1
             return 'skipped_bag_reserve', cur_after
         summary['loot_attempts'] += 1
@@ -1638,7 +2295,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             return 'loot_error_recovered', runtime.wait_ready()
 
     def handle_combat(cur_state, source, *, force_retreat=False, kite_mode=False):
-        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx, last_cautious_activity_mono
+        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx, last_cautious_activity_mono, consecutive_hazard_retreats, hazard_corridor_blocked_reason
         began = runtime.clock()
         before_xp = cur_state.get('xp', 0)
         before_lvl = cur_state.get('level', 0)
@@ -1649,6 +2306,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             and not force_retreat
         )
         session_cooldowns['observed_max_power'] = effective_max_power(runtime, cur_state)
+        eff_ambush_level_delta = policy_cfg.combat.effective_ambush_level_delta()
         out = handle_ambush(
             cur_state,
             source,
@@ -1672,13 +2330,18 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             enable_two_mob_kite=allow_ambush_two_mob,
             combat_config=policy_cfg.combat,
             retreat_config=policy_cfg.retreat,
-            max_level_delta=cfg.target_policy.max_target_level_delta,
+            max_level_delta=eff_ambush_level_delta,
             target_max_hp=cfg.target_policy.max_health,
             recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
         )
+        ct_obj_amb = session_cooldowns.get('cast_timer')
+        if ct_obj_amb is not None and hasattr(ct_obj_amb, 'stats'):
+            summary['cast_timer'] = ct_obj_amb.stats()
+            if isinstance(getattr(runtime, 'report', None), dict):
+                runtime.report['cast_timer'] = summary['cast_timer']
         after = out['state']
         ambush_fight = out.get('fight')
         if ambush_fight is not None:
@@ -1737,6 +2400,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             at_elapsed_s=round(runtime.clock() - started, 2),
         ))
         if xp_gain > 0:
+            consecutive_hazard_retreats = 0
             now = runtime.clock()
             quiet_since = now
             no_gain_deadline = now + cfg.no_gain_limit_s
@@ -1859,48 +2523,131 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             ))
             ambush.retreat_used = False
             return handle_combat(after, 'patrol_ambush_after_primary_retreat', force_retreat=True)
+        # Record blocking/high-threat dynamic hazard BEFORE checking out-of-combat so even
+        # a combat_pause restart retains the blocking mob exclusion zone in `dynamic_hazards`.
+        decision = str(out.get('decision') or '')
+        cur_player_lvl = int(cur_state.get('level') or after.get('level') or 0)
+        high_threat_hashes = (
+            HASH_DUST_DEVIL,
+            HASH_STITCHES,
+            HASH_MORLADIM,
+            HASH_LUPOS,
+            HASH_MORBENT_FEL,
+        )
+        allowed_classes = (1, 5) if cfg.target_policy.allow_rare else (1,)
+        cur_t_cls = int(cur_state.get('target_class') or 0)
+        after_t_cls = int(after.get('target_class') or 0)
+        is_elite_cls = bool(
+            (cur_state.get('target_exists') and cur_t_cls not in (0,) + allowed_classes)
+            or (after.get('target_exists') and after_t_cls not in (0,) + allowed_classes)
+        )
+        max_seen_lvl = max(int(cur_state.get('target_level') or 0), int(after.get('target_level') or 0))
+        is_overlevel = bool(
+            cur_player_lvl > 0
+            and max_seen_lvl > cur_player_lvl + eff_ambush_level_delta
+        )
+        is_high_threat_hash = bool(
+            cur_state.get('target_name_hash') in high_threat_hashes
+            or after.get('target_name_hash') in high_threat_hashes
+        )
+        is_ineligible_decision = (decision == 'attacker_not_eligible')
+        is_severe_hazard = bool(
+            is_ineligible_decision or is_elite_cls or is_overlevel or is_high_threat_hash
+        )
+        is_retreat_escape = bool(
+            xp_gain == 0 and any('retreat' in str(a) for a in out.get('actions', []))
+        )
+        recorded_hazard = None
+        if (is_severe_hazard or is_retreat_escape) and cfg.hazard_avoid_s > 0:
+            now_h = runtime.clock()
+            hazard_reason = (
+                'attacker_not_eligible' if is_ineligible_decision
+                else ('elite_or_overlevel' if (is_elite_cls or is_overlevel or is_high_threat_hash) else 'retreat_escape')
+            )
+            recorded_hazard, escalated, ttl_s = record_dynamic_hazard(
+                dynamic_hazards,
+                xy(cur_state),
+                now=now_h,
+                zone_hash=cfg.zone_hash,
+                severe=is_severe_hazard,
+                reason=hazard_reason,
+                target_level=max_seen_lvl,
+                target_class=(after_t_cls or cur_t_cls),
+                approach_facing=cur_state.get('facing'),
+                base_avoid_s=cfg.hazard_avoid_s,
+                durations_s=cfg.hazard_avoid_durations_s,
+                radii_yd=cfg.hazard_avoid_radii_yd,
+                non_severe_first_s=cfg.hazard_non_severe_avoid_s,
+                max_hazards=cfg.max_dynamic_hazards,
+            )
+            hazard_pos = recorded_hazard.pos
+            hazard_avoid_until = recorded_hazard.expires_at
+            detour_queue.clear()
+            summary['hazard_avoidance']['recorded'] += 1
+            if escalated:
+                summary['hazard_avoidance']['escalations'] += 1
+            if is_severe_hazard or escalated:
+                consecutive_hazard_retreats += 1
+            _sync_hazard_summary(now_h)
+            summary['incidents'].append(dict(
+                kind='dynamic_hazard_recorded',
+                source=source,
+                decision=decision,
+                reason=hazard_reason,
+                severe=is_severe_hazard,
+                escalated=escalated,
+                strikes=recorded_hazard.strikes,
+                pos=[round(recorded_hazard.pos[0], 6), round(recorded_hazard.pos[1], 6)],
+                radius_yd=round(recorded_hazard.radius_yd, 1),
+                ttl_s=round(ttl_s, 1),
+                target_level=max_seen_lvl,
+                target_class=(after_t_cls or cur_t_cls),
+                consecutive_hazard_retreats=consecutive_hazard_retreats,
+                at_elapsed_s=round(now_h - started, 2),
+            ))
+            if (cfg.max_hazard_same_zone_strikes > 0
+                    and recorded_hazard.strikes >= cfg.max_hazard_same_zone_strikes):
+                hazard_corridor_blocked_reason = f'same_zone_strikes_exceeded({recorded_hazard.strikes})'
+                summary['hazard_avoidance']['corridor_blocks'] += 1
+                summary['incidents'].append(dict(
+                    kind='hazard_corridor_blocked',
+                    trigger='handle_combat_strike_limit',
+                    reason=hazard_corridor_blocked_reason,
+                    strikes=recorded_hazard.strikes,
+                    consecutive_hazard_retreats=consecutive_hazard_retreats,
+                    cur_pos=[round(after['pos_x'], 6), round(after['pos_y'], 6)],
+                    active_hazards=[h.to_dict(now=now_h) for h in dynamic_hazards],
+                    at_elapsed_s=round(now_h - started, 2),
+                ))
+            elif (cfg.max_consecutive_hazard_retreats > 0
+                    and consecutive_hazard_retreats >= cfg.max_consecutive_hazard_retreats):
+                hazard_corridor_blocked_reason = f'consecutive_hazard_retreats_exceeded({consecutive_hazard_retreats})'
+                summary['hazard_avoidance']['corridor_blocks'] += 1
+                summary['incidents'].append(dict(
+                    kind='hazard_corridor_blocked',
+                    trigger='handle_combat_retreat_limit',
+                    reason=hazard_corridor_blocked_reason,
+                    strikes=recorded_hazard.strikes,
+                    consecutive_hazard_retreats=consecutive_hazard_retreats,
+                    cur_pos=[round(after['pos_x'], 6), round(after['pos_y'], 6)],
+                    active_hazards=[h.to_dict(now=now_h) for h in dynamic_hazards],
+                    at_elapsed_s=round(now_h - started, 2),
+                ))
+
         if not after['combat'] and not after['dead']:
             ambush.observe_clear(after)
             if xp_gain > 0:
                 cleared_trail.record_cleared(after, in_bounds=escape_bounds_fn)
             if hasattr(runtime, 'clear_attackers'):
                 runtime.clear_attackers()
-            # Record high-threat hazard escape (e.g. roaming Dust Devil, skull mob, or any
-            # overleveled mob > player_level + max_target_level_delta) so `ensure_in_field`
-            # cools down and skips waypoints near hazard_pos.
-            cur_player_lvl = int(cur_state.get('level') or 0)
-            high_threat_hashes = (
-                HASH_DUST_DEVIL,
-                HASH_STITCHES,
-                HASH_MORLADIM,
-                HASH_LUPOS,
-                HASH_MORBENT_FEL,
-            )
-            is_elite_or_overlevel = (
-                cur_state.get('target_name_hash') in high_threat_hashes
-                or after.get('target_name_hash') in high_threat_hashes
-                or (cur_player_lvl > 0 and cur_state.get('target_level', 0) > cur_player_lvl + cfg.target_policy.max_target_level_delta)
-            )
-            is_retreat_escape = (
-                xp_gain == 0 and any('retreat' in str(a) for a in out.get('actions', []))
-            )
-            if (is_elite_or_overlevel or is_retreat_escape) and cfg.hazard_avoid_s > 0:
-                hazard_pos = xy(cur_state)
-                cooldown_s = cfg.hazard_avoid_s if is_elite_or_overlevel else min(cfg.hazard_avoid_s, 10.0)
-                hazard_avoid_until = runtime.clock() + cooldown_s
-                # Even when retreat stays inside a large polygon, skip waypoints near hazard_pos
-                # so the patrol never walks straight back into the same high-level/blocked mob.
-                if len(corners) > 1:
-                    for _ in range(len(corners) - 1):
-                        if world_dist(hazard_pos, corners[corner_idx], ELWYNN_XY_RATIO) >= 0.030:
-                            break
-                        corner_idx = (corner_idx + 1) % len(corners)
+            if recorded_hazard is not None and hazard_corridor_blocked_reason is None and len(corners) > 0:
+                _apply_hazard_plan(xy(after), trigger='post_ambush_retreat')
         last_cautious_activity_mono = runtime.clock()
         runtime.persist(force=True)
         return after
 
     def do_engage_and_loot(cur_state):
-        nonlocal quiet_since, no_gain_deadline, last_cautious_activity_mono
+        nonlocal quiet_since, no_gain_deadline, last_cautious_activity_mono, consecutive_hazard_retreats
         # A brand-new intentional out-of-combat pull must never inherit stale retreat/fight
         # budget or prior dead-mob attacker GUIDs from an earlier unrelated fight.
         reset_ambush_if_peaceful(cur_state, force=True)
@@ -1994,6 +2741,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 runtime.report['cast_timer'] = summary['cast_timer']
         summary['fight_log'].append(fight_rec)
         if res.xp_gain > 0:
+            consecutive_hazard_retreats = 0
             now = runtime.clock()
             quiet_since = now
             no_gain_deadline = now + cfg.no_gain_limit_s
@@ -2127,6 +2875,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             if state['dead'] or state['combat'] or not runtime.running:
                 summary['result'] = 'combat_pause'
                 return finalize_metrics(state)
+            if hazard_corridor_blocked_reason is not None:
+                summary['result'] = 'hazard_corridor_blocked'
+                summary['hazard_corridor_blocked_reason'] = hazard_corridor_blocked_reason
+                return finalize_metrics(state)
             continue
         reset_ambush_if_peaceful(state)
         state = ensure_enemy_nameplates_cvar(state)
@@ -2249,28 +3001,73 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 return finalize_metrics(state)
             continue
 
-        dest = corners[corner_idx]
-        if world_dist(xy(state), dest, ELWYNN_XY_RATIO) <= cfg.arrival_radius:
-            corner_idx = (corner_idx + 1) % len(corners)
-            advances += 1
-            if advances > 1 and (advances - 1) % len(corners) == 0:
-                summary['laps'] += 1
-                lap_el = max(1e-3, runtime.clock() - started)
-                lap_kills = len(summary['gains'])
-                summary['lap_milestones'].append(dict(
-                    lap=summary['laps'],
-                    elapsed_s=round(lap_el, 2),
-                    kills=lap_kills,
-                    kpm=round(lap_kills / (lap_el / 60.0), 2),
-                ))
-                runtime.persist(force=True)
-                if cfg.max_laps > 0 and summary['laps'] >= cfg.max_laps:
-                    summary['result'] = 'max_laps_complete'
-                    return finalize_metrics(state)
+        if hazard_corridor_blocked_reason is not None:
+            summary['result'] = 'hazard_corridor_blocked'
+            summary['hazard_corridor_blocked_reason'] = hazard_corridor_blocked_reason
+            return finalize_metrics(state)
+
+        cur_xy_now = xy(state)
+        now_leg = runtime.clock()
+        prune_dynamic_hazards(dynamic_hazards, now_leg)
+        _sync_hazard_summary(now_leg)
+
+        # Drain reached detour bypass waypoints; invalidate detour if newly added hazard blocks it
+        # or if the direct line to the rejoin corner is now completely hazard-free.
+        while detour_queue and world_dist(cur_xy_now, detour_queue[0], patrol_xy_ratio) <= cfg.arrival_radius:
+            detour_queue.pop(0)
+        if detour_queue and dynamic_hazards:
+            if (point_in_any_hazard(detour_queue[0], dynamic_hazards, patrol_xy_ratio)
+                    or segment_blocking_hazards(cur_xy_now, detour_queue[0], dynamic_hazards, patrol_xy_ratio)):
+                detour_queue.clear()
+            elif (not point_in_any_hazard(corners[corner_idx], dynamic_hazards, patrol_xy_ratio)
+                    and not segment_blocking_hazards(cur_xy_now, corners[corner_idx], dynamic_hazards, patrol_xy_ratio)
+                    and not _segment_hits_exclusion_boxes(cur_xy_now, corners[corner_idx], cfg.bounds_exclusions or ())):
+                detour_queue.clear()
+
+        walking_detour = False
+        if detour_queue:
+            dest = detour_queue[0]
+            walking_detour = True
+        else:
             dest = corners[corner_idx]
+            if world_dist(cur_xy_now, dest, patrol_xy_ratio) <= cfg.arrival_radius:
+                corner_idx = (corner_idx + 1) % len(corners)
+                advances += 1
+                if advances > 1 and (advances - 1) % len(corners) == 0:
+                    summary['laps'] += 1
+                    lap_el = max(1e-3, runtime.clock() - started)
+                    lap_kills = len(summary['gains'])
+                    summary['lap_milestones'].append(dict(
+                        lap=summary['laps'],
+                        elapsed_s=round(lap_el, 2),
+                        kills=lap_kills,
+                        kpm=round(lap_kills / (lap_el / 60.0), 2),
+                    ))
+                    runtime.persist(force=True)
+                    if cfg.max_laps > 0 and summary['laps'] >= cfg.max_laps:
+                        summary['result'] = 'max_laps_complete'
+                        return finalize_metrics(state)
+                dest = corners[corner_idx]
+            if dynamic_hazards:
+                hz_plan = _apply_hazard_plan(cur_xy_now, trigger='pre_leg')
+                if hz_plan is not None and hz_plan.get('action') == 'blocked':
+                    summary['result'] = 'hazard_corridor_blocked'
+                    summary['hazard_corridor_blocked_reason'] = hazard_corridor_blocked_reason
+                    return finalize_metrics(state)
+                # Refresh telemetry after hazard planning (which may run nav3d) so turn_to / send_key
+                # never hit stale-observation errors and any new ambush is handled immediately.
+                state = read_patrol_resilient('patrol_post_hazard_plan')
+                if state['dead'] or state['combat'] or not runtime.running:
+                    continue
+                cur_xy_now = xy(state)
+                if detour_queue:
+                    dest = detour_queue[0]
+                    walking_detour = True
+                else:
+                    dest = corners[corner_idx]
 
         runtime.phase('patrol_leg')
-        goal_heading = heading_to(xy(state), dest, ELWYNN_XY_RATIO)
+        goal_heading = heading_to(cur_xy_now, dest, patrol_xy_ratio)
         if abs(angle_error(goal_heading, state['facing'])) > cfg.cruise_heading_tolerance:
             try:
                 confirmed, _ = turn_to(
@@ -2298,17 +3095,27 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     corner=corner_idx,
                     at_elapsed_s=round(runtime.clock() - started, 2),
                 ))
-                if turn_retries <= 2:
-                    if turn_retries == 2:
-                        corner_idx = (corner_idx + 1) % len(corners)
-                    runtime.sleep(0.15)
+                if turn_retries <= 5:
+                    if turn_retries == 4:
+                        if walking_detour and detour_queue:
+                            detour_queue.pop(0)
+                        else:
+                            corner_idx = (corner_idx + 1) % len(corners)
+                    # Wait briefly (1.0s per retry, up to ~5-6s) so post-kill stuns like
+                    # Basilisk Crystal Gaze (5s) / Petrify (8s) wear off instead of aborting.
+                    wait_until = runtime.clock() + 1.0
+                    while runtime.running and runtime.clock() < wait_until:
+                        runtime.sleep(0.15)
+                        st_chk = read_patrol_resilient('patrol_turn_retry_wait')
+                        if st_chk['combat'] or st_chk['dead']:
+                            break
                     continue
                 summary['result'] = 'turn_unconfirmed'
                 return finalize_metrics(state)
         turn_retries = 0
 
         origin = xy(state)
-        dist_now = world_dist(origin, dest, ELWYNN_XY_RATIO)
+        dist_now = world_dist(origin, dest, patrol_xy_ratio)
         travel_s = min(
             cfg.max_w_lease_s,
             max(0.35, dist_now / cfg.walk_y_rate),
@@ -2403,7 +3210,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         summary['chase_rng0_starts'] += 1
                         last_cautious_activity_mono = now
 
-                dist_to_dest = world_dist(xy(t), dest, ELWYNN_XY_RATIO)
+                dist_to_dest = world_dist(xy(t), dest, patrol_xy_ratio)
                 if dist_to_dest <= cfg.arrival_radius:
                     break
 
@@ -2436,7 +3243,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     pref_side = None
                     if cfg.bounds_box is not None:
                         bx0, bx1, by0, by1 = cfg.bounds_box
-                        inward_h = heading_to(xy(t), ((bx0 + bx1) * 0.5, (by0 + by1) * 0.5), ELWYNN_XY_RATIO)
+                        inward_h = heading_to(xy(t), ((bx0 + bx1) * 0.5, (by0 + by1) * 0.5), patrol_xy_ratio)
                         pref_side = 'left' if angle_error(inward_h, t['facing']) >= 0.0 else 'right'
                     from .targeting import detect_enemy_nameplates
                     plates = detect_enemy_nameplates(
@@ -2455,7 +3262,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                             break
 
                 if now >= next_progress_check:
-                    if world_dist(progress_pos, xy(t), ELWYNN_XY_RATIO) < 0.00004:
+                    if world_dist(progress_pos, xy(t), patrol_xy_ratio) < 0.00004:
                         stalled = True
                         break
                     progress_pos = xy(t)
@@ -2530,7 +3337,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     runtime.sleep(0.025)
                     state = read_patrol_resilient('patrol_settle')
 
-        moved_dist = world_dist(origin, xy(state), ELWYNN_XY_RATIO)
+        moved_dist = world_dist(origin, xy(state), patrol_xy_ratio)
         if (not stalled
                 and leg_capture_err is None
                 and found_candidate is None
@@ -2539,7 +3346,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 and not state['combat']
                 and not state['dead']
                 and moved_dist < 0.00008
-                and world_dist(xy(state), dest, ELWYNN_XY_RATIO) > cfg.arrival_radius):
+                and world_dist(xy(state), dest, patrol_xy_ratio) > cfg.arrival_radius):
             stalled = True
         if (nameplate_candidate is not None
                 and leg_capture_err is None
@@ -2637,7 +3444,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             if scan_hit is not None:
                 found_candidate = scan_hit
                 eligible_guids.add(scan_hit['target_guid'])
-        summary['legs'].append(dict(corner=corner_idx, moved=moved_dist, stalled=stalled,
+        summary['legs'].append(dict(corner=corner_idx, detour=walking_detour,
+                                    goal=[round(dest[0], 6), round(dest[1], 6)],
+                                    moved=moved_dist, stalled=stalled,
                                     start_pos=list(origin), end_pos=list(xy(state)),
                                     search_window_s=round(runtime.clock()-leg_started, 3),
                                     eligible_guids=sorted(eligible_guids),
@@ -2659,14 +3468,13 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 return finalize_metrics(state)
         elif stalled:
             cur_xy = xy(state)
-            if last_stall_pos is not None and world_dist(cur_xy, last_stall_pos, ELWYNN_XY_RATIO) < 0.0025:
+            if last_stall_pos is not None and world_dist(cur_xy, last_stall_pos, patrol_xy_ratio) < 0.0025:
                 same_spot_stalls += 1
             else:
                 same_spot_stalls = 1
                 last_stall_pos = cur_xy
             consecutive_stalls += 1
             if consecutive_stalls < cfg.max_consecutive_stalls and runtime.running and not state['combat'] and not state['dead']:
-                patrol_xy_ratio = zone_xy_ratio(cfg.zone_hash)
                 unstuck = attempt_detour_unstuck(
                     state,
                     goal=dest,
@@ -2699,19 +3507,26 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     ok=unstuck['ok'],
                     attempts=unstuck.get('attempts'),
                     corner=corner_idx,
+                    detour=walking_detour,
                     pos=unstuck['origin'],
                     after_pos=unstuck['after_pos'],
                     at_elapsed_s=round(runtime.clock() - started, 2),
                 ))
                 if same_spot_stalls >= 3:
-                    corner_idx = (corner_idx + 1) % len(corners)
+                    if walking_detour and detour_queue:
+                        detour_queue.pop(0)
+                    else:
+                        corner_idx = (corner_idx + 1) % len(corners)
                     consecutive_stalls = 0
                     same_spot_stalls = 0
                     last_stall_pos = None
                 elif unstuck['ok']:
                     consecutive_stalls = 0
                 elif unstuck.get('stage') in ('layer2_failed', 'layer2_bounds_blocked') or consecutive_stalls >= 3:
-                    corner_idx = (corner_idx + 1) % len(corners)
+                    if walking_detour and detour_queue:
+                        detour_queue.pop(0)
+                    else:
+                        corner_idx = (corner_idx + 1) % len(corners)
                 continue
             summary['incidents'].append(dict(
                 kind='stall_detour',
@@ -2746,7 +3561,7 @@ def drill_nova_escape(runtime, config=None, *, escape_goal=(0.690, 0.704),
     from client_facing_cast import cast_with_facing, turn_and_confirm
 
     cfg = config or PatrolConfig(time_budget_s=search_budget_s)
-    in_field = make_box_bounds(cfg.bounds_box)
+    in_field = make_box_bounds(cfg.bounds_box, exclusion_boxes=cfg.bounds_exclusions)
     nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
     ambush = AmbushResponse(clock=runtime.clock)
     rec = dict(result='init', tabs=0, armor=None, pull=None, retreat=None, fallback=None)
@@ -2922,6 +3737,11 @@ def drill_nova_escape(runtime, config=None, *, escape_goal=(0.690, 0.704),
             heading_fn=lambda s: heading_to(xy(s), escape_goal, ELWYNN_XY_RATIO),
             action_bar=cfg.action_bar, facing_offsets=cfg.facing_offsets,
             combat_config=(cfg.policy_config.combat if cfg.policy_config else None),
+            max_level_delta=(
+                cfg.policy_config.combat.effective_ambush_level_delta()
+                if cfg.policy_config is not None
+                else cfg.target_policy.max_target_level_delta
+            ),
             target_max_hp=cfg.target_policy.max_health,
             clock=runtime.clock, sleep=runtime.sleep, lease_type=lease_type,
         )

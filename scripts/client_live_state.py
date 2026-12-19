@@ -5,7 +5,8 @@ from client_live_layout import (V3_LAYOUT, V4_LAYOUT, V5_LAYOUT, V6_LAYOUT,
                                  V7_LAYOUT, V8_LAYOUT, V9_LAYOUT,
                                  V10_LAYOUT, V11_LAYOUT, V12_LAYOUT,
                                  V13_LAYOUT, V14_LAYOUT, V15_LAYOUT, V16_LAYOUT,
-                                 V17_LAYOUT, V18_LAYOUT, V19_LAYOUT, V20_LAYOUT, offsets)
+                                 V17_LAYOUT, V18_LAYOUT, V19_LAYOUT, V20_LAYOUT,
+                                 V21_LAYOUT, offsets)
 
 UI_BASE_HEIGHT = 768
 LEGACY_CELL_UNITS = 12
@@ -31,6 +32,7 @@ V17_OFFSETS, V17_TOTAL = offsets(V17_LAYOUT)
 V18_OFFSETS, V18_TOTAL = offsets(V18_LAYOUT)
 V19_OFFSETS, V19_TOTAL = offsets(V19_LAYOUT)
 V20_OFFSETS, V20_TOTAL = offsets(V20_LAYOUT)
+V21_OFFSETS, V21_TOTAL = offsets(V21_LAYOUT)
 V3_CELLS = 107            # 3 markers + payload + end marker
 V4_CELLS = 110
 V5_CELLS = 111
@@ -514,8 +516,9 @@ def _attempt(pixels, image, y, x, pitch):
         if data is None or not _checksum_ok(data, V13_DATA_BYTES):
             return None
         return version, _decode_v13(data)
-    if version in (16, 17, 18, 19, 20):
-        total = {16: V16_TOTAL, 17: V17_TOTAL, 18: V18_TOTAL, 19: V19_TOTAL, 20: V20_TOTAL}[version]
+    if version in (16, 17, 18, 19, 20, 21):
+        total = {16: V16_TOTAL, 17: V17_TOTAL, 18: V18_TOTAL,
+                 19: V19_TOTAL, 20: V20_TOTAL, 21: V21_TOTAL}[version]
         if header[1] != total:
             return None
         data = _read_cells(pixels, y, x, pitch, total, image.width)
@@ -564,6 +567,32 @@ def _attempt(pixels, image, y, x, pitch):
                 result['nameplate_cvar_telemetry'] = False
                 result['enemy_nameplates_on'] = None
             result['frostbolt_cast_ms'] = data[V20_OFFSETS['frostbolt_cast_time_20ms'][0]] * 20
+            # Protocol v21 taxi telemetry defaults (strict v20 backward compatibility).
+            result['taxi_telemetry'] = False
+            result['taxi_frame_shown'] = False
+            result['taxi_slot_kind'] = 0
+            result['taxi_gossip_shown'] = False
+            result['taxi_node_count'] = 0
+            result['taxi_slot_index'] = 0
+            result['taxi_slot_name_hash'] = 0
+            result['taxi_slot_x'] = 0
+            result['taxi_slot_y'] = 0
+            result['gossip_taxi_index'] = 0
+            result['gossip_taxi_x'] = 0
+            result['gossip_taxi_y'] = 0
+        if version >= 21:
+            tf = data[V21_OFFSETS['taxi_flags'][0]]
+            result['taxi_telemetry'] = bool(tf & 128)
+            result['taxi_frame_shown'] = bool(tf & 1)
+            result['taxi_slot_kind'] = (tf >> 1) & 3
+            result['taxi_gossip_shown'] = bool(tf & 8)
+            result['taxi_node_count'] = data[V21_OFFSETS['taxi_node_count'][0]]
+            result['taxi_slot_index'] = data[V21_OFFSETS['taxi_slot_index'][0]]
+            for key in ('taxi_slot_name_hash', 'taxi_slot_x', 'taxi_slot_y',
+                        'gossip_taxi_x', 'gossip_taxi_y'):
+                start, size = V21_OFFSETS[key]
+                result[key] = int.from_bytes(data[start:start + size], 'little')
+            result['gossip_taxi_index'] = data[V21_OFFSETS['gossip_taxi_index'][0]]
         return version, result
     if version == 15:
         if header[1] != V15_DATA_BYTES:
@@ -589,7 +618,7 @@ def decode(image, rows=None):
         trio_pitch = (blue - x) / 2
         # The trailing marker fixes the exact cell pitch for the whole strip.
         for trailer_left in _yellow_runs(pixels, y, blue, image.width):
-            for offset in (V20_TOTAL + 3, V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
+            for offset in (V21_TOTAL + 3, V20_TOTAL + 3, V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
                            V12_TRAILER_OFFSET,
                            V11_TRAILER_OFFSET,
                            V10_TRAILER_OFFSET,

@@ -1,0 +1,284 @@
+{
+  "name": "47-49 new",
+  "map_id": 0,
+  "zone": "Tanaris (Bones of Grakkarond / Valley of the Watchers North)",
+  "zone_hash": 40151,
+  "level_range": [
+    47,
+    50
+  ],
+  "source": "User 3D Route Library (tanaris / 47-49 new), offline 3D-Detour (.mmap + .vmap) + acore_world audited",
+  "baked_waypoint_count": 41,
+  "perimeter_yd": 1142.1,
+  "z_range": [
+    24.12,
+    47.5
+  ],
+  "world_bbox": [
+    -9103.04,
+    -8761.33,
+    -3147.47,
+    -2751.6
+  ],
+  "max_abs_slope_deg": 13.5,
+  "poly_max_slope_deg": 13.5,
+  "detour_fwd_max_slope_deg": 56.6,
+  "detour_rev_max_slope_deg": 56.6,
+  "detour_steep_notes": "E01->02 crosses a 0.87yd Kodograve10.m2 rib bone (+0.87/-0.89yd, 56.6-64.9 deg micro-step); all other 40 edges <= 42.2 deg (39/41 edges <= 18.7 deg).",
+  "exclusion_hits": 0,
+  "exclusion_hits_detour": 32,
+  "exclusion_notes": "12 unique .vmap AABB circles hit (Kodograve10..14.m2 + Badlandsbones01.m2 Kodo ribcages); open sand between ribs is walkable with occasional strafe/jump over rib poles.",
+  "safe_escape_anchor": {
+    "world_xyz": [
+      -8798.0,
+      -2810.0,
+      26.53
+    ],
+    "norm_xy": [
+      0.37554,
+      0.63543
+    ],
+    "min_mob_dist_yd": 75.1,
+    "min_obstacle_dist_yd": 131.1,
+    "dist_from_loop_yd": 100.3,
+    "dist_from_wp0_yd": 340.4,
+    "detour_reachable": true,
+    "detour_max_slope_deg": 20.4
+  },
+  "target_mobs": [
+    "Rabid Blisterpaw (Lv47-48, Beast, Melee, Rabies)",
+    "Searing Roc (Lv47-49, Beast, Melee, Crimson Fury + Fevered Fatigue)",
+    "Scorpid Dunestalker (Lv46-47, Beast, Melee, Venom Sting)",
+    "Glasshide Gazer (Lv45-46, Beast, Melee, Crystal Gaze)"
+  ],
+  "mob_audit": {
+    "mobs_45yd": 31,
+    "mobs_65yd": 36,
+    "density_45yd_per_1000yd": 27.6,
+    "density_65yd_per_1000yd": 32.0,
+    "ranged_casters_45yd": 0,
+    "ranged_casters_65yd": 0,
+    "elementals_45yd": 0,
+    "elementals_65yd": 0,
+    "humanoids_45yd": 0,
+    "elites_45yd": 0,
+    "nearest_elite_yd": 437.5,
+    "nearest_rare_yd": 372.6,
+    "nearest_humanoid_yd": 147.5,
+    "nearest_elemental_yd": 165.8,
+    "nearest_lv50_yd": 375.0
+  },
+  "waypoints_world": [
+    [
+      -8784.791,
+      -3147.424,
+      26.835
+    ],
+    [
+      -8788.782,
+      -3138.919,
+      26.215
+    ],
+    [
+      -8792.624,
+      -3128.623,
+      26.912
+    ],
+    [
+      -8801.034,
+      -3121.079,
+      27.635
+    ],
+    [
+      -8820.714,
+      -3104.953,
+      31.707
+    ],
+    [
+      -8821.247,
+      -3093.774,
+      33.557
+    ],
+    [
+      -8824.665,
+      -3070.95,
+      36.505
+    ],
+    [
+      -8838.404,
+      -3057.753,
+      37.283
+    ],
+    [
+      -8844.097,
+      -3032.689,
+      39.247
+    ],
+    [
+      -8847.926,
+      -2968.77,
+      38.848
+    ],
+    [
+      -8901.45,
+      -2948.993,
+      40.813
+    ],
+    [
+      -8933.331,
+      -2925.115,
+      45.709
+    ],
+    [
+      -8974.97,
+      -2886.84,
+      47.175
+    ],
+    [
+      -9004.995,
+      -2840.968,
+      45.915
+    ],
+    [
+      -9027.9,
+      -2802.84,
+      41.316
+    ],
+    [
+      -9043.938,
+      -2792.549,
+      39.461
+    ],
+    [
+      -9103.036,
+      -2755.654,
+      30.906
+    ],
+    [
+      -9083.084,
+      -2757.554,
+      32.563
+    ],
+    [
+      -9070.662,
+      -2751.603,
+      33.633
+    ],
+    [
+      -9058.586,
+      -2756.914,
+      35.546
+    ],
+    [
+      -9035.482,
+      -2767.552,
+      38.503
+    ],
+    [
+      -9022.337,
+      -2760.726,
+      40.426
+    ],
+    [
+      -9011.3,
+      -2764.726,
+      42.188
+    ],
+    [
+      -9004.872,
+      -2776.124,
+      43.24
+    ],
+    [
+      -8988.406,
+      -2788.649,
+      44.808
+    ],
+    [
+      -8975.994,
+      -2807.069,
+      45.713
+    ],
+    [
+      -8938.813,
+      -2828.252,
+      47.497
+    ],
+    [
+      -8921.759,
+      -2862.42,
+      45.445
+    ],
+    [
+      -8870.275,
+      -2879.496,
+      40.128
+    ],
+    [
+      -8814.676,
+      -2940.099,
+      27.809
+    ],
+    [
+      -8809.493,
+      -2963.014,
+      27.039
+    ],
+    [
+      -8808.644,
+      -2971.585,
+      27.239
+    ],
+    [
+      -8804.036,
+      -2984.008,
+      26.863
+    ],
+    [
+      -8786.055,
+      -3014.04,
+      26.419
+    ],
+    [
+      -8780.579,
+      -3037.587,
+      28.395
+    ],
+    [
+      -8773.367,
+      -3076.848,
+      28.1
+    ],
+    [
+      -8776.32,
+      -3078.688,
+      28.938
+    ],
+    [
+      -8761.329,
+      -3106.462,
+      24.122
+    ],
+    [
+      -8768.966,
+      -3124.314,
+      25.463
+    ],
+    [
+      -8779.967,
+      -3143.895,
+      26.295
+    ],
+    [
+      -8782.586,
+      -3147.466,
+      26.768
+    ]
+  ],
+  "route_library": {
+    "map": "tanaris",
+    "source": "tanaris",
+    "name": "47-49 new",
+    "loop": true
+  }
+}

@@ -17149,7 +17149,8 @@ class TaxiFlightTests(unittest.TestCase):
                     click.side_effect = ([{'ok': True}] if gossip else []) + [{'ok': clicked}]
                     result = town.fly_to_taxi_node(runtime, from_node='ironforge',
                                                    dest_name='Menethil Harbor, Wetlands',
-                                                   wait_for_arrival=wait, takeoff_timeout=0.5)
+                                                   wait_for_arrival=wait, takeoff_timeout=0.5,
+                                                   allow_chat_probe=True)
                 self.assertEqual(result['result'], expected)
                 self.assertEqual([c.args[2] for c in click.call_args_list],
                                  (['GossipTitleButton3'] if gossip else []) + ['TaxiButton4'])

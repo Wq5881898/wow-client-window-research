@@ -47,9 +47,11 @@ VK_F11 = 0x7A
 VK_F12 = 0x7B
 
 VK_A = 0x41
+VK_B = 0x42
 VK_D = 0x44
 VK_N = 0x4E
 VK_S = 0x53
+VK_V = 0x56
 VK_W = 0x57
 VK_Z = 0x5A
 
@@ -83,6 +85,9 @@ FORBIDDEN_CHORDS = frozenset({
     KeyChord(VK_Z, (VK_MENU,)),
     KeyChord(VK_ESCAPE, (VK_CONTROL,)),
 })
+
+# Safe WoW 3.3.5a default keybinding to toggle Friendly Nameplates (Shift+V).
+CHORD_FRIENDLY_NAMEPLATES = KeyChord(VK_V, (VK_SHIFT,))
 
 
 def is_forbidden_chord(key):
@@ -260,6 +265,8 @@ HASH_ZONE_IRONFORGE = 61712
 HASH_ZONE_STORMWIND = 25509
 HASH_ZONE_STRANGLETHORN = 7960
 HASH_ZONE_DUSTWALLOW = 2294
+HASH_ZONE_TANARIS = 40151
+HASH_SUBZONE_GADGETZAN = 64026
 HASH_SUBZONE_TOWER_OF_AZORA = 18920
 HASH_SUBZONE_WESTBROOK_GARRISON = 39946
 HASH_SUBZONE_FURLBROWS_PUMPKIN_FARM = 57564
@@ -322,6 +329,11 @@ STV_XY_RATIO = STV_MAP_HEIGHT_YD / 6381.2498
 # locTop=-2033.3333, locBottom=-5533.3330 (height 3499.9997 yd).
 DUSTWALLOW_MAP_HEIGHT_YD = 3499.9997
 DUSTWALLOW_XY_RATIO = DUSTWALLOW_MAP_HEIGHT_YD / 5250.0001
+# Tanaris WorldMapArea.dbc (id=161, area=440, map=1):
+# locLeft=-218.7500, locRight=-7118.7495 (width 6899.9995 yd),
+# locTop=-5875.0000, locBottom=-10475.0000 (height 4600.0000 yd).
+TANARIS_MAP_HEIGHT_YD = 4600.0000
+TANARIS_XY_RATIO = TANARIS_MAP_HEIGHT_YD / 6899.9995
 
 # DBC-verified WorldMapArea.dbc bounds: zone_hash -> (locLeft, locRight, locTop, locBottom)
 ZONE_WORLD_MAP_BOUNDS = {
@@ -331,6 +343,7 @@ ZONE_WORLD_MAP_BOUNDS = {
     HASH_ZONE_WETLANDS: (-389.5833, -4525.0000, -2147.9165, -4904.1665),
     HASH_ZONE_STRANGLETHORN: (2220.8333, -4160.4165, -11168.7500, -15422.9160),
     HASH_ZONE_DUSTWALLOW: (-974.9999, -6225.0000, -2033.3333, -5533.3330),
+    HASH_ZONE_TANARIS: (-218.7500, -7118.7495, -5875.0000, -10475.0000),
 }
 
 ZONE_MAP_ID = {
@@ -342,6 +355,7 @@ ZONE_MAP_ID = {
     HASH_ZONE_IRONFORGE: 0,
     HASH_ZONE_STRANGLETHORN: 0,
     HASH_ZONE_DUSTWALLOW: 1,
+    HASH_ZONE_TANARIS: 1,
 }
 
 
@@ -380,6 +394,8 @@ def zone_xy_ratio(zone_hash):
         return STV_XY_RATIO
     if zone_hash == HASH_ZONE_DUSTWALLOW:
         return DUSTWALLOW_XY_RATIO
+    if zone_hash == HASH_ZONE_TANARIS:
+        return TANARIS_XY_RATIO
     return ELWYNN_XY_RATIO
 
 
@@ -395,6 +411,8 @@ def zone_yd_scale(zone_hash):
         return STV_MAP_HEIGHT_YD
     if zone_hash == HASH_ZONE_DUSTWALLOW:
         return DUSTWALLOW_MAP_HEIGHT_YD
+    if zone_hash == HASH_ZONE_TANARIS:
+        return TANARIS_MAP_HEIGHT_YD
     return 2200.0
 
 

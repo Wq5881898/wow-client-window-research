@@ -8,12 +8,46 @@ Strictly adheres to the read-only Lua + external keyboard/mouse input boundary:
   - Keeps all world scan points outside the 7px telemetry strip avoidance band.
 """
 from dataclasses import dataclass
+import math
 
 from client_live_state import name_hash
 from client_timed_key import TimedKey
 
-from .constants import UI_BASE_HEIGHT, UI_BASE_WIDTH_16_9, VK_ESCAPE, VK_RETURN, ZERO_GUID
-from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui, uiparent_to_raw_ui
+from .constants import (
+    CHORD_FRIENDLY_NAMEPLATES,
+    HASH_ZONE_DUSKWOOD,
+    HASH_ZONE_DUSTWALLOW,
+    HASH_ZONE_IRONFORGE,
+    HASH_ZONE_STORMWIND,
+    HASH_ZONE_STRANGLETHORN,
+    HASH_ZONE_TANARIS,
+    HASH_ZONE_WESTFALL,
+    HASH_ZONE_WETLANDS,
+    UI_BASE_HEIGHT,
+    UI_BASE_WIDTH_16_9,
+    VK_B,
+    VK_ESCAPE,
+    VK_RETURN,
+    VK_SHIFT,
+    VK_V,
+    ZERO_GUID,
+    ZONE_WORLD_MAP_BOUNDS,
+    world_to_zone_norm,
+    yards_to_norm_radius,
+    zone_norm_to_world,
+    zone_xy_ratio,
+)
+from .targeting import (
+    DEFAULT_FRIENDLY_CLICK_Y_OFFSETS,
+    scan_friendly_nameplate_bars,
+)
+from .cursor import (
+    aim_and_click,
+    aim_ui_point,
+    raw_cursor_near_point,
+    screen_to_raw_ui,
+    uiparent_to_raw_ui,
+)
 from .navigation import (
     GOLDSHIRE_INN_DOOR_TO_FARLEY,
     GOLDSHIRE_INN_FARLEY_TO_ROAD,
@@ -23,7 +57,10 @@ from .navigation import (
     MENETHIL_INN_HELBREK_TO_PLAZA,
     MENETHIL_PLAZA_TO_FLIGHT_MASTER,
     MENETHIL_PLAZA_TO_INN_DOOR,
+    heading_to,
     turn_to,
+    walk_to_waypoint,
+    xy,
 )
 
 # Canonical top-left UIParent button coordinates (uiScale-invariant via `uiparent_to_raw_ui`),
@@ -404,6 +441,400 @@ def interact_with_target_npc(runtime, npc_name, *, face_heading=None,
     )
 
 
+_GOSSIP_FOCUS_HASHES = frozenset({
+    name_hash('GossipFrame'),
+    name_hash('GossipFrameCloseButton'),
+    name_hash('GossipGreetingScrollFrame'),
+    name_hash('GossipTitleButton1'),
+    name_hash('GossipTitleButton2'),
+    name_hash('GossipTitleButton3'),
+    name_hash('GossipTitleButton4'),
+})
+_TRAINER_FOCUS_HASHES = frozenset({
+    name_hash('ClassTrainerFrame'),
+    name_hash('ClassTrainerFrameCloseButton'),
+    name_hash('ClassTrainerTrainButton'),
+    name_hash('ClassTrainerSkill1'),
+    name_hash('ClassTrainerSkill2'),
+    name_hash('ClassTrainerSkill3'),
+})
+_NPC_DIALOG_FOCUS_HASHES = _GOSSIP_FOCUS_HASHES | _TRAINER_FOCUS_HASHES
+
+
+def _send_friendly_nameplates_toggle(runtime, *, lease_type=TimedKey, require_fresh=True):
+    """Tap `Shift+V` to toggle WoW 3.3.5a friendly NPC nameplates."""
+    def _send(down):
+        try:
+            runtime.send_key(CHORD_FRIENDLY_NAMEPLATES, down, require_fresh=require_fresh)
+        except TypeError:
+            runtime.send_key(CHORD_FRIENDLY_NAMEPLATES, down)
+
+    with lease_type(_send, 0.06):
+        runtime.sleep(0.06)
+
+
+def _detect_open_npc_dialog(runtime, state, *, expected_hash=None, prev_ui_errors=None, verify_ui_probe=True):
+    """Check whether a Gossip/ClassTrainer NPC dialog is open.
+
+    Returns `(opened: bool, dialog_kind: str | None, latest_state: dict)`.
+    Fast-paths on explicit flags (`trainer_open`, `gossip_open`, `taxi_gossip_shown`),
+    known Gossip/ClassTrainer `mouse_focus_hash`, or non-mouseover `npc_name_hash` hits.
+    On live v13+ telemetry where `npc_name_hash` shares offset 136 with `cursor_name_hash`,
+    verifies dialog visibility via a read-only hover probe over `GossipFrameCloseButton` /
+    `ClassTrainerFrameCloseButton` when `verify_ui_probe=True` and no new `ui_errors` fired.
+    """
+    if not state:
+        return False, None, state
+    if state.get('trainer_open'):
+        return True, 'trainer', state
+    if state.get('gossip_open') or state.get('taxi_gossip_shown'):
+        return True, 'gossip', state
+    focus = state.get('mouse_focus_hash')
+    if focus in _TRAINER_FOCUS_HASHES:
+        return True, 'trainer', state
+    if focus in _GOSSIP_FOCUS_HASHES:
+        return True, 'gossip', state
+
+    npc_h = state.get('npc_name_hash')
+    if npc_h and (expected_hash is None or npc_h == expected_hash):
+        proto = int(state.get('protocol', 0) or 0)
+        is_v13_mouseover_echo = (
+            proto >= 13
+            and 'cursor_name_hash' in state
+            and state.get('cursor_name_hash') == npc_h
+            and bool(state.get('mouseover_exists', False))
+        )
+        if not is_v13_mouseover_echo:
+            return True, 'npc_hash', state
+
+    if prev_ui_errors is not None and int(state.get('ui_errors', 0) or 0) > int(prev_ui_errors):
+        return False, None, state
+
+    if not verify_ui_probe or not runtime.running or state.get('dead') or state.get('combat'):
+        return False, None, state
+
+    for ui_pt in (UIPARENT_GOSSIP_CLOSE, UIPARENT_TRAINER_CLOSE):
+        raw_pt = uiparent_to_raw_ui(*ui_pt, state)
+        probe = aim_ui_point(
+            raw_pt,
+            read=lambda: _read_advancing(runtime),
+            move_rel=runtime.move_mouse_rel,
+            active=_active_ui(runtime),
+            focus_check=lambda s: (
+                s.get('mouse_focus_hash') in _NPC_DIALOG_FOCUS_HASHES
+                or raw_cursor_near_point(raw_pt, 12.0)(s)
+            ),
+            tolerance=12.0,
+            max_steps=18,
+            budget=0.85,
+            strip_nudge=_strip_nudge(runtime),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+        )
+        ps = probe.state or state
+        pf = ps.get('mouse_focus_hash')
+        if pf in _TRAINER_FOCUS_HASHES:
+            return True, 'trainer', ps
+        if pf in _GOSSIP_FOCUS_HASHES:
+            return True, 'gossip', ps
+        state = ps
+    return False, None, state
+
+
+def interact_patrolling_friendly_npc(
+    runtime,
+    npc_name=None,
+    *,
+    wait_budget_s=55.0,
+    poll_interval_s=0.35,
+    click_y_offsets=DEFAULT_FRIENDLY_CLICK_Y_OFFSETS,
+    toggle_friendly_nameplates=True,
+    verify_dialog_via_ui_probe=True,
+    scan_kwargs=None,
+    lease_type=TimedKey,
+):
+    """Wait on-floor for a patrolling friendly NPC via Shift+V green nameplate bars and right-click below bar.
+
+    Algorithm (HR-018):
+      1. After confirming safe state on the target floor, send `Shift+V` to enable friendly NPC
+         nameplates (with a `finally` guard that ALWAYS sends `Shift+V` again to restore them OFF
+         so subsequent combat enemy nameplate scans are never polluted).
+      2. Bounded wait loop (`wait_budget_s`, default 55s): capture full-screen frames and run
+         `scan_friendly_nameplate_bars`.
+      3. On detecting green bars, move cursor to offsets below the bar (`+32 / +52 / +72` px)
+         and right-click: if `npc_name` is set, prioritize clicking when `cursor_name_hash`
+         matches `name_hash(npc_name)`, skip if hover explicitly names a different NPC, and still
+         try right-clicking below the bar when hover is empty/unmatched.
+      4. Confirm NPC dialog / trainer frame opening (`npc_name_hash`, `gossip_open`/`trainer_open`,
+         or Gossip/ClassTrainer focus probe) and return immediately for downstream training clicks.
+    """
+    runtime.phase('town_wait_patrolling_npc')
+    expected_hash = name_hash(npc_name) if npc_name else None
+    state = _read_advancing(runtime)
+    if not runtime.running or state.get('dead') or state.get('combat') or state.get('game_menu'):
+        return dict(
+            ok=False,
+            reason='unsafe_state',
+            npc_name=npc_name,
+            polls=0,
+            bars_seen=0,
+            attempts=[],
+            friendly_nameplates_toggled=False,
+            friendly_nameplates_restored=False,
+            state=state,
+        )
+
+    already_open, already_kind, state = _detect_open_npc_dialog(
+        runtime, state, expected_hash=expected_hash, verify_ui_probe=False,
+    )
+    if already_open:
+        return dict(
+            ok=True,
+            reason='interacted',
+            dialog_kind=already_kind,
+            npc_name=npc_name,
+            polls=0,
+            bars_seen=0,
+            attempts=[],
+            friendly_nameplates_toggled=False,
+            friendly_nameplates_restored=False,
+            state=state,
+        )
+
+    friendly_toggled = False
+    friendly_restored = False
+    started = runtime.clock()
+    deadline = started + max(1.0, float(wait_budget_s))
+    polls = 0
+    bars_seen = 0
+    close_in_steps = 0
+    attempts = []
+    res = None
+
+    def _matched_hover(s):
+        if s.get('dead') or s.get('combat'):
+            return False
+        if expected_hash is not None:
+            if s.get('cursor_name_hash') == expected_hash:
+                return True
+            if (s.get('mouseover_exists') and s.get('target_exists')
+                    and s.get('target_name_hash') == expected_hash
+                    and s.get('mouseover_guid') == s.get('target_guid')):
+                return True
+            return False
+        return bool(s.get('mouseover_exists') and not s.get('mouseover_dead'))
+
+    try:
+        if toggle_friendly_nameplates:
+            _send_friendly_nameplates_toggle(runtime, lease_type=lease_type, require_fresh=True)
+            friendly_toggled = True
+            runtime.sleep(0.25)
+
+        runtime.io.capture(runtime.telemetry.capture, 'patrol_npc_wait_start.png')
+        extra_scan = dict(scan_kwargs or {})
+
+        while runtime.running and runtime.clock() < deadline:
+            state = _read_advancing(runtime)
+            if state.get('dead') or state.get('combat') or state.get('game_menu'):
+                res = dict(
+                    ok=False,
+                    reason='interrupted_by_safety',
+                    npc_name=npc_name,
+                    polls=polls,
+                    bars_seen=bars_seen,
+                    attempts=attempts,
+                    friendly_nameplates_toggled=friendly_toggled,
+                    friendly_nameplates_restored=False,
+                    state=state,
+                )
+                break
+
+            img = runtime.telemetry.capture()
+            polls += 1
+            bars = scan_friendly_nameplate_bars(
+                img,
+                click_y_offsets=click_y_offsets,
+                **extra_scan,
+            ) if img is not None else []
+
+            if not bars:
+                rem = deadline - runtime.clock()
+                if rem <= 0:
+                    break
+                runtime.sleep(min(float(poll_interval_s), rem))
+                continue
+
+            bars_seen += len(bars)
+            interacted = False
+            for bar in bars:
+                if not runtime.running or runtime.clock() >= deadline:
+                    break
+                pts = bar.get('click_points') or tuple(
+                    (int(bar['x']), int(bar['y']) + int(dy)) for dy in click_y_offsets
+                )
+                for cx, cy in pts:
+                    rem = deadline - runtime.clock()
+                    if not runtime.running or rem <= 0.15:
+                        break
+                    raw_pt = screen_to_raw_ui(cx, cy)
+                    aim_res = aim_ui_point(
+                        raw_pt,
+                        read=lambda: _read_advancing(runtime),
+                        move_rel=runtime.move_mouse_rel,
+                        active=_active_ui(runtime),
+                        focus_check=lambda s: _matched_hover(s) or raw_cursor_near_point(raw_pt, 6.0)(s),
+                        tolerance=6.0,
+                        max_steps=20,
+                        budget=min(1.4, rem),
+                        strip_nudge=_strip_nudge(runtime),
+                        clock=runtime.clock,
+                        sleep=runtime.sleep,
+                    )
+                    aim_st = aim_res.state or state
+                    if aim_st.get('dead') or aim_st.get('combat') or aim_st.get('game_menu'):
+                        res = dict(
+                            ok=False,
+                            reason='interrupted_by_safety',
+                            npc_name=npc_name,
+                            polls=polls,
+                            bars_seen=bars_seen,
+                            attempts=attempts,
+                            friendly_nameplates_toggled=friendly_toggled,
+                            friendly_nameplates_restored=False,
+                            state=aim_st,
+                        )
+                        interacted = True
+                        break
+
+                    hover_matched = _matched_hover(aim_st)
+                    obs_hover_hash = aim_st.get('cursor_name_hash')
+                    wrong_npc = bool(
+                        expected_hash is not None
+                        and not hover_matched
+                        and obs_hover_hash not in (None, 0, expected_hash)
+                    )
+                    if wrong_npc:
+                        attempts.append(dict(
+                            poll=polls,
+                            bar=[bar['x'], bar['y'], bar['w'], bar['h']],
+                            point=[cx, cy],
+                            hover_matched=False,
+                            skipped='wrong_npc_hover',
+                            observed_cursor_hash=obs_hover_hash,
+                        ))
+                        continue
+
+                    ui_errors_before = int(aim_st.get('ui_errors', 0) or 0)
+                    runtime.click_mouse('right', hold_s=0.05)
+                    runtime.sleep(0.35)
+                    after = _read_advancing(runtime)
+                    run_ui_probe = bool(
+                        verify_dialog_via_ui_probe
+                        and (hover_matched or after.get('target_exists') or after.get('mouseover_exists'))
+                    )
+                    opened, dialog_kind, after = _detect_open_npc_dialog(
+                        runtime,
+                        after,
+                        expected_hash=expected_hash,
+                        prev_ui_errors=ui_errors_before,
+                        verify_ui_probe=run_ui_probe,
+                    )
+                    attempts.append(dict(
+                        poll=polls,
+                        bar=[bar['x'], bar['y'], bar['w'], bar['h']],
+                        point=[cx, cy],
+                        hover_matched=hover_matched,
+                        observed_cursor_hash=obs_hover_hash,
+                        clicked=True,
+                        opened=opened,
+                        dialog_kind=dialog_kind,
+                    ))
+                    if opened:
+                        res = dict(
+                            ok=True,
+                            reason='interacted',
+                            dialog_kind=dialog_kind,
+                            npc_name=npc_name,
+                            bar=dict(x=bar['x'], y=bar['y'], w=bar['w'], h=bar['h']),
+                            point=[cx, cy],
+                            hover_matched=hover_matched,
+                            polls=polls,
+                            bars_seen=bars_seen,
+                            attempts=attempts,
+                            elapsed_s=round(runtime.clock() - started, 2),
+                            friendly_nameplates_toggled=friendly_toggled,
+                            friendly_nameplates_restored=False,
+                            state=after,
+                        )
+                        interacted = True
+                        break
+                    # If right-clicking the matched NPC fired a UI error ("You need to be closer
+                    # to interact with that target."), turn toward the green bar and step ~3-4 yd closer.
+                    target_matched = bool(
+                        expected_hash is not None
+                        and after.get('target_exists')
+                        and after.get('target_name_hash') == expected_hash
+                    )
+                    if (
+                        (hover_matched or target_matched)
+                        and int(after.get('ui_errors', 0) or 0) > ui_errors_before
+                        and close_in_steps < 3
+                        and hasattr(runtime, 'send_key')
+                    ):
+                        from .constants import VK_A, VK_D, VK_W
+                        bar_cx = int(bar['x'])
+                        if bar_cx < 860:
+                            turn_s = min(0.45, max(0.12, (960 - bar_cx) / 1700.0))
+                            runtime.send_key(VK_A, True, require_fresh=False)
+                            runtime.sleep(turn_s)
+                            runtime.send_key(VK_A, False, require_fresh=False)
+                        elif bar_cx > 1060:
+                            turn_s = min(0.45, max(0.12, (bar_cx - 960) / 1700.0))
+                            runtime.send_key(VK_D, True, require_fresh=False)
+                            runtime.sleep(turn_s)
+                            runtime.send_key(VK_D, False, require_fresh=False)
+                        runtime.send_key(VK_W, True, require_fresh=False)
+                        runtime.sleep(0.55)
+                        runtime.send_key(VK_W, False, require_fresh=False)
+                        runtime.sleep(0.20)
+                        close_in_steps += 1
+                        break
+                if interacted:
+                    break
+            if res is not None:
+                break
+            rem = deadline - runtime.clock()
+            if rem <= 0:
+                break
+            runtime.sleep(min(float(poll_interval_s), rem))
+
+        if res is None:
+            res = dict(
+                ok=False,
+                reason='patrol_wait_timeout' if runtime.running else 'stopped',
+                npc_name=npc_name,
+                polls=polls,
+                bars_seen=bars_seen,
+                attempts=attempts,
+                elapsed_s=round(runtime.clock() - started, 2),
+                friendly_nameplates_toggled=friendly_toggled,
+                friendly_nameplates_restored=False,
+                state=runtime.latest or state,
+            )
+    finally:
+        if friendly_toggled:
+            try:
+                _send_friendly_nameplates_toggle(runtime, lease_type=lease_type, require_fresh=False)
+                runtime.sleep(0.15)
+                friendly_restored = True
+            except Exception:
+                friendly_restored = False
+            if res is not None:
+                res['friendly_nameplates_restored'] = friendly_restored
+
+    return res
+
+
 def repair_and_audit_at_merchant(runtime, *, npc_name='Kurran Steele',
                                  face_heading=1.10,
                                  scan_points=KURRAN_SCAN_POINTS,
@@ -647,8 +1078,19 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
                           train_interval_s=DEFAULT_TRAINER_CLICK_INTERVAL_S,
                           gossip_candidates=None,
                           spell_name=None, spell_rank=None,
+                          patrolling=False,
+                          patrol_wait_budget_s=55.0,
+                          patrol_poll_interval_s=0.35,
+                          patrol_click_y_offsets=DEFAULT_FRIENDLY_CLICK_Y_OFFSETS,
+                          patrol_toggle_friendly_nameplates=True,
+                          patrol_verify_dialog_via_ui_probe=True,
                           lease_type=TimedKey):
-    """Train all available spells by default; specify a client-localized name to train just one."""
+    """Train all available spells by default; specify a client-localized name to train just one.
+
+    When `patrolling=True` (e.g. Theramore Mage Tower trainer `Horace Alder`), uses
+    `interact_patrolling_friendly_npc` (Shift+V friendly green nameplate wait + right-click
+    below bar with guaranteed `finally` Shift+V restore) instead of static blind scanning.
+    """
     if spell_name is not None:
         spell_name = _trainer_term(spell_name)
     if spell_rank is not None:
@@ -658,13 +1100,25 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
     if npc_name.casefold() == IRONFORGE_TRAINER.casefold():
         gossip_candidates = IRONFORGE_TRAINER_GOSSIP
     rec = dict(result='init', npc_name=npc_name, interact=None, gossip=None, trained=[], queries=[], close=None)
-    inter = rec['interact'] = interact_with_target_npc(
-        runtime,
-        npc_name,
-        face_heading=face_heading,
-        scan_points=scan_points,
-        lease_type=lease_type,
-    )
+    if patrolling:
+        inter = rec['interact'] = interact_patrolling_friendly_npc(
+            runtime,
+            npc_name,
+            wait_budget_s=patrol_wait_budget_s,
+            poll_interval_s=patrol_poll_interval_s,
+            click_y_offsets=patrol_click_y_offsets,
+            toggle_friendly_nameplates=patrol_toggle_friendly_nameplates,
+            verify_dialog_via_ui_probe=patrol_verify_dialog_via_ui_probe,
+            lease_type=lease_type,
+        )
+    else:
+        inter = rec['interact'] = interact_with_target_npc(
+            runtime,
+            npc_name,
+            face_heading=face_heading,
+            scan_points=scan_points,
+            lease_type=lease_type,
+        )
     if not inter['ok']:
         rec['result'] = 'interact_' + inter['reason']
         rec['final'] = inter.get('state', runtime.latest)
@@ -674,14 +1128,19 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
 
     # Click "I am interested in mage training." supporting GossipTitleButton1..4
     # (0 quests -> Btn1, 1 quest -> Btn3, 2 quests e.g. Lv20 -> Btn4, fallback Btn2).
-    runtime.phase('town_open_trainer')
-    gossip_res, gossip_attempts = _open_trainer_gossip(runtime, gossip_candidates=gossip_candidates)
-    rec['gossip_attempts'] = gossip_attempts
-    rec['gossip'] = gossip_res
-    if not gossip_res or not gossip_res['ok']:
-        rec['result'] = 'gossip_button_not_focused'
-        rec['final'] = _read_advancing(runtime)
-        return rec
+    # If patrolling interaction already confirmed ClassTrainerFrame directly, skip gossip.
+    if inter.get('dialog_kind') == 'trainer':
+        rec['gossip_attempts'] = []
+        rec['gossip'] = dict(ok=True, reason='trainer_frame_already_open')
+    else:
+        runtime.phase('town_open_trainer')
+        gossip_res, gossip_attempts = _open_trainer_gossip(runtime, gossip_candidates=gossip_candidates)
+        rec['gossip_attempts'] = gossip_attempts
+        rec['gossip'] = gossip_res
+        if not gossip_res or not gossip_res['ok']:
+            rec['result'] = 'gossip_button_not_focused'
+            rec['final'] = _read_advancing(runtime)
+            return rec
 
     runtime.sleep(0.45)
     runtime.io.capture(runtime.telemetry.capture, 'trainer_list_before.png')
@@ -914,7 +1373,7 @@ INNKEEPER_PROFILES = {
 
 @dataclass(frozen=True)
 class FlightMasterSpec:
-    """Declarative specification for a Flight Master / Taxi node unlock location."""
+    """Declarative specification for a Flight Master / Taxi node unlock & flight location."""
     key: str
     npc_name: str
     node_name: str
@@ -929,13 +1388,62 @@ class FlightMasterSpec:
     walk_out: tuple = ()
     close_candidates: tuple = UIPARENT_TAXI_CLOSE_CANDIDATES
     escape_target_xy: tuple = (0.1010, 0.5962)
+    map_id: int = 0
+    zone_hash: int = None
+    map_ui_xy: tuple = ()
 
 
+# Alliance Flight Master profiles verified directly against local `acore_world.creature`
+# and `TaxiNodes.dbc` (WotLK 3.3.5a).
 FLIGHT_MASTER_PROFILES = {
+    'stormwind': FlightMasterSpec(
+        key='stormwind',
+        npc_name='Dungar Longdrink',
+        node_name='Stormwind, Elwynn',
+        taxi_node_id=2,
+        zone='stormwind',
+        world_xyz=(-8835.76, 490.084, 109.699),
+        npc_xy=(0.7095, 0.7251),
+        stand_xy=(0.7100, 0.7248),
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=HASH_ZONE_STORMWIND,
+    ),
+    'sentinel_hill': FlightMasterSpec(
+        key='sentinel_hill',
+        npc_name='Thor',
+        node_name='Sentinel Hill, Westfall',
+        taxi_node_id=4,
+        zone='westfall',
+        world_xyz=(-10628.3, 1037.27, 34.192),
+        npc_xy=(),
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=HASH_ZONE_WESTFALL,
+    ),
+    'lakeshire': FlightMasterSpec(
+        key='lakeshire',
+        npc_name='Ariena Stormfeather',
+        node_name='Lakeshire, Redridge',
+        taxi_node_id=5,
+        zone='redridge',
+        world_xyz=(-9435.21, -2234.88, 69.188),
+        npc_xy=(),
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=None,
+    ),
     'ironforge': FlightMasterSpec(
-        key='ironforge', npc_name='Gryth Thurden', node_name='Ironforge, Dun Morogh',
-        taxi_node_id=6, zone='ironforge', world_xyz=(-4821.1, -1152.4, 502.3),
-        npc_xy=(0.5550, 0.4774), escape_target_xy=(),
+        key='ironforge',
+        npc_name='Gryth Thurden',
+        node_name='Ironforge, Dun Morogh',
+        taxi_node_id=6,
+        zone='ironforge',
+        world_xyz=(-4821.1, -1152.4, 502.3),
+        npc_xy=(0.5550, 0.4774),
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=HASH_ZONE_IRONFORGE,
     ),
     'menethil': FlightMasterSpec(
         key='menethil',
@@ -952,7 +1460,86 @@ FLIGHT_MASTER_PROFILES = {
         walk_out=MENETHIL_FLIGHT_MASTER_TO_PLAZA,
         close_candidates=UIPARENT_TAXI_CLOSE_CANDIDATES,
         escape_target_xy=(0.1010, 0.5962),
+        map_id=0,
+        zone_hash=HASH_ZONE_WETLANDS,
     ),
+    'darkshire': FlightMasterSpec(
+        key='darkshire',
+        npc_name='Felicia Maline',
+        node_name='Darkshire, Duskwood',
+        taxi_node_id=12,
+        zone='duskwood',
+        world_xyz=(-10513.8, -1258.79, 41.514),
+        npc_xy=(0.7749, 0.4429),
+        stand_xy=(0.7745, 0.4435),
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=HASH_ZONE_DUSKWOOD,
+    ),
+    'booty_bay': FlightMasterSpec(
+        key='booty_bay',
+        npc_name='Gyll',
+        node_name='Booty Bay, Stranglethorn',
+        taxi_node_id=19,
+        zone='stranglethorn',
+        world_xyz=(-14477.9, 464.101, 36.466),
+        npc_xy=(0.2753, 0.7779),
+        stand_xy=(0.2755, 0.7774),
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=HASH_ZONE_STRANGLETHORN,
+    ),
+    'theramore': FlightMasterSpec(
+        key='theramore',
+        npc_name='Baldruc',
+        node_name='Theramore, Dustwallow Marsh',
+        taxi_node_id=32,  # TaxiNodes.dbc ID 32 -> taximask word 0 bit 31
+        zone='dustwallow',
+        world_xyz=(-3828.88, -4517.51, 10.744),
+        npc_xy=(0.6748, 0.5130),
+        stand_xy=(0.6749, 0.5142),
+        escape_target_xy=(),
+        map_id=1,
+        zone_hash=HASH_ZONE_DUSTWALLOW,
+    ),
+    'gadgetzan': FlightMasterSpec(
+        key='gadgetzan',
+        npc_name='Bera Stonehammer',
+        node_name='Gadgetzan, Tanaris',
+        taxi_node_id=39,  # TaxiNodes.dbc ID 39 -> taximask word 1 bit 6 (1 << 6 = 64)
+        zone='tanaris',
+        world_xyz=(-7224.87, -3738.21, 8.484),
+        npc_xy=(0.5101, 0.2934),
+        stand_xy=(0.5100, 0.2938),
+        escape_target_xy=(),
+        map_id=1,
+        zone_hash=HASH_ZONE_TANARIS,
+    ),
+    'rebel_camp': FlightMasterSpec(
+        key='rebel_camp',
+        npc_name='Nizzle',
+        node_name='Rebel Camp, Stranglethorn Vale',
+        taxi_node_id=195,  # TaxiNodes.dbc ID 195 -> taximask word 6 bit 2 (1 << 2 = 4)
+        zone='stranglethorn',
+        world_xyz=(-11340.5, -219.14, 75.214),
+        npc_xy=(0.3824, 0.0404),
+        stand_xy=(0.3822, 0.0410),
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=HASH_ZONE_STRANGLETHORN,
+    ),
+}
+
+_FLIGHT_MASTER_ALIASES = {
+    'wetlands': 'menethil',
+    'menethil_harbor': 'menethil',
+    'stranglethorn': 'rebel_camp',
+    'stv': 'rebel_camp',
+    'dustwallow': 'theramore',
+    'tanaris': 'gadgetzan',
+    'duskwood': 'darkshire',
+    'redridge': 'lakeshire',
+    'westfall': 'sentinel_hill',
 }
 
 
@@ -965,8 +1552,9 @@ def register_flight_master_profile(spec):
 
 
 def get_flight_master_profile(key):
-    """Lookup a registered `FlightMasterSpec` by case-insensitive key."""
+    """Lookup a registered `FlightMasterSpec` by case-insensitive key or alias."""
     norm = str(key or '').strip().lower()
+    norm = _FLIGHT_MASTER_ALIASES.get(norm, norm)
     if norm not in FLIGHT_MASTER_PROFILES:
         known = ', '.join(sorted(FLIGHT_MASTER_PROFILES))
         raise KeyError(f'unknown flight master profile {key!r}; known: {known}')
@@ -976,6 +1564,99 @@ def get_flight_master_profile(key):
 def list_flight_master_profiles():
     """Return sorted registered flight master profile keys."""
     return tuple(sorted(FLIGHT_MASTER_PROFILES))
+
+
+def resolve_flight_master_profile(profile_or_key_or_node_id):
+    """Resolve a `FlightMasterSpec`, profile key/alias, integer `taxi_node_id`, or `node_name`."""
+    if isinstance(profile_or_key_or_node_id, FlightMasterSpec):
+        return profile_or_key_or_node_id
+    if isinstance(profile_or_key_or_node_id, int) and not isinstance(profile_or_key_or_node_id, bool):
+        for spec in FLIGHT_MASTER_PROFILES.values():
+            if int(spec.taxi_node_id) == int(profile_or_key_or_node_id):
+                return spec
+        raise KeyError(f'unknown taxi_node_id {profile_or_key_or_node_id!r}')
+    raw = str(profile_or_key_or_node_id or '').strip()
+    if not raw:
+        raise KeyError('empty flight master profile identifier')
+    low = raw.lower()
+    if low in FLIGHT_MASTER_PROFILES:
+        return FLIGHT_MASTER_PROFILES[low]
+    if low in _FLIGHT_MASTER_ALIASES and _FLIGHT_MASTER_ALIASES[low] in FLIGHT_MASTER_PROFILES:
+        return FLIGHT_MASTER_PROFILES[_FLIGHT_MASTER_ALIASES[low]]
+    if low.isdigit():
+        return resolve_flight_master_profile(int(low))
+    # Exact node_name or npc_name match
+    for spec in FLIGHT_MASTER_PROFILES.values():
+        if spec.node_name.lower() == low or spec.npc_name.lower() == low:
+            return spec
+    # Unique case-insensitive prefix / substring match on node_name
+    matches = [spec for spec in FLIGHT_MASTER_PROFILES.values() if low in spec.node_name.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    known = ', '.join(sorted(FLIGHT_MASTER_PROFILES))
+    raise KeyError(f'unknown flight master profile {profile_or_key_or_node_id!r}; known: {known}')
+
+
+def detect_nearest_flight_master(state, *, max_distance_yd=None):
+    """Return `(spec, distance_yd)` for the closest registered Flight Master in `state`'s zone."""
+    if not state:
+        return None, None
+    zh = state.get('zone_hash')
+    px, py = state.get('pos_x'), state.get('pos_y')
+    candidates = [spec for spec in FLIGHT_MASTER_PROFILES.values() if zh and spec.zone_hash == zh]
+    if not candidates:
+        return None, None
+    if len(candidates) == 1 and (px is None or py is None):
+        return candidates[0], None
+    best_spec = None
+    best_dist = None
+    for spec in candidates:
+        dist = None
+        if zh in ZONE_WORLD_MAP_BOUNDS and spec.world_xyz and px is not None and py is not None:
+            wx, wy = zone_norm_to_world(px, py, zh)
+            dist = math.hypot(wx - float(spec.world_xyz[0]), wy - float(spec.world_xyz[1]))
+        elif spec.npc_xy and px is not None and py is not None:
+            ratio = zone_xy_ratio(zh)
+            dist = math.hypot((px - spec.npc_xy[0]) / max(ratio, 1e-6), py - spec.npc_xy[1]) * 1000.0
+        if dist is None:
+            if best_spec is None:
+                best_spec = spec
+            continue
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_spec = spec
+    if best_spec is None:
+        return None, None
+    if max_distance_yd is not None and best_dist is not None and best_dist > float(max_distance_yd):
+        return None, round(best_dist, 2)
+    return best_spec, (round(best_dist, 2) if best_dist is not None else None)
+
+
+def _flight_master_world_dist_yd(state, spec):
+    zh = state.get('zone_hash')
+    px, py = state.get('pos_x'), state.get('pos_y')
+    if zh and zh in ZONE_WORLD_MAP_BOUNDS and spec.world_xyz and px is not None and py is not None:
+        if spec.zone_hash is None or zh == spec.zone_hash:
+            wx, wy = zone_norm_to_world(px, py, zh)
+            return math.hypot(wx - float(spec.world_xyz[0]), wy - float(spec.world_xyz[1]))
+    return None
+
+
+def _flight_master_dynamic_heading(state, spec):
+    if spec is None:
+        return None
+    if spec.face_heading is not None:
+        return spec.face_heading
+    zh = state.get('zone_hash')
+    px, py = state.get('pos_x'), state.get('pos_y')
+    if px is None or py is None:
+        return None
+    npc_norm = spec.npc_xy
+    if not npc_norm and zh in ZONE_WORLD_MAP_BOUNDS and spec.world_xyz and (spec.zone_hash is None or zh == spec.zone_hash):
+        npc_norm = world_to_zone_norm(spec.world_xyz[0], spec.world_xyz[1], zh)
+    if not npc_norm:
+        return None
+    return heading_to((px, py), npc_norm, zone_xy_ratio(zh))
 
 
 def taxi_node_is_unlocked(taximask, taxi_node_id):
@@ -997,13 +1678,15 @@ def taxi_node_is_unlocked(taximask, taxi_node_id):
 def unlock_flight_master(runtime, *, node='menethil', spec=None,
                          npc_name=None, face_heading=None,
                          scan_points=None, close_candidates=None,
-                         close_after=True, audit_taxi=True,
+                         close_after=True, audit_taxi=False,
                          close_budget=2.5,
                          lease_type=TimedKey):
     """Interact with a Flight Master to unlock the flight path node and cleanly close `TaxiFrame`.
 
     In WotLK 3.3.5a, right-clicking a Flight Master opens `TaxiFrame` and immediately unlocks
     their `TaxiNodes.dbc` node server-side (`characters.taximask`). Never presses `Esc`.
+    Defaults to zero chat typing (`audit_taxi=False`); verifies `TaxiFrame` natively via
+    Protocol v21 `taxi_frame_shown` when available, or via verified `TaxiCloseButton` click.
     """
     profile = spec
     if profile is None and node is not None:
@@ -1027,6 +1710,8 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
         interact=None,
         gossip_fallback=None,
         taxi_frame_verified=False,
+        taxi_node_count=0,
+        taxi_verified_via=None,
         queries=[],
         close=None,
         close_attempts=[],
@@ -1047,8 +1732,24 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
     runtime.sleep(0.55)
     runtime.io.capture(runtime.telemetry.capture, 'flight_master_taxi.png')
 
+    # Zero-chat native v21 telemetry check for TaxiFrame / GossipFrame taxi button.
+    st_open = _read_advancing(runtime)
+    native_gossip_btn = None
+    if st_open.get('taxi_frame_shown'):
+        rec['taxi_frame_verified'] = True
+        rec['taxi_node_count'] = int(st_open.get('taxi_node_count') or 0)
+        rec['taxi_verified_via'] = 'native_v21'
+    elif (st_open.get('taxi_gossip_shown')
+          and int(st_open.get('gossip_taxi_index') or 0) > 0
+          and int(st_open.get('gossip_taxi_x') or 0) > 0
+          and int(st_open.get('gossip_taxi_y') or 0) > 0):
+        native_gossip_btn = (
+            int(st_open['gossip_taxi_index']),
+            (int(st_open['gossip_taxi_x']), int(st_open['gossip_taxi_y'])),
+        )
+
     if audit_taxi:
-        st_audit = _read_advancing(runtime)
+        st_audit = st_open
         if not st_audit.get('dead') and not st_audit.get('combat'):
             q = send_chat_command(
                 runtime,
@@ -1073,15 +1774,28 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
             if cand['ok']:
                 rec['close'] = cand
                 rec['taxi_frame_verified'] = True
+                if not rec['taxi_verified_via']:
+                    rec['taxi_verified_via'] = 'close_button'
                 break
-        if not rec['taxi_frame_verified']:
+        if rec['close'] is None and (not rec['taxi_frame_verified'] or native_gossip_btn is not None):
             # If the NPC opened GossipFrame instead of TaxiFrame directly (e.g. quest gossip),
-            # try clicking GossipTitleButton1 and then closing TaxiFrame.
-            g_res = click_named_button(runtime, UIPARENT_GOSSIP_BTN_1, 'GossipTitleButton1', budget=2.5)
+            # prefer native v21 gossip button coordinates, else fall back to GossipTitleButton1.
+            if native_gossip_btn is not None:
+                g_idx, g_raw = native_gossip_btn
+                g_res = click_named_button(
+                    runtime, g_raw, f'GossipTitleButton{g_idx}', coord_space='raw', budget=2.5,
+                )
+            else:
+                g_res = click_named_button(runtime, UIPARENT_GOSSIP_BTN_1, 'GossipTitleButton1', budget=2.5)
             rec['gossip_fallback'] = g_res
             if g_res['ok']:
                 runtime.sleep(0.45)
                 runtime.io.capture(runtime.telemetry.capture, 'flight_master_taxi_after_gossip.png')
+                st_after_gossip = _read_advancing(runtime)
+                if st_after_gossip.get('taxi_frame_shown'):
+                    rec['taxi_frame_verified'] = True
+                    rec['taxi_node_count'] = int(st_after_gossip.get('taxi_node_count') or 0)
+                    rec['taxi_verified_via'] = 'native_v21_after_gossip'
                 for pt in eff_close:
                     cand = click_named_button(runtime, pt, 'TaxiCloseButton', budget=close_budget)
                     rec['close_attempts'].append(dict(
@@ -1094,6 +1808,8 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
                     if cand['ok']:
                         rec['close'] = cand
                         rec['taxi_frame_verified'] = True
+                        if not rec['taxi_verified_via']:
+                            rec['taxi_verified_via'] = 'close_button_after_gossip'
                         break
         runtime.sleep(0.25)
 
@@ -1102,14 +1818,396 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
     return rec
 
 
-def fly_to_taxi_node(runtime, *, from_node, dest_name, wait_for_arrival=False,
-                     takeoff_timeout=8.0, arrival_timeout=240.0):
-    """Board from beside a registered flight master using observed UI controls."""
-    profile = get_flight_master_profile(from_node)
-    dest_name = dest_name.strip()
-    _taxi_lua_name(dest_name)  # Validate before any client interaction.
-    rec = dict(result='preflight_rejected', from_node=profile.key, dest_name=dest_name)
+def discover_flight_path(
+    runtime,
+    profile,
+    *,
+    walk_to_npc=True,
+    nav3d=None,
+    approach_route=None,
+    interact_distance_yd=5.5,
+    arrival_yd=3.0,
+    walk_timeout=60.0,
+    close_after=True,
+    audit_taxi=False,
+    scan_points=None,
+    close_candidates=None,
+    lease_type=TimedKey,
+):
+    """Walk to a Flight Master (if not already within interact range) and open TaxiFrame to unlock the node.
+
+    Adheres strictly to HR-005 & HR-017:
+      - Zero blind `time.sleep`; aborts immediately if `combat` or `dead` appears.
+      - Never sends `Esc` or any forbidden chord (closes `TaxiFrame` via verified `TaxiCloseButton`).
+      - Reusable across all registered `FLIGHT_MASTER_PROFILES` by key, alias, `taxi_node_id`, or `FlightMasterSpec`.
+    """
+    spec = resolve_flight_master_profile(profile)
+    st = _read_advancing(runtime)
+    rec = dict(
+        ok=False,
+        result='init',
+        profile_key=spec.key,
+        taxi_node_id=spec.taxi_node_id,
+        npc_name=spec.npc_name,
+        node_name=spec.node_name,
+        walked=False,
+        walk_legs=[],
+        unlock=None,
+        final=st,
+    )
+    if st.get('dead') or st.get('combat'):
+        rec['result'] = 'dead_or_combat'
+        return rec
+
+    dist_yd = _flight_master_world_dist_yd(st, spec)
+    rec['start_distance_yd'] = round(dist_yd, 2) if dist_yd is not None else None
+
+    if walk_to_npc:
+        need_walk = False
+        if dist_yd is not None:
+            need_walk = dist_yd > float(interact_distance_yd)
+        elif spec.npc_xy and st.get('pos_x') is not None and st.get('pos_y') is not None:
+            zh = st.get('zone_hash')
+            ratio = zone_xy_ratio(zh)
+            norm_d = math.hypot((st['pos_x'] - spec.npc_xy[0]) / max(ratio, 1e-6), st['pos_y'] - spec.npc_xy[1])
+            need_walk = norm_d > yards_to_norm_radius(interact_distance_yd, zh)
+
+        if need_walk:
+            zh = st.get('zone_hash')
+            wps = list(approach_route or spec.approach_route or ())
+            if not wps:
+                target_norm = spec.stand_xy or spec.npc_xy
+                if not target_norm and zh in ZONE_WORLD_MAP_BOUNDS and spec.world_xyz:
+                    target_norm = world_to_zone_norm(spec.world_xyz[0], spec.world_xyz[1], zh)
+                if target_norm:
+                    if nav3d is not None and zh in ZONE_WORLD_MAP_BOUNDS:
+                        plan = nav3d.plan_path_norm(
+                            xy(st),
+                            target_norm,
+                            zh,
+                            max_slope_deg=44.0,
+                            epsilon_yd=1.5,
+                        )
+                        if plan.get('ok') and plan.get('waypoints_norm'):
+                            wps = list(plan['waypoints_norm'][1:]) or [target_norm]
+                        else:
+                            wps = [target_norm]
+                    else:
+                        wps = [target_norm]
+
+            if wps:
+                rec['walked'] = True
+                runtime.phase('town_walk_to_flight_master')
+                for idx, wp in enumerate(wps):
+                    st = _read_advancing(runtime)
+                    if st.get('dead') or st.get('combat'):
+                        rec['result'] = 'walk_interrupted_combat_or_dead'
+                        rec['final'] = st
+                        return rec
+                    is_last = (idx == len(wps) - 1)
+                    arr_r = yards_to_norm_radius(arrival_yd if is_last else max(arrival_yd, 3.5), zh)
+                    wres = walk_to_waypoint(
+                        wp,
+                        st,
+                        read=runtime.read,
+                        send=runtime.send_key,
+                        allowed=lambda s: runtime.running and not s.get('dead') and not s.get('combat'),
+                        arrival_radius=arr_r,
+                        xy_ratio=zone_xy_ratio(zh),
+                        timeout=walk_timeout,
+                        detour_strafe=True,
+                        nav3d=nav3d,
+                        zone_hash=zh,
+                    )
+                    rec['walk_legs'].append(dict(idx=idx, reached=wres.reached, reason=wres.reason))
+                    if not wres.reached:
+                        rec['result'] = 'walk_failed_' + str(wres.reason)
+                        rec['final'] = wres.state
+                        return rec
+
+    st = _read_advancing(runtime)
+    if st.get('dead') or st.get('combat'):
+        rec['result'] = 'dead_or_combat'
+        rec['final'] = st
+        return rec
+
+    eff_heading = _flight_master_dynamic_heading(st, spec)
+    unlock_res = unlock_flight_master(
+        runtime,
+        spec=spec,
+        face_heading=eff_heading,
+        scan_points=scan_points,
+        close_candidates=close_candidates,
+        close_after=close_after,
+        audit_taxi=audit_taxi,
+        lease_type=lease_type,
+    )
+    rec['unlock'] = unlock_res
+    rec['final'] = unlock_res.get('final', st)
+    rec['result'] = unlock_res.get('result', 'unlock_failed')
+    rec['ok'] = rec['result'] == 'unlocked'
+    return rec
+
+
+def _has_native_taxi_telemetry(state):
+    """True when the frame carries Protocol v21 read-only TaxiFrame/Gossip telemetry."""
+    if not state:
+        return False
+    return bool(
+        state.get('taxi_telemetry')
+        or (state.get('protocol') or 0) >= 21
+        or state.get('taxi_frame_shown')
+        or state.get('taxi_gossip_shown')
+    )
+
+
+def _normalize_map_ui_candidates(points):
+    """Normalize a single `(x, y)` pair or sequence of `(x, y)` candidates to a tuple of pairs."""
+    if not points:
+        return ()
+    if (isinstance(points, (tuple, list)) and len(points) == 2
+            and isinstance(points[0], (int, float))
+            and isinstance(points[1], (int, float))):
+        return ((float(points[0]), float(points[1])),)
+    out = []
+    for pt in points:
+        if isinstance(pt, (tuple, list)) and len(pt) == 2:
+            out.append((float(pt[0]), float(pt[1])))
+    return tuple(out)
+
+
+def _probe_taxi_control_native(runtime, dest_hash, *, origin_hash=None,
+                               state_guard=None, timeout=2.5):
+    """Locate target `TaxiButtonN` or `GossipTitleButtonN` purely from Protocol v21 pixels.
+
+    Zero chat commands, zero protected calls. Polls advancing frames while the Lua probe's
+    carousel cycles through `REACHABLE`/`CURRENT` taxi nodes (<0.5s full sweep).
+    Returns `(kind, index, (raw_x, raw_y), meta)` where `kind`: 1=TaxiButton, 2=GossipButton, 0=none.
+    """
+    deadline = runtime.clock() + float(timeout)
+    seen_slots = {}
+    saw_taxi_frame = False
+    origin_verified = False
+    node_count = 0
+    frames_seen = 0
+    while runtime.running:
+        st = _read_advancing(runtime)
+        frames_seen += 1
+        if state_guard is not None and not state_guard(st):
+            return 0, 0, None, dict(
+                method='native_v21',
+                reason='state_guard_failed',
+                frames=frames_seen,
+                seen_slots=len(seen_slots),
+            )
+        if st.get('taxi_gossip_shown'):
+            g_idx = int(st.get('gossip_taxi_index') or 0)
+            gx = int(st.get('gossip_taxi_x') or 0)
+            gy = int(st.get('gossip_taxi_y') or 0)
+            if g_idx > 0 and gx > 0 and gy > 0:
+                return 2, g_idx, (gx, gy), dict(
+                    method='native_v21',
+                    reason='gossip_taxi_found',
+                    frames=frames_seen,
+                )
+        if st.get('taxi_frame_shown'):
+            saw_taxi_frame = True
+            node_count = max(node_count, int(st.get('taxi_node_count') or 0))
+            slot_idx = int(st.get('taxi_slot_index') or 0)
+            slot_kind = int(st.get('taxi_slot_kind') or 0)
+            slot_hash = int(st.get('taxi_slot_name_hash') or 0)
+            sx = int(st.get('taxi_slot_x') or 0)
+            sy = int(st.get('taxi_slot_y') or 0)
+            if slot_idx > 0:
+                seen_slots[slot_idx] = (slot_kind, slot_hash, sx, sy)
+                if origin_hash is not None and slot_kind == 2 and slot_hash == origin_hash:
+                    origin_verified = True
+                # Accept REACHABLE (kind==1) or unspecified minimal mock (kind==0);
+                # explicitly reject CURRENT (kind==2) and DISTANT (kind==3).
+                if slot_hash == dest_hash and sx > 0 and sy > 0 and slot_kind not in (2, 3):
+                    return 1, slot_idx, (sx, sy), dict(
+                        method='native_v21',
+                        reason='destination_matched',
+                        node_count=node_count,
+                        seen_slots=len(seen_slots),
+                        origin_verified=origin_verified,
+                        frames=frames_seen,
+                    )
+        if runtime.clock() >= deadline:
+            break
+        runtime.sleep(0.035)
+    return 0, 0, None, dict(
+        method='native_v21',
+        reason='destination_not_in_carousel' if saw_taxi_frame else 'taxi_frame_not_shown',
+        node_count=node_count,
+        seen_slots=len(seen_slots),
+        origin_verified=origin_verified,
+        frames=frames_seen,
+    )
+
+
+_TAXI_BUTTON_HASH_TO_INDEX = {
+    name_hash(f'TaxiButton{idx}'): idx for idx in range(1, 65)
+}
+
+
+def _click_taxi_button_v20_fallback(runtime, candidates, *, coord_space='uiparent',
+                                    state_guard=None, budget=4.0,
+                                    expected_button_index=None):
+    """Zero-chat v20 fallback: aim fixed `map_ui_xy` and click only when `mouse_focus_hash`
+    matches `djb2_16(f'TaxiButton{idx}')`.
+    """
+    if expected_button_index is not None:
+        idx = int(expected_button_index)
+        allowed_hashes = {name_hash(f'TaxiButton{idx}'): idx}
+    else:
+        allowed_hashes = _TAXI_BUTTON_HASH_TO_INDEX
+
+    cur_state = _read_advancing(runtime)
+    attempts = []
+    for pt in candidates:
+        if coord_space == 'uiparent':
+            raw_xy = uiparent_to_raw_ui(*pt, cur_state)
+        elif coord_space == 'raw':
+            raw_xy = (float(pt[0]), float(pt[1]))
+        else:
+            raw_xy = screen_to_raw_ui(*pt)
+        res = aim_and_click(
+            raw_xy,
+            read=lambda: _read_advancing(runtime),
+            move_rel=runtime.move_mouse_rel,
+            click=lambda: runtime.click_mouse('left', hold_s=0.05),
+            active=_active_ui(runtime),
+            focus_check=lambda s: (
+                s.get('mouse_focus_hash') in allowed_hashes
+                and not s.get('combat')
+                and not s.get('dead')
+                and (state_guard is None or state_guard(s))
+            ),
+            tolerance=3.5,
+            max_steps=38,
+            budget=budget,
+            strip_nudge=_strip_nudge(runtime),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+        )
+        obs_hash = res.state.get('mouse_focus_hash') if res.state else None
+        matched_idx = allowed_hashes.get(obs_hash)
+        attempts.append(dict(
+            point=list(pt),
+            target_raw=list(raw_xy),
+            ok=res.ok,
+            reason=res.reason,
+            observed_hash=obs_hash,
+            button_index=matched_idx,
+            steps=res.steps,
+        ))
+        if res.ok and matched_idx is not None:
+            return dict(
+                ok=True,
+                reason=res.reason,
+                button_name=f'TaxiButton{matched_idx}',
+                button_index=matched_idx,
+                expected_hash=obs_hash,
+                observed_hash=obs_hash,
+                target_raw=list(raw_xy),
+                steps=res.steps,
+                clicked=res.clicked,
+                state=res.state,
+                method='v20_map_ui_xy',
+                attempts=attempts,
+            )
+    return dict(
+        ok=False,
+        reason='taxi_button_focus_not_matched',
+        method='v20_map_ui_xy',
+        attempts=attempts,
+    )
+
+
+def fly_to_taxi_node(
+    runtime,
+    dest_name_or_node_id=None,
+    *,
+    from_node=None,
+    dest_name=None,
+    wait_for_arrival=None,
+    takeoff_timeout=8.0,
+    arrival_timeout=360.0,
+    already_open=False,
+    walk_to_origin=False,
+    nav3d=None,
+    strict_dest_zone=False,
+    allow_chat_probe=False,
+    map_ui_xy=None,
+    map_ui_coord_space='uiparent',
+    taxi_probe_timeout=2.5,
+):
+    """Board from beside a Flight Master, select target taxi route, and safely wait for arrival.
+
+    Supports both:
+      - `fly_to_taxi_node(rt, 'gadgetzan')` / `fly_to_taxi_node(rt, 39)` / `fly_to_taxi_node(rt, 'Gadgetzan, Tanaris', from_node='theramore')`
+      - Legacy `fly_to_taxi_node(rt, from_node='ironforge', dest_name='Menethil Harbor, Wetlands', wait_for_arrival=...)`
+
+    Zero-chat by default (Scheme A):
+      1. Primary: reads Protocol v21 native read-only pixel strip (`taxi_frame_shown` + carousel
+         `taxi_slot_name_hash` / `gossip_taxi_*`) to locate exact `(taxi_slot_x, taxi_slot_y)` and
+         clicks `TaxiButton{index}` with 0 chat typing.
+      2. v20 fallback: when running against a v20 probe (before `/reload`), degrades to fixed
+         `map_ui_xy` (from argument or `FLIGHT_MASTER_PROFILES`) gated strictly by
+         `mouse_focus_hash == djb2_16(f'TaxiButton{idx}')` (still 0 chat typing).
+      3. Legacy `_TaxiControlProbe(scanner_mode='chat_run')` is only used if the caller explicitly
+         passes `allow_chat_probe=True`.
+
+    Never uses blind sleep or forbidden chords; every takeoff/arrival poll verifies advancing
+    telemetry frames, player GUID continuity, and non-combat/alive safety guards.
+    """
+    raw_dest = dest_name if dest_name is not None else dest_name_or_node_id
+    if raw_dest is None:
+        raise ValueError('destination must be provided via dest_name_or_node_id or dest_name')
+
+    if wait_for_arrival is None:
+        wait_for_arrival = (dest_name_or_node_id is not None and dest_name is None)
+
+    dest_profile = None
+    if isinstance(raw_dest, (FlightMasterSpec, int)) and not isinstance(raw_dest, bool):
+        dest_profile = resolve_flight_master_profile(raw_dest)
+        resolved_dest_name = dest_profile.node_name
+    else:
+        dest_str = str(raw_dest).strip()
+        try:
+            dest_profile = resolve_flight_master_profile(dest_str)
+            resolved_dest_name = dest_profile.node_name
+        except KeyError:
+            resolved_dest_name = dest_str
+
+    _taxi_lua_name(resolved_dest_name)  # Validate before any client interaction.
+
     start = _read_advancing(runtime)
+    if from_node is not None:
+        profile = resolve_flight_master_profile(from_node)
+    else:
+        profile, _det_dist = detect_nearest_flight_master(start)
+        if profile is None:
+            return dict(
+                ok=False,
+                result='origin_flight_master_unknown',
+                from_node=None,
+                dest_name=resolved_dest_name,
+                dest_node_id=dest_profile.taxi_node_id if dest_profile else None,
+                final=start,
+            )
+
+    rec = dict(
+        ok=False,
+        result='preflight_rejected',
+        from_node=profile.key,
+        from_node_id=profile.taxi_node_id,
+        dest_name=resolved_dest_name,
+        dest_node_id=dest_profile.taxi_node_id if dest_profile else None,
+        probe_mode=None,
+        final=start,
+    )
     guid = start.get('player_guid')
 
     def safe(state):
@@ -1122,46 +2220,146 @@ def fly_to_taxi_node(runtime, *, from_node, dest_name, wait_for_arrival=False,
 
     if not stationary(start) or not start.get('zone_hash'):
         return rec
-    inter = rec['interact'] = unlock_flight_master(
-        runtime, spec=profile, close_after=False, audit_taxi=False)
-    if inter['result'] != 'unlocked':
-        rec['result'] = inter['result']
-        return rec
 
-    probe = _TaxiControlProbe(runtime, scanner_mode='chat_run')
-    try:
-        setup = probe.setup()
-        if not setup['ok']:
-            rec.update(result='taxi_probe_failed', reason=setup['reason'])
+    inter = None
+    if not already_open:
+        if walk_to_origin:
+            inter = rec['interact'] = discover_flight_path(
+                runtime,
+                profile,
+                walk_to_npc=True,
+                nav3d=nav3d,
+                close_after=False,
+                audit_taxi=False,
+            )
+        else:
+            unlock_kw = dict(spec=profile, close_after=False, audit_taxi=False)
+            if profile.face_heading is None:
+                dyn_hdg = _flight_master_dynamic_heading(start, profile)
+                if dyn_hdg is not None:
+                    unlock_kw['face_heading'] = dyn_hdg
+            inter = rec['interact'] = unlock_flight_master(runtime, **unlock_kw)
+        if inter['result'] != 'unlocked':
+            rec['result'] = inter['result']
+            rec['final'] = inter.get('final', start)
             return rec
-        kind, index, point = probe.control(profile.node_name, dest_name)
+
+    probe_hint = (inter.get('final') if isinstance(inter, dict) and inter.get('final') else start)
+    eff_map_ui_xy = _normalize_map_ui_candidates(
+        map_ui_xy if map_ui_xy is not None else (dest_profile.map_ui_xy if dest_profile else ())
+    )
+
+    before = None
+    clicked_ok = False
+    kind, index, point = 0, 0, None
+
+    # Mode 1 (Default): Protocol v21 native read-only pixel strip (0 chat typing).
+    if _has_native_taxi_telemetry(probe_hint):
+        rec['probe_mode'] = 'native_v21'
+        dest_hash = name_hash(resolved_dest_name)
+        origin_hash = name_hash(profile.node_name)
+        kind, index, point, meta = _probe_taxi_control_native(
+            runtime,
+            dest_hash,
+            origin_hash=origin_hash,
+            state_guard=stationary,
+            timeout=taxi_probe_timeout,
+        )
+        rec['taxi_probe'] = meta
         if kind == 2:
-            rec['gossip'] = click_named_button(runtime, point, f'GossipTitleButton{index}',
-                                               coord_space='raw', state_guard=stationary)
+            rec['gossip'] = click_named_button(
+                runtime, point, f'GossipTitleButton{index}',
+                coord_space='raw', state_guard=stationary,
+            )
             if not rec['gossip']['ok']:
                 rec['result'] = 'taxi_gossip_click_failed'
                 return rec
             runtime.sleep(0.45)
-            kind, index, point = probe.control(profile.node_name, dest_name)
-    except (RuntimeError, ValueError) as exc:
-        rec.update(result='taxi_probe_failed', reason=str(exc))
-        return rec
-    finally:
-        probe.teardown()
+            kind, index, point, meta2 = _probe_taxi_control_native(
+                runtime,
+                dest_hash,
+                origin_hash=origin_hash,
+                state_guard=stationary,
+                timeout=taxi_probe_timeout,
+            )
+            rec['taxi_probe'] = meta2
+        if kind == 1:
+            before = _read_advancing(runtime)
+            if not stationary(before):
+                return rec
+            rec['click'] = click_named_button(
+                runtime, point, f'TaxiButton{index}', coord_space='raw',
+                state_guard=stationary,
+            )
+            if not rec['click']['ok']:
+                rec['result'] = 'destination_click_failed'
+                return rec
+            clicked_ok = True
 
-    if kind != 1:
+    # Mode 2 (v20 Zero-Chat Fallback): fixed UI coordinates + mouse_focus_hash == TaxiButton{idx}.
+    if not clicked_ok and eff_map_ui_xy:
+        rec['probe_mode'] = 'v20_map_ui_xy'
+        before = _read_advancing(runtime)
+        if not stationary(before):
+            return rec
+        rec['click'] = _click_taxi_button_v20_fallback(
+            runtime,
+            eff_map_ui_xy,
+            coord_space=map_ui_coord_space,
+            state_guard=stationary,
+        )
+        if rec['click']['ok']:
+            clicked_ok = True
+        elif not allow_chat_probe:
+            rec['result'] = 'destination_click_failed'
+            return rec
+
+    # Mode 3 (Explicit Legacy Opt-in ONLY): chat_run _TaxiControlProbe.
+    if not clicked_ok and allow_chat_probe:
+        rec['probe_mode'] = 'chat_run_legacy'
+        probe = _TaxiControlProbe(runtime, scanner_mode='chat_run')
+        try:
+            setup = probe.setup()
+            if not setup['ok']:
+                rec.update(result='taxi_probe_failed', reason=setup['reason'])
+                return rec
+            kind, index, point = probe.control(profile.node_name, resolved_dest_name)
+            if kind == 2:
+                rec['gossip'] = click_named_button(runtime, point, f'GossipTitleButton{index}',
+                                                   coord_space='raw', state_guard=stationary)
+                if not rec['gossip']['ok']:
+                    rec['result'] = 'taxi_gossip_click_failed'
+                    return rec
+                runtime.sleep(0.45)
+                kind, index, point = probe.control(profile.node_name, resolved_dest_name)
+        except (RuntimeError, ValueError) as exc:
+            rec.update(result='taxi_probe_failed', reason=str(exc))
+            return rec
+        finally:
+            probe.teardown()
+
+        if kind != 1:
+            rec['result'] = 'destination_not_verified'
+            return rec
+        before = _read_advancing(runtime)
+        if not stationary(before):
+            return rec
+        rec['click'] = click_named_button(runtime, point, f'TaxiButton{index}', coord_space='raw',
+                                          state_guard=stationary)
+        if not rec['click']['ok']:
+            rec['result'] = 'destination_click_failed'
+            return rec
+        clicked_ok = True
+
+    if not clicked_ok:
+        if rec['probe_mode'] is None:
+            rec['probe_mode'] = 'v20_unavailable'
+            rec['reason'] = 'v20_missing_map_ui_xy_and_chat_probe_disabled'
         rec['result'] = 'destination_not_verified'
         return rec
-    before = _read_advancing(runtime)
-    if not stationary(before):
-        return rec
-    rec['click'] = click_named_button(runtime, point, f'TaxiButton{index}', coord_space='raw',
-                                      state_guard=stationary)
-    if not rec['click']['ok']:
-        rec['result'] = 'destination_click_failed'
-        return rec
 
-    deadline = runtime.clock() + takeoff_timeout
+    t0 = runtime.clock()
+    deadline = t0 + takeoff_timeout
     rec['result'] = 'takeoff_unconfirmed'
     while runtime.running and runtime.clock() < deadline:
         state = rec['final'] = _read_advancing(runtime)
@@ -1170,12 +2368,24 @@ def fly_to_taxi_node(runtime, *, from_node, dest_name, wait_for_arrival=False,
             return rec
         paid = before.get('money') is not None and state.get('money') is not None and state['money'] < before['money']
         if paid or (state.get('speed') or 0) > 15:
-            rec.update(result='takeoff_confirmed', takeoff=state,
-                       takeoff_evidence='fare' if paid else 'speed')
+            fare = (before['money'] - state['money']) if paid else 0
+            rec.update(
+                ok=(not wait_for_arrival),
+                result='takeoff_confirmed',
+                takeoff=state,
+                takeoff_evidence='fare' if paid else 'speed',
+                fare_copper=fare,
+            )
             break
         runtime.sleep(0.15)
     if rec['result'] != 'takeoff_confirmed' or not wait_for_arrival:
         return rec
+
+    same_zone_flight = bool(
+        dest_profile is not None
+        and dest_profile.zone_hash is not None
+        and dest_profile.zone_hash == before.get('zone_hash')
+    )
     deadline = runtime.clock() + arrival_timeout
     rec['result'] = 'arrival_unconfirmed'
     stopped = 0
@@ -1184,10 +2394,23 @@ def fly_to_taxi_node(runtime, *, from_node, dest_name, wait_for_arrival=False,
         if not safe(state):
             rec['result'] = 'flight_guard_stopped'
             break
-        changed = state.get('zone_hash') and state['zone_hash'] != before.get('zone_hash')
-        stopped = stopped + 1 if changed and state.get('speed') == 0 else 0
+        if same_zone_flight:
+            px0, py0 = before.get('pos_x'), before.get('pos_y')
+            px1, py1 = state.get('pos_x'), state.get('pos_y')
+            arrived_loc = (
+                px0 is not None and py0 is not None and px1 is not None and py1 is not None
+                and math.hypot(px1 - px0, py1 - py0) >= 0.05
+            )
+        else:
+            zh_now = state.get('zone_hash')
+            arrived_loc = bool(zh_now and zh_now != before.get('zone_hash'))
+            if arrived_loc and strict_dest_zone and dest_profile and dest_profile.zone_hash:
+                arrived_loc = (zh_now == dest_profile.zone_hash)
+        stopped = stopped + 1 if arrived_loc and state.get('speed') == 0 else 0
         if stopped == 3:
             rec['result'] = 'arrival_confirmed'
+            rec['ok'] = True
+            rec['flight_elapsed_s'] = round(runtime.clock() - t0, 2)
             break
         runtime.sleep(0.2)
     return rec
@@ -2302,6 +3525,7 @@ def vendor_sell_junk(
 
     sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
     aborted_reason = None
+    toggled_bag_for_probe = False
     try:
         runtime.phase('town_sell_scan')
         setup_res = sc.setup()
@@ -2624,6 +3848,843 @@ def vendor_sell_junk(
                 pass
         sc.teardown()
 
+
+# ---------------------------------------------------------------------------
+# Mailbox Interaction & Batch Gear Equipping Primitives (HR-013)
+# ---------------------------------------------------------------------------
+# Hard-won invariants from Lv26 Ironforge, Lv33 STV, and Lv40 Stormwind:
+#   1. WoW GameObject interaction radius is 5.0 yd -> enforce dist <= 4.0 yd + face mailbox
+#      before clicking (at 7.3 yd the envelope cursor turns grey and right-click does nothing).
+#   2. Mailboxes are GameObjects (not Units): they NEVER populate UnitName("mouseover") or
+#      `cursor_name_hash`. Always click via coordinate-gated `raw_cursor_near_point(raw_pt, tol)`
+#      (NEVER `cursor_name_hash`, NEVER `focus_check=lambda _s: True` which skips moving the mouse).
+#   3. Opening MailFrame automatically opens the bottom-right Backpack, whose top row physically
+#      covers the rightmost `player_guid` pixels of WowProbeLive's telemetry strip -> immediately
+#      tap `VK_B` (`require_fresh=False`) to close Backpack without closing MailFrame!
+#   4. `select(8, GetInboxHeaderInfo(i))` returns `nil` (not `0`) once attachments are taken ->
+#      Lua MUST check `if h and h>0`, never bare `h>0`.
+#   5. Batch equipping uses compact helper functions `E()` / `Q(t,l)` + `chunk_size=64` so 16
+#      items complete in ~10s (instead of >120s with 220-char `/run` + `chunk_size=10`), explicitly
+#      handles dual ring slots (11/12) & dual trinket slots (13/14), confirms BoE popups via BOTH
+#      `EquipPendingItem(0)` and `StaticPopup1Button1:Click()`, and verifies worn slots 1..19.
+
+MAILBOX_INTERACT_MAX_YD = 4.0
+MAILBOX_MAX_SCREEN_Y = 600
+WOW_CHAT_MAX_BYTES = 255
+DEFAULT_BATCH_EQUIP_CHUNK_SIZE = 64
+VALID_PAPERDOLL_SLOTS = frozenset(range(1, 20))
+
+DEFAULT_MAILBOX_SCAN_POINTS = (
+    (960, 440),
+    (960, 480),
+    (920, 450),
+    (1000, 450),
+    (960, 400),
+    (960, 520),
+)
+
+
+@dataclass(frozen=True)
+class MailboxSpec:
+    """Reusable specification for a town Mailbox GameObject."""
+    key: str
+    world_xy: tuple
+    stand_world_xy: tuple
+    zone_hash: int = 0
+    scan_points: tuple = DEFAULT_MAILBOX_SCAN_POINTS
+    max_interact_yd: float = MAILBOX_INTERACT_MAX_YD
+    description: str = ''
+
+
+MAILBOX_PROFILES = {
+    'stormwind_mage_quarter': MailboxSpec(
+        key='stormwind_mage_quarter',
+        world_xy=(-9003.50, 860.55),
+        stand_world_xy=(-9001.20, 859.80),
+        zone_hash=HASH_ZONE_STORMWIND,
+        scan_points=((960, 440), (960, 480), (920, 450), (1000, 450), (960, 400)),
+        max_interact_yd=MAILBOX_INTERACT_MAX_YD,
+        description='Stormwind Mage Quarter courtyard mailbox below Wizard Sanctum ramp',
+    ),
+    'gadgetzan': MailboxSpec(
+        key='gadgetzan',
+        world_xy=(-7154.40, -3829.52),
+        stand_world_xy=(-7156.00, -3829.50),
+        zone_hash=0,
+        scan_points=DEFAULT_MAILBOX_SCAN_POINTS,
+        max_interact_yd=MAILBOX_INTERACT_MAX_YD,
+        description='Gadgetzan mailbox outside the inn door',
+    ),
+}
+
+
+def register_mailbox_profile(spec):
+    """Register or override a named `MailboxSpec`."""
+    if not isinstance(spec, MailboxSpec):
+        raise TypeError('spec must be a MailboxSpec')
+    MAILBOX_PROFILES[spec.key.lower()] = spec
+    return spec
+
+
+def get_mailbox_profile(key):
+    """Lookup a registered `MailboxSpec` by key (case-insensitive)."""
+    k = str(key or '').strip().lower()
+    if k not in MAILBOX_PROFILES:
+        raise KeyError(f'unknown mailbox profile: {key!r} (available: {sorted(MAILBOX_PROFILES)})')
+    return MAILBOX_PROFILES[k]
+
+
+def list_mailbox_profiles():
+    """Return sorted keys of all registered mailbox profiles."""
+    return sorted(MAILBOX_PROFILES)
+
+
+def _tap_key_unoccluded(runtime, vk, hold_s=0.06):
+    """Press & release `vk` even when an open UI panel (e.g. Backpack) occludes the telemetry strip."""
+    if hasattr(runtime, 'tap_key'):
+        try:
+            runtime.tap_key(vk, duration=hold_s, require_fresh=False)
+            return
+        except TypeError:
+            try:
+                runtime.tap_key(vk, require_fresh=False)
+                return
+            except TypeError:
+                pass
+    try:
+        runtime.send_key(vk, True, require_fresh=False)
+        runtime.sleep(hold_s)
+        runtime.send_key(vk, False, require_fresh=False)
+    except TypeError:
+        runtime.send_key(vk, True)
+        runtime.sleep(hold_s)
+        runtime.send_key(vk, False)
+
+
+def _is_strip_occlusion_error(exc):
+    msg = str(exc or '').lower()
+    if any(k in msg for k in ('unexpected player identity', 'capture interrupted', 'telemetry')):
+        return True
+    cause = getattr(exc, '__cause__', None)
+    if cause is not None and cause is not exc:
+        return _is_strip_occlusion_error(cause)
+    return False
+
+
+def ensure_telemetry_unoccluded_after_mailbox(runtime, *, max_b_taps=2, settle_s=0.30):
+    """Close auto-opened Backpack via `VK_B` (keeping `MailFrame` open) so `player_guid` stays readable.
+
+    Opening a WoW 3.3.5a mailbox automatically opens Backpack in the lower-right corner,
+    covering the rightmost pixels of the telemetry strip (`player_guid`). Pressing `VK_B`
+    closes Backpack without closing `MailFrame`. If the mailbox did not actually open,
+    the first `VK_B` tap opens Backpack and triggers a strip read error; tapping `VK_B`
+    a second time closes it again and restores telemetry.
+    """
+    taps = 0
+    last_err = None
+    for attempt in range(max(1, int(max_b_taps))):
+        _tap_key_unoccluded(runtime, VK_B)
+        taps += 1
+        runtime.sleep(settle_s)
+        try:
+            st = _read_advancing(runtime)
+            return dict(ok=True, taps=taps, recovered=(attempt > 0), state=st, error=None)
+        except RuntimeError as exc:
+            last_err = str(exc)
+            if not _is_strip_occlusion_error(exc):
+                raise
+    return dict(ok=False, taps=taps, recovered=False, state=None, error=last_err)
+
+
+def _escape_lua_single_quoted(text):
+    return str(text).replace('\\', '\\\\').replace("'", "\\'")
+
+
+def build_mailbox_loot_lua(*, subject_filter=None):
+    """Build a nil-safe WoW 3.3.5a `/run` command that loots 1 matching mail attachment.
+
+    Guards:
+      - Prefixes `CloseAllBags()` so Backpack never re-occludes the telemetry strip.
+      - Uses `if h and h>0` (NEVER bare `h>0`, since `select(8, GetInboxHeaderInfo(i))`
+        returns `nil` after an attachment is looted).
+      - Uses plain substring matching `s:find('...',1,true)` when `subject_filter` is set.
+      - Strictly enforces WoW 3.3.5a's 255-byte chat command limit.
+    """
+    filter_clause = ''
+    if subject_filter is not None:
+        if isinstance(subject_filter, str):
+            terms = [subject_filter] if subject_filter else []
+        else:
+            terms = [str(t) for t in subject_filter if t]
+        if terms:
+            checks = [f"s:find('{_escape_lua_single_quoted(t)}',1,true)" for t in terms]
+            if len(checks) == 1:
+                filter_clause = f' and s and {checks[0]}'
+            else:
+                filter_clause = f" and s and ({' or '.join(checks)})"
+
+    cmd = (
+        "/run CloseAllBags()if MailFrame and MailFrame:IsShown()then "
+        "for i=1,GetInboxNumItems()do "
+        "local _,_,_,s,_,_,_,h=GetInboxHeaderInfo(i)"
+        f"if h and h>0{filter_clause} then AutoLootMailItem(i)break end "
+        "end end"
+    )
+    if len(cmd.encode('utf-8')) > WOW_CHAT_MAX_BYTES:
+        raise ValueError(f'mailbox loot Lua exceeds {WOW_CHAT_MAX_BYTES} bytes ({len(cmd)})')
+    return cmd
+
+
+def normalize_equip_plan(items, *, explicit_slots=None):
+    """Normalize equip item specs into `[(item_id, slot_or_None), ...]` with slot validation.
+
+    Accepts:
+      - `items`: iterable of `int` item_id, `(item_id, slot_id)` pairs, or dicts
+        `{'item_id': ..., 'slot': ...}`.
+      - `explicit_slots`: optional `dict[int, int]` or iterable of `(item_id, slot_id)`
+        pairs (useful for dual ring slots `11/12`, dual trinket slots `13/14`, or
+        explicit weapon slots `16/17/18`).
+
+    Rejects invalid paperdoll slot IDs (outside `1..19`) and duplicate explicit slot
+    assignments so two rings/trinkets can never overwrite the same slot.
+    """
+    slot_map = {}
+    if explicit_slots is not None:
+        pairs = explicit_slots.items() if isinstance(explicit_slots, dict) else explicit_slots
+        for raw_iid, raw_slot in pairs:
+            iid = int(raw_iid)
+            slot = int(raw_slot)
+            if iid <= 0:
+                raise ValueError(f'invalid item_id: {raw_iid!r}')
+            if slot not in VALID_PAPERDOLL_SLOTS:
+                raise ValueError(f'invalid WoW 3.3.5a paperdoll slot {slot!r} (must be in 1..19)')
+            slot_map[iid] = slot
+
+    plan = []
+    seen_ids = set()
+    used_slots = {}
+    for entry in (items or ()):
+        if isinstance(entry, dict):
+            iid = int(entry['item_id'])
+            slot = entry.get('slot')
+            slot = int(slot) if slot is not None else slot_map.get(iid)
+        elif isinstance(entry, (tuple, list)):
+            if len(entry) != 2:
+                raise ValueError(f'equip tuple must be (item_id, slot): {entry!r}')
+            iid = int(entry[0])
+            slot = int(entry[1]) if entry[1] is not None else slot_map.get(iid)
+        else:
+            iid = int(entry)
+            slot = slot_map.get(iid)
+        if iid <= 0:
+            raise ValueError(f'invalid item_id: {entry!r}')
+        if slot is not None:
+            if slot not in VALID_PAPERDOLL_SLOTS:
+                raise ValueError(f'invalid WoW 3.3.5a paperdoll slot {slot!r} (must be in 1..19)')
+            if slot in used_slots and used_slots[slot] != iid:
+                raise ValueError(
+                    f'duplicate explicit paperdoll slot {slot}: items {used_slots[slot]} and {iid}'
+                )
+            used_slots[slot] = iid
+        plan.append((iid, slot))
+        seen_ids.add(iid)
+
+    for iid, slot in slot_map.items():
+        if iid not in seen_ids:
+            if slot in used_slots and used_slots[slot] != iid:
+                raise ValueError(
+                    f'duplicate explicit paperdoll slot {slot}: items {used_slots[slot]} and {iid}'
+                )
+            used_slots[slot] = iid
+            plan.append((iid, slot))
+            seen_ids.add(iid)
+
+    return plan
+
+
+def build_batch_equip_commands(items, *, explicit_slots=None, include_verify=True, close_ui_first=True):
+    """Build compact WoW 3.3.5a `/run` commands for fast, BoE-safe batch equipping.
+
+    Defines two short session helpers (`E()` for BoE confirmation via both
+    `EquipPendingItem(0)` and `StaticPopup1Button1:Click()`, and `Q(t,l)` for bag
+    lookup + `EquipCursorItem(l)` / `AutoEquipCursorItem()`), then emits ultra-short
+    12–16 char `/run Q(...)` invocations so 16 items finish in ~10s at `chunk_size=64`.
+    Every emitted command is verified to be strictly `<= 255` UTF-8 bytes.
+    """
+    plan = normalize_equip_plan(items, explicit_slots=explicit_slots)
+    if not plan:
+        return []
+
+    cmds = []
+    if close_ui_first:
+        cmds.append('/run CloseMail()CloseAllBags()')
+    cmds.append(
+        '/run function E()EquipPendingItem(0)local p=StaticPopup1Button1 '
+        'if p and p:IsVisible()then p:Click()end end'
+    )
+    cmds.append(
+        '/run function Q(t,l)for b=0,4 do for s=1,GetContainerNumSlots(b)do '
+        'if GetContainerItemID(b,s)==t then PickupContainerItem(b,s)'
+        'if l then EquipCursorItem(l)else AutoEquipCursorItem()end E()return end end end end'
+    )
+    for iid, slot in plan:
+        if slot is None:
+            cmds.append(f'/run Q({iid})')
+        else:
+            cmds.append(f'/run Q({iid},{slot})')
+    cmds.append('/run E()CloseAllBags()')
+
+    if include_verify:
+        all_ids = [str(iid) for iid, _ in plan]
+        # Chunk verification lists so each `/run` stays safely below 255 bytes.
+        chunk = []
+        prefix = '/run local s,n={'
+        suffix = '},0 for i=1,19 do local x=GetInventoryItemID("player",i)for _,v in ipairs(s)do if x==v then n=n+1 end end end print("EQUIPPED="..n.."/"..#s)'
+        max_body = WOW_CHAT_MAX_BYTES - len(prefix) - len(suffix)
+        for id_str in all_ids:
+            candidate = ','.join(chunk + [id_str])
+            if chunk and len(candidate) > max_body:
+                cmds.append(prefix + ','.join(chunk) + suffix)
+                chunk = [id_str]
+            else:
+                chunk.append(id_str)
+        if chunk:
+            cmds.append(prefix + ','.join(chunk) + suffix)
+
+    for cmd in cmds:
+        if len(cmd.encode('utf-8')) > WOW_CHAT_MAX_BYTES:
+            raise ValueError(f'equip command exceeds {WOW_CHAT_MAX_BYTES} bytes: {len(cmd)}')
+    return cmds
+
+
+def interact_with_mailbox(
+    runtime,
+    *,
+    mailbox=None,
+    spec=None,
+    mailbox_world_xy=None,
+    world_xy_fn=None,
+    stand_norm_xy=None,
+    xy_ratio=1.0,
+    zone_hash=None,
+    max_interact_yd=MAILBOX_INTERACT_MAX_YD,
+    face_tolerance=0.12,
+    scan_points=None,
+    cursor_tolerance=12.0,
+    click_settle_s=0.80,
+    close_backpack_after_click=True,
+    verify_open_fn=None,
+    walk_fn=None,
+    turn_fn=None,
+    budget_s=25.0,
+    lease_type=TimedKey,
+):
+    """Safely approach, face, coordinate-click, and de-occlude a Mailbox GameObject.
+
+    Built-in guards:
+      a) Distance guard: enforces `dist <= max_interact_yd` (default 4.0 yd, inside WoW's
+         5.0 yd GameObject interaction radius). Approaches via `walk_fn` / `stand_norm_xy`
+         if too far, and hard-rejects (`mailbox_out_of_range`) if still out of range.
+      b) Facing guard: faces `mailbox_world_xy` before clicking when world coordinates are known.
+      c) GameObject coordinate-gated click: NEVER uses `cursor_name_hash` (GameObjects do not
+         populate `UnitName("mouseover")`) and NEVER uses `focus_check=lambda _s: True`
+         (which short-circuits mouse movement). Uses `raw_cursor_near_point(raw_pt, tol)` and
+         rejects scan points in the telemetry strip band (`sy > 600`).
+      d) Anti-occlusion guard: immediately taps `VK_B` (`require_fresh=False`) after clicking
+         to close the auto-opened Backpack without closing `MailFrame`, verifying `player_guid`
+         stays readable on an advancing frame.
+    """
+    runtime.phase('town_mailbox')
+    started = runtime.clock()
+    deadline = started + float(budget_s)
+
+    if spec is None and mailbox is not None:
+        spec = get_mailbox_profile(mailbox)
+    if spec is not None:
+        if mailbox_world_xy is None:
+            mailbox_world_xy = spec.world_xy
+        if zone_hash is None and spec.zone_hash:
+            zone_hash = spec.zone_hash
+        if scan_points is None:
+            scan_points = spec.scan_points
+        if max_interact_yd == MAILBOX_INTERACT_MAX_YD:
+            max_interact_yd = spec.max_interact_yd
+    if scan_points is None:
+        scan_points = DEFAULT_MAILBOX_SCAN_POINTS
+
+    safe_points = [(int(sx), int(sy)) for sx, sy in scan_points if int(sy) <= MAILBOX_MAX_SCREEN_Y]
+    if not safe_points:
+        return dict(ok=False, reason='no_safe_scan_points', attempts=[])
+
+    # Recover from any pre-existing strip occlusion or open chat/menu before starting.
+    try:
+        state = _read_advancing(runtime)
+    except RuntimeError as exc:
+        if _is_strip_occlusion_error(exc):
+            rec_pre = ensure_telemetry_unoccluded_after_mailbox(runtime, max_b_taps=2)
+            if not rec_pre['ok']:
+                return dict(ok=False, reason='telemetry_occluded_before_mailbox', error=rec_pre['error'], attempts=[])
+            state = rec_pre['state']
+        else:
+            raise
+
+    if state.get('dead') or state.get('combat') or state.get('game_menu'):
+        return dict(ok=False, reason='unsafe_state', state=state, attempts=[])
+    if state.get('chat_open'):
+        _tap_key_unoccluded(runtime, VK_ESCAPE)
+        runtime.sleep(0.25)
+        state = _read_advancing(runtime)
+
+    def _safe_move(s):
+        if not (runtime.running and runtime.clock() < deadline):
+            return False
+        if zone_hash and s.get('zone_hash') != zone_hash:
+            return False
+        return not any(s.get(k) for k in ('combat', 'dead', 'chat_open', 'game_menu'))
+
+    dist_yd = None
+    walk_report = None
+    facing_report = None
+    if mailbox_world_xy is not None and world_xy_fn is not None:
+        cur_w = world_xy_fn(state)
+        dist_yd = math.dist(cur_w, mailbox_world_xy)
+        if dist_yd > float(max_interact_yd):
+            if walk_fn is not None:
+                walk_report = walk_fn(runtime, state)
+                state = _read_advancing(runtime)
+                cur_w = world_xy_fn(state)
+                dist_yd = math.dist(cur_w, mailbox_world_xy)
+            elif stand_norm_xy is not None:
+                wres = walk_to_waypoint(
+                    stand_norm_xy,
+                    state,
+                    read=lambda: _read_advancing(runtime),
+                    send=runtime.send_key,
+                    allowed=_safe_move,
+                    xy_ratio=xy_ratio,
+                    detour_strafe=False,
+                    max_step_s=0.35,
+                    arrival_radius=0.0007,
+                    timeout=min(12.0, max(2.0, deadline - runtime.clock())),
+                    lease_type=lease_type,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                )
+                walk_report = dict(reached=wres.reached, reason=wres.reason)
+                state = _read_advancing(runtime)
+                cur_w = world_xy_fn(state)
+                dist_yd = math.dist(cur_w, mailbox_world_xy)
+
+        if dist_yd > float(max_interact_yd):
+            return dict(
+                ok=False,
+                reason='mailbox_out_of_range',
+                dist_yd=round(dist_yd, 2),
+                max_interact_yd=float(max_interact_yd),
+                walk=walk_report,
+                state=state,
+                attempts=[],
+            )
+
+        target_heading = math.atan2(
+            mailbox_world_xy[1] - cur_w[1],
+            mailbox_world_xy[0] - cur_w[0],
+        ) % math.tau
+        cur_facing = float(state.get('facing', 0.0))
+        if abs(math.remainder(cur_facing - target_heading, math.tau)) > float(face_tolerance):
+            if turn_fn is not None:
+                turn_fn(target_heading, state)
+            else:
+                turn_to(
+                    target_heading,
+                    state,
+                    read=lambda: _read_advancing(runtime),
+                    send=runtime.send_key,
+                    allowed=_safe_move,
+                    tolerance=min(0.06, float(face_tolerance)),
+                    lease_type=lease_type,
+                    clock=runtime.clock,
+                    sleep=runtime.sleep,
+                )
+            state = _read_advancing(runtime)
+        facing_report = dict(
+            target_heading=round(target_heading, 4),
+            facing=round(float(state.get('facing', 0.0)), 4),
+        )
+
+    attempts = []
+    for sx, sy in safe_points:
+        if not runtime.running or runtime.clock() >= deadline:
+            break
+        raw_pt = screen_to_raw_ui(sx, sy)
+        click_res = aim_and_click(
+            raw_pt,
+            read=lambda: _read_advancing(runtime),
+            move_rel=runtime.move_mouse_rel,
+            click=lambda: runtime.click_mouse('right', hold_s=0.08),
+            active=_active_ui(runtime),
+            focus_check=raw_cursor_near_point(raw_pt, cursor_tolerance),
+            tolerance=min(float(cursor_tolerance), 10.0),
+            max_steps=40,
+            budget=min(4.0, max(1.0, deadline - runtime.clock())),
+            strip_nudge=_strip_nudge(runtime),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+        )
+        attempt_rec = dict(
+            screen_pt=[sx, sy],
+            raw_pt=list(raw_pt),
+            click_ok=bool(click_res.ok),
+            click_reason=click_res.reason,
+            steps=click_res.steps,
+        )
+        if not click_res.ok:
+            attempts.append(attempt_rec)
+            continue
+
+        runtime.sleep(click_settle_s)
+        if close_backpack_after_click:
+            unocc = ensure_telemetry_unoccluded_after_mailbox(runtime, max_b_taps=2)
+            attempt_rec['unoccluded'] = unocc['ok']
+            attempt_rec['b_taps'] = unocc['taps']
+            if not unocc['ok']:
+                attempt_rec['error'] = unocc['error']
+                attempts.append(attempt_rec)
+                return dict(
+                    ok=False,
+                    reason='telemetry_occluded_after_mailbox_click',
+                    dist_yd=round(dist_yd, 2) if dist_yd is not None else None,
+                    walk=walk_report,
+                    facing=facing_report,
+                    attempts=attempts,
+                )
+            state = unocc['state']
+        else:
+            state = _read_advancing(runtime)
+
+        if verify_open_fn is None:
+            attempts.append(attempt_rec)
+            return dict(
+                ok=True,
+                reason='mailbox_clicked',
+                dist_yd=round(dist_yd, 2) if dist_yd is not None else None,
+                walk=walk_report,
+                facing=facing_report,
+                clicked_point=[sx, sy],
+                attempts=attempts,
+                state=state,
+            )
+
+        v_res = verify_open_fn(state)
+        v_ok = bool(v_res.get('ok')) if isinstance(v_res, dict) else bool(v_res)
+        attempt_rec['verify_ok'] = v_ok
+        if isinstance(v_res, dict):
+            attempt_rec['verify'] = v_res
+        attempts.append(attempt_rec)
+        if v_ok:
+            return dict(
+                ok=True,
+                reason='mailbox_opened_and_verified',
+                dist_yd=round(dist_yd, 2) if dist_yd is not None else None,
+                walk=walk_report,
+                facing=facing_report,
+                clicked_point=[sx, sy],
+                verify_result=v_res,
+                attempts=attempts,
+                state=v_res.get('state', state) if isinstance(v_res, dict) else state,
+            )
+
+    return dict(
+        ok=False,
+        reason='mailbox_not_opened',
+        dist_yd=round(dist_yd, 2) if dist_yd is not None else None,
+        walk=walk_report,
+        facing=facing_report,
+        attempts=attempts,
+        state=state,
+    )
+
+
+def loot_mailbox_attachments(
+    runtime,
+    *,
+    subject_filter=None,
+    max_passes=6,
+    expected_item_count=None,
+    chunk_size=DEFAULT_BATCH_EQUIP_CHUNK_SIZE,
+    settle_s=2.0,
+    close_mail_after=True,
+    budget_s=35.0,
+):
+    """Loot attachments across one or more inbox mails using nil-safe Lua (`h and h>0`).
+
+    Stops early once `expected_item_count` items have entered bags, or when a pass yields
+    zero additional `bag_items` after looting. Always prefixes `CloseAllBags()` inside the
+    Lua command and optionally closes `MailFrame` afterward.
+    """
+    runtime.phase('town_mail_loot')
+    started = runtime.clock()
+    deadline = started + float(budget_s)
+
+    state = _read_advancing(runtime)
+    if state.get('dead') or state.get('combat') or state.get('game_menu'):
+        return dict(ok=False, reason='unsafe_state', items_looted=0, passes=[], state=state)
+
+    bags_before = int(state.get('bag_items', 0) or 0)
+    prev_bags = bags_before
+    loot_cmd = build_mailbox_loot_lua(subject_filter=subject_filter)
+    passes = []
+
+    for pass_idx in range(1, max(1, int(max_passes)) + 1):
+        if not runtime.running or runtime.clock() >= deadline:
+            break
+        send_res = send_chat_command(
+            runtime,
+            loot_cmd,
+            wait_after_s=0.40,
+            chunk_size=max(10, int(chunk_size)),
+        )
+        if not send_res.get('ok'):
+            passes.append(dict(pass_idx=pass_idx, send_ok=False, reason=send_res.get('reason'), gained=0))
+            return dict(
+                ok=False,
+                reason='mail_loot_chat_failed',
+                bags_before=bags_before,
+                bags_after=prev_bags,
+                items_looted=max(0, prev_bags - bags_before),
+                passes=passes,
+                loot_command=loot_cmd,
+                state=send_res.get('state', state),
+            )
+        runtime.sleep(settle_s)
+        state = _read_advancing(runtime)
+        bags_now = int(state.get('bag_items', prev_bags) or 0)
+        gained = bags_now - prev_bags
+        passes.append(dict(pass_idx=pass_idx, send_ok=True, bags_now=bags_now, gained=gained))
+        prev_bags = bags_now
+        total_looted = max(0, prev_bags - bags_before)
+        if expected_item_count is not None and total_looted >= int(expected_item_count):
+            break
+        if gained <= 0:
+            break
+
+    if close_mail_after and runtime.running and runtime.clock() < deadline:
+        send_chat_command(
+            runtime,
+            '/run CloseMail()CloseAllBags()',
+            wait_after_s=0.25,
+            chunk_size=max(10, int(chunk_size)),
+        )
+        state = _read_advancing(runtime)
+
+    total_looted = max(0, prev_bags - bags_before)
+    if expected_item_count is not None:
+        ok = total_looted >= int(expected_item_count)
+        reason = 'looted_expected_items' if ok else ('looted_partial' if total_looted > 0 else 'no_mail_items_looted')
+    else:
+        ok = total_looted > 0
+        reason = 'looted_mail_items' if ok else 'no_mail_items_looted'
+
+    return dict(
+        ok=ok,
+        reason=reason,
+        bags_before=bags_before,
+        bags_after=prev_bags,
+        items_looted=total_looted,
+        passes=passes,
+        loot_command=loot_cmd,
+        elapsed_s=round(runtime.clock() - started, 2),
+        state=state,
+    )
+
+
+def batch_equip_items(
+    runtime,
+    items,
+    *,
+    explicit_slots=None,
+    chunk_size=DEFAULT_BATCH_EQUIP_CHUNK_SIZE,
+    wait_per_item_s=0.22,
+    settle_s=0.55,
+    verify_equipped=True,
+    close_ui_first=True,
+    budget_s=45.0,
+):
+    """Equip a batch of gear items rapidly using short Lua helpers (`Q`/`E`) + `chunk_size=64`.
+
+    Explicitly supports dual ring slots (`11`/`12`), dual trinket slots (`13`/`14`),
+    BoE confirmation (`EquipPendingItem(0)` + `StaticPopup1Button1:Click()`), and
+    post-equip worn-slot verification across paperdoll slots `1..19`.
+    """
+    runtime.phase('town_batch_equip')
+    started = runtime.clock()
+    deadline = started + float(budget_s)
+
+    plan = normalize_equip_plan(items, explicit_slots=explicit_slots)
+    if not plan:
+        return dict(ok=True, reason='no_items_requested', total_items=0, commands_sent=0)
+
+    state = _read_advancing(runtime)
+    if state.get('dead') or state.get('combat') or state.get('game_menu'):
+        return dict(ok=False, reason='unsafe_state', total_items=len(plan), commands_sent=0, state=state)
+
+    before = dict(
+        hp=state.get('health'),
+        max_hp=state.get('max_health'),
+        mp=state.get('power'),
+        bags=state.get('bag_items'),
+        level=state.get('level'),
+    )
+    cmds = build_batch_equip_commands(
+        plan,
+        include_verify=verify_equipped,
+        close_ui_first=close_ui_first,
+    )
+    sent = 0
+    failed = []
+    eff_chunk = max(10, int(chunk_size))
+    for cmd in cmds:
+        if not runtime.running or runtime.clock() >= deadline:
+            failed.append(dict(cmd=cmd, reason='budget_or_stopped'))
+            break
+        res = send_chat_command(
+            runtime,
+            cmd,
+            wait_after_s=wait_per_item_s,
+            chunk_size=eff_chunk,
+        )
+        if not res.get('ok'):
+            failed.append(dict(cmd=cmd, reason=res.get('reason')))
+            if res.get('reason') in ('unsafe_for_chat', 'interrupted_by_combat', 'interrupted'):
+                break
+        else:
+            sent += 1
+
+    if settle_s > 0 and runtime.running:
+        runtime.sleep(settle_s)
+    after_state = _read_advancing(runtime)
+    after = dict(
+        hp=after_state.get('health'),
+        max_hp=after_state.get('max_health'),
+        mp=after_state.get('power'),
+        bags=after_state.get('bag_items'),
+        level=after_state.get('level'),
+    )
+    ok = len(failed) == 0 and sent == len(cmds)
+    return dict(
+        ok=ok,
+        reason='batch_equipped' if ok else 'batch_equip_incomplete',
+        total_items=len(plan),
+        auto_equip_ids=[iid for iid, slot in plan if slot is None],
+        explicit_slot_items=[(iid, slot) for iid, slot in plan if slot is not None],
+        commands_planned=len(cmds),
+        commands_sent=sent,
+        failed_commands=failed,
+        chunk_size=eff_chunk,
+        before=before,
+        after=after,
+        elapsed_s=round(runtime.clock() - started, 2),
+        state=after_state,
+    )
+
+
+def loot_mail_and_equip_items(
+    runtime,
+    items,
+    *,
+    explicit_slots=None,
+    mailbox=None,
+    spec=None,
+    mailbox_world_xy=None,
+    world_xy_fn=None,
+    stand_norm_xy=None,
+    xy_ratio=1.0,
+    zone_hash=None,
+    max_interact_yd=MAILBOX_INTERACT_MAX_YD,
+    scan_points=None,
+    subject_filter=None,
+    expected_mail_items=None,
+    max_mail_passes=6,
+    chunk_size=DEFAULT_BATCH_EQUIP_CHUNK_SIZE,
+    verify_equipped=True,
+    walk_fn=None,
+    turn_fn=None,
+    budget_s=65.0,
+    lease_type=TimedKey,
+):
+    """One-call reusable workflow: approach/open mailbox (de-occluded) -> loot all matching mail -> batch equip.
+
+    Combines `interact_with_mailbox`, `loot_mailbox_attachments`, and `batch_equip_items`.
+    If a scan point misses the mailbox (`items_looted == 0`), automatically advances to the
+    next candidate scan point until attachments enter bags, then closes mail/bags and equips
+    all items rapidly with BoE confirmation and explicit dual-slot handling.
+    """
+    started = runtime.clock()
+    deadline = started + float(budget_s)
+    loot_holder = {}
+
+    def _verify_and_loot(_st):
+        lres = loot_mailbox_attachments(
+            runtime,
+            subject_filter=subject_filter,
+            max_passes=max_mail_passes,
+            expected_item_count=expected_mail_items,
+            chunk_size=chunk_size,
+            close_mail_after=False,
+            budget_s=max(6.0, min(25.0, deadline - runtime.clock())),
+        )
+        loot_holder['last'] = lres
+        return lres
+
+    mb_res = interact_with_mailbox(
+        runtime,
+        mailbox=mailbox,
+        spec=spec,
+        mailbox_world_xy=mailbox_world_xy,
+        world_xy_fn=world_xy_fn,
+        stand_norm_xy=stand_norm_xy,
+        xy_ratio=xy_ratio,
+        zone_hash=zone_hash,
+        max_interact_yd=max_interact_yd,
+        scan_points=scan_points,
+        close_backpack_after_click=True,
+        verify_open_fn=_verify_and_loot,
+        walk_fn=walk_fn,
+        turn_fn=turn_fn,
+        budget_s=max(10.0, min(30.0, deadline - runtime.clock())),
+        lease_type=lease_type,
+    )
+    loot_res = loot_holder.get('last')
+    if not mb_res.get('ok'):
+        return dict(
+            ok=False,
+            reason=mb_res.get('reason', 'mailbox_failed'),
+            mailbox=mb_res,
+            loot=loot_res,
+            equip=None,
+            elapsed_s=round(runtime.clock() - started, 2),
+        )
+
+    equip_res = batch_equip_items(
+        runtime,
+        items,
+        explicit_slots=explicit_slots,
+        chunk_size=chunk_size,
+        verify_equipped=verify_equipped,
+        close_ui_first=True,
+        budget_s=max(10.0, deadline - runtime.clock()),
+    )
+    ok = bool(mb_res.get('ok')) and bool(equip_res.get('ok'))
+    return dict(
+        ok=ok,
+        reason='looted_and_equipped' if ok else equip_res.get('reason', 'equip_failed'),
+        mailbox=mb_res,
+        loot=loot_res,
+        equip=equip_res,
+        elapsed_s=round(runtime.clock() - started, 2),
+    )
+
+
     final_state = _read_advancing(runtime)
     rec['final'] = final_state
     rec['elapsed_s'] = round(runtime.clock() - started, 2)
@@ -2831,7 +4892,7 @@ def free_bag_slot_destroy_grey(
                 move_rel=runtime.move_mouse_rel,
                 click=lambda: runtime.click_mouse('left', hold_s=0.06),
                 active=_active_ui(runtime),
-                focus_check=lambda _s: True,
+                focus_check=raw_cursor_near_point(drop_raw, 45.0),
                 tolerance=45.0,
                 max_steps=32,
                 budget=max(4.0, min(6.0, deadline - runtime.clock())),

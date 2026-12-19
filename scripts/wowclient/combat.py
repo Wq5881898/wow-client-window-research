@@ -68,6 +68,7 @@ from .cast_timer import CastTimer
 from .navigation import (
     LAND_RUN_SPEED_MIN,
     WESTFALL_EAST_DRY_LAND_X,
+    _ray_hits_hard_danger,
     choose_safe_retreat_decision,
     clamp_escape_heading,
     forward_vector,
@@ -869,8 +870,8 @@ _HIGH_THREAT_NAME_HASHES = (
 )
 
 
-def _can_multi_attacker_harvest(state, guid, ctx, bar):
-    """True when player is healthy (>=65% HP) and primary target is non-elite, <=Lv+1, and in execute/harvest range."""
+def _can_multi_attacker_harvest(state, guid, ctx, bar, *, max_level_delta=1):
+    """True when player is healthy (>=65% HP) and primary target is non-elite, <=Lv+delta, and in execute/harvest range."""
     if ctx.multi_harvest_used:
         return False
     if state.get('dead') or state.get('chat_open') or state.get('game_menu') or state.get('speed'):
@@ -894,7 +895,8 @@ def _can_multi_attacker_harvest(state, guid, ctx, bar):
         return False
     p_lvl = int(state.get('level') or 0)
     t_lvl = int(state.get('target_level') or 0)
-    if p_lvl > 0 and (t_lvl <= 0 or t_lvl > p_lvl + 1):
+    eff_delta = max(0, int(max_level_delta))
+    if p_lvl > 0 and (t_lvl <= 0 or t_lvl > p_lvl + eff_delta):
         return False
     t_hp = int(state.get('target_health') or 0)
     t_max = int(state.get('target_max_health') or 0)
@@ -1338,6 +1340,13 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
     return True, ('blink_kited' if not require_nova else 'kited'), state, rec
 
 
+OOR_CLOSE_STEP_SCHEDULE_S = (0.75, 1.45)  # 1st ~5.2 yd, 2nd ~10.1 yd at 7 yd/s
+OOR_MAX_CLOSE_STEPS = 2
+OOR_IN_RANGE_MARGIN_S = 0.35              # ~2.5 yd extra margin once spell_range == 1
+OOR_OBSTACLE_GRACE_S = 0.35               # ignore speed==0 during initial acceleration
+OOR_OBSTACLE_STALL_S = 0.25               # consecutive speed==0 after grace -> obstacle abort
+
+
 def engage_single_target(state, guid, *, read, send, running, multiple,
                          action_bar=None, require_attacker=False,
                          compact_defense=False,
@@ -1519,7 +1528,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                   and int(state.get('target_class') or 0) in (1, 5)
                   and state.get('target_name_hash') not in _HIGH_THREAT_NAME_HASHES
                   and (int(state.get('level') or 0) <= 0
-                       or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + 1)):
+                       or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + c_cfg.max_target_level_delta)):
                 ctx.two_mob_kite_used = True
                 ctx.skill_counts['two_mob_kite_attempts'] += 1
                 ctx.skill_counts['frost_nova_attempts'] += 1
@@ -1583,19 +1592,27 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     ctx.deadline = max(ctx.deadline, clock() + c_cfg.two_mob_burst_extend_s)
                     continue
                 # If Nova was on CD / failed, still check 1-shot harvest before retreating.
-                if _can_multi_attacker_harvest(state, guid, ctx, bar):
+                harvest_delta = c_cfg.max_target_level_delta if combat_config is not None else 1
+                if _can_multi_attacker_harvest(state, guid, ctx, bar, max_level_delta=harvest_delta):
                     pass
                 else:
                     outcome = defense_result = 'multiple_attackers'
                     break
-            elif _can_multi_attacker_harvest(state, guid, ctx, bar):
+            elif _can_multi_attacker_harvest(
+                state,
+                guid,
+                ctx,
+                bar,
+                max_level_delta=(c_cfg.max_target_level_delta if combat_config is not None else 1),
+            ):
                 pass
             else:
                 outcome = defense_result = 'multiple_attackers'
                 break
 
         if not two_mob_burst_active and not two_mob_defer_kite and multiple(state, guid):
-            if _can_multi_attacker_harvest(state, guid, ctx, bar):
+            harvest_delta = c_cfg.max_target_level_delta if combat_config is not None else 1
+            if _can_multi_attacker_harvest(state, guid, ctx, bar, max_level_delta=harvest_delta):
                 ctx.multi_harvest_used = True
                 ctx.skill_counts['multi_harvest_attempts'] += 1
 
@@ -1741,18 +1758,26 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         if require_attacker and not two_mob_burst_active and (not state['combat'] or attacker_binding(state) != guid):
             outcome = 'attacker_cleared_or_changed'
             break
-        def _step_forward_close_in(cur_s, *, step_s=0.75, margin_s=0.22, force_full_step=False, require_combat=False):
-            """Walk forward ~5 yd (`0.75s` at 7 yd/s) to clear max-range boundary before re-casting.
+        def _step_forward_close_in(cur_s, *, step_s=0.75, margin_s=OOR_IN_RANGE_MARGIN_S, force_full_step=False, require_combat=False):
+            """Walk forward up to `step_s` (tier 1: 0.75s ~5.2 yd; tier 2: 1.45s ~10.1 yd).
 
             If `spell_range == 1` is reached mid-step (when `force_full_step=False`), keeps
-            advancing an extra `margin_s` (~1.5 yd buffer) so we do not stop on the 35.9 yd
-            edge and immediately re-trigger `Out of range`. Always aborts immediately on
-            danger/death/multi-add/target loss and waits briefly for `speed == 0` settle.
+            advancing an extra `margin_s` (0.35s ~2.5 yd buffer) so we do not stop on the
+            35.9 yd edge and immediately re-trigger `Out of range`. Always aborts immediately
+            on danger/death/multi-add/target loss/`td <= 22`, `in_bounds` exit, or obstacle
+            stall (`speed == 0` continuously for 0.25s after 0.35s startup grace), then waits
+            briefly for `speed == 0` settle. Returns `(cur_s, abort_reason)`.
             """
+            if in_bounds is not None and not in_bounds(cur_s):
+                return cur_s, 'out_of_bounds'
+            step_start = clock()
             in_range_since = None
+            zero_speed_since = None
+            abort_reason = None
             with lease_type(lambda down: send(VK_W, down), step_s) as step_lease:
                 while not step_lease.expired.wait(0.04):
                     cur_s = read()
+                    now_t = clock()
                     if (cur_s['dead'] or not running()
                             or (require_combat and not cur_s['combat'])
                             or _primary_down(cur_s)
@@ -1760,28 +1785,50 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                             or _effective_below_retreat(cur_s)
                             or (not two_mob_burst_active and multiple(cur_s, guid))
                             or (not two_mob_burst_active and cur_s['combat'] and attacker_binding(cur_s) not in (guid, None))):
+                        abort_reason = 'safety'
+                        break
+                    if in_bounds is not None and not in_bounds(cur_s):
+                        abort_reason = 'out_of_bounds'
                         break
                     td = float(cur_s.get('target_distance') or 0.0)
                     if td > 0.0 and td <= 22.0:
+                        abort_reason = 'close_distance'
                         break
+                    if (now_t - step_start) >= OOR_OBSTACLE_GRACE_S - 1e-9:
+                        spd = float(cur_s.get('speed') or 0.0)
+                        if spd <= 0.0:
+                            if zero_speed_since is None:
+                                zero_speed_since = now_t
+                            elif (now_t - zero_speed_since) >= OOR_OBSTACLE_STALL_S - 1e-9:
+                                abort_reason = 'obstacle_stall'
+                                break
+                        else:
+                            zero_speed_since = None
+                    else:
+                        zero_speed_since = None
                     if not force_full_step and cur_s['spell_range'] == 1:
                         if in_range_since is None:
-                            in_range_since = clock()
-                        elif (clock() - in_range_since) >= margin_s:
+                            in_range_since = now_t
+                        elif (now_t - in_range_since) >= margin_s - 1e-9:
+                            abort_reason = 'in_range_margin'
                             break
+                    else:
+                        in_range_since = None
             cur_s = read()
             settle_end = min(ctx.deadline, clock() + 0.35)
-            while running() and clock() < settle_end and cur_s.get('speed'):
+            while running() and clock() < settle_end and cur_s.get('speed') and not cur_s['dead']:
                 sleep(0.03)
                 cur_s = read()
-            return cur_s
+            return cur_s, abort_reason
 
         if state['spell_range'] != 1:
             if (two_mob_burst_active or kite_mode) and two_mob_close_steps < 2 and not _effective_below_retreat(state):
                 # Blink may occasionally open >30yd; take one bounded ~4.5yd step toward the target.
                 two_mob_close_steps += 1
                 ctx.skill_counts['out_of_range_close_steps'] += 1
-                state = _step_forward_close_in(state, step_s=0.65, margin_s=0.20, require_combat=True)
+                state, _ = _step_forward_close_in(
+                    state, step_s=0.65, margin_s=OOR_IN_RANGE_MARGIN_S, force_full_step=False, require_combat=True,
+                )
                 if state['spell_range'] == 1 or _primary_down(state):
                     continue
             can_close_single = (
@@ -1790,7 +1837,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 and state['target_attackable']
                 and not _effective_below_retreat(state)
                 and (two_mob_burst_active or not multiple(state, guid))
-                and oor_total_close_steps < 3
+                and (in_bounds is None or in_bounds(state))
+                and oor_total_close_steps < OOR_MAX_CLOSE_STEPS
             )
             if can_close_single:
                 wait_start = clock()
@@ -1798,11 +1846,11 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 saw_combat = bool(state['combat'])
                 close_steps = 0
                 # If already in combat (mob charging in), give 0.30s for it to enter range;
-                # otherwise step forward 5 yd immediately instead of standing idle.
+                # otherwise step forward immediately (tier 1: 5.2 yd, tier 2: 10.1 yd).
                 next_close_step = wait_start + (0.30 if saw_combat else 0.0)
                 while running() and clock() < close_deadline:
-                    if (close_steps < 2
-                            and oor_total_close_steps < 3
+                    if (close_steps < OOR_MAX_CLOSE_STEPS
+                            and oor_total_close_steps < OOR_MAX_CLOSE_STEPS
                             and not two_mob_burst_active and not kite_mode
                             and clock() + 0.50 <= close_deadline
                             and clock() >= next_close_step
@@ -1813,14 +1861,23 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                             and not state['target_dead']
                             and state['target_attackable']
                             and not _effective_below_retreat(state)
+                            and (in_bounds is None or in_bounds(state))
                             and (two_mob_burst_active or not multiple(state, guid))):
+                        step_dur = OOR_CLOSE_STEP_SCHEDULE_S[
+                            min(oor_total_close_steps, len(OOR_CLOSE_STEP_SCHEDULE_S) - 1)
+                        ]
                         close_steps += 1
                         oor_total_close_steps += 1
                         ctx.skill_counts['out_of_range_close_steps'] += 1
-                        state = _step_forward_close_in(state, step_s=0.75, margin_s=0.22)
+                        state, step_abort = _step_forward_close_in(
+                            state, step_s=step_dur, margin_s=OOR_IN_RANGE_MARGIN_S, force_full_step=False,
+                        )
                         next_close_step = clock() + 0.25
                         if state['combat']:
                             saw_combat = True
+                        if step_abort in ('out_of_bounds', 'obstacle_stall'):
+                            oor_total_close_steps = OOR_MAX_CLOSE_STEPS
+                            break
                         if (state['dead'] or not running()
                                 or (saw_combat and not state['combat'])
                                 or (not two_mob_burst_active and multiple(state, guid))
@@ -1831,7 +1888,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                                 or state['spell_range'] == 1):
                             break
                         continue
-                    if close_steps >= 2 or oor_total_close_steps >= 3:
+                    if close_steps >= OOR_MAX_CLOSE_STEPS or oor_total_close_steps >= OOR_MAX_CLOSE_STEPS:
                         break
                     sleep(0.06)
                     state = read()
@@ -2478,11 +2535,26 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
 
         def exec_step_forward_oor(cur_s, _c_ctx):
             nonlocal oor_total_close_steps
-            if oor_total_close_steps >= 3:
-                return cur_s
+            if oor_total_close_steps >= OOR_MAX_CLOSE_STEPS:
+                return None
+            if in_bounds is not None and not in_bounds(cur_s):
+                oor_total_close_steps = OOR_MAX_CLOSE_STEPS
+                return None
+            step_dur = OOR_CLOSE_STEP_SCHEDULE_S[
+                min(oor_total_close_steps, len(OOR_CLOSE_STEP_SCHEDULE_S) - 1)
+            ]
             oor_total_close_steps += 1
             ctx.skill_counts['out_of_range_close_steps'] += 1
-            return _step_forward_close_in(cur_s, step_s=0.75, margin_s=0.22, force_full_step=True)
+            after_step, step_abort = _step_forward_close_in(
+                cur_s,
+                step_s=step_dur,
+                margin_s=OOR_IN_RANGE_MARGIN_S,
+                force_full_step=False,
+            )
+            if step_abort in ('out_of_bounds', 'obstacle_stall'):
+                oor_total_close_steps = OOR_MAX_CLOSE_STEPS
+                return None
+            return after_step
 
         executors = dict(
             clock=clock,
@@ -2608,8 +2680,8 @@ def _is_hard_danger(state, in_bounds):
     if in_bounds is None:
         return False
     hard_fn = getattr(in_bounds, 'hard_danger_fn', None)
-    if hard_fn is not None:
-        return bool(hard_fn(state))
+    if hard_fn is not None and hard_fn(state):
+        return True
     excl = getattr(in_bounds, 'exclusion_boxes', None)
     if excl:
         px, py = state['pos_x'], state['pos_y']
@@ -2756,6 +2828,61 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
          frames over >= 2s, running `'while_running'` modules (reactive Nova / refreshed Blink)
          and sliding along open tangents (<= 90 deg) on soft boundaries.
     """
+    prev_retreating = None
+    if cleared_trail is not None and hasattr(cleared_trail, 'retreating'):
+        prev_retreating = bool(cleared_trail.retreating)
+        cleared_trail.retreating = True
+    try:
+        return _retreat_with_nova_impl(
+            state,
+            read=read,
+            send=send,
+            running=running,
+            nova_tracker=nova_tracker,
+            blink_tracker=blink_tracker,
+            escape_pipeline=escape_pipeline,
+            heading_fn=heading_fn,
+            in_bounds=in_bounds,
+            allow_nova=allow_nova,
+            nova_require_close=nova_require_close,
+            cleared_trail=cleared_trail,
+            avoid_forward_facing=avoid_forward_facing,
+            retreat_attempt=retreat_attempt,
+            prev_escape_heading=prev_escape_heading,
+            max_turn_rad=max_turn_rad,
+            action_bar=action_bar,
+            max_run_s=max_run_s,
+            reentry_grace_s=reentry_grace_s,
+            shore_push_s=shore_push_s,
+            max_shore_push_s=max_shore_push_s,
+            dry_land_speed=dry_land_speed,
+            westfall_dry_x=westfall_dry_x,
+            cross_water_to_westfall=cross_water_to_westfall,
+            retreat_config=retreat_config,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+    finally:
+        if cleared_trail is not None and prev_retreating is not None:
+            cleared_trail.retreating = prev_retreating
+
+
+def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
+                            blink_tracker=None, escape_pipeline=None,
+                            heading_fn=None, in_bounds=None, allow_nova=None,
+                            nova_require_close=True,
+                            cleared_trail=None, avoid_forward_facing=None,
+                            retreat_attempt=0,
+                            prev_escape_heading=None, max_turn_rad=None,
+                            action_bar=None, max_run_s=None, reentry_grace_s=4.0,
+                            shore_push_s=2.5, max_shore_push_s=12.0,
+                            dry_land_speed=LAND_RUN_SPEED_MIN,
+                            westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
+                            cross_water_to_westfall=True,
+                            retreat_config=None,
+                            clock=time.monotonic, sleep=time.sleep,
+                            lease_type=TimedKey):
     r_cfg = retreat_config or RetreatPolicyConfig()
     eff_allow_nova = r_cfg.allow_nova if allow_nova is None else bool(allow_nova)
     if max_turn_rad is None:
@@ -2988,6 +3115,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
         return rec
 
     blink_zero_rot_idx = 0
+    max_blink_zero_rots = 2
 
     def _blink_was_zero_disp(events):
         for ev in events:
@@ -2998,11 +3126,29 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                     return float(disp)
         return None
 
+    def _pick_blink_blocked_sidestep_heading(cur_s, heading, rot_idx):
+        """Pick a bounded +-60..90 deg sidestep around a wall/tent-blocked Blink, avoiding hard danger."""
+        primary_sign = 1.0 if (rot_idx % 2 == 0) else -1.0
+        deltas = (
+            primary_sign * 1.05,
+            -primary_sign * 1.05,
+            primary_sign * 1.35,
+            -primary_sign * 1.35,
+            primary_sign * 1.50,
+            -primary_sign * 1.50,
+        )
+        xy_r = zone_xy_ratio(cur_s.get('zone_hash'))
+        for d in deltas:
+            cand_h = (heading + d) % math.tau
+            if not _ray_hits_hard_danger(cur_s, cand_h, in_bounds, xy_ratio=xy_r):
+                return cand_h, d
+        d0 = primary_sign * 1.05
+        return (heading + d0) % math.tau, d0
+
     post_zero_disp = _blink_was_zero_disp(post_evs)
     if post_zero_disp is not None and state.get('combat') and running() and not state['dead']:
-        rot_sign = 1.0 if (blink_zero_rot_idx % 2 == 0) else -1.0
+        new_h, rot_delta = _pick_blink_blocked_sidestep_heading(state, current_heading, blink_zero_rot_idx)
         blink_zero_rot_idx += 1
-        new_h = (current_heading + rot_sign * 1.05) % math.tau
         confirmed_rot, rot_pulses = turn_and_confirm(
             new_h,
             state,
@@ -3022,7 +3168,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             displacement_est_yd=round(post_zero_disp, 2),
             from_heading=round(current_heading, 4),
             to_heading=round(new_h, 4),
-            delta_rad=round(rot_sign * 1.05, 4),
+            delta_rad=round(rot_delta, 4),
         ))
         current_heading = new_h
         plan.target = current_heading
@@ -3196,17 +3342,19 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                         motion_anchor = state
                         motion_at = clock()
                         run_zero_disp = _blink_was_zero_disp(run_evs)
-                        if run_zero_disp is not None and state.get('combat') and boundary_slides < max_boundary_slides:
-                            rot_sign = 1.0 if (blink_zero_rot_idx % 2 == 0) else -1.0
+                        if (run_zero_disp is not None and state.get('combat')
+                                and len(rec['blink_zero_disp_rotations']) < max_blink_zero_rots):
+                            slide_heading, rot_delta = _pick_blink_blocked_sidestep_heading(
+                                state, current_heading, blink_zero_rot_idx
+                            )
                             blink_zero_rot_idx += 1
-                            slide_heading = (current_heading + rot_sign * 1.05) % math.tau
                             slide_mode = 'blink_zero_disp_rotate'
                             rec['blink_zero_disp_rotations'].append(dict(
                                 phase='while_running',
                                 displacement_est_yd=round(run_zero_disp, 2),
                                 from_heading=round(current_heading, 4),
                                 to_heading=round(slide_heading, 4),
-                                delta_rad=round(rot_sign * 1.05, 4),
+                                delta_rad=round(rot_delta, 4),
                             ))
                             break
                 if clock() - motion_at > 0.75:
@@ -3269,6 +3417,37 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             slide_evs, state = pipeline.run_phase('post_turn', state, esc_ctx, esc_executors)
             if slide_evs:
                 _record_escape_events(slide_evs)
+                slide_zero_disp = _blink_was_zero_disp(slide_evs)
+                if (slide_zero_disp is not None and state.get('combat')
+                        and running() and not state['dead']
+                        and len(rec['blink_zero_disp_rotations']) < max_blink_zero_rots):
+                    new_h, rot_delta = _pick_blink_blocked_sidestep_heading(
+                        state, current_heading, blink_zero_rot_idx
+                    )
+                    blink_zero_rot_idx += 1
+                    confirmed_srot, srot_pulses = turn_and_confirm(
+                        new_h,
+                        state,
+                        read=read,
+                        send=send,
+                        allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                        deadline=min(plan.deadline, clock() + 2.0),
+                        clock=clock,
+                        lease_type=lease_type,
+                        tolerance=0.14,
+                    )
+                    rec['turn_pulses'] += srot_pulses
+                    if confirmed_srot is not None:
+                        state = confirmed_srot
+                    rec['blink_zero_disp_rotations'].append(dict(
+                        phase='slide_post_turn',
+                        displacement_est_yd=round(slide_zero_disp, 2),
+                        from_heading=round(current_heading, 4),
+                        to_heading=round(new_h, 4),
+                        delta_rad=round(rot_delta, 4),
+                    ))
+                    current_heading = new_h
+                    esc_ctx['current_heading'] = current_heading
             plan.target = current_heading
             rec['final_heading'] = current_heading
             soft_escape_override = (slide_mode == 'soft_escape_continue')
@@ -3320,16 +3499,21 @@ def wilderness_counterattack_target(state, *, require_in_range=True,
                                     target_max_hp=None, combat_config=None):
     """Return True if the currently targeted unit is a single ordinary mob safe to counterattack.
 
-    Uses configurable `max_level_delta` (default `2`, or `combat_config.max_target_level_delta`)
-    and dynamic level-scaled / policy-inherited `max_hp_cap` (via `resolve_counterattack_max_hp`,
-    eliminating legacy 550 HP hardcodes), while strictly refusing elites (`target_class != 1`),
+    Uses configurable `max_level_delta` (or `combat_config.ambush_max_target_level_delta`,
+    falling back to `combat_config.max_target_level_delta`, default `2`) and dynamic
+    level-scaled / policy-inherited `max_hp_cap` (via `resolve_counterattack_max_hp`,
+    eliminating legacy 550 HP hardcodes), while strictly refusing elites (`target_class not in (1, 5)`),
     high-HP bosses, and (when `require_in_range` is True) out-of-range units.
     """
     player_lvl = int(state.get('level', 12) or 12)
     if max_level_delta is not None:
         eff_delta = max(0, int(max_level_delta))
     elif combat_config is not None:
-        eff_delta = max(0, int(combat_config.max_target_level_delta))
+        amb_delta = getattr(combat_config, 'ambush_max_target_level_delta', None)
+        if amb_delta is not None:
+            eff_delta = max(0, int(amb_delta))
+        else:
+            eff_delta = max(0, int(combat_config.max_target_level_delta))
     else:
         eff_delta = DEFAULT_MAX_TARGET_LEVEL_DELTA
     max_lvl = player_lvl + eff_delta

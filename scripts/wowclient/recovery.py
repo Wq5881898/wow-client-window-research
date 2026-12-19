@@ -2161,6 +2161,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
                   escape_bounds_fn=eastvale_safe_escape_bounds,
                   logout_on_exit=True, selection_reference=None,
                   enable_loot=True, auto_loot=False,
+                  cleared_trail=None, nova_tracker=None, blink_tracker=None,
                   poll_s=0.10, lease_type=TimedKey):
     """Active wilderness guardian: never leave the character idle and undefended.
 
@@ -2176,7 +2177,8 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
         from .constants import load_live_action_bar_config
         bar = load_live_action_bar_config()
     ambush = AmbushResponse(clock=runtime.clock)
-    nova = NovaTracker(bar.nova_cooldown_s)
+    nova = nova_tracker if nova_tracker is not None else NovaTracker(bar.nova_cooldown_s)
+    blink = blink_tracker if blink_tracker is not None else BlinkTracker(bar.blink_cooldown_s)
     started = runtime.clock()
     deadline = (started + duration_s) if duration_s is not None else None
     rec = dict(result='running', ambushes=[], gains=[], armor=None, logout=None)
@@ -2220,10 +2222,12 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
                 runtime,
                 ambush_state=ambush,
                 nova_tracker=nova,
+                blink_tracker=blink,
                 action_bar=bar,
                 escape_heading_fn=escape_heading_fn,
                 escape_bounds_fn=escape_bounds_fn,
                 origin='guard_standby',
+                cleared_trail=cleared_trail,
                 active_fn=lambda: not runtime.handed_off and runtime.command != 'stop',
                 lease_type=lease_type,
             )
@@ -2288,6 +2292,8 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                        confirm_clear_frames=3,
                        flee_only=False,
                        cleared_trail=None,
+                       nova_tracker=None,
+                       blink_tracker=None,
                        lease_type=TimedKey):
     """Mandatory post-task safety net: drain active combat FIRST, then logout or guard.
 
@@ -2344,8 +2350,8 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         return rec
 
     ambush = AmbushResponse(clock=runtime.clock)
-    nova = NovaTracker(bar.nova_cooldown_s)
-    blink = BlinkTracker(bar.blink_cooldown_s)
+    nova = nova_tracker if nova_tracker is not None else NovaTracker(bar.nova_cooldown_s)
+    blink = blink_tracker if blink_tracker is not None else BlinkTracker(bar.blink_cooldown_s)
     session_cooldowns = {
         'icy_veins': IcyVeinsTracker(bar.icy_veins_cooldown_s, duration_s=bar.icy_veins_duration_s),
     }
@@ -2724,6 +2730,9 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
             escape_bounds_fn=escape_bounds_fn,
             logout_on_exit=(selection_reference is not None),
             selection_reference=selection_reference,
+            cleared_trail=cleared_trail,
+            nova_tracker=nova,
+            blink_tracker=blink,
             lease_type=lease_type,
         )
         rec['result'] = rec['guard']['result']
@@ -2731,4 +2740,239 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
         return rec
 
     rec.update(result='drained_no_logout', final=state)
+    return rec
+
+
+def is_under_attack(state, prev_hp=None):
+    """True when live telemetry shows active combat, an attacker, or unexpected HP loss (HR-005)."""
+    if not state or state.get('dead'):
+        return False
+    if state.get('combat') or state.get('target_attacking_player'):
+        return True
+    if prev_hp is not None and state.get('health', 0) < prev_hp:
+        return True
+    return False
+
+
+def guarded_wait(runtime, duration_s, *, stop_if=None, poll_interval_s=0.20,
+                 defend_on_combat=True, action_bar=None,
+                 escape_heading_fn=eastvale_safe_escape_heading,
+                 escape_bounds_fn=eastvale_safe_escape_bounds,
+                 max_level_delta=None,
+                 allow_ui_open=True, ignore_read_errors=False,
+                 lease_type=TimedKey):
+    """Combat-guarded wait replacing blind `time.sleep()` during any non-combat activity (HR-005).
+
+    Polls live telemetry every `poll_interval_s` and IMMEDIATELY invokes `handle_ambush`
+    whenever `combat`, `target_attacking_player`, or unexpected HP drop occurs.
+    """
+    bar = action_bar or ActionBarConfig()
+    is_active = lambda: bool(getattr(runtime, 'running', True))
+    rec = dict(
+        ok=True,
+        reason='elapsed',
+        interrupted_by_combat=False,
+        ambushes=[],
+        state=getattr(runtime, 'latest', None),
+    )
+    end_t = runtime.clock() + max(0.0, float(duration_s))
+    prev_hp = None
+    last_state = rec['state']
+
+    while is_active():
+        try:
+            st = runtime.read(allow_ui_open=allow_ui_open)
+            last_state = st
+            rec['state'] = st
+        except (RuntimeError, ValueError) as exc:
+            if not ignore_read_errors:
+                rec.update(ok=False, reason='read_error', error=str(exc))
+                return rec
+            if runtime.clock() >= end_t:
+                break
+            runtime.sleep(poll_interval_s)
+            continue
+
+        if st.get('dead'):
+            rec.update(ok=False, reason='player_dead', state=st)
+            return rec
+
+        if stop_if is not None and stop_if(st):
+            rec.update(ok=True, reason='stop_condition', state=st)
+            return rec
+
+        if defend_on_combat and is_under_attack(st, prev_hp=prev_hp):
+            runtime.phase('guarded_wait_counterattack')
+            amb_kwargs = dict(
+                action_bar=bar,
+                escape_heading_fn=escape_heading_fn,
+                escape_bounds_fn=escape_bounds_fn,
+                lease_type=lease_type,
+            )
+            if max_level_delta is not None:
+                amb_kwargs['max_level_delta'] = max_level_delta
+            amb = handle_ambush(runtime, st, **amb_kwargs)
+            rec['ambushes'].append(amb)
+            after_st = amb.get('state') or getattr(runtime, 'latest', None) or st
+            rec['state'] = after_st
+            rec['interrupted_by_combat'] = True
+            if after_st.get('dead'):
+                rec.update(ok=False, reason='player_dead_in_ambush')
+            else:
+                rec.update(ok=False, reason='interrupted_by_ambush')
+            return rec
+
+        prev_hp = st.get('health')
+        if runtime.clock() >= end_t:
+            break
+        runtime.sleep(min(poll_interval_s, max(0.01, end_t - runtime.clock())))
+
+    if not is_active():
+        rec.update(ok=False, reason='stopped', state=last_state)
+    return rec
+
+
+def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
+                             cast_wait_s=13.0, load_wait_s=25.0,
+                             poll_interval_s=0.20, action_bar=None,
+                             escape_heading_fn=eastvale_safe_escape_heading,
+                             escape_bounds_fn=eastvale_safe_escape_bounds,
+                             max_level_delta=None,
+                             send_hearth_fn=None, lease_type=TimedKey):
+    """Cast Hearthstone with continuous combat-guard counterattack & automatic retry (HR-005).
+
+    Never blindly sleeps during the 10s Hearthstone cast:
+      1. Before casting, clears any active combat via `handle_ambush` / `ensure_safe_finish`.
+      2. During the cast and post-cast load window, runs `guarded_wait(..., defend_on_combat=True)`
+         so any attack immediately triggers counterattack/defense instead of dying mid-cast.
+      3. Once the ambush is cleared, automatically re-casts Hearthstone (up to `max_attempts`).
+    """
+    from .town import send_chat_command
+
+    bar = action_bar or ActionBarConfig()
+    is_active = lambda: bool(getattr(runtime, 'running', True))
+    rec = dict(
+        ok=False,
+        reason='init',
+        attempts=0,
+        ambushes=[],
+        state=getattr(runtime, 'latest', None),
+    )
+
+    st = runtime.read(allow_ui_open=True)
+    rec['state'] = st
+    if st.get('dead'):
+        rec['reason'] = 'player_dead'
+        return rec
+    if arrived_fn(st):
+        rec.update(ok=True, reason='already_arrived', state=st)
+        return rec
+
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        if not is_active():
+            rec['reason'] = 'stopped'
+            return rec
+        st = runtime.read(allow_ui_open=True)
+        rec['state'] = st
+        if st.get('dead'):
+            rec['reason'] = 'player_dead'
+            return rec
+        if arrived_fn(st):
+            rec.update(ok=True, reason='arrived', state=st)
+            return rec
+
+        # Clear any pre-existing combat before casting Hearthstone.
+        if is_under_attack(st):
+            runtime.phase('hearth_pre_combat_defend')
+            amb_kwargs = dict(
+                action_bar=bar,
+                escape_heading_fn=escape_heading_fn,
+                escape_bounds_fn=escape_bounds_fn,
+                lease_type=lease_type,
+            )
+            if max_level_delta is not None:
+                amb_kwargs['max_level_delta'] = max_level_delta
+            amb = handle_ambush(runtime, st, **amb_kwargs)
+            rec['ambushes'].append(amb)
+            st = amb.get('state') or getattr(runtime, 'latest', None) or st
+            rec['state'] = st
+            if st.get('dead'):
+                rec['reason'] = 'player_dead_before_cast'
+                return rec
+            if st.get('combat'):
+                fin = ensure_safe_finish(
+                    runtime,
+                    after='none',
+                    action_bar=bar,
+                    escape_heading_fn=escape_heading_fn,
+                    escape_bounds_fn=escape_bounds_fn,
+                    lease_type=lease_type,
+                )
+                st = fin.get('final') or getattr(runtime, 'latest', None) or st
+                rec['state'] = st
+                if st.get('dead'):
+                    rec['reason'] = 'player_dead_before_cast'
+                    return rec
+
+        rec['attempts'] = attempt
+        runtime.phase('hearth_cast_guarded')
+        if send_hearth_fn is not None:
+            send_hearth_fn(runtime)
+        else:
+            send_chat_command(runtime, '/use Hearthstone', chunk_size=64, wait_after_s=0.35)
+
+        # Guarded 10s Hearthstone channel + immediate loading screen transition.
+        w_cast = guarded_wait(
+            runtime,
+            cast_wait_s,
+            stop_if=arrived_fn,
+            poll_interval_s=poll_interval_s,
+            defend_on_combat=True,
+            action_bar=bar,
+            escape_heading_fn=escape_heading_fn,
+            escape_bounds_fn=escape_bounds_fn,
+            max_level_delta=max_level_delta,
+            allow_ui_open=True,
+            ignore_read_errors=True,
+            lease_type=lease_type,
+        )
+        rec['ambushes'].extend(w_cast.get('ambushes') or [])
+        if w_cast.get('state') is not None:
+            rec['state'] = w_cast['state']
+        if w_cast.get('reason') == 'stop_condition':
+            rec.update(ok=True, reason='arrived')
+            return rec
+        if w_cast.get('reason') in ('player_dead', 'player_dead_in_ambush'):
+            rec['reason'] = w_cast['reason']
+            return rec
+        if w_cast.get('interrupted_by_combat'):
+            # Threat handled by handle_ambush; loop around and re-cast Hearthstone cleanly!
+            continue
+
+        # Post-cast loading screen wait (still combat-guarded once world frames resume).
+        w_load = guarded_wait(
+            runtime,
+            load_wait_s,
+            stop_if=arrived_fn,
+            poll_interval_s=0.35,
+            defend_on_combat=True,
+            action_bar=bar,
+            escape_heading_fn=escape_heading_fn,
+            escape_bounds_fn=escape_bounds_fn,
+            max_level_delta=max_level_delta,
+            allow_ui_open=True,
+            ignore_read_errors=True,
+            lease_type=lease_type,
+        )
+        rec['ambushes'].extend(w_load.get('ambushes') or [])
+        if w_load.get('state') is not None:
+            rec['state'] = w_load['state']
+        if rec['state'] and arrived_fn(rec['state']):
+            rec.update(ok=True, reason='arrived')
+            return rec
+        if w_load.get('reason') in ('player_dead', 'player_dead_in_ambush'):
+            rec['reason'] = w_load['reason']
+            return rec
+
+    rec['reason'] = 'hearth_not_arrived'
     return rec

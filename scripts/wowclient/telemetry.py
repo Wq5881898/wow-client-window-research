@@ -250,6 +250,8 @@ class TelemetryReader:
                         if not (before['ready'] and after['ready']):
                             raise RuntimeError('game foreground, geometry or coverage invalid during capture')
                         state = self.roi_decode_fn(roi_img)
+                        if self.expected_player_guid and state.get('player_guid') != self.expected_player_guid:
+                            raise ValueError('unexpected player identity in ROI')
                         image = roi_img
                         used_roi_frame = True
                         self.roi_reads += 1
@@ -263,6 +265,10 @@ class TelemetryReader:
                     raise RuntimeError('game foreground, geometry or coverage invalid during capture')
                 try:
                     state = self.decode_fn(image)
+                    if self.expected_player_guid and state.get('player_guid') != self.expected_player_guid:
+                        if attempt < self.decode_retries:
+                            raise ValueError('unexpected player identity')
+                        raise RuntimeError('unexpected player identity')
                     used_roi_frame = False
                     break
                 except ValueError:
@@ -272,8 +278,6 @@ class TelemetryReader:
                     if self.on_decode_retry:
                         self.on_decode_retry(attempt)
                     before = self.display_check()
-            if self.expected_player_guid and state.get('player_guid') != self.expected_player_guid:
-                raise RuntimeError('unexpected player identity')
         except (ValueError, RuntimeError) as exc:
             self.frame_guard.interrupt()
             if self.on_interrupt:

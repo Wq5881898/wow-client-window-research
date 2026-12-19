@@ -11,10 +11,10 @@ local text = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
 text:SetPoint("TOPLEFT", 0, -18)
 text:SetJustifyH("LEFT")
 
-local CELL = 7
-local PROTOCOL = 20
+local CELL = 6
+local PROTOCOL = 21
 local QUEUE = 4
-local DATA_BYTES = 201
+local DATA_BYTES = 215
 local CELLS = 3 + DATA_BYTES + 1
 local cells = {}
 for i = 1, CELLS do
@@ -530,6 +530,162 @@ local function corpse_popup(focus)
   return 0, 0, 0, 0
 end
 
+local taxi_carousel_pos = 0
+local taxi_carousel_tick = 0
+
+local function clamp_u16(v)
+  if not v or v < 0 then return 0 end
+  if v > 65535 then return 65535 end
+  return math.floor(v)
+end
+
+local function clamp_u8(v)
+  if not v or v < 0 then return 0 end
+  if v > 255 then return 255 end
+  return math.floor(v)
+end
+
+local function widget_raw_center(widget)
+  if not widget or not widget.IsVisible or not widget:IsVisible() then
+    return 0, 0
+  end
+  local ok_c, x, y = pcall(widget.GetCenter, widget)
+  local ok_s, scale = pcall(widget.GetEffectiveScale, widget)
+  if not ok_c or not ok_s or not x or not y or not scale or scale <= 0 then
+    return 0, 0
+  end
+  local rx = math.floor(x * scale + 0.5)
+  local ry = math.floor(y * scale + 0.5)
+  if rx <= 0 or ry <= 0 or rx > 65535 or ry > 65535 then
+    return 0, 0
+  end
+  return rx, ry
+end
+
+-- Read-only TaxiFrame carousel + GossipFrame taxi button telemetry (Protocol v21).
+-- Never calls any protected/action API; reads only frame visibility, GetCenter,
+-- NumTaxiNodes, TaxiNodeName, TaxiNodeGetType, and GetGossipOptions.
+local function taxi_state()
+  local taxi_shown = 0
+  local node_count = 0
+  local slot_index = 0
+  local slot_kind = 0
+  local slot_hash = 0
+  local slot_x = 0
+  local slot_y = 0
+  local gossip_shown = 0
+  local gossip_index = 0
+  local gossip_x = 0
+  local gossip_y = 0
+
+  if TaxiFrame and TaxiFrame.IsShown and TaxiFrame:IsShown() then
+    taxi_shown = 1
+    local ok_n, n = pcall(function()
+      return NumTaxiNodes and NumTaxiNodes() or 0
+    end)
+    if ok_n and n and n > 0 then
+      node_count = clamp_u8(n)
+      local slots = {}
+      for i = 1, node_count do
+        local ok_t, ntype = pcall(TaxiNodeGetType, i)
+        if ok_t and (ntype == "REACHABLE" or ntype == "CURRENT") then
+          local btn = _G["TaxiButton" .. i]
+          local rx, ry = widget_raw_center(btn)
+          if rx > 0 and ry > 0 then
+            local ok_nm, nname = pcall(TaxiNodeName, i)
+            slots[#slots + 1] = {
+              index = i,
+              kind = (ntype == "REACHABLE") and 1 or 2,
+              hash = name_hash((ok_nm and nname) or ""),
+              x = rx,
+              y = ry,
+            }
+          end
+        end
+      end
+      if #slots > 0 then
+        local dwell = (#slots > 8) and 1 or 2
+        if taxi_carousel_pos < 1 or taxi_carousel_pos > #slots then
+          taxi_carousel_pos = 1
+          taxi_carousel_tick = 0
+        else
+          taxi_carousel_tick = taxi_carousel_tick + 1
+          if taxi_carousel_tick >= dwell then
+            taxi_carousel_tick = 0
+            taxi_carousel_pos = (taxi_carousel_pos % #slots) + 1
+          end
+        end
+        local cur = slots[taxi_carousel_pos]
+        if cur then
+          slot_index = clamp_u8(cur.index)
+          slot_kind = cur.kind
+          slot_hash = clamp_u16(cur.hash)
+          slot_x = clamp_u16(cur.x)
+          slot_y = clamp_u16(cur.y)
+        end
+      else
+        taxi_carousel_pos = 0
+        taxi_carousel_tick = 0
+      end
+    end
+  else
+    taxi_carousel_pos = 0
+    taxi_carousel_tick = 0
+  end
+
+  if GossipFrame and GossipFrame.IsShown and GossipFrame:IsShown() then
+    for i = 1, 32 do
+      local btn = _G["GossipTitleButton" .. i]
+      if btn and btn.IsVisible and btn:IsVisible() then
+        local is_taxi = false
+        local ok_reg, regions = pcall(function() return {btn:GetRegions()} end)
+        if ok_reg and regions then
+          for r_idx = 1, #regions do
+            local r = regions[r_idx]
+            if r and r.GetObjectType and r:GetObjectType() == "Texture"
+               and r.IsVisible and r:IsVisible() and r.GetTexture then
+              local tex = tostring(r:GetTexture() or "")
+              if string.find(string.lower(tex), "taxigossipicon", 1, true) then
+                is_taxi = true
+                break
+              end
+            end
+          end
+        end
+        if is_taxi then
+          local rx, ry = widget_raw_center(btn)
+          if rx > 0 and ry > 0 then
+            gossip_shown = 1
+            gossip_index = clamp_u8(i)
+            gossip_x = clamp_u16(rx)
+            gossip_y = clamp_u16(ry)
+            break
+          end
+        end
+      end
+    end
+    if gossip_shown == 0 and GetGossipOptions then
+      local ok_opt, opts = pcall(function() return {GetGossipOptions()} end)
+      if ok_opt and opts then
+        for k = 2, #opts, 2 do
+          if opts[k] == "taxi" then
+            gossip_shown = 1
+            break
+          end
+        end
+      end
+    end
+  end
+
+  -- taxi_flags:
+  --   bit 0 (1):    taxi_frame_shown
+  --   bits 1..2:    taxi_slot_kind (0=none, 1=REACHABLE, 2=CURRENT, 3=DISTANT)
+  --   bit 3 (8):    taxi_gossip_shown
+  --   bit 7 (128):  taxi_telemetry capability bit (always 1 on Protocol v21)
+  local flags = 128 + taxi_shown + slot_kind * 2 + gossip_shown * 8
+  return flags, node_count, slot_index, slot_hash, slot_x, slot_y, gossip_index, gossip_x, gossip_y
+end
+
 local function update()
   sequence = (sequence + 1) % 65536
   local guid = UnitGUID("target") or "0x0000000000000000"
@@ -707,6 +863,17 @@ local function update()
   number(gcd_remaining_ms(), 2)
   number(fire_blast_in_range(), 1)
   number(frostbolt_cast_time_20ms(), 1)
+  -- Protocol v21 (+14 bytes): read-only TaxiFrame carousel & GossipFrame taxi button.
+  local tx_flags, tx_count, tx_slot, tx_hash, tx_x, tx_y, tx_gidx, tx_gx, tx_gy = taxi_state()
+  number(tx_flags, 1)
+  number(tx_count, 1)
+  number(tx_slot, 1)
+  number(tx_hash, 2)
+  number(tx_x, 2)
+  number(tx_y, 2)
+  number(tx_gidx, 1)
+  number(tx_gx, 2)
+  number(tx_gy, 2)
   local checksum = 0
   local weighted = 0
   for j = 1, #bytes do

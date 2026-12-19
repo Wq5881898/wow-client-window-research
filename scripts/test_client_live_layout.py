@@ -14,7 +14,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_total_length_matches_declared_constants(self):
         positions, total = offsets(CURRENT_LAYOUT)
-        self.assertEqual(total, client_live_state.V20_TOTAL)
+        self.assertEqual(total, client_live_state.V21_TOTAL)
         self.assertEqual(client_live_state.V19_TOTAL, 194)
         self.assertEqual(client_live_state.V20_TOTAL, 201)
         self.assertEqual(positions['extra_buff_bits'][0], 192)
@@ -22,6 +22,16 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(positions['gcd_remaining_ms'][0], 195)
         self.assertEqual(positions['fire_blast_in_range'][0], 197)
         self.assertEqual(positions['frostbolt_cast_time_20ms'][0], 198)
+        self.assertEqual(client_live_state.V21_TOTAL, 215)
+        self.assertEqual(positions['taxi_flags'][0], 199)
+        self.assertEqual(positions['taxi_node_count'][0], 200)
+        self.assertEqual(positions['taxi_slot_index'][0], 201)
+        self.assertEqual(positions['taxi_slot_name_hash'][0], 202)
+        self.assertEqual(positions['taxi_slot_x'][0], 204)
+        self.assertEqual(positions['taxi_slot_y'][0], 206)
+        self.assertEqual(positions['gossip_taxi_index'][0], 208)
+        self.assertEqual(positions['gossip_taxi_x'][0], 209)
+        self.assertEqual(positions['gossip_taxi_y'][0], 211)
         self.assertEqual(positions['target_level'][0], 159)
         for layout, name in ((V3_LAYOUT, 'V3'), (V4_LAYOUT, 'V4'),
                              (V5_LAYOUT, 'V5'), (V6_LAYOUT, 'V6'),

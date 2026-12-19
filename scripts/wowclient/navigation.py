@@ -1374,6 +1374,13 @@ def _point_in_hard_danger(state, pt, in_bounds):
     return False
 
 
+def _is_hard_danger(state, in_bounds):
+    """Return True if `state`'s position lies inside `in_bounds` hard danger / exclusions."""
+    if not state or in_bounds is None:
+        return False
+    return _point_in_hard_danger(state, xy(state), in_bounds)
+
+
 def _segment_hits_hard_danger(state, start_pt, end_pt, in_bounds, *, steps=4):
     """Return True if any sample along `start_pt -> end_pt` enters a hard-danger zone."""
     if in_bounds is None:
@@ -1413,6 +1420,10 @@ class ClearedTrail:
         self.max_points = int(max_points)
         self.min_step = float(min_step)
         self.points = []  # list of (x, y, zone_hash, map_id, cleared_flag)
+        self.retreating = False
+
+    def set_retreating(self, active):
+        self.retreating = bool(active)
 
     def clear(self):
         self.points.clear()
@@ -1420,13 +1431,15 @@ class ClearedTrail:
     def __len__(self):
         return len(self.points)
 
-    def record(self, state, *, force=False, cleared=False, in_bounds=None):
-        """Record `state`'s position if alive, on dry land, and outside hard danger."""
+    def record(self, state, *, force=False, cleared=False, in_bounds=None, retreating=False):
+        """Record `state`'s position if alive, out of combat, not retreating, on dry land, and outside hard danger."""
         if not state or state.get('dead'):
+            return False
+        if retreating or self.retreating or state.get('retreating') or state.get('combat'):
             return False
         if state.get('swimming') or state.get('in_water') or is_in_water(state):
             return False
-        if in_bounds is not None and _point_in_hard_danger(state, xy(state), in_bounds):
+        if in_bounds is not None and _is_hard_danger(state, in_bounds):
             return False
         x, y = xy(state)
         zone = state.get('zone_hash')
@@ -1446,9 +1459,9 @@ class ClearedTrail:
             del self.points[:-self.max_points]
         return True
 
-    def record_cleared(self, state, *, in_bounds=None):
+    def record_cleared(self, state, *, in_bounds=None, retreating=False):
         """Explicitly mark `state`'s current spot as a cleared safe anchor (e.g. after a kill)."""
-        return self.record(state, force=True, cleared=True, in_bounds=in_bounds)
+        return self.record(state, force=True, cleared=True, in_bounds=in_bounds, retreating=retreating)
 
     def backtrack_candidate(self, state, *, in_bounds=None, min_dist=0.0060,
                             max_dist=0.0900, avoid_facing=None, min_away_rad=1.05):
@@ -1464,7 +1477,7 @@ class ClearedTrail:
         cur = xy(state)
         zone = state.get('zone_hash')
         map_id = state.get('map_id', 0)
-        ratio = DUSKWOOD_XY_RATIO if zone == HASH_ZONE_DUSKWOOD else ELWYNN_XY_RATIO
+        ratio = zone_xy_ratio(zone)
 
         best_away = None
         best_any = None
@@ -1749,8 +1762,9 @@ def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
             fb_h = fallback_heading_fn(state)
     if fb_h is None:
         fb_h = (facing + math.pi) % math.tau
+    fb_h = fb_h % math.tau
 
-    if avoid_f is not None and abs(angle_error(fb_h % math.tau, avoid_f)) < rc.min_away_rad:
+    if avoid_f is not None and abs(angle_error(fb_h, avoid_f)) < rc.min_away_rad:
         # Fallback pointed straight ahead into the mob! Turn explicitly to the safest rear/flank
         # direction that clears all hard-danger redlines.
         opp = (avoid_f + math.pi) % math.tau
@@ -1758,6 +1772,46 @@ def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
             cand_h = (opp + delta) % math.tau
             if not _ray_hits_hard_danger(state, cand_h, in_bounds, xy_ratio=xy_ratio):
                 return _finalize(cand_h, 'safe_rear_turn', 'avoid_forward_into_mob')
+
+    # Unconditional hard-danger ray check on `safe_fallback` (P0-1): never run straight into
+    # strategic exclusion camps/ruins even when `fallback_heading_fn` points through them.
+    final_fb_h = clamp_escape_heading(fb_h, prev_heading, max_turn=eff_max_turn) % math.tau
+    if (_ray_hits_hard_danger(state, fb_h, in_bounds, xy_ratio=xy_ratio)
+            or _ray_hits_hard_danger(state, final_fb_h, in_bounds, xy_ratio=xy_ratio)):
+        fan_deltas = (0.45, -0.45, 0.90, -0.90, 1.35, -1.35, math.pi)
+        best_any_clear = None
+        for delta in fan_deltas:
+            cand_h = (fb_h + delta) % math.tau
+            if _ray_hits_hard_danger(state, cand_h, in_bounds, xy_ratio=xy_ratio):
+                continue
+            away_rad = abs(angle_error(cand_h, avoid_f)) if avoid_f is not None else math.pi
+            clamped_h = clamp_escape_heading(cand_h, prev_heading, max_turn=eff_max_turn) % math.tau
+            clamped_safe = not _ray_hits_hard_danger(state, clamped_h, in_bounds, xy_ratio=xy_ratio)
+            if avoid_f is None or away_rad >= rc.min_away_rad:
+                if clamped_safe:
+                    return _finalize(cand_h, 'safe_fallback_avoid_danger', 'fallback_hit_hard_danger')
+                return dict(
+                    heading=cand_h % math.tau,
+                    mode='safe_fallback_avoid_danger',
+                    reason='fallback_hit_hard_danger_unclamped',
+                    anchor=None,
+                    river_bank=None,
+                    dist=None,
+                )
+            if best_any_clear is None or away_rad > best_any_clear[0]:
+                best_any_clear = (away_rad, cand_h, clamped_safe)
+        if best_any_clear is not None:
+            _away, cand_h, clamped_safe = best_any_clear
+            if clamped_safe:
+                return _finalize(cand_h, 'safe_fallback_avoid_danger', 'fallback_hit_hard_danger')
+            return dict(
+                heading=cand_h % math.tau,
+                mode='safe_fallback_avoid_danger',
+                reason='fallback_hit_hard_danger_unclamped',
+                anchor=None,
+                river_bank=None,
+                dist=None,
+            )
 
     return _finalize(fb_h, 'safe_fallback', 'fallback_heading')
 

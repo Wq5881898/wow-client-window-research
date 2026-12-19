@@ -176,6 +176,7 @@ class CombatContext:
     in_progress_fast_retries: int = 0
     oor_cast_retries: int = 0
     spell_failed_retries: int = 0
+    error_0_retries: int = 0
     last_error_reason: int = 0
     multi_harvest_used: bool = False
     two_mob_kite_used: bool = False
@@ -217,6 +218,7 @@ class CombatContext:
         pushback_sidestep_succeeded=0,
         in_progress_fast_retries=0,
         cast_spell_failed_retries=0,
+        cast_error_0_retries=0,
         out_of_range_recoveries=0,
         out_of_range_close_steps=0,
         combat_frame_read_retries=0,
@@ -665,6 +667,7 @@ class PrimaryCastSkill(CombatSkillModule):
             if (result == f'error_{REASON_RANGE}'
                     and step_oor is not None
                     and ctx.oor_cast_retries < 2
+                    and ctx.skill_counts.get('out_of_range_close_steps', 0) < 2
                     and running() and not after['dead']
                     and not after.get('chat_open') and not after.get('game_menu')
                     and not below_retreat_health(after)
@@ -674,7 +677,10 @@ class PrimaryCastSkill(CombatSkillModule):
                     and after.get('target_attackable', True)
                     and clock() < (ctx.finish_deadline or ctx.deadline)):
                 ctx.oor_cast_retries += 1
-                after = step_oor(after, ctx)
+                stepped = step_oor(after, ctx)
+                if stepped is None:
+                    return f'break:cast_{result}', after
+                after = stepped
                 if (after.get('spell_range') == 1 and not after['dead']
                         and not below_retreat_health(after)):
                     ctx.skill_counts['out_of_range_recoveries'] += 1
@@ -720,6 +726,37 @@ class PrimaryCastSkill(CombatSkillModule):
                         if turned is not None:
                             retry_state = turned
                     return 'continue', retry_state
+            # Transient CC / unmapped UI error recovery (e.g. Basilisk 5s Crystal Gaze stun -> `error_0`):
+            # Never abort a healthy in-combat fight and flee at 90%+ HP because of a temporary stun;
+            # wait in short safety-checked slices (up to 10 x 0.65s = 6.5s) until CC wears off.
+            if (result == 'error_0'
+                    and ctx.error_0_retries < 10
+                    and running()
+                    and not after['dead']
+                    and after.get('combat')
+                    and not after.get('chat_open')
+                    and not after.get('game_menu')
+                    and not below_retreat_health(after)
+                    and not multiple(after, ctx.guid)
+                    and after['target_guid'] == ctx.guid
+                    and not after['target_dead']
+                    and after.get('target_attackable', True)
+                    and after.get('spell_range') == 1
+                    and after.get('power', 0) >= sp.min_mana
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.error_0_retries += 1
+                ctx.skill_counts['cast_error_0_retries'] = ctx.skill_counts.get('cast_error_0_retries', 0) + 1
+                wait_end = min(ctx.finish_deadline or ctx.deadline, clock() + 0.65)
+                while running() and clock() < wait_end:
+                    sleep(0.05)
+                    after = read()
+                    if (after['dead'] or not after.get('combat')
+                            or below_retreat_health(after)
+                            or multiple(after, ctx.guid)
+                            or after['target_guid'] != ctx.guid
+                            or after['target_dead']):
+                        break
+                return 'continue', after
             if (result == 'error_4' and after['combat']
                     and not below_retreat_health(after) and not multiple(after, ctx.guid)):
                 recheck_end = min(ctx.deadline, clock() + 0.35)
@@ -732,8 +769,8 @@ class PrimaryCastSkill(CombatSkillModule):
 
         ctx.not_ready_retries = 0
         ctx.in_progress_fast_retries = 0
-        ctx.oor_cast_retries = 0
         ctx.spell_failed_retries = 0
+        ctx.error_0_retries = 0
         count_key = 'frostbolt_started' if sp.name == 'frostbolt' else 'fireball_started'
         if count_key in ctx.skill_counts:
             ctx.skill_counts[count_key] += 1

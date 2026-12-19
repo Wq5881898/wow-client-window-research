@@ -320,10 +320,42 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
                         steps=steps, target_raw=target_raw_xy, trace=trace)
 
 
+def raw_cursor_near_point(target_raw_xy, tolerance=12.0):
+    """Coordinate-gated `focus_check` for world GameObjects (e.g. Mailboxes).
+
+    Unlike NPCs/units, GameObjects do not populate `UnitName("mouseover")` or
+    `cursor_name_hash`. Using `lambda _s: True` would short-circuit `aim_ui_point`
+    at `steps=0` without moving the mouse at all. This predicate holds ONLY once
+    WoW's live raw UI cursor (`ui_cursor_x`, `ui_cursor_y`) genuinely converges
+    within `tolerance` of `target_raw_xy`.
+    """
+    tx, ty = float(target_raw_xy[0]), float(target_raw_xy[1])
+    tol = max(1.0, float(tolerance))
+
+    def _check(state):
+        if not isinstance(state, dict):
+            return False
+        cx = state.get('ui_cursor_x')
+        cy = state.get('ui_cursor_y')
+        if cx is None or cy is None:
+            return False
+        return abs(float(cx) - tx) <= tol and abs(float(cy) - ty) <= tol
+
+    return _check
+
+
 def aim_and_click(target_raw_xy, *, read, move_rel, click, active,
-                  focus_check, inspect=False, tolerance=8.0, max_steps=28,
+                  focus_check=None, inspect=False, tolerance=8.0, max_steps=28,
                   budget=4.5, strip_nudge=None, clock=time.monotonic, sleep=time.sleep):
-    """Aim with closed-loop relative servo, confirm focus on an advancing frame, and click once."""
+    """Aim with closed-loop relative servo, confirm focus on an advancing frame, and click once.
+
+    When `focus_check` is `None` (e.g. clicking a world GameObject such as a Mailbox
+    that exposes no `mouse_focus_hash` / `cursor_name_hash`), `aim_ui_point` moves
+    the cursor until it aligns within `tolerance` of `target_raw_xy`, and the
+    pre-click advancing-frame confirmation verifies coordinate alignment via
+    `raw_cursor_near_point(target_raw_xy, tolerance)` rather than raising `TypeError`.
+    """
+    confirm_check = focus_check if focus_check is not None else raw_cursor_near_point(target_raw_xy, tolerance)
     aim_res = aim_ui_point(
         target_raw_xy,
         read=read,
@@ -340,7 +372,7 @@ def aim_and_click(target_raw_xy, *, read, move_rel, click, active,
     if not aim_res.ok:
         return aim_res
 
-    # Confirm focus still holds on a fresh advancing frame before submitting click.
+    # Confirm focus (or raw coordinate alignment) still holds on a fresh advancing frame before submitting click.
     state = aim_res.state
     token = (state['sequence'], state['game_ms'])
     confirm_nudge_dy = 40 if float(target_raw_xy[1]) < TELEMETRY_STRIP_AVOID_Y[0] else -40
@@ -348,7 +380,7 @@ def aim_and_click(target_raw_xy, *, read, move_rel, click, active,
         read, token, active, clock() + 0.75, clock, sleep,
         strip_nudge=strip_nudge, strip_nudge_dy=confirm_nudge_dy,
     )
-    if confirmed is None or not active() or not focus_check(confirmed):
+    if confirmed is None or not active() or not confirm_check(confirmed):
         return CursorResult(
             False,
             'focus_lost_before_click',

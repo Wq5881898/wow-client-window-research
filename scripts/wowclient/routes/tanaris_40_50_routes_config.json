@@ -1,0 +1,3781 @@
+{
+  "schema_version": 1,
+  "zone": "Tanaris",
+  "zone_hash": 40151,
+  "map_id": 1,
+  "level_range": [
+    40,
+    50
+  ],
+  "slope_rule": "HR-003: Bidirectional (uphill AND downhill) strictly <= 44.0 deg (never exceeds 50 deg); 0 .vmap exclusion hits",
+  "exclusions_file": "scripts/wowclient/routes/tanaris_vmap_exclusions.json",
+  "total_vmap_exclusions": 4033,
+  "strategic_danger_exclusions": [
+    {
+      "id": "tanaris_cot_elites",
+      "map_id": 1,
+      "wx": -8200.0,
+      "wy": -4590.0,
+      "radius_yd": 210.0,
+      "reason": "Caverns of Time elites (Occulus Lv50, Tick Lv52, Chronalis Lv61)"
+    },
+    {
+      "id": "tanaris_noxious_lair_hive",
+      "map_id": 1,
+      "wx": -7900.0,
+      "wy": -2550.0,
+      "radius_yd": 280.0,
+      "reason": "Noxious Lair underground Silithid hive (Centipaar + Soriid rare)"
+    },
+    {
+      "id": "tanaris_gaping_chasm_hive",
+      "map_id": 1,
+      "wx": -9120.0,
+      "wy": -3980.0,
+      "radius_yd": 360.0,
+      "reason": "Gaping Chasm underground Silithid hive (Hazzali death-parasites + Haarka rare)"
+    },
+    {
+      "id": "tanaris_uldum_dune_smashers",
+      "map_id": 1,
+      "wx": -9570.0,
+      "wy": -2780.0,
+      "radius_yd": 190.0,
+      "reason": "Valley of the Watchers / Uldum Gate Lv48-49 Elite Dune Smashers (incl. patrolling elite)"
+    },
+    {
+      "id": "tanaris_coast_striders",
+      "map_id": 1,
+      "wx": -8600.0,
+      "wy": -4900.0,
+      "radius_yd": 240.0,
+      "reason": "Southbreak Shore Lv48-49 Elite Coast Striders"
+    },
+    {
+      "id": "tanaris_dunemaul_compound",
+      "map_id": 1,
+      "wx": -8520.0,
+      "wy": -3070.0,
+      "radius_yd": 195.0,
+      "reason": "Dunemaul Compound ogre camp (Ogre Mage/Warlock casters + Cyclok/Omgorn rares)"
+    },
+    {
+      "id": "tanaris_eastmoon_ruins",
+      "map_id": 1,
+      "wx": -8892.0,
+      "wy": -3417.0,
+      "radius_yd": 180.0,
+      "reason": "Eastmoon Ruins ogre camp & labyrinth walls"
+    },
+    {
+      "id": "tanaris_southmoon_ruins",
+      "map_id": 1,
+      "wx": -9206.0,
+      "wy": -3015.0,
+      "radius_yd": 185.0,
+      "reason": "Southmoon Ruins ogre camp & labyrinth walls"
+    },
+    {
+      "id": "tanaris_sandfury_zulfarrak",
+      "map_id": 1,
+      "wx": -7040.0,
+      "wy": -2940.0,
+      "radius_yd": 260.0,
+      "reason": "Sandsorrow Watch / Zul'Farrak outskirts Sandfury casters & Rare Elites (Krazzilak/Jin'Zallah)"
+    },
+    {
+      "id": "tanaris_wastewander_camps",
+      "map_id": 1,
+      "wx": -7400.0,
+      "wy": -4520.0,
+      "radius_yd": 270.0,
+      "reason": "Noonshade / Waterspring Wastewander camps (Shadow Mages w/ Voidwalker + Stealth Rogues)"
+    },
+    {
+      "id": "tanaris_broken_pillar_ruin",
+      "map_id": 1,
+      "wx": -7981.0,
+      "wy": -3870.0,
+      "radius_yd": 115.0,
+      "reason": "Broken Pillar (Tanarisruins02.wmo) large desert ruin walls"
+    }
+  ],
+  "gadgetzan_anchors": {
+    "flight_master_bera_stonehammer": {
+      "world_xyz": [
+        -7224.87,
+        -3738.21,
+        8.48
+      ],
+      "norm_xy": [
+        0.51007,
+        0.29345
+      ],
+      "description": "Alliance Flight Master (south-west town corner)"
+    },
+    "vendor_krinkle_goodsteel": {
+      "world_xyz": [
+        -7200.43,
+        -3769.82,
+        8.76
+      ],
+      "norm_xy": [
+        0.51465,
+        0.28814
+      ],
+      "description": "Outdoor repair/sell vendor (south-center)"
+    },
+    "innkeeper_fizzgrimble": {
+      "world_xyz": [
+        -7158.96,
+        -3841.61,
+        8.85
+      ],
+      "norm_xy": [
+        0.52505,
+        0.27912
+      ],
+      "description": "Gadgetzan Innkeeper"
+    },
+    "mailbox": {
+      "world_xyz": [
+        -7154.4,
+        -3829.52,
+        8.75
+      ],
+      "norm_xy": [
+        0.5233,
+        0.27813
+      ],
+      "description": "Gadgetzan Mailbox"
+    },
+    "south_gate_inside": {
+      "world_xyz": [
+        -7215.0,
+        -3762.0,
+        9.0
+      ],
+      "norm_xy": [
+        0.51351,
+        0.2913
+      ],
+      "description": "South Gate centerline inside (25yd wide open gateway, Y=-3770..-3745, slope 2.3deg)"
+    },
+    "south_gate_outside": {
+      "world_xyz": [
+        -7255.0,
+        -3762.0,
+        9.5
+      ],
+      "norm_xy": [
+        0.51351,
+        0.3
+      ],
+      "description": "South Gate centerline outside (clear of walls & guard posts)"
+    }
+  },
+  "gadgetzan_town_links": {
+    "innkeeper_to_mailbox": {
+      "length_yd": 14.6,
+      "max_abs_slope_deg": 12.5,
+      "slope_ok": true,
+      "waypoints_world": [
+        [
+          -7158.96,
+          -3841.61,
+          9.43
+        ],
+        [
+          -7158.4,
+          -3832.53,
+          9.74
+        ],
+        [
+          -7154.4,
+          -3829.52,
+          9.12
+        ]
+      ]
+    },
+    "mailbox_to_krinkle": {
+      "length_yd": 75.4,
+      "max_abs_slope_deg": 3.2,
+      "slope_ok": true,
+      "waypoints_world": [
+        [
+          -7154.4,
+          -3829.52,
+          9.12
+        ],
+        [
+          -7200.43,
+          -3769.82,
+          8.7
+        ]
+      ]
+    },
+    "krinkle_to_flight_master": {
+      "length_yd": 49.6,
+      "max_abs_slope_deg": 15.7,
+      "slope_ok": true,
+      "waypoints_world": [
+        [
+          -7200.43,
+          -3769.82,
+          8.7
+        ],
+        [
+          -7207.47,
+          -3774.13,
+          8.41
+        ],
+        [
+          -7212.53,
+          -3771.73,
+          8.41
+        ],
+        [
+          -7224.87,
+          -3738.21,
+          8.46
+        ]
+      ]
+    },
+    "krinkle_to_south_gate_out": {
+      "length_yd": 57.3,
+      "max_abs_slope_deg": 3.7,
+      "slope_ok": true,
+      "waypoints_world": [
+        [
+          -7200.43,
+          -3769.82,
+          8.7
+        ],
+        [
+          -7207.47,
+          -3774.13,
+          8.41
+        ],
+        [
+          -7255.0,
+          -3762.0,
+          10.4
+        ]
+      ]
+    }
+  },
+  "stages": {
+    "stage1_40_43": {
+      "name": "tanaris_40_43_loop_v1",
+      "loop_file": "scripts/wowclient/routes/tanaris_40_43_loop_v1.json",
+      "level_range": [
+        40,
+        43
+      ],
+      "zone_label": "Tanaris (Gadgetzan South-Ring Desert Plains)",
+      "waypoint_count": 47,
+      "perimeter_yd": 1615.7,
+      "estimated_walk_only_min": 3.8,
+      "estimated_grind_lap": "7-10 min (walking ~3.8m + ~14-18 kills @ 20-25s/kill incl. drink)",
+      "z_range": [
+        8.48,
+        17.06
+      ],
+      "world_bbox": [
+        -7620.0,
+        -7290.0,
+        -4120.0,
+        -3525.0
+      ],
+      "max_abs_slope_deg": 13.9,
+      "min_obstacle_clearance_yd": 17.01,
+      "obstacles_within_5yd": 0,
+      "obstacles_within_8yd": 0,
+      "exclusion_hits": 0,
+      "safe_escape_anchor": {
+        "world_xyz": [
+          -7230.0,
+          -3767.0,
+          9.06
+        ],
+        "norm_xy": [
+          0.51424,
+          0.29457
+        ],
+        "min_mob_dist_yd": 86.0,
+        "min_obstacle_dist_yd": 999.0,
+        "dist_from_wp0_yd": 80.0,
+        "detour_reachable": true,
+        "detour_max_slope_deg": 3.9
+      },
+      "target_mobs": [
+        "Scorpid Hunter (Lv40-41, Beast, Melee, 1829 HP)",
+        "Starving Blisterpaw (Lv41-42, Beast, Melee, 1902 HP)",
+        "Roc (Lv41-43, Beast, Melee, 1981 HP)",
+        "Glasshide Basilisk (Lv42-43, Beast, Melee, 1981 HP)"
+      ],
+      "mob_density": {
+        "target_mobs_within_45yd": 30,
+        "target_mobs_within_65yd": 40,
+        "supply_per_hour_45yd": 360.0,
+        "target_breakdown_45yd": [
+          [
+            "Glasshide Basilisk (Lv42-43)",
+            11
+          ],
+          [
+            "Scorpid Hunter (Lv40-41)",
+            10
+          ],
+          [
+            "Starving Blisterpaw (Lv41-42)",
+            8
+          ],
+          [
+            "Roc (Lv41-43)",
+            1
+          ]
+        ],
+        "other_mobs_45yd": [
+          [
+            "Scorpid Tail Lasher (Lv43-44,rk=0,t=1)",
+            5
+          ]
+        ]
+      },
+      "safety_margins": {
+        "min_elite_dist_yd": 565.6,
+        "nearest_elite": "Jin'Zallah the Sandbringer (Lv46-46) at (-7195,-2980)",
+        "min_humanoid_dist_yd": 170.5,
+        "nearest_humanoid": "Wastewander Rogue (Lv43-44) at (-7562,-4263)",
+        "min_silithid_dist_yd": 848.0,
+        "nearest_silithid": "Centipaar Wasp (Lv47-48) at (-7714,-2753)"
+      },
+      "risk_notes": "Avoids Kodo skeleton & Greater Firebird (Lv46 Rare) at (-7533,-3627), camp tent/wagon at (-7400,-3888), Wastewander camps (170.5yd east), and Sandfury/Zul'Farrak (565.6yd west).",
+      "corridor_from_gadgetzan": {
+        "name": "gadgetzan_to_stage1",
+        "direction": "Krinkle Goodsteel -> Gadgetzan South Gate (-7215..-7255, -3762) -> Stage WP#0 (reverse for return)",
+        "waypoint_count": 8,
+        "length_yd": 117.7,
+        "estimated_one_way_min": 0.3,
+        "max_abs_slope_deg": 8.0,
+        "bad_edges": 0,
+        "exclusion_hits": 0,
+        "min_outdoor_obstacle_clearance_yd": 999.0,
+        "obstacles_within_5yd": 0,
+        "obstacles_within_8yd": 0,
+        "min_elite_dist_yd": 784.6,
+        "min_humanoid_dist_yd": 558.6,
+        "min_silithid_dist_yd": 1090.1,
+        "waypoints": [
+          {
+            "idx": 0,
+            "world_xyz": [
+              -7200.43,
+              -3769.82,
+              8.7
+            ],
+            "norm_xy": [
+              0.51465,
+              0.28814
+            ]
+          },
+          {
+            "idx": 1,
+            "world_xyz": [
+              -7210.67,
+              -3773.07,
+              8.41
+            ],
+            "norm_xy": [
+              0.51512,
+              0.29036
+            ]
+          },
+          {
+            "idx": 2,
+            "world_xyz": [
+              -7215.0,
+              -3762.0,
+              9.14
+            ],
+            "norm_xy": [
+              0.51351,
+              0.2913
+            ]
+          },
+          {
+            "idx": 3,
+            "world_xyz": [
+              -7235.0,
+              -3762.0,
+              10.01
+            ],
+            "norm_xy": [
+              0.51351,
+              0.29565
+            ]
+          },
+          {
+            "idx": 4,
+            "world_xyz": [
+              -7255.0,
+              -3762.0,
+              10.4
+            ],
+            "norm_xy": [
+              0.51351,
+              0.3
+            ]
+          },
+          {
+            "idx": 5,
+            "world_xyz": [
+              -7273.33,
+              -3763.0,
+              9.18
+            ],
+            "norm_xy": [
+              0.51366,
+              0.30398
+            ]
+          },
+          {
+            "idx": 6,
+            "world_xyz": [
+              -7291.67,
+              -3764.0,
+              10.34
+            ],
+            "norm_xy": [
+              0.5138,
+              0.30797
+            ]
+          },
+          {
+            "idx": 7,
+            "world_xyz": [
+              -7310.0,
+              -3765.0,
+              11.23
+            ],
+            "norm_xy": [
+              0.51395,
+              0.31196
+            ]
+          }
+        ]
+      },
+      "waypoints": [
+        {
+          "idx": 0,
+          "world_xyz": [
+            -7310.0,
+            -3765.0,
+            11.23
+          ],
+          "norm_xy": [
+            0.51395,
+            0.31196
+          ]
+        },
+        {
+          "idx": 1,
+          "world_xyz": [
+            -7317.33,
+            -3797.33,
+            9.21
+          ],
+          "norm_xy": [
+            0.51863,
+            0.31355
+          ]
+        },
+        {
+          "idx": 2,
+          "world_xyz": [
+            -7323.0,
+            -3835.5,
+            10.42
+          ],
+          "norm_xy": [
+            0.52417,
+            0.31478
+          ]
+        },
+        {
+          "idx": 3,
+          "world_xyz": [
+            -7328.66,
+            -3873.66,
+            10.79
+          ],
+          "norm_xy": [
+            0.5297,
+            0.31601
+          ]
+        },
+        {
+          "idx": 4,
+          "world_xyz": [
+            -7334.33,
+            -3911.83,
+            13.55
+          ],
+          "norm_xy": [
+            0.53523,
+            0.31725
+          ]
+        },
+        {
+          "idx": 5,
+          "world_xyz": [
+            -7340.0,
+            -3950.0,
+            10.91
+          ],
+          "norm_xy": [
+            0.54076,
+            0.31848
+          ]
+        },
+        {
+          "idx": 6,
+          "world_xyz": [
+            -7350.0,
+            -3969.66,
+            9.59
+          ],
+          "norm_xy": [
+            0.54361,
+            0.32065
+          ]
+        },
+        {
+          "idx": 7,
+          "world_xyz": [
+            -7360.0,
+            -3989.33,
+            10.81
+          ],
+          "norm_xy": [
+            0.54646,
+            0.32283
+          ]
+        },
+        {
+          "idx": 8,
+          "world_xyz": [
+            -7363.33,
+            -4021.22,
+            9.75
+          ],
+          "norm_xy": [
+            0.55108,
+            0.32355
+          ]
+        },
+        {
+          "idx": 9,
+          "world_xyz": [
+            -7366.67,
+            -4053.11,
+            9.13
+          ],
+          "norm_xy": [
+            0.5557,
+            0.32428
+          ]
+        },
+        {
+          "idx": 10,
+          "world_xyz": [
+            -7370.0,
+            -4085.0,
+            10.17
+          ],
+          "norm_xy": [
+            0.56033,
+            0.325
+          ]
+        },
+        {
+          "idx": 11,
+          "world_xyz": [
+            -7403.33,
+            -4096.67,
+            10.57
+          ],
+          "norm_xy": [
+            0.56202,
+            0.33225
+          ]
+        },
+        {
+          "idx": 12,
+          "world_xyz": [
+            -7436.67,
+            -4108.33,
+            9.84
+          ],
+          "norm_xy": [
+            0.56371,
+            0.33949
+          ]
+        },
+        {
+          "idx": 13,
+          "world_xyz": [
+            -7470.0,
+            -4120.0,
+            10.95
+          ],
+          "norm_xy": [
+            0.5654,
+            0.34674
+          ]
+        },
+        {
+          "idx": 14,
+          "world_xyz": [
+            -7500.34,
+            -4097.34,
+            9.9
+          ],
+          "norm_xy": [
+            0.56211,
+            0.35333
+          ]
+        },
+        {
+          "idx": 15,
+          "world_xyz": [
+            -7530.67,
+            -4074.67,
+            9.38
+          ],
+          "norm_xy": [
+            0.55883,
+            0.35993
+          ]
+        },
+        {
+          "idx": 16,
+          "world_xyz": [
+            -7562.84,
+            -4062.34,
+            10.03
+          ],
+          "norm_xy": [
+            0.55704,
+            0.36692
+          ]
+        },
+        {
+          "idx": 17,
+          "world_xyz": [
+            -7595.0,
+            -4050.0,
+            9.19
+          ],
+          "norm_xy": [
+            0.55525,
+            0.37391
+          ]
+        },
+        {
+          "idx": 18,
+          "world_xyz": [
+            -7605.5,
+            -4030.34,
+            9.88
+          ],
+          "norm_xy": [
+            0.5524,
+            0.3762
+          ]
+        },
+        {
+          "idx": 19,
+          "world_xyz": [
+            -7616.0,
+            -4010.67,
+            9.65
+          ],
+          "norm_xy": [
+            0.54955,
+            0.37848
+          ]
+        },
+        {
+          "idx": 20,
+          "world_xyz": [
+            -7617.0,
+            -3978.0,
+            9.54
+          ],
+          "norm_xy": [
+            0.54482,
+            0.3787
+          ]
+        },
+        {
+          "idx": 21,
+          "world_xyz": [
+            -7618.0,
+            -3945.34,
+            9.41
+          ],
+          "norm_xy": [
+            0.54009,
+            0.37891
+          ]
+        },
+        {
+          "idx": 22,
+          "world_xyz": [
+            -7619.0,
+            -3912.67,
+            11.38
+          ],
+          "norm_xy": [
+            0.53535,
+            0.37913
+          ]
+        },
+        {
+          "idx": 23,
+          "world_xyz": [
+            -7620.0,
+            -3880.0,
+            11.16
+          ],
+          "norm_xy": [
+            0.53062,
+            0.37935
+          ]
+        },
+        {
+          "idx": 24,
+          "world_xyz": [
+            -7618.75,
+            -3843.75,
+            9.2
+          ],
+          "norm_xy": [
+            0.52536,
+            0.37908
+          ]
+        },
+        {
+          "idx": 25,
+          "world_xyz": [
+            -7617.5,
+            -3807.5,
+            9.66
+          ],
+          "norm_xy": [
+            0.52011,
+            0.3788
+          ]
+        },
+        {
+          "idx": 26,
+          "world_xyz": [
+            -7616.25,
+            -3771.25,
+            14.97
+          ],
+          "norm_xy": [
+            0.51486,
+            0.37853
+          ]
+        },
+        {
+          "idx": 27,
+          "world_xyz": [
+            -7615.0,
+            -3735.0,
+            17.06
+          ],
+          "norm_xy": [
+            0.5096,
+            0.37826
+          ]
+        },
+        {
+          "idx": 28,
+          "world_xyz": [
+            -7594.67,
+            -3733.33,
+            15.25
+          ],
+          "norm_xy": [
+            0.50936,
+            0.37384
+          ]
+        },
+        {
+          "idx": 29,
+          "world_xyz": [
+            -7563.06,
+            -3699.22,
+            9.75
+          ],
+          "norm_xy": [
+            0.50442,
+            0.36697
+          ]
+        },
+        {
+          "idx": 30,
+          "world_xyz": [
+            -7500.67,
+            -3698.78,
+            11.07
+          ],
+          "norm_xy": [
+            0.50435,
+            0.35341
+          ]
+        },
+        {
+          "idx": 31,
+          "world_xyz": [
+            -7477.5,
+            -3732.5,
+            10.37
+          ],
+          "norm_xy": [
+            0.50924,
+            0.34837
+          ]
+        },
+        {
+          "idx": 32,
+          "world_xyz": [
+            -7445.0,
+            -3710.0,
+            11.07
+          ],
+          "norm_xy": [
+            0.50598,
+            0.3413
+          ]
+        },
+        {
+          "idx": 33,
+          "world_xyz": [
+            -7442.5,
+            -3672.5,
+            11.37
+          ],
+          "norm_xy": [
+            0.50054,
+            0.34076
+          ]
+        },
+        {
+          "idx": 34,
+          "world_xyz": [
+            -7440.0,
+            -3635.0,
+            9.13
+          ],
+          "norm_xy": [
+            0.49511,
+            0.34022
+          ]
+        },
+        {
+          "idx": 35,
+          "world_xyz": [
+            -7437.5,
+            -3597.5,
+            11.52
+          ],
+          "norm_xy": [
+            0.48967,
+            0.33967
+          ]
+        },
+        {
+          "idx": 36,
+          "world_xyz": [
+            -7435.0,
+            -3560.0,
+            9.89
+          ],
+          "norm_xy": [
+            0.48424,
+            0.33913
+          ]
+        },
+        {
+          "idx": 37,
+          "world_xyz": [
+            -7402.67,
+            -3541.33,
+            9.0
+          ],
+          "norm_xy": [
+            0.48153,
+            0.3321
+          ]
+        },
+        {
+          "idx": 38,
+          "world_xyz": [
+            -7373.84,
+            -3533.16,
+            8.48
+          ],
+          "norm_xy": [
+            0.48035,
+            0.32583
+          ]
+        },
+        {
+          "idx": 39,
+          "world_xyz": [
+            -7345.0,
+            -3525.0,
+            9.45
+          ],
+          "norm_xy": [
+            0.47917,
+            0.31957
+          ]
+        },
+        {
+          "idx": 40,
+          "world_xyz": [
+            -7320.5,
+            -3554.5,
+            9.32
+          ],
+          "norm_xy": [
+            0.48344,
+            0.31424
+          ]
+        },
+        {
+          "idx": 41,
+          "world_xyz": [
+            -7296.0,
+            -3584.0,
+            13.54
+          ],
+          "norm_xy": [
+            0.48772,
+            0.30891
+          ]
+        },
+        {
+          "idx": 42,
+          "world_xyz": [
+            -7293.0,
+            -3609.5,
+            14.78
+          ],
+          "norm_xy": [
+            0.49141,
+            0.30826
+          ]
+        },
+        {
+          "idx": 43,
+          "world_xyz": [
+            -7290.0,
+            -3635.0,
+            14.6
+          ],
+          "norm_xy": [
+            0.49511,
+            0.30761
+          ]
+        },
+        {
+          "idx": 44,
+          "world_xyz": [
+            -7295.0,
+            -3667.5,
+            13.32
+          ],
+          "norm_xy": [
+            0.49982,
+            0.3087
+          ]
+        },
+        {
+          "idx": 45,
+          "world_xyz": [
+            -7300.0,
+            -3700.0,
+            9.9
+          ],
+          "norm_xy": [
+            0.50453,
+            0.30978
+          ]
+        },
+        {
+          "idx": 46,
+          "world_xyz": [
+            -7305.0,
+            -3732.5,
+            11.32
+          ],
+          "norm_xy": [
+            0.50924,
+            0.31087
+          ]
+        }
+      ]
+    },
+    "stage2_43_46": {
+      "name": "tanaris_43_46_loop_v1",
+      "loop_file": "scripts/wowclient/routes/tanaris_43_46_loop_v1.json",
+      "level_range": [
+        43,
+        46
+      ],
+      "zone_label": "Tanaris (Abyssal Sands South of Broken Pillar)",
+      "waypoint_count": 57,
+      "perimeter_yd": 1763.4,
+      "estimated_walk_only_min": 4.2,
+      "estimated_grind_lap": "8-11 min (walking ~4.2m + ~16-20 kills @ 22-26s/kill incl. drink)",
+      "z_range": [
+        8.64,
+        26.59
+      ],
+      "world_bbox": [
+        -8555.0,
+        -8100.0,
+        -4240.0,
+        -3765.0
+      ],
+      "max_abs_slope_deg": 12.9,
+      "min_obstacle_clearance_yd": 33.37,
+      "obstacles_within_5yd": 0,
+      "obstacles_within_8yd": 0,
+      "exclusion_hits": 0,
+      "safe_escape_anchor": {
+        "world_xyz": [
+          -8060.0,
+          -3960.0,
+          10.27
+        ],
+        "norm_xy": [
+          0.54221,
+          0.475
+        ],
+        "min_mob_dist_yd": 64.2,
+        "min_obstacle_dist_yd": 999.0,
+        "dist_from_wp0_yd": 80.6,
+        "detour_reachable": true,
+        "detour_max_slope_deg": 8.2
+      },
+      "target_mobs": [
+        "Scorpid Tail Lasher (Lv43-44, Beast, Melee, 2059 HP)",
+        "Blisterpaw Hyena (Lv44-45, Beast, Melee, 2138 HP)",
+        "Glasshide Gazer (Lv45-46, Beast, Melee, 2310 HP)",
+        "Occasional Fire Roc (Lv43-45, Beast, Ranged Flamespit, thin 1711 HP, only 1x within 45yd)"
+      ],
+      "mob_density": {
+        "target_mobs_within_45yd": 29,
+        "target_mobs_within_65yd": 46,
+        "supply_per_hour_45yd": 348.0,
+        "target_breakdown_45yd": [
+          [
+            "Blisterpaw Hyena (Lv44-45)",
+            16
+          ],
+          [
+            "Glasshide Gazer (Lv45-46)",
+            7
+          ],
+          [
+            "Scorpid Tail Lasher (Lv43-44)",
+            5
+          ],
+          [
+            "Fire Roc (Lv43-45)",
+            1
+          ]
+        ],
+        "other_mobs_45yd": [
+          [
+            "Scorpid Dunestalker (Lv46-47,rk=0,t=1)",
+            3
+          ],
+          [
+            "Land Rager (Lv45-47,rk=0,t=4)",
+            1
+          ]
+        ]
+      },
+      "safety_margins": {
+        "min_elite_dist_yd": 324.5,
+        "nearest_elite": "Tick (Lv52-52) at (-8146,-4541)",
+        "min_humanoid_dist_yd": 433.4,
+        "nearest_humanoid": "Dunemaul Enforcer (Lv46-47) at (-8783,-3482)",
+        "min_silithid_dist_yd": 200.4,
+        "nearest_silithid": "Hazzali Wasp (Lv47-48) at (-8755,-4120)"
+      },
+      "risk_notes": "Ultra-open flat desert (min surface obstacle clearance 33.4yd!). Stays south of Broken Pillar WMO, >=324.5yd west of Caverns of Time elites (Tick/Occulus/Chronalis), >=200.4yd north of Gaping Chasm Hazzali Silithids, >=433.4yd east of Dunemaul Ogres.",
+      "corridor_from_gadgetzan": {
+        "name": "gadgetzan_to_stage2",
+        "direction": "Krinkle Goodsteel -> Gadgetzan South Gate (-7215..-7255, -3762) -> Stage WP#0 (reverse for return)",
+        "waypoint_count": 28,
+        "length_yd": 1008.5,
+        "estimated_one_way_min": 2.4,
+        "max_abs_slope_deg": 22.7,
+        "bad_edges": 0,
+        "exclusion_hits": 0,
+        "min_outdoor_obstacle_clearance_yd": 10.6,
+        "obstacles_within_5yd": 0,
+        "obstacles_within_8yd": 0,
+        "min_elite_dist_yd": 652.4,
+        "min_humanoid_dist_yd": 488.5,
+        "min_silithid_dist_yd": 649.2,
+        "waypoints": [
+          {
+            "idx": 0,
+            "world_xyz": [
+              -7200.43,
+              -3769.82,
+              8.7
+            ],
+            "norm_xy": [
+              0.51465,
+              0.28814
+            ]
+          },
+          {
+            "idx": 1,
+            "world_xyz": [
+              -7215.0,
+              -3762.0,
+              9.14
+            ],
+            "norm_xy": [
+              0.51351,
+              0.2913
+            ]
+          },
+          {
+            "idx": 2,
+            "world_xyz": [
+              -7255.0,
+              -3762.0,
+              10.4
+            ],
+            "norm_xy": [
+              0.51351,
+              0.3
+            ]
+          },
+          {
+            "idx": 3,
+            "world_xyz": [
+              -7294.17,
+              -3762.5,
+              10.63
+            ],
+            "norm_xy": [
+              0.51359,
+              0.30852
+            ]
+          },
+          {
+            "idx": 4,
+            "world_xyz": [
+              -7333.33,
+              -3763.0,
+              9.87
+            ],
+            "norm_xy": [
+              0.51366,
+              0.31703
+            ]
+          },
+          {
+            "idx": 5,
+            "world_xyz": [
+              -7372.5,
+              -3763.5,
+              13.13
+            ],
+            "norm_xy": [
+              0.51373,
+              0.32554
+            ]
+          },
+          {
+            "idx": 6,
+            "world_xyz": [
+              -7411.67,
+              -3764.0,
+              13.13
+            ],
+            "norm_xy": [
+              0.5138,
+              0.33406
+            ]
+          },
+          {
+            "idx": 7,
+            "world_xyz": [
+              -7450.83,
+              -3764.5,
+              9.77
+            ],
+            "norm_xy": [
+              0.51388,
+              0.34257
+            ]
+          },
+          {
+            "idx": 8,
+            "world_xyz": [
+              -7490.0,
+              -3765.0,
+              10.61
+            ],
+            "norm_xy": [
+              0.51395,
+              0.35109
+            ]
+          },
+          {
+            "idx": 9,
+            "world_xyz": [
+              -7533.33,
+              -3764.17,
+              9.76
+            ],
+            "norm_xy": [
+              0.51383,
+              0.36051
+            ]
+          },
+          {
+            "idx": 10,
+            "world_xyz": [
+              -7576.67,
+              -3763.33,
+              9.47
+            ],
+            "norm_xy": [
+              0.51371,
+              0.36993
+            ]
+          },
+          {
+            "idx": 11,
+            "world_xyz": [
+              -7620.0,
+              -3762.5,
+              16.56
+            ],
+            "norm_xy": [
+              0.51359,
+              0.37935
+            ]
+          },
+          {
+            "idx": 12,
+            "world_xyz": [
+              -7663.33,
+              -3761.67,
+              22.25
+            ],
+            "norm_xy": [
+              0.51347,
+              0.38877
+            ]
+          },
+          {
+            "idx": 13,
+            "world_xyz": [
+              -7706.67,
+              -3760.83,
+              29.7
+            ],
+            "norm_xy": [
+              0.51334,
+              0.39819
+            ]
+          },
+          {
+            "idx": 14,
+            "world_xyz": [
+              -7750.0,
+              -3760.0,
+              35.96
+            ],
+            "norm_xy": [
+              0.51322,
+              0.40761
+            ]
+          },
+          {
+            "idx": 15,
+            "world_xyz": [
+              -7790.0,
+              -3752.0,
+              42.48
+            ],
+            "norm_xy": [
+              0.51207,
+              0.4163
+            ]
+          },
+          {
+            "idx": 16,
+            "world_xyz": [
+              -7830.0,
+              -3744.0,
+              49.38
+            ],
+            "norm_xy": [
+              0.51091,
+              0.425
+            ]
+          },
+          {
+            "idx": 17,
+            "world_xyz": [
+              -7870.0,
+              -3736.0,
+              54.96
+            ],
+            "norm_xy": [
+              0.50975,
+              0.4337
+            ]
+          },
+          {
+            "idx": 18,
+            "world_xyz": [
+              -7910.0,
+              -3728.0,
+              58.74
+            ],
+            "norm_xy": [
+              0.50859,
+              0.44239
+            ]
+          },
+          {
+            "idx": 19,
+            "world_xyz": [
+              -7950.0,
+              -3720.0,
+              60.44
+            ],
+            "norm_xy": [
+              0.50743,
+              0.45109
+            ]
+          },
+          {
+            "idx": 20,
+            "world_xyz": [
+              -7962.77,
+              -3733.33,
+              57.78
+            ],
+            "norm_xy": [
+              0.50936,
+              0.45386
+            ]
+          },
+          {
+            "idx": 21,
+            "world_xyz": [
+              -7978.67,
+              -3741.82,
+              53.99
+            ],
+            "norm_xy": [
+              0.51059,
+              0.45732
+            ]
+          },
+          {
+            "idx": 22,
+            "world_xyz": [
+              -8010.5,
+              -3754.8,
+              44.93
+            ],
+            "norm_xy": [
+              0.51247,
+              0.46424
+            ]
+          },
+          {
+            "idx": 23,
+            "world_xyz": [
+              -8042.33,
+              -3767.79,
+              38.8
+            ],
+            "norm_xy": [
+              0.51435,
+              0.47116
+            ]
+          },
+          {
+            "idx": 24,
+            "world_xyz": [
+              -8074.16,
+              -3780.77,
+              26.19
+            ],
+            "norm_xy": [
+              0.51623,
+              0.47808
+            ]
+          },
+          {
+            "idx": 25,
+            "world_xyz": [
+              -8086.05,
+              -3814.35,
+              14.75
+            ],
+            "norm_xy": [
+              0.5211,
+              0.48066
+            ]
+          },
+          {
+            "idx": 26,
+            "world_xyz": [
+              -8097.93,
+              -3847.92,
+              12.47
+            ],
+            "norm_xy": [
+              0.52597,
+              0.48325
+            ]
+          },
+          {
+            "idx": 27,
+            "world_xyz": [
+              -8100.0,
+              -3890.0,
+              14.0
+            ],
+            "norm_xy": [
+              0.53207,
+              0.4837
+            ]
+          }
+        ]
+      },
+      "waypoints": [
+        {
+          "idx": 0,
+          "world_xyz": [
+            -8100.0,
+            -3890.0,
+            14.0
+          ],
+          "norm_xy": [
+            0.53207,
+            0.4837
+          ]
+        },
+        {
+          "idx": 1,
+          "world_xyz": [
+            -8109.33,
+            -3916.0,
+            9.38
+          ],
+          "norm_xy": [
+            0.53583,
+            0.48572
+          ]
+        },
+        {
+          "idx": 2,
+          "world_xyz": [
+            -8118.67,
+            -3942.0,
+            11.46
+          ],
+          "norm_xy": [
+            0.5396,
+            0.48775
+          ]
+        },
+        {
+          "idx": 3,
+          "world_xyz": [
+            -8128.0,
+            -3968.0,
+            10.18
+          ],
+          "norm_xy": [
+            0.54337,
+            0.48978
+          ]
+        },
+        {
+          "idx": 4,
+          "world_xyz": [
+            -8132.0,
+            -4002.0,
+            11.19
+          ],
+          "norm_xy": [
+            0.5483,
+            0.49065
+          ]
+        },
+        {
+          "idx": 5,
+          "world_xyz": [
+            -8136.0,
+            -4036.0,
+            10.37
+          ],
+          "norm_xy": [
+            0.55322,
+            0.49152
+          ]
+        },
+        {
+          "idx": 6,
+          "world_xyz": [
+            -8140.0,
+            -4070.0,
+            10.76
+          ],
+          "norm_xy": [
+            0.55815,
+            0.49239
+          ]
+        },
+        {
+          "idx": 7,
+          "world_xyz": [
+            -8157.33,
+            -4092.89,
+            9.65
+          ],
+          "norm_xy": [
+            0.56147,
+            0.49616
+          ]
+        },
+        {
+          "idx": 8,
+          "world_xyz": [
+            -8174.67,
+            -4115.78,
+            12.14
+          ],
+          "norm_xy": [
+            0.56479,
+            0.49993
+          ]
+        },
+        {
+          "idx": 9,
+          "world_xyz": [
+            -8192.0,
+            -4138.67,
+            10.98
+          ],
+          "norm_xy": [
+            0.5681,
+            0.5037
+          ]
+        },
+        {
+          "idx": 10,
+          "world_xyz": [
+            -8202.67,
+            -4160.0,
+            9.25
+          ],
+          "norm_xy": [
+            0.5712,
+            0.50602
+          ]
+        },
+        {
+          "idx": 11,
+          "world_xyz": [
+            -8213.33,
+            -4181.33,
+            9.11
+          ],
+          "norm_xy": [
+            0.57429,
+            0.50833
+          ]
+        },
+        {
+          "idx": 12,
+          "world_xyz": [
+            -8216.67,
+            -4203.16,
+            9.04
+          ],
+          "norm_xy": [
+            0.57745,
+            0.50906
+          ]
+        },
+        {
+          "idx": 13,
+          "world_xyz": [
+            -8220.0,
+            -4225.0,
+            9.3
+          ],
+          "norm_xy": [
+            0.58062,
+            0.50978
+          ]
+        },
+        {
+          "idx": 14,
+          "world_xyz": [
+            -8255.0,
+            -4228.75,
+            8.64
+          ],
+          "norm_xy": [
+            0.58116,
+            0.51739
+          ]
+        },
+        {
+          "idx": 15,
+          "world_xyz": [
+            -8290.0,
+            -4232.5,
+            8.74
+          ],
+          "norm_xy": [
+            0.5817,
+            0.525
+          ]
+        },
+        {
+          "idx": 16,
+          "world_xyz": [
+            -8325.0,
+            -4236.25,
+            12.18
+          ],
+          "norm_xy": [
+            0.58225,
+            0.53261
+          ]
+        },
+        {
+          "idx": 17,
+          "world_xyz": [
+            -8360.0,
+            -4240.0,
+            14.11
+          ],
+          "norm_xy": [
+            0.58279,
+            0.54022
+          ]
+        },
+        {
+          "idx": 18,
+          "world_xyz": [
+            -8392.0,
+            -4237.0,
+            15.47
+          ],
+          "norm_xy": [
+            0.58236,
+            0.54717
+          ]
+        },
+        {
+          "idx": 19,
+          "world_xyz": [
+            -8424.0,
+            -4234.0,
+            14.72
+          ],
+          "norm_xy": [
+            0.58192,
+            0.55413
+          ]
+        },
+        {
+          "idx": 20,
+          "world_xyz": [
+            -8456.0,
+            -4231.0,
+            10.16
+          ],
+          "norm_xy": [
+            0.58149,
+            0.56109
+          ]
+        },
+        {
+          "idx": 21,
+          "world_xyz": [
+            -8488.0,
+            -4228.0,
+            9.81
+          ],
+          "norm_xy": [
+            0.58105,
+            0.56804
+          ]
+        },
+        {
+          "idx": 22,
+          "world_xyz": [
+            -8520.0,
+            -4225.0,
+            9.67
+          ],
+          "norm_xy": [
+            0.58062,
+            0.575
+          ]
+        },
+        {
+          "idx": 23,
+          "world_xyz": [
+            -8531.56,
+            -4189.11,
+            9.7
+          ],
+          "norm_xy": [
+            0.57541,
+            0.57751
+          ]
+        },
+        {
+          "idx": 24,
+          "world_xyz": [
+            -8543.11,
+            -4153.22,
+            10.61
+          ],
+          "norm_xy": [
+            0.57021,
+            0.58002
+          ]
+        },
+        {
+          "idx": 25,
+          "world_xyz": [
+            -8554.67,
+            -4117.33,
+            15.51
+          ],
+          "norm_xy": [
+            0.56501,
+            0.58254
+          ]
+        },
+        {
+          "idx": 26,
+          "world_xyz": [
+            -8554.83,
+            -4096.16,
+            17.66
+          ],
+          "norm_xy": [
+            0.56194,
+            0.58257
+          ]
+        },
+        {
+          "idx": 27,
+          "world_xyz": [
+            -8555.0,
+            -4075.0,
+            20.3
+          ],
+          "norm_xy": [
+            0.55888,
+            0.58261
+          ]
+        },
+        {
+          "idx": 28,
+          "world_xyz": [
+            -8533.33,
+            -4074.67,
+            19.25
+          ],
+          "norm_xy": [
+            0.55883,
+            0.5779
+          ]
+        },
+        {
+          "idx": 29,
+          "world_xyz": [
+            -8502.22,
+            -4069.78,
+            14.86
+          ],
+          "norm_xy": [
+            0.55812,
+            0.57113
+          ]
+        },
+        {
+          "idx": 30,
+          "world_xyz": [
+            -8471.11,
+            -4064.89,
+            17.15
+          ],
+          "norm_xy": [
+            0.55741,
+            0.56437
+          ]
+        },
+        {
+          "idx": 31,
+          "world_xyz": [
+            -8440.0,
+            -4060.0,
+            20.52
+          ],
+          "norm_xy": [
+            0.5567,
+            0.55761
+          ]
+        },
+        {
+          "idx": 32,
+          "world_xyz": [
+            -8448.0,
+            -4032.0,
+            20.58
+          ],
+          "norm_xy": [
+            0.55264,
+            0.55935
+          ]
+        },
+        {
+          "idx": 33,
+          "world_xyz": [
+            -8458.67,
+            -4010.66,
+            19.91
+          ],
+          "norm_xy": [
+            0.54955,
+            0.56167
+          ]
+        },
+        {
+          "idx": 34,
+          "world_xyz": [
+            -8469.33,
+            -3989.33,
+            20.05
+          ],
+          "norm_xy": [
+            0.54646,
+            0.56398
+          ]
+        },
+        {
+          "idx": 35,
+          "world_xyz": [
+            -8476.22,
+            -3956.22,
+            24.08
+          ],
+          "norm_xy": [
+            0.54166,
+            0.56548
+          ]
+        },
+        {
+          "idx": 36,
+          "world_xyz": [
+            -8483.11,
+            -3923.11,
+            26.59
+          ],
+          "norm_xy": [
+            0.53686,
+            0.56698
+          ]
+        },
+        {
+          "idx": 37,
+          "world_xyz": [
+            -8490.0,
+            -3890.0,
+            25.14
+          ],
+          "norm_xy": [
+            0.53207,
+            0.56848
+          ]
+        },
+        {
+          "idx": 38,
+          "world_xyz": [
+            -8469.33,
+            -3861.33,
+            18.18
+          ],
+          "norm_xy": [
+            0.52791,
+            0.56398
+          ]
+        },
+        {
+          "idx": 39,
+          "world_xyz": [
+            -8464.55,
+            -3829.22,
+            13.54
+          ],
+          "norm_xy": [
+            0.52326,
+            0.56295
+          ]
+        },
+        {
+          "idx": 40,
+          "world_xyz": [
+            -8459.78,
+            -3797.11,
+            10.98
+          ],
+          "norm_xy": [
+            0.5186,
+            0.56191
+          ]
+        },
+        {
+          "idx": 41,
+          "world_xyz": [
+            -8447.73,
+            -3809.43,
+            11.46
+          ],
+          "norm_xy": [
+            0.52039,
+            0.55929
+          ]
+        },
+        {
+          "idx": 42,
+          "world_xyz": [
+            -8420.11,
+            -3792.22,
+            11.1
+          ],
+          "norm_xy": [
+            0.51789,
+            0.55328
+          ]
+        },
+        {
+          "idx": 43,
+          "world_xyz": [
+            -8392.5,
+            -3775.0,
+            11.16
+          ],
+          "norm_xy": [
+            0.5154,
+            0.54728
+          ]
+        },
+        {
+          "idx": 44,
+          "world_xyz": [
+            -8361.25,
+            -3780.0,
+            13.12
+          ],
+          "norm_xy": [
+            0.51612,
+            0.54049
+          ]
+        },
+        {
+          "idx": 45,
+          "world_xyz": [
+            -8330.0,
+            -3785.0,
+            12.93
+          ],
+          "norm_xy": [
+            0.51685,
+            0.5337
+          ]
+        },
+        {
+          "idx": 46,
+          "world_xyz": [
+            -8314.33,
+            -3812.5,
+            10.63
+          ],
+          "norm_xy": [
+            0.52083,
+            0.53029
+          ]
+        },
+        {
+          "idx": 47,
+          "world_xyz": [
+            -8298.67,
+            -3840.0,
+            9.11
+          ],
+          "norm_xy": [
+            0.52482,
+            0.52688
+          ]
+        },
+        {
+          "idx": 48,
+          "world_xyz": [
+            -8285.78,
+            -3866.67,
+            10.35
+          ],
+          "norm_xy": [
+            0.52868,
+            0.52408
+          ]
+        },
+        {
+          "idx": 49,
+          "world_xyz": [
+            -8272.89,
+            -3893.33,
+            11.57
+          ],
+          "norm_xy": [
+            0.53255,
+            0.52128
+          ]
+        },
+        {
+          "idx": 50,
+          "world_xyz": [
+            -8260.0,
+            -3920.0,
+            11.3
+          ],
+          "norm_xy": [
+            0.53641,
+            0.51848
+          ]
+        },
+        {
+          "idx": 51,
+          "world_xyz": [
+            -8237.33,
+            -3893.33,
+            9.28
+          ],
+          "norm_xy": [
+            0.53255,
+            0.51355
+          ]
+        },
+        {
+          "idx": 52,
+          "world_xyz": [
+            -8214.67,
+            -3866.67,
+            13.2
+          ],
+          "norm_xy": [
+            0.52868,
+            0.50862
+          ]
+        },
+        {
+          "idx": 53,
+          "world_xyz": [
+            -8192.0,
+            -3840.0,
+            9.11
+          ],
+          "norm_xy": [
+            0.52482,
+            0.5037
+          ]
+        },
+        {
+          "idx": 54,
+          "world_xyz": [
+            -8180.0,
+            -3810.0,
+            13.97
+          ],
+          "norm_xy": [
+            0.52047,
+            0.50109
+          ]
+        },
+        {
+          "idx": 55,
+          "world_xyz": [
+            -8153.33,
+            -3836.67,
+            15.31
+          ],
+          "norm_xy": [
+            0.52434,
+            0.49529
+          ]
+        },
+        {
+          "idx": 56,
+          "world_xyz": [
+            -8126.67,
+            -3863.33,
+            15.73
+          ],
+          "norm_xy": [
+            0.5282,
+            0.48949
+          ]
+        }
+      ]
+    },
+    "stage3_46_50": {
+      "name": "tanaris_46_50_loop_v1",
+      "loop_file": "scripts/wowclient/routes/tanaris_46_50_loop_v1.json",
+      "level_range": [
+        46,
+        50
+      ],
+      "zone_label": "Tanaris (Southwest Thistleshrub-East Open Desert)",
+      "waypoint_count": 54,
+      "perimeter_yd": 1798.4,
+      "estimated_walk_only_min": 4.3,
+      "estimated_grind_lap": "8-11 min (walking ~4.3m + ~14-18 kills @ 24-28s/kill incl. drink)",
+      "z_range": [
+        10.92,
+        46.75
+      ],
+      "world_bbox": [
+        -9175.0,
+        -8490.0,
+        -2735.0,
+        -2520.0
+      ],
+      "max_abs_slope_deg": 18.3,
+      "min_obstacle_clearance_yd": 19.72,
+      "obstacles_within_5yd": 0,
+      "obstacles_within_8yd": 0,
+      "exclusion_hits": 0,
+      "safe_escape_anchor": {
+        "world_xyz": [
+          -8410.0,
+          -2775.0,
+          12.61
+        ],
+        "norm_xy": [
+          0.37047,
+          0.55109
+        ],
+        "min_mob_dist_yd": 84.5,
+        "min_obstacle_dist_yd": 999.0,
+        "dist_from_wp0_yd": 156.2,
+        "detour_reachable": true,
+        "detour_max_slope_deg": 13.0
+      },
+      "target_mobs": [
+        "Scorpid Dunestalker (Lv46-47, Beast, Melee, 2399 HP)",
+        "Rabid Blisterpaw (Lv47-48, Beast, Melee, 2488 HP)",
+        "Glasshide Petrifier (Lv48-49, Beast, Melee, 2578 HP)",
+        "Searing Roc (Lv47-49, Beast, Melee, 2578 HP)"
+      ],
+      "mob_density": {
+        "target_mobs_within_45yd": 26,
+        "target_mobs_within_65yd": 34,
+        "supply_per_hour_45yd": 312.0,
+        "target_breakdown_45yd": [
+          [
+            "Rabid Blisterpaw (Lv47-48)",
+            11
+          ],
+          [
+            "Scorpid Dunestalker (Lv46-47)",
+            9
+          ],
+          [
+            "Glasshide Petrifier (Lv48-49)",
+            6
+          ]
+        ],
+        "other_mobs_45yd": [
+          [
+            "Glasshide Gazer (Lv45-46,rk=0,t=1)",
+            4
+          ],
+          [
+            "Land Rager (Lv45-47,rk=0,t=4)",
+            1
+          ],
+          [
+            "Gusting Vortex (Lv43-45,rk=0,t=4)",
+            1
+          ]
+        ]
+      },
+      "safety_margins": {
+        "min_elite_dist_yd": 344.8,
+        "nearest_elite": "Dune Smasher (Lv48-49) at (-9516,-2750)",
+        "min_humanoid_dist_yd": 117.1,
+        "nearest_humanoid": "Dunemaul Brute (Lv47-48) at (-8598,-2837)",
+        "min_silithid_dist_yd": 293.8,
+        "nearest_silithid": "Centipaar Worker (Lv48-49) at (-8224,-2406)"
+      },
+      "risk_notes": "100% dry-land melee beasts; weaves >=19.7yd clear of both Kodo skeletons. Stays >=344.8yd north of Uldum Dune Smasher elites (Lv48-49), >=293.8yd south of Noxious Lair Silithids, >=117.1yd west of Dunemaul Compound/Southmoon Ogres. Adjacent to Thistleshrub Spirit Healer (-9048,-2725).",
+      "corridor_from_gadgetzan": {
+        "name": "gadgetzan_to_stage3",
+        "direction": "Krinkle Goodsteel -> Gadgetzan South Gate (-7215..-7255, -3762) -> Stage WP#0 (reverse for return)",
+        "waypoint_count": 71,
+        "length_yd": 2566.7,
+        "estimated_one_way_min": 6.1,
+        "max_abs_slope_deg": 19.9,
+        "bad_edges": 0,
+        "exclusion_hits": 0,
+        "min_outdoor_obstacle_clearance_yd": 7.0,
+        "obstacles_within_5yd": 0,
+        "obstacles_within_8yd": 2,
+        "min_elite_dist_yd": 774.4,
+        "min_humanoid_dist_yd": 66.9,
+        "min_silithid_dist_yd": 298.5,
+        "waypoints": [
+          {
+            "idx": 0,
+            "world_xyz": [
+              -7200.43,
+              -3769.82,
+              8.7
+            ],
+            "norm_xy": [
+              0.51465,
+              0.28814
+            ]
+          },
+          {
+            "idx": 1,
+            "world_xyz": [
+              -7215.0,
+              -3762.0,
+              9.14
+            ],
+            "norm_xy": [
+              0.51351,
+              0.2913
+            ]
+          },
+          {
+            "idx": 2,
+            "world_xyz": [
+              -7255.0,
+              -3762.0,
+              10.4
+            ],
+            "norm_xy": [
+              0.51351,
+              0.3
+            ]
+          },
+          {
+            "idx": 3,
+            "world_xyz": [
+              -7294.17,
+              -3762.5,
+              10.63
+            ],
+            "norm_xy": [
+              0.51359,
+              0.30852
+            ]
+          },
+          {
+            "idx": 4,
+            "world_xyz": [
+              -7333.33,
+              -3763.0,
+              9.87
+            ],
+            "norm_xy": [
+              0.51366,
+              0.31703
+            ]
+          },
+          {
+            "idx": 5,
+            "world_xyz": [
+              -7372.5,
+              -3763.5,
+              13.13
+            ],
+            "norm_xy": [
+              0.51373,
+              0.32554
+            ]
+          },
+          {
+            "idx": 6,
+            "world_xyz": [
+              -7411.67,
+              -3764.0,
+              13.13
+            ],
+            "norm_xy": [
+              0.5138,
+              0.33406
+            ]
+          },
+          {
+            "idx": 7,
+            "world_xyz": [
+              -7450.83,
+              -3764.5,
+              9.77
+            ],
+            "norm_xy": [
+              0.51388,
+              0.34257
+            ]
+          },
+          {
+            "idx": 8,
+            "world_xyz": [
+              -7490.0,
+              -3765.0,
+              10.61
+            ],
+            "norm_xy": [
+              0.51395,
+              0.35109
+            ]
+          },
+          {
+            "idx": 9,
+            "world_xyz": [
+              -7533.33,
+              -3764.17,
+              9.76
+            ],
+            "norm_xy": [
+              0.51383,
+              0.36051
+            ]
+          },
+          {
+            "idx": 10,
+            "world_xyz": [
+              -7576.67,
+              -3763.33,
+              9.47
+            ],
+            "norm_xy": [
+              0.51371,
+              0.36993
+            ]
+          },
+          {
+            "idx": 11,
+            "world_xyz": [
+              -7620.0,
+              -3762.5,
+              16.56
+            ],
+            "norm_xy": [
+              0.51359,
+              0.37935
+            ]
+          },
+          {
+            "idx": 12,
+            "world_xyz": [
+              -7663.33,
+              -3761.67,
+              22.25
+            ],
+            "norm_xy": [
+              0.51347,
+              0.38877
+            ]
+          },
+          {
+            "idx": 13,
+            "world_xyz": [
+              -7706.67,
+              -3760.83,
+              29.7
+            ],
+            "norm_xy": [
+              0.51334,
+              0.39819
+            ]
+          },
+          {
+            "idx": 14,
+            "world_xyz": [
+              -7750.0,
+              -3760.0,
+              35.96
+            ],
+            "norm_xy": [
+              0.51322,
+              0.40761
+            ]
+          },
+          {
+            "idx": 15,
+            "world_xyz": [
+              -7790.0,
+              -3752.0,
+              42.48
+            ],
+            "norm_xy": [
+              0.51207,
+              0.4163
+            ]
+          },
+          {
+            "idx": 16,
+            "world_xyz": [
+              -7830.0,
+              -3744.0,
+              49.38
+            ],
+            "norm_xy": [
+              0.51091,
+              0.425
+            ]
+          },
+          {
+            "idx": 17,
+            "world_xyz": [
+              -7870.0,
+              -3736.0,
+              54.96
+            ],
+            "norm_xy": [
+              0.50975,
+              0.4337
+            ]
+          },
+          {
+            "idx": 18,
+            "world_xyz": [
+              -7910.0,
+              -3728.0,
+              58.74
+            ],
+            "norm_xy": [
+              0.50859,
+              0.44239
+            ]
+          },
+          {
+            "idx": 19,
+            "world_xyz": [
+              -7950.0,
+              -3720.0,
+              60.44
+            ],
+            "norm_xy": [
+              0.50743,
+              0.45109
+            ]
+          },
+          {
+            "idx": 20,
+            "world_xyz": [
+              -7978.67,
+              -3733.33,
+              57.31
+            ],
+            "norm_xy": [
+              0.50936,
+              0.45732
+            ]
+          },
+          {
+            "idx": 21,
+            "world_xyz": [
+              -8017.07,
+              -3737.6,
+              51.78
+            ],
+            "norm_xy": [
+              0.50998,
+              0.46567
+            ]
+          },
+          {
+            "idx": 22,
+            "world_xyz": [
+              -8055.47,
+              -3741.87,
+              42.53
+            ],
+            "norm_xy": [
+              0.5106,
+              0.47402
+            ]
+          },
+          {
+            "idx": 23,
+            "world_xyz": [
+              -8093.87,
+              -3746.13,
+              28.92
+            ],
+            "norm_xy": [
+              0.51121,
+              0.48236
+            ]
+          },
+          {
+            "idx": 24,
+            "world_xyz": [
+              -8132.27,
+              -3750.4,
+              19.19
+            ],
+            "norm_xy": [
+              0.51183,
+              0.49071
+            ]
+          },
+          {
+            "idx": 25,
+            "world_xyz": [
+              -8170.67,
+              -3754.67,
+              13.91
+            ],
+            "norm_xy": [
+              0.51245,
+              0.49906
+            ]
+          },
+          {
+            "idx": 26,
+            "world_xyz": [
+              -8195.33,
+              -3762.34,
+              17.09
+            ],
+            "norm_xy": [
+              0.51356,
+              0.50442
+            ]
+          },
+          {
+            "idx": 27,
+            "world_xyz": [
+              -8220.0,
+              -3770.0,
+              13.41
+            ],
+            "norm_xy": [
+              0.51467,
+              0.50978
+            ]
+          },
+          {
+            "idx": 28,
+            "world_xyz": [
+              -8262.86,
+              -3766.43,
+              9.39
+            ],
+            "norm_xy": [
+              0.51416,
+              0.5191
+            ]
+          },
+          {
+            "idx": 29,
+            "world_xyz": [
+              -8305.71,
+              -3762.86,
+              9.4
+            ],
+            "norm_xy": [
+              0.51364,
+              0.52842
+            ]
+          },
+          {
+            "idx": 30,
+            "world_xyz": [
+              -8348.57,
+              -3759.29,
+              10.13
+            ],
+            "norm_xy": [
+              0.51312,
+              0.53773
+            ]
+          },
+          {
+            "idx": 31,
+            "world_xyz": [
+              -8391.43,
+              -3755.71,
+              12.9
+            ],
+            "norm_xy": [
+              0.5126,
+              0.54705
+            ]
+          },
+          {
+            "idx": 32,
+            "world_xyz": [
+              -8434.29,
+              -3752.14,
+              11.34
+            ],
+            "norm_xy": [
+              0.51209,
+              0.55637
+            ]
+          },
+          {
+            "idx": 33,
+            "world_xyz": [
+              -8477.14,
+              -3748.57,
+              13.36
+            ],
+            "norm_xy": [
+              0.51157,
+              0.56568
+            ]
+          },
+          {
+            "idx": 34,
+            "world_xyz": [
+              -8520.0,
+              -3745.0,
+              18.35
+            ],
+            "norm_xy": [
+              0.51105,
+              0.575
+            ]
+          },
+          {
+            "idx": 35,
+            "world_xyz": [
+              -8542.26,
+              -3719.78,
+              18.17
+            ],
+            "norm_xy": [
+              0.5074,
+              0.57984
+            ]
+          },
+          {
+            "idx": 36,
+            "world_xyz": [
+              -8564.51,
+              -3694.55,
+              17.3
+            ],
+            "norm_xy": [
+              0.50374,
+              0.58468
+            ]
+          },
+          {
+            "idx": 37,
+            "world_xyz": [
+              -8586.77,
+              -3669.33,
+              16.51
+            ],
+            "norm_xy": [
+              0.50008,
+              0.58952
+            ]
+          },
+          {
+            "idx": 38,
+            "world_xyz": [
+              -8614.97,
+              -3660.7,
+              17.76
+            ],
+            "norm_xy": [
+              0.49883,
+              0.59565
+            ]
+          },
+          {
+            "idx": 39,
+            "world_xyz": [
+              -8622.8,
+              -3638.4,
+              17.61
+            ],
+            "norm_xy": [
+              0.4956,
+              0.59735
+            ]
+          },
+          {
+            "idx": 40,
+            "world_xyz": [
+              -8640.0,
+              -3605.33,
+              14.51
+            ],
+            "norm_xy": [
+              0.49081,
+              0.60109
+            ]
+          },
+          {
+            "idx": 41,
+            "world_xyz": [
+              -8645.0,
+              -3582.66,
+              14.87
+            ],
+            "norm_xy": [
+              0.48752,
+              0.60217
+            ]
+          },
+          {
+            "idx": 42,
+            "world_xyz": [
+              -8650.0,
+              -3560.0,
+              12.6
+            ],
+            "norm_xy": [
+              0.48424,
+              0.60326
+            ]
+          },
+          {
+            "idx": 43,
+            "world_xyz": [
+              -8661.33,
+              -3520.0,
+              12.91
+            ],
+            "norm_xy": [
+              0.47844,
+              0.60572
+            ]
+          },
+          {
+            "idx": 44,
+            "world_xyz": [
+              -8664.38,
+              -3480.38,
+              11.47
+            ],
+            "norm_xy": [
+              0.4727,
+              0.60639
+            ]
+          },
+          {
+            "idx": 45,
+            "world_xyz": [
+              -8667.43,
+              -3440.76,
+              11.82
+            ],
+            "norm_xy": [
+              0.46696,
+              0.60705
+            ]
+          },
+          {
+            "idx": 46,
+            "world_xyz": [
+              -8670.48,
+              -3401.14,
+              9.27
+            ],
+            "norm_xy": [
+              0.46122,
+              0.60771
+            ]
+          },
+          {
+            "idx": 47,
+            "world_xyz": [
+              -8673.52,
+              -3361.53,
+              8.98
+            ],
+            "norm_xy": [
+              0.45548,
+              0.60837
+            ]
+          },
+          {
+            "idx": 48,
+            "world_xyz": [
+              -8676.57,
+              -3321.91,
+              12.03
+            ],
+            "norm_xy": [
+              0.44973,
+              0.60904
+            ]
+          },
+          {
+            "idx": 49,
+            "world_xyz": [
+              -8679.62,
+              -3282.29,
+              9.78
+            ],
+            "norm_xy": [
+              0.44399,
+              0.6097
+            ]
+          },
+          {
+            "idx": 50,
+            "world_xyz": [
+              -8682.67,
+              -3242.67,
+              13.71
+            ],
+            "norm_xy": [
+              0.43825,
+              0.61036
+            ]
+          },
+          {
+            "idx": 51,
+            "world_xyz": [
+              -8691.33,
+              -3211.34,
+              23.5
+            ],
+            "norm_xy": [
+              0.43371,
+              0.61225
+            ]
+          },
+          {
+            "idx": 52,
+            "world_xyz": [
+              -8700.0,
+              -3180.0,
+              21.21
+            ],
+            "norm_xy": [
+              0.42917,
+              0.61413
+            ]
+          },
+          {
+            "idx": 53,
+            "world_xyz": [
+              -8707.69,
+              -3147.68,
+              25.8
+            ],
+            "norm_xy": [
+              0.42448,
+              0.6158
+            ]
+          },
+          {
+            "idx": 54,
+            "world_xyz": [
+              -8715.39,
+              -3115.36,
+              28.7
+            ],
+            "norm_xy": [
+              0.4198,
+              0.61748
+            ]
+          },
+          {
+            "idx": 55,
+            "world_xyz": [
+              -8723.08,
+              -3083.04,
+              21.37
+            ],
+            "norm_xy": [
+              0.41511,
+              0.61915
+            ]
+          },
+          {
+            "idx": 56,
+            "world_xyz": [
+              -8720.21,
+              -3053.18,
+              22.49
+            ],
+            "norm_xy": [
+              0.41079,
+              0.61852
+            ]
+          },
+          {
+            "idx": 57,
+            "world_xyz": [
+              -8717.35,
+              -3023.31,
+              21.93
+            ],
+            "norm_xy": [
+              0.40646,
+              0.6179
+            ]
+          },
+          {
+            "idx": 58,
+            "world_xyz": [
+              -8714.48,
+              -2993.45,
+              16.12
+            ],
+            "norm_xy": [
+              0.40213,
+              0.61728
+            ]
+          },
+          {
+            "idx": 59,
+            "world_xyz": [
+              -8698.58,
+              -2968.72,
+              13.05
+            ],
+            "norm_xy": [
+              0.39855,
+              0.61382
+            ]
+          },
+          {
+            "idx": 60,
+            "world_xyz": [
+              -8682.67,
+              -2944.0,
+              11.15
+            ],
+            "norm_xy": [
+              0.39496,
+              0.61036
+            ]
+          },
+          {
+            "idx": 61,
+            "world_xyz": [
+              -8674.62,
+              -2922.67,
+              13.25
+            ],
+            "norm_xy": [
+              0.39187,
+              0.60861
+            ]
+          },
+          {
+            "idx": 62,
+            "world_xyz": [
+              -8673.08,
+              -2881.78,
+              15.09
+            ],
+            "norm_xy": [
+              0.38595,
+              0.60828
+            ]
+          },
+          {
+            "idx": 63,
+            "world_xyz": [
+              -8671.54,
+              -2840.89,
+              16.71
+            ],
+            "norm_xy": [
+              0.38002,
+              0.60794
+            ]
+          },
+          {
+            "idx": 64,
+            "world_xyz": [
+              -8670.0,
+              -2800.0,
+              15.25
+            ],
+            "norm_xy": [
+              0.37409,
+              0.60761
+            ]
+          },
+          {
+            "idx": 65,
+            "world_xyz": [
+              -8642.83,
+              -2773.33,
+              15.02
+            ],
+            "norm_xy": [
+              0.37023,
+              0.6017
+            ]
+          },
+          {
+            "idx": 66,
+            "world_xyz": [
+              -8615.65,
+              -2746.67,
+              17.96
+            ],
+            "norm_xy": [
+              0.36637,
+              0.59579
+            ]
+          },
+          {
+            "idx": 67,
+            "world_xyz": [
+              -8588.48,
+              -2720.0,
+              13.15
+            ],
+            "norm_xy": [
+              0.3625,
+              0.58989
+            ]
+          },
+          {
+            "idx": 68,
+            "world_xyz": [
+              -8561.3,
+              -2693.34,
+              19.53
+            ],
+            "norm_xy": [
+              0.35864,
+              0.58398
+            ]
+          },
+          {
+            "idx": 69,
+            "world_xyz": [
+              -8534.13,
+              -2666.67,
+              28.48
+            ],
+            "norm_xy": [
+              0.35477,
+              0.57807
+            ]
+          },
+          {
+            "idx": 70,
+            "world_xyz": [
+              -8510.0,
+              -2655.0,
+              34.44
+            ],
+            "norm_xy": [
+              0.35308,
+              0.57283
+            ]
+          }
+        ]
+      },
+      "waypoints": [
+        {
+          "idx": 0,
+          "world_xyz": [
+            -8510.0,
+            -2655.0,
+            34.44
+          ],
+          "norm_xy": [
+            0.35308,
+            0.57283
+          ]
+        },
+        {
+          "idx": 1,
+          "world_xyz": [
+            -8532.0,
+            -2673.11,
+            27.49
+          ],
+          "norm_xy": [
+            0.3557,
+            0.57761
+          ]
+        },
+        {
+          "idx": 2,
+          "world_xyz": [
+            -8554.0,
+            -2691.22,
+            20.19
+          ],
+          "norm_xy": [
+            0.35833,
+            0.58239
+          ]
+        },
+        {
+          "idx": 3,
+          "world_xyz": [
+            -8576.0,
+            -2709.33,
+            16.48
+          ],
+          "norm_xy": [
+            0.36095,
+            0.58717
+          ]
+        },
+        {
+          "idx": 4,
+          "world_xyz": [
+            -8625.67,
+            -2722.84,
+            16.97
+          ],
+          "norm_xy": [
+            0.36291,
+            0.59797
+          ]
+        },
+        {
+          "idx": 5,
+          "world_xyz": [
+            -8661.33,
+            -2730.67,
+            17.01
+          ],
+          "norm_xy": [
+            0.36405,
+            0.60572
+          ]
+        },
+        {
+          "idx": 6,
+          "world_xyz": [
+            -8695.67,
+            -2732.84,
+            16.02
+          ],
+          "norm_xy": [
+            0.36436,
+            0.61319
+          ]
+        },
+        {
+          "idx": 7,
+          "world_xyz": [
+            -8730.0,
+            -2735.0,
+            17.88
+          ],
+          "norm_xy": [
+            0.36467,
+            0.62065
+          ]
+        },
+        {
+          "idx": 8,
+          "world_xyz": [
+            -8764.0,
+            -2733.56,
+            21.26
+          ],
+          "norm_xy": [
+            0.36447,
+            0.62804
+          ]
+        },
+        {
+          "idx": 9,
+          "world_xyz": [
+            -8798.0,
+            -2732.11,
+            26.29
+          ],
+          "norm_xy": [
+            0.36426,
+            0.63543
+          ]
+        },
+        {
+          "idx": 10,
+          "world_xyz": [
+            -8832.0,
+            -2730.67,
+            29.81
+          ],
+          "norm_xy": [
+            0.36405,
+            0.64283
+          ]
+        },
+        {
+          "idx": 11,
+          "world_xyz": [
+            -8870.0,
+            -2725.0,
+            29.89
+          ],
+          "norm_xy": [
+            0.36322,
+            0.65109
+          ]
+        },
+        {
+          "idx": 12,
+          "world_xyz": [
+            -8896.0,
+            -2709.33,
+            30.08
+          ],
+          "norm_xy": [
+            0.36095,
+            0.65674
+          ]
+        },
+        {
+          "idx": 13,
+          "world_xyz": [
+            -8933.0,
+            -2704.66,
+            31.26
+          ],
+          "norm_xy": [
+            0.36028,
+            0.66478
+          ]
+        },
+        {
+          "idx": 14,
+          "world_xyz": [
+            -8970.0,
+            -2700.0,
+            31.76
+          ],
+          "norm_xy": [
+            0.3596,
+            0.67283
+          ]
+        },
+        {
+          "idx": 15,
+          "world_xyz": [
+            -9002.67,
+            -2688.0,
+            30.88
+          ],
+          "norm_xy": [
+            0.35786,
+            0.67993
+          ]
+        },
+        {
+          "idx": 16,
+          "world_xyz": [
+            -9041.33,
+            -2681.5,
+            29.74
+          ],
+          "norm_xy": [
+            0.35692,
+            0.68833
+          ]
+        },
+        {
+          "idx": 17,
+          "world_xyz": [
+            -9080.0,
+            -2675.0,
+            29.33
+          ],
+          "norm_xy": [
+            0.35598,
+            0.69674
+          ]
+        },
+        {
+          "idx": 18,
+          "world_xyz": [
+            -9111.67,
+            -2683.33,
+            30.51
+          ],
+          "norm_xy": [
+            0.35719,
+            0.70362
+          ]
+        },
+        {
+          "idx": 19,
+          "world_xyz": [
+            -9143.33,
+            -2691.67,
+            23.19
+          ],
+          "norm_xy": [
+            0.35839,
+            0.71051
+          ]
+        },
+        {
+          "idx": 20,
+          "world_xyz": [
+            -9175.0,
+            -2700.0,
+            18.53
+          ],
+          "norm_xy": [
+            0.3596,
+            0.71739
+          ]
+        },
+        {
+          "idx": 21,
+          "world_xyz": [
+            -9173.75,
+            -2666.25,
+            18.87
+          ],
+          "norm_xy": [
+            0.35471,
+            0.71712
+          ]
+        },
+        {
+          "idx": 22,
+          "world_xyz": [
+            -9172.5,
+            -2632.5,
+            18.77
+          ],
+          "norm_xy": [
+            0.34982,
+            0.71685
+          ]
+        },
+        {
+          "idx": 23,
+          "world_xyz": [
+            -9171.25,
+            -2598.75,
+            16.18
+          ],
+          "norm_xy": [
+            0.34493,
+            0.71658
+          ]
+        },
+        {
+          "idx": 24,
+          "world_xyz": [
+            -9170.0,
+            -2565.0,
+            16.02
+          ],
+          "norm_xy": [
+            0.34004,
+            0.7163
+          ]
+        },
+        {
+          "idx": 25,
+          "world_xyz": [
+            -9139.67,
+            -2562.5,
+            15.9
+          ],
+          "norm_xy": [
+            0.33967,
+            0.70971
+          ]
+        },
+        {
+          "idx": 26,
+          "world_xyz": [
+            -9109.33,
+            -2560.0,
+            18.36
+          ],
+          "norm_xy": [
+            0.33931,
+            0.70312
+          ]
+        },
+        {
+          "idx": 27,
+          "world_xyz": [
+            -9079.55,
+            -2553.33,
+            20.66
+          ],
+          "norm_xy": [
+            0.33834,
+            0.69664
+          ]
+        },
+        {
+          "idx": 28,
+          "world_xyz": [
+            -9049.78,
+            -2546.67,
+            21.76
+          ],
+          "norm_xy": [
+            0.33738,
+            0.69017
+          ]
+        },
+        {
+          "idx": 29,
+          "world_xyz": [
+            -9020.0,
+            -2540.0,
+            20.16
+          ],
+          "norm_xy": [
+            0.33641,
+            0.6837
+          ]
+        },
+        {
+          "idx": 30,
+          "world_xyz": [
+            -8995.0,
+            -2566.67,
+            18.91
+          ],
+          "norm_xy": [
+            0.34028,
+            0.67826
+          ]
+        },
+        {
+          "idx": 31,
+          "world_xyz": [
+            -8970.0,
+            -2593.33,
+            21.3
+          ],
+          "norm_xy": [
+            0.34414,
+            0.67283
+          ]
+        },
+        {
+          "idx": 32,
+          "world_xyz": [
+            -8945.0,
+            -2620.0,
+            26.36
+          ],
+          "norm_xy": [
+            0.34801,
+            0.66739
+          ]
+        },
+        {
+          "idx": 33,
+          "world_xyz": [
+            -8915.0,
+            -2595.0,
+            18.9
+          ],
+          "norm_xy": [
+            0.34438,
+            0.66087
+          ]
+        },
+        {
+          "idx": 34,
+          "world_xyz": [
+            -8885.0,
+            -2570.0,
+            17.21
+          ],
+          "norm_xy": [
+            0.34076,
+            0.65435
+          ]
+        },
+        {
+          "idx": 35,
+          "world_xyz": [
+            -8855.0,
+            -2545.0,
+            14.51
+          ],
+          "norm_xy": [
+            0.33714,
+            0.64783
+          ]
+        },
+        {
+          "idx": 36,
+          "world_xyz": [
+            -8832.83,
+            -2541.84,
+            11.74
+          ],
+          "norm_xy": [
+            0.33668,
+            0.64301
+          ]
+        },
+        {
+          "idx": 37,
+          "world_xyz": [
+            -8810.67,
+            -2538.67,
+            10.92
+          ],
+          "norm_xy": [
+            0.33622,
+            0.63819
+          ]
+        },
+        {
+          "idx": 38,
+          "world_xyz": [
+            -8777.83,
+            -2529.34,
+            12.85
+          ],
+          "norm_xy": [
+            0.33487,
+            0.63105
+          ]
+        },
+        {
+          "idx": 39,
+          "world_xyz": [
+            -8745.0,
+            -2520.0,
+            16.92
+          ],
+          "norm_xy": [
+            0.33351,
+            0.62391
+          ]
+        },
+        {
+          "idx": 40,
+          "world_xyz": [
+            -8724.5,
+            -2550.66,
+            18.21
+          ],
+          "norm_xy": [
+            0.33796,
+            0.61946
+          ]
+        },
+        {
+          "idx": 41,
+          "world_xyz": [
+            -8704.0,
+            -2581.33,
+            17.86
+          ],
+          "norm_xy": [
+            0.3424,
+            0.615
+          ]
+        },
+        {
+          "idx": 42,
+          "world_xyz": [
+            -8697.0,
+            -2603.16,
+            16.4
+          ],
+          "norm_xy": [
+            0.34557,
+            0.61348
+          ]
+        },
+        {
+          "idx": 43,
+          "world_xyz": [
+            -8690.0,
+            -2625.0,
+            15.06
+          ],
+          "norm_xy": [
+            0.34873,
+            0.61196
+          ]
+        },
+        {
+          "idx": 44,
+          "world_xyz": [
+            -8659.11,
+            -2610.44,
+            22.78
+          ],
+          "norm_xy": [
+            0.34662,
+            0.60524
+          ]
+        },
+        {
+          "idx": 45,
+          "world_xyz": [
+            -8628.22,
+            -2595.89,
+            28.31
+          ],
+          "norm_xy": [
+            0.34451,
+            0.59853
+          ]
+        },
+        {
+          "idx": 46,
+          "world_xyz": [
+            -8597.33,
+            -2581.33,
+            31.19
+          ],
+          "norm_xy": [
+            0.3424,
+            0.59181
+          ]
+        },
+        {
+          "idx": 47,
+          "world_xyz": [
+            -8565.0,
+            -2580.0,
+            39.11
+          ],
+          "norm_xy": [
+            0.34221,
+            0.58478
+          ]
+        },
+        {
+          "idx": 48,
+          "world_xyz": [
+            -8538.5,
+            -2559.34,
+            46.75
+          ],
+          "norm_xy": [
+            0.33922,
+            0.57902
+          ]
+        },
+        {
+          "idx": 49,
+          "world_xyz": [
+            -8512.0,
+            -2538.67,
+            44.28
+          ],
+          "norm_xy": [
+            0.33622,
+            0.57326
+          ]
+        },
+        {
+          "idx": 50,
+          "world_xyz": [
+            -8490.0,
+            -2530.0,
+            43.03
+          ],
+          "norm_xy": [
+            0.33496,
+            0.56848
+          ]
+        },
+        {
+          "idx": 51,
+          "world_xyz": [
+            -8495.0,
+            -2561.25,
+            42.0
+          ],
+          "norm_xy": [
+            0.33949,
+            0.56957
+          ]
+        },
+        {
+          "idx": 52,
+          "world_xyz": [
+            -8500.0,
+            -2592.5,
+            40.9
+          ],
+          "norm_xy": [
+            0.34402,
+            0.57065
+          ]
+        },
+        {
+          "idx": 53,
+          "world_xyz": [
+            -8505.0,
+            -2623.75,
+            38.98
+          ],
+          "norm_xy": [
+            0.34855,
+            0.57174
+          ]
+        }
+      ]
+    }
+  }
+}

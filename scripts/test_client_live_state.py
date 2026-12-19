@@ -249,6 +249,109 @@ class LiveStateTests(unittest.TestCase):
         # v19 compatibility: no enemy_nameplates_on key
         self.assertIsNone(state.get('enemy_nameplates_on'))
 
+    def test_v21_taxi_frame_and_gossip_decode_with_v20_backward_compat(self):
+        from client_live_layout import V20_LAYOUT, V21_LAYOUT, offsets as layout_offsets
+        from client_live_state import name_hash
+
+        # Verify v20 offsets are 100% preserved inside v21 before the v21 tail.
+        v20_pos, v20_total = layout_offsets(V20_LAYOUT)
+        v21_pos, v21_total = layout_offsets(V21_LAYOUT)
+        self.assertEqual(v20_total, 201)
+        self.assertEqual(v21_total, 215)
+        for field_name, (off, sz) in v20_pos.items():
+            if field_name in ('checksum', 'weighted'):
+                continue
+            self.assertEqual(v21_pos[field_name], (off, sz), f'v20 field shifted: {field_name}')
+
+        # 1. Protocol v21 with TaxiFrame open and REACHABLE Gadgetzan slot in carousel.
+        gz_hash = name_hash('Gadgetzan, Tanaris')
+        v21_taxi_data = build_payload(V21_LAYOUT, {
+            'protocol': 21, 'length': 215, 'sequence': 21, 'game_ms': 55000,
+            'health': 2400, 'max_health': 2400, 'power': 3500, 'spell_range': 2,
+            'spell_learned': 1, 'frost_armor': 1, 'extra_buff_bits': 128 | 1,
+            'fire_blast_in_range': 2 | 8, 'frostbolt_cast_time_20ms': 125,
+            'taxi_flags': 128 | 1 | (1 << 1),  # capability + taxi_frame_shown + REACHABLE(1)
+            'taxi_node_count': 12,
+            'taxi_slot_index': 2,
+            'taxi_slot_name_hash': gz_hash,
+            'taxi_slot_x': 188,
+            'taxi_slot_y': 312,
+            'gossip_taxi_index': 0,
+            'gossip_taxi_x': 0,
+            'gossip_taxi_y': 0,
+        })
+        for pitch in (7.6, 8.0):
+            st = decode(build_strip(v21_taxi_data, pitch=pitch, trailer=True))
+            self.assertEqual(st['protocol'], 21)
+            self.assertTrue(st['taxi_telemetry'])
+            self.assertTrue(st['taxi_frame_shown'])
+            self.assertEqual(st['taxi_slot_kind'], 1)
+            self.assertFalse(st['taxi_gossip_shown'])
+            self.assertEqual(st['taxi_node_count'], 12)
+            self.assertEqual(st['taxi_slot_index'], 2)
+            self.assertEqual(st['taxi_slot_name_hash'], gz_hash)
+            self.assertEqual(st['taxi_slot_x'], 188)
+            self.assertEqual(st['taxi_slot_y'], 312)
+            self.assertEqual(st['gossip_taxi_index'], 0)
+            self.assertEqual(st['gossip_taxi_x'], 0)
+            self.assertEqual(st['gossip_taxi_y'], 0)
+            self.assertTrue(st['ice_barrier'])
+            self.assertEqual(st['frostbolt_cast_ms'], 2500)
+
+        # 2. Protocol v21 with GossipFrame showing a taxi option button.
+        v21_gossip_data = build_payload(V21_LAYOUT, {
+            'protocol': 21, 'length': 215, 'sequence': 22, 'game_ms': 55033,
+            'health': 2400, 'max_health': 2400, 'power': 3500, 'spell_range': 2,
+            'spell_learned': 1, 'frost_armor': 1, 'extra_buff_bits': 128,
+            'fire_blast_in_range': 2 | 8, 'frostbolt_cast_time_20ms': 125,
+            'taxi_flags': 128 | 8,  # capability + taxi_gossip_shown
+            'taxi_node_count': 0,
+            'taxi_slot_index': 0,
+            'taxi_slot_name_hash': 0,
+            'taxi_slot_x': 0,
+            'taxi_slot_y': 0,
+            'gossip_taxi_index': 3,
+            'gossip_taxi_x': 92,
+            'gossip_taxi_y': 584,
+        })
+        st_g = decode(build_strip(v21_gossip_data, pitch=7.6, trailer=True))
+        self.assertEqual(st_g['protocol'], 21)
+        self.assertTrue(st_g['taxi_telemetry'])
+        self.assertFalse(st_g['taxi_frame_shown'])
+        self.assertTrue(st_g['taxi_gossip_shown'])
+        self.assertEqual(st_g['gossip_taxi_index'], 3)
+        self.assertEqual(st_g['gossip_taxi_x'], 92)
+        self.assertEqual(st_g['gossip_taxi_y'], 584)
+
+        # 3. Strict Protocol v20 backward compatibility (live Wow.exe before /reload).
+        v20_data = build_payload(V20_LAYOUT, {
+            'protocol': 20, 'length': 201, 'sequence': 23, 'game_ms': 55066,
+            'health': 2400, 'max_health': 2400, 'power': 3500, 'spell_range': 1,
+            'spell_learned': 1, 'frost_armor': 1, 'extra_buff_bits': 128 | 1,
+            'cast_remaining_ms': 900, 'gcd_remaining_ms': 400,
+            'fire_blast_in_range': 1 | 4 | 8, 'frostbolt_cast_time_20ms': 125,
+        })
+        for pitch in (8.0, 8.9):
+            st20 = decode(build_strip(v20_data, pitch=pitch, trailer=True))
+            self.assertEqual(st20['protocol'], 20)
+            self.assertTrue(st20['ice_barrier'])
+            self.assertEqual(st20['cast_remaining_ms'], 900)
+            self.assertEqual(st20['gcd_remaining_ms'], 400)
+            self.assertTrue(st20['enemy_nameplates_on'])
+            # Safe defaults for all v21 taxi fields on a v20 frame (no KeyError / no exception).
+            self.assertFalse(st20['taxi_telemetry'])
+            self.assertFalse(st20['taxi_frame_shown'])
+            self.assertEqual(st20['taxi_slot_kind'], 0)
+            self.assertFalse(st20['taxi_gossip_shown'])
+            self.assertEqual(st20['taxi_node_count'], 0)
+            self.assertEqual(st20['taxi_slot_index'], 0)
+            self.assertEqual(st20['taxi_slot_name_hash'], 0)
+            self.assertEqual(st20['taxi_slot_x'], 0)
+            self.assertEqual(st20['taxi_slot_y'], 0)
+            self.assertEqual(st20['gossip_taxi_index'], 0)
+            self.assertEqual(st20['gossip_taxi_x'], 0)
+            self.assertEqual(st20['gossip_taxi_y'], 0)
+
     def test_probe_live_static_guard_passes_and_rejects_p11_regressions(self):
         from probe_wotlk_static_check import LIVE_PROBE, check_live_source
 
