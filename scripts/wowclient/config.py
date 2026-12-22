@@ -182,6 +182,11 @@ class CombatKiteConfig:
     kite_nova_enabled: bool = True
     kite_blink_enabled: bool = True
     enable_two_mob_kite: bool = True
+    dense_mob_mode: bool = False
+    three_add_nova_kill_one_then_retreat: bool = False
+    three_add_max_attackers: int = 3
+    three_add_min_hp_pct: int = 40
+    three_add_min_mana: int = 180
     kite_run_s: float = 0.55
     kite_fallback_run_s: float = 1.35
     two_mob_burst_extend_s: float = 12.0
@@ -219,6 +224,17 @@ class CombatKiteConfig:
         self.kite_nova_enabled = bool(self.kite_nova_enabled)
         self.kite_blink_enabled = bool(self.kite_blink_enabled)
         self.enable_two_mob_kite = bool(self.enable_two_mob_kite)
+        self.dense_mob_mode = bool(self.dense_mob_mode)
+        self.three_add_nova_kill_one_then_retreat = bool(self.three_add_nova_kill_one_then_retreat)
+        self.three_add_max_attackers = _clamp_int(
+            self.three_add_max_attackers, 3, 5, 'three_add_max_attackers'
+        )
+        self.three_add_min_hp_pct = _clamp_int(
+            self.three_add_min_hp_pct, 1, 100, 'three_add_min_hp_pct'
+        )
+        self.three_add_min_mana = _clamp_int(
+            self.three_add_min_mana, 0, 100000, 'three_add_min_mana'
+        )
         self.kite_run_s = _clamp_float(self.kite_run_s, 0.0, 5.0, 'kite_run_s')
         self.kite_fallback_run_s = _clamp_float(self.kite_fallback_run_s, 0.0, 5.0, 'kite_fallback_run_s')
         self.two_mob_burst_extend_s = _clamp_float(
@@ -273,6 +289,10 @@ class RetreatPolicyConfig:
     max_run_s: float = 35.0
     allow_nova: bool = True
     allow_blink: bool = True
+    prefer_explicit_escape_anchor: bool = False
+    escape_path_max_entry_dist_yd: float = 95.0
+    escape_path_2d_fallback_max_dist_yd: float = 45.0
+    escape_path_2d_fallback_max_turn_deg: float = 110.0
 
     def __post_init__(self):
         self.retreat_low_hp_pct = _clamp_int(self.retreat_low_hp_pct, 1, 99, 'retreat_low_hp_pct')
@@ -291,6 +311,16 @@ class RetreatPolicyConfig:
         self.max_run_s = _clamp_float(self.max_run_s, 1.0, 120.0, 'max_run_s')
         self.allow_nova = bool(self.allow_nova)
         self.allow_blink = bool(self.allow_blink)
+        self.prefer_explicit_escape_anchor = bool(self.prefer_explicit_escape_anchor)
+        self.escape_path_max_entry_dist_yd = _clamp_float(
+            self.escape_path_max_entry_dist_yd, 5.0, 500.0, 'escape_path_max_entry_dist_yd'
+        )
+        self.escape_path_2d_fallback_max_dist_yd = _clamp_float(
+            self.escape_path_2d_fallback_max_dist_yd, 5.0, 200.0, 'escape_path_2d_fallback_max_dist_yd'
+        )
+        self.escape_path_2d_fallback_max_turn_deg = _clamp_float(
+            self.escape_path_2d_fallback_max_turn_deg, 15.0, 180.0, 'escape_path_2d_fallback_max_turn_deg'
+        )
 
     def to_dict(self):
         return asdict(self)
@@ -309,6 +339,8 @@ class PatrolPolicyConfig:
     cautious_scan_close_in_s: float = 2.2
     loot_budget_s: float = 2.0
     loot_screen_points: tuple = ()
+    severe_hazard_durations_s: tuple = ()
+    severe_hazard_radii_yd: tuple = ()
 
     def __post_init__(self):
         self.cautious_scan_interval_s = _clamp_float(
@@ -339,10 +371,30 @@ class PatrolPolicyConfig:
                 )
             normalized.append((sx, sy))
         self.loot_screen_points = tuple(normalized)
+        raw_sdurs = self.severe_hazard_durations_s or ()
+        if not isinstance(raw_sdurs, (list, tuple)):
+            raise ValueError(
+                f'severe_hazard_durations_s must be a list/tuple of floats, got {type(raw_sdurs).__name__}'
+            )
+        self.severe_hazard_durations_s = tuple(
+            _clamp_float(d, 5.0, 3600.0, f'severe_hazard_durations_s[{i}]')
+            for i, d in enumerate(raw_sdurs)
+        )
+        raw_srads = self.severe_hazard_radii_yd or ()
+        if not isinstance(raw_srads, (list, tuple)):
+            raise ValueError(
+                f'severe_hazard_radii_yd must be a list/tuple of floats, got {type(raw_srads).__name__}'
+            )
+        self.severe_hazard_radii_yd = tuple(
+            _clamp_float(r, 1.0, 120.0, f'severe_hazard_radii_yd[{i}]')
+            for i, r in enumerate(raw_srads)
+        )
 
     def to_dict(self):
         data = asdict(self)
         data['loot_screen_points'] = [list(pt) for pt in self.loot_screen_points]
+        data['severe_hazard_durations_s'] = list(self.severe_hazard_durations_s)
+        data['severe_hazard_radii_yd'] = list(self.severe_hazard_radii_yd)
         return data
 
     @classmethod

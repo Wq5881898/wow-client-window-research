@@ -109,6 +109,7 @@ from .navigation import (
     xy,
 )
 from .owner import ClientRuntime
+from .field_session import FIELD_PROFILES, field_exit_code, load_field_profile, run_field_session
 from .patrol import (
     DUSKWOOD_NORTH_BOX,
     DUSKWOOD_NORTH_EXCLUSIONS,
@@ -157,6 +158,7 @@ from .recovery import (
     ensure_safe_finish,
     enter_world_from_selection,
     guard_standby,
+    is_under_attack,
     logout_via_menu,
     recover_corpse_and_revive,
     release_spirit_servo,
@@ -197,7 +199,11 @@ def _default_cache_dir():
     return Path(__file__).resolve().parents[2] / '.cache' / 'desktop-check'
 
 
-def _load_reference_image(path_str='', default_name='park_before.png'):
+DEFAULT_LOGOUT_REFERENCE = 'park_before.png'
+DEFAULT_GHOST_REFERENCE = 'pilgrim_logout_state.png'
+
+
+def _load_reference_image(path_str='', default_name=DEFAULT_LOGOUT_REFERENCE):
     ref_path = Path(path_str) if path_str else (_default_cache_dir() / default_name)
     if not ref_path.is_file():
         return None
@@ -205,12 +211,26 @@ def _load_reference_image(path_str='', default_name='park_before.png'):
         return raw_ref.convert('RGB')
 
 
-def _maybe_enter_first(rt, args, *, expect_ghost=False):
+def _maybe_enter_first(rt, args, *, expect_ghost=False, allow_ghost_or_alive=False):
     if not getattr(args, 'enter_first', False):
         return None
-    default_name = 'pilgrim_logout_state.png' if expect_ghost else 'park_before.png'
-    ref = _load_reference_image(getattr(args, 'reference', '') or getattr(args, 'logout_reference', ''), default_name)
-    entry = enter_world_from_selection(rt, reference_image=ref, expect_ghost=expect_ghost)
+    custom_ref = getattr(args, 'reference', '') or getattr(args, 'logout_reference', '')
+    if allow_ghost_or_alive and not custom_ref:
+        refs = []
+        for default_name in (DEFAULT_LOGOUT_REFERENCE, DEFAULT_GHOST_REFERENCE):
+            img = _load_reference_image('', default_name)
+            if img is not None:
+                refs.append(img)
+        ref = refs if refs else None
+    else:
+        default_name = DEFAULT_GHOST_REFERENCE if expect_ghost else DEFAULT_LOGOUT_REFERENCE
+        ref = _load_reference_image(custom_ref, default_name)
+    entry = enter_world_from_selection(
+        rt,
+        reference_image=ref,
+        expect_ghost=expect_ghost,
+        allow_ghost_or_alive=allow_ghost_or_alive,
+    )
     rt.report['enter'] = entry
     return entry
 
@@ -298,6 +318,13 @@ def cmd_enter(args):
                 expect_ghost=args.ghost,
                 timeout=args.timeout,
             )
+            st = rec.get('state') if isinstance(rec, dict) else None
+            if isinstance(st, dict) and not st.get('dead') and is_under_attack(st):
+                rec['combat_warning'] = (
+                    'HR-005 WARNING: entered world in combat/under attack; '
+                    'do NOT leave character unattended — use `wow_cli.py field-session --enter-first` '
+                    'so combat defense/retreat engages immediately.'
+                )
             rt.report['enter'] = rec
             _emit(rec, args.out)
             return 0 if rec['result'].startswith('entered_') else 1
@@ -1600,6 +1627,77 @@ def cmd_patrol(args):
         return 0 if rec and rec['result'] in ok_results else 1
 
 
+def cmd_sync_mana_gem(args):
+    from .mana_gem import sync_mana_gem
+    with ClientRuntime.live(run_prefix='sync_mana_gem', expected_player_guid=args.player_guid,
+                            port=args.port, restore_foreground=args.restore_foreground) as rt:
+        rec = dict(ok=False, result='not_started')
+        try:
+            rec = sync_mana_gem(rt)
+        except (ValueError, RuntimeError) as exc:
+            rec.update(result='gem_probe_error', error=str(exc))
+        finally:
+            if args.field_profile:
+                p = load_field_profile(args.field_profile)
+                from .constants import zone_xy_ratio
+                rec['safety'] = ensure_safe_finish(
+                    rt, after=args.after, guard_duration_s=args.guard_seconds,
+                    selection_reference=_load_reference_image(args.logout_reference) if args.after == 'logout' else None,
+                    escape_heading_fn=lambda s: heading_to(xy(s), p['escape'], zone_xy_ratio(p['zone_hash'])),
+                )
+            else:
+                rec['safety'] = _run_safe_finish(rt, args)
+            rt.report['mana_gem'] = rec
+    _emit(rec, args.out)
+    return 0 if rec['ok'] and rec['safety']['result'] in ('character_selection_confirmed', 'guard_completed') else 2
+
+
+def cmd_field_session(args):
+    try:
+        profile = load_field_profile(args.profile)
+    except (OSError, ValueError, KeyError) as exc:
+        _emit(dict(task_result='invalid_profile', safety=None, safe_terminal=False, error=str(exc)), args.out)
+        return 2
+    if args.validate_only:
+        receipt = dict(profile=args.profile, route=profile['route'], validation=profile['validation'])
+        if profile.get('withheld_route'):
+            receipt.update(withheld_route=profile['withheld_route'], withheld_validation=profile['withheld_validation'])
+        _emit(receipt, args.out)
+        return 0
+    if not (0 < args.budget < float('inf')) or args.max_laps < 0:
+        _emit(dict(task_result='invalid_run_limits', safety=None, safe_terminal=False), args.out)
+        return 2
+    with ClientRuntime.live(run_prefix='field_' + args.profile.replace('-', '_'),
+                            expected_player_guid=args.player_guid, port=args.port,
+                            restore_foreground=args.restore_foreground) as rt:
+        entry = None
+        if args.enter_first:
+            entry = _maybe_enter_first(rt, args, allow_ghost_or_alive=True)
+            entry_st = entry.get('state') if isinstance(entry, dict) else None
+            entry_under_attack = bool(isinstance(entry_st, dict) and not entry_st.get('dead') and is_under_attack(entry_st))
+            if entry is not None and not entry['result'].startswith('entered_') and not entry_under_attack:
+                _emit(dict(task_result='entry_failed', entry=entry, safe_terminal=False), args.out)
+                return 2
+        three_add_override = None
+        if getattr(args, 'three_add_kill_one', False):
+            three_add_override = True
+        elif getattr(args, 'no_three_add_kill_one', False):
+            three_add_override = False
+        report = run_field_session(
+            rt, profile, budget_s=args.budget, max_laps=args.max_laps,
+            stop_at_level=args.stop_at_level, after=args.after, guard_duration_s=args.guard_seconds,
+            selection_reference=_load_reference_image(args.logout_reference, 'park_before.png'),
+            recovery_only=args.recovery_only,
+            start_at_origin=getattr(args, 'start_at_origin', False),
+            three_add_nova_kill_one_then_retreat=three_add_override,
+        )
+        if entry is not None:
+            report['entry'] = entry
+        rt.report['field_session'] = report
+    _emit(report, args.out)
+    return field_exit_code(report)
+
+
 def cmd_auto(args):
     """Autonomous leveling state machine: classify -> recover -> town -> grind -> safe finish."""
     default_bar = ActionBarConfig()
@@ -1657,7 +1755,7 @@ def cmd_auto(args):
         exit_wps = DUSKWOOD_NW_SAFE_EXIT_WAYPOINTS if zone == HASH_ZONE_DUSKWOOD else ()
         return recover_corpse_and_revive(
             rt,
-            zone_hash=zone,
+            expected_zone_hash=zone,
             exit_waypoints=exit_wps,
             action_bar=bar,
             exit_heading_fn=last_esc[0],
@@ -1948,6 +2046,23 @@ def build_parser():
     p_pat.add_argument('--frost-rotation', action='store_true', help='Use Frost Mage rotation (3x Frostbolt -> Fire Blast -> Frostbolt); default on crescent profiles')
     p_pat.add_argument('--fireball-rotation', action='store_true', help='Force Fireball primary rotation even on crescent profiles')
     p_pat.set_defaults(func=cmd_patrol)
+
+    p_gem = sub.add_parser('sync-mana-gem', help='Refresh mana gem at 6 and F8 after training')
+    p_gem.add_argument('--field-profile', choices=FIELD_PROFILES, help='Use the zone-specific escape anchor')
+    p_gem.set_defaults(func=cmd_sync_mana_gem)
+
+    p_field = sub.add_parser('field-session', help='Run a versioned field route')
+    p_field.add_argument('--profile', required=True, choices=FIELD_PROFILES)
+    p_field.add_argument('--budget', '--duration', dest='budget', type=float, default=900.0)
+    p_field.add_argument('--max-laps', type=int, default=0)
+    p_field.add_argument('--stop-at-level', type=int)
+    p_field.add_argument('--enter-first', action='store_true', help='Enter the selected character before running')
+    p_field.add_argument('--start-at-origin', action='store_true', help='Slowly clear/approach WP#1 before starting the loop')
+    p_field.add_argument('--three-add-kill-one', action='store_true', help='Enable 3-add Frost Nova + kite + kill-1 + retreat strategy')
+    p_field.add_argument('--no-three-add-kill-one', action='store_true', help='Disable 3-add kill-1 strategy (immediate retreat on 3+ adds)')
+    p_field.add_argument('--recovery-only', action='store_true', help='Recover and safely finish without starting patrol')
+    p_field.add_argument('--validate-only', action='store_true', help='Validate route files offline without opening a runtime')
+    p_field.set_defaults(func=cmd_field_session)
 
     p_auto = sub.add_parser('auto', help='Autonomous leveling state machine (classify -> recover -> town -> grind)')
     p_auto.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

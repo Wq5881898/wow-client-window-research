@@ -457,7 +457,7 @@ frame:SetScript("OnEvent", function(_, event, ...)
     if destGUID == UnitGUID("player") and sourceGUID
        and sourceGUID ~= destGUID
        and (subevent == "SWING_DAMAGE" or subevent == "SWING_MISSED"
-         or subevent == "SPELL_DAMAGE" or subevent == "SPELL_PERIODIC_DAMAGE"
+         or subevent == "SPELL_DAMAGE"
          or subevent == "RANGE_DAMAGE") then
       incoming.guid = sourceGUID
       incoming.at = math.floor(GetTime() * 1000) % 4294967296

@@ -29,6 +29,8 @@ from .constants import (
     HASH_ZONE_WETLANDS,
     VK_A,
     VK_D,
+    VK_LEFT,
+    VK_RIGHT,
     VK_SPACE,
     VK_W,
     WETLANDS_XY_RATIO,
@@ -144,6 +146,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                      arrival_radius=0.00050, heading_tolerance=0.12,
                      stop_if=None, max_stalls=2, detour_strafe=True,
                      wide_detour=False, continuous_run=False,
+                     steer_while_running=False, steer_deadband_rad=0.28,
+                     steer_stop_turn_rad=0.78, steer_cooldown_s=0.25,
                      in_bounds=None, exclusion_boxes=(),
                      downstream_goals=(),
                      nav3d=None, zone_hash=None,
@@ -166,6 +170,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
     stalls = 0
     strafe_side = 0
     last_stall_pos = None
+    eff_deadband = max(float(steer_deadband_rad), float(heading_tolerance))
+    eff_stop_turn = max(eff_deadband, float(steer_stop_turn_rad))
 
     while clock() < deadline:
         if stop_if is not None and stop_if(state):
@@ -186,7 +192,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
 
         target_angle = heading_to(xy(state), goal, xy_ratio)
         err = angle_error(target_angle, state['facing'])
-        if abs(err) > heading_tolerance:
+        pre_turn_tol = eff_stop_turn if steer_while_running else heading_tolerance
+        if abs(err) > pre_turn_tol:
             confirmed, _ = turn_to(
                 target_angle,
                 state,
@@ -215,6 +222,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
         dist_now = world_dist(start_pos, goal, xy_ratio)
         eff_max_step = max(max_step_s, 2.5) if continuous_run else max_step_s
         step_s = min(eff_max_step, max(0.16, (dist_now - arrival_radius * 0.4) / rate), max(0.05, deadline - clock()))
+        last_steer_mono = clock() - float(steer_cooldown_s)
+        steer_stop_turn_needed = False
         with lease_type(lambda down: send(VK_W, down), step_s) as lease:
             while not lease.expired.wait(0.035):
                 cur = read()
@@ -227,6 +236,30 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                         or (stop_if is not None and stop_if(cur))
                         or world_dist(xy(cur), goal, xy_ratio) <= arrival_radius):
                     break
+                if steer_while_running and not getattr(lease.expired, 'is_set', lambda: False)():
+                    steer_angle = heading_to(xy(cur), goal, xy_ratio)
+                    steer_err = angle_error(steer_angle, cur['facing'])
+                    abs_steer_err = abs(steer_err)
+                    if abs_steer_err > eff_stop_turn:
+                        steer_stop_turn_needed = True
+                        break
+                    now_s = clock()
+                    if abs_steer_err > eff_deadband and (now_s - last_steer_mono) >= steer_cooldown_s:
+                        steer_vk = VK_LEFT if steer_err > 0 else VK_RIGHT
+                        pulse_s = min(0.090, max(0.040, (abs_steer_err / 3.24) * 0.55))
+                        abort_step = False
+                        with lease_type(lambda down, _vk=steer_vk: send(_vk, down), pulse_s) as steer_lease:
+                            while not steer_lease.expired.wait(0.02):
+                                cur_p = read()
+                                result.steps.append(cur_p)
+                                if (not allowed(cur_p)
+                                        or (stop_if is not None and stop_if(cur_p))
+                                        or world_dist(xy(cur_p), goal, xy_ratio) <= arrival_radius):
+                                    abort_step = True
+                                    break
+                        last_steer_mono = clock()
+                        if abort_step:
+                            break
 
         if not continuous_run:
             sleep(0.08)
@@ -241,6 +274,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
         if not allowed(state):
             result.reason = 'gate_closed'
             return result
+        if steer_stop_turn_needed:
+            continue
 
         moved = world_dist(start_pos, xy(state), xy_ratio)
         goal_progress = dist_now - world_dist(xy(state), goal, xy_ratio)
@@ -567,6 +602,7 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
                      stop_if=None, arrival_radius=0.00050,
                      detour_strafe=True, in_bounds=None, exclusion_boxes=(),
                      ghost=False, total_timeout=120.0, per_leg_timeout=35.0,
+                     xy_ratio=ELWYNN_XY_RATIO,
                      clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Sequentially follow ordered `waypoints`, returning `(ok, reason, last_state, leg_records)`."""
     deadline = clock() + total_timeout
@@ -590,6 +626,7 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
             exclusion_boxes=exclusion_boxes,
             timeout=min(per_leg_timeout, remaining),
             ghost=ghost,
+            xy_ratio=xy_ratio,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -1764,7 +1801,9 @@ def choose_safe_retreat_decision(state, *, cleared_trail=None, in_bounds=None,
         fb_h = (facing + math.pi) % math.tau
     fb_h = fb_h % math.tau
 
-    if avoid_f is not None and abs(angle_error(fb_h, avoid_f)) < rc.min_away_rad:
+    if (not getattr(rc, 'prefer_explicit_escape_anchor', False)
+            and avoid_f is not None
+            and abs(angle_error(fb_h, avoid_f)) < rc.min_away_rad):
         # Fallback pointed straight ahead into the mob! Turn explicitly to the safest rear/flank
         # direction that clears all hard-danger redlines.
         opp = (avoid_f + math.pi) % math.tau

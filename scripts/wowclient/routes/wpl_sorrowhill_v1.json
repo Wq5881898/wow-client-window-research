@@ -1,0 +1,45 @@
+{
+  "schema": "wowclient-route/v1",
+  "route_id": "wpl_sorrowhill_v1",
+  "library_map": "western-plaguelands",
+  "library_source": "western-plaguelands",
+  "library_name": "西瘟疫之地 sorrowhill",
+  "map_id": 0,
+  "zone": "Western Plaguelands",
+  "zone_hash": 1821,
+  "subzone": "Sorrow Hill",
+  "subzone_hash": 10970,
+  "loop": true,
+  "baked_waypoint_count": 14,
+  "perimeter_yd": 188.0,
+  "max_slope_deg": 5.1,
+  "world_bbox": [1065.816, 1136.574, -1751.124, -1709.143],
+  "z_range": [60.966, 62.332],
+  "waypoints_world": [
+    [1081.376, -1710.676, 61.718],
+    [1099.064, -1722.817, 62.332],
+    [1116.421, -1725.443, 61.888],
+    [1122.231, -1718.030, 61.931],
+    [1131.173, -1717.953, 61.926],
+    [1136.574, -1727.176, 61.777],
+    [1135.677, -1740.027, 61.445],
+    [1122.142, -1745.609, 61.364],
+    [1095.978, -1751.124, 61.957],
+    [1079.090, -1742.703, 62.079],
+    [1071.357, -1733.698, 61.941],
+    [1065.816, -1721.517, 61.566],
+    [1072.300, -1712.241, 60.966],
+    [1077.810, -1709.143, 61.535]
+  ],
+  "safe_escape_anchor": {
+    "label": "Point 15 (Sorrow Hill Retreat Direction toward Chillwind Road)",
+    "source_waypoint_index_1based": 15,
+    "world_xyz": [1035.442, -1585.680, 62.518],
+    "notes": "Explicitly excluded from patrol loop per user instruction; used as primary retreat heading anchor when ADD is excessive."
+  },
+  "approach_anchors_world": [
+    [1020.0, -1450.0, 62.0],
+    [1035.442, -1585.680, 62.518]
+  ],
+  "notes": "Pulled from 3D Route Library '西瘟疫之地 sorrowhill'. Waypoints 1..14 form the closed Sorrow Hill graveyard loop (188 yd, max slope 5.1 deg). Waypoint 15 is detached from loop edges and wired strictly as safe_escape_anchor."
+}

@@ -17,9 +17,11 @@ with real 3D pathfinding and slope-filtered re-planning:
      bypass from the live `(pos_x, pos_y)` around walls, trees, stairs, or cliffs, and
      caches verified bypasses to `.cache/nav3d_learned_bypasses.json`.
 """
+import heapq
 import json
 import math
 import subprocess
+import time
 from pathlib import Path
 
 from .constants import (
@@ -81,7 +83,7 @@ def compute_max_uphill_slope(waypoints_xyz, *, max_slope_deg=DEFAULT_MAX_SLOPE_D
         d2 = math.hypot(q[0] - p[0], q[1] - p[1])
         dz = q[2] - p[2]
         eff_dz = abs(dz) if bidirectional else dz
-        if d2 >= min_horiz_yd and eff_dz > 0.0:
+        if eff_dz > 0.0 and (d2 >= min_horiz_yd or eff_dz >= min_horiz_yd):
             ang = math.degrees(math.atan2(eff_dz, d2))
             if ang > max_ang:
                 max_ang = ang
@@ -110,23 +112,87 @@ def path_exclusion_hits(waypoints_xyz, map_id, exclusions):
         active.append((ex, ey, r, e.get('id', 'exclusion')))
     if not active:
         return []
-    start_xy = (waypoints_xyz[0][0], waypoints_xyz[0][1])
     hits = []
     for i, (p, q) in enumerate(zip(waypoints_xyz, waypoints_xyz[1:])):
-        seg_len = math.hypot(q[0] - p[0], q[1] - p[1])
-        steps = max(4, min(64, int(math.ceil(seg_len / 3.5))))
-        for k in range(1, steps + 1):
-            t = k / float(steps)
-            sx = p[0] + (q[0] - p[0]) * t
-            sy = p[1] + (q[1] - p[1]) * t
-            for ex, ey, r, eid in active:
-                if math.hypot(sx - ex, sy - ey) <= r:
-                    # Allow exiting if start is already inside and this sample is moving further out
-                    if i == 0 and math.hypot(start_xy[0] - ex, start_xy[1] - ey) <= r:
-                        if math.hypot(sx - ex, sy - ey) > math.hypot(start_xy[0] - ex, start_xy[1] - ey):
-                            continue
-                    hits.append((i, eid, (round(sx, 1), round(sy, 1))))
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        length2 = dx * dx + dy * dy
+        for ex, ey, r, eid in active:
+            dot = (ex - p[0]) * dx + (ey - p[1]) * dy
+            if (i == 0 and length2 and dot <= 0
+                    and math.hypot(p[0] - ex, p[1] - ey) <= r
+                    and math.hypot(q[0] - ex, q[1] - ey) > r):
+                continue  # first edge exits monotonically, without crossing deeper
+            t = max(0.0, min(1.0, dot / length2)) if length2 else 0.0
+            sx, sy = p[0] + dx * t, p[1] + dy * t
+            if math.hypot(sx - ex, sy - ey) <= r:
+                hits.append((i, eid, (round(sx, 1), round(sy, 1))))
+    return hits
+
+
+def _normalize_boxes_world(forbidden_boxes_world):
+    """Normalize world XY exclusion boxes to `((x0, x1, y0, y1), ...)` with `x0 <= x1, y0 <= y1`."""
+    if not forbidden_boxes_world:
+        return ()
+    out = []
+    for raw in forbidden_boxes_world:
+        if raw is None or len(raw) != 4:
+            continue
+        x0, x1, y0, y1 = map(float, raw)
+        if not all(map(math.isfinite, (x0, x1, y0, y1))):
+            continue
+        out.append((min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)))
+    return tuple(out)
+
+
+def _point_in_boxes_world(wx, wy, boxes_world, *, margin_yd=0.0):
+    if not boxes_world:
+        return False
+    m = float(margin_yd)
+    for x0, x1, y0, y1 in boxes_world:
+        if (x0 - m) <= wx <= (x1 + m) and (y0 - m) <= wy <= (y1 + m):
+            return True
+    return False
+
+
+def _segment_hits_boxes_world(a, b, boxes_world):
+    """Return True if 2D world segment `a -> b` intersects any `(x0, x1, y0, y1)` box."""
+    if not boxes_world:
+        return False
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    for x0, x1, y0, y1 in boxes_world:
+        low, high = 0.0, 1.0
+        for start, end, lo, hi in ((ax, bx, x0, x1), (ay, by, y0, y1)):
+            delta = end - start
+            if not delta:
+                if not lo <= start <= hi:
                     break
+                continue
+            t0, t1 = sorted(((lo - start) / delta, (hi - start) / delta))
+            low, high = max(low, t0), min(high, t1)
+            if low > high:
+                break
+        else:
+            return True
+    return False
+
+
+def path_forbidden_box_hits(waypoints_xyz, forbidden_boxes_world):
+    """Return list of `(edge_idx, box_idx)` where any polyline segment intersects a forbidden world box."""
+    boxes_world = _normalize_boxes_world(forbidden_boxes_world)
+    if not boxes_world or not waypoints_xyz:
+        return []
+    hits = []
+    if len(waypoints_xyz) == 1:
+        p = waypoints_xyz[0]
+        for b_idx, box in enumerate(boxes_world):
+            if _point_in_boxes_world(float(p[0]), float(p[1]), (box,)):
+                hits.append((0, b_idx))
+        return hits
+    for i, (p, q) in enumerate(zip(waypoints_xyz, waypoints_xyz[1:])):
+        for b_idx, box in enumerate(boxes_world):
+            if _segment_hits_boxes_world(p, q, (box,)):
+                hits.append((i, b_idx))
     return hits
 
 
@@ -135,6 +201,29 @@ def path_length_2d(waypoints_xyz):
         math.hypot(q[0] - p[0], q[1] - p[1])
         for p, q in zip(waypoints_xyz, waypoints_xyz[1:])
     )
+
+
+def validate_execution_path(points, map_id, exclusions, slope_limit):
+    if len(points) < 2 or any(len(p) != 3 or not all(map(math.isfinite, p)) for p in points):
+        return dict(ok=False, slope_ok=False, max_slope_deg=999.0,
+                    bad_edge_count=0, exclusion_hits=0, length_yd=0.0)
+    slope, bad = compute_max_uphill_slope(points, max_slope_deg=slope_limit,
+                                         min_horiz_yd=0.0, bidirectional=True)
+    hits = path_exclusion_hits(points, map_id, exclusions)
+    safe = not bad and not hits
+    return dict(ok=safe, slope_ok=safe, max_slope_deg=slope, bad_edge_count=len(bad),
+                exclusion_hits=len(hits), length_yd=round(path_length_2d(points), 1))
+
+
+def _execution_path(raw, *, map_id, exclusions, slope_limit, epsilon_yd, bypass_used=None):
+    points = list(raw)
+    check = validate_execution_path(points, map_id, exclusions, slope_limit)
+    if check['ok']:
+        simplified = rdp_simplify_3d(points, epsilon_yd=epsilon_yd)
+        simplified_check = validate_execution_path(simplified, map_id, exclusions, slope_limit)
+        if simplified_check['ok']:
+            points, check = simplified, simplified_check
+    return dict(check, waypoints_world=points if check['ok'] else [], bypass_used=bypass_used)
 
 
 class Detour3DNavigator:
@@ -158,6 +247,7 @@ class Detour3DNavigator:
         self.exclusions_path = Path(exclusions_path) if exclusions_path else None
         self._query_fn = query_fn
         self._z_cache = {}
+        self._z_thorough_miss = set()
         self._learned = self._load_cache()
         self.exclusions = list(exclusions) if exclusions is not None else self._load_exclusions()
 
@@ -229,21 +319,34 @@ class Detour3DNavigator:
             return None
         return [tuple(round(float(v), 2) for v in wp) for wp in data['waypoints']]
 
-    def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=(35.0, 20.0, 10.0, 45.0), thorough=False):
-        """Snap `(wx, wy)` to its real `.mmap` terrain Z (cached on 5-yd grid)."""
+    DEFAULT_Z_HINTS = (35.0, 20.0, 10.0, 45.0, 65.0)
+    THOROUGH_Z_HINTS = (35.0, 20.0, 10.0, 45.0, 65.0, 80.0, 5.0, 60.0, 0.0, 100.0)
+
+    def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=DEFAULT_Z_HINTS, thorough=False):
+        """Snap `(wx, wy)` to its real `.mmap` terrain Z (cached on 5-yd grid).
+
+        Fast (`thorough=False`) misses are never cached as `None` so subsequent
+        `thorough=True` (or better-hinted) queries are never poisoned.
+        """
         key = (int(map_id), int(round(wx / 5.0)), int(round(wy / 5.0)))
-        if key in self._z_cache:
-            return self._z_cache[key]
+        cached = self._z_cache.get(key)
+        if cached is not None:
+            return cached
+        raw_hints = tuple(z_hints) + self.THOROUGH_Z_HINTS if thorough else tuple(z_hints)
+        hints = tuple(dict.fromkeys(float(h) for h in raw_hints))
+        if thorough and key in self._z_thorough_miss and all(h in self.THOROUGH_Z_HINTS for h in hints):
+            return None
         offsets = ((4.0, 4.0), (-4.0, 4.0), (4.0, -4.0), (-4.0, -4.0)) if thorough else ((4.0, 4.0),)
-        hints = (35.0, 20.0, 10.0, 45.0, 5.0, 60.0, 0.0) if thorough else z_hints
         for dx, dy in offsets:
             for zh in hints:
                 wps = self.query_raw((wx, wy, zh), (wx + dx, wy + dy, zh), map_id=map_id)
                 if wps:
                     z_val = float(wps[0][2])
                     self._z_cache[key] = z_val
+                    self._z_thorough_miss.discard(key)
                     return z_val
-        self._z_cache[key] = None
+        if thorough:
+            self._z_thorough_miss.add(key)
         return None
 
     def _detour_around_exclusions(self, raw_path, *, map_id, slope_limit, exclusions=None):
@@ -301,7 +404,9 @@ class Detour3DNavigator:
                 for ax, ay in anchor_xy_list:
                     if not _point_clear(ax, ay):
                         return None
-                    az = self.estimate_ground_z(ax, ay, map_id=map_id)
+                    az = self.estimate_ground_z(
+                        ax, ay, map_id=map_id, z_hints=(a[2],) + self.DEFAULT_Z_HINTS
+                    )
                     if az is None:
                         return None
                     pts_3d.append((ax, ay, az))
@@ -361,6 +466,7 @@ class Detour3DNavigator:
         allow_lateral_bypass=True,
         lateral_offsets=(90.0, 180.0, 300.0),
         extra_exclusions=None,
+        query_timeout=None,
         _depth=0,
         _max_depth=1,
     ):
@@ -381,7 +487,15 @@ class Detour3DNavigator:
         eff_lateral_offsets = lateral_offsets
         if extra_exclusions and lateral_offsets == (90.0, 180.0, 300.0):
             eff_lateral_offsets = (55.0, 90.0, 140.0, 220.0)
-        direct = self.query_raw(start_xyz, goal_xyz, map_id=map_id)
+        def finalize(raw, bypass_used=None):
+            return _execution_path(raw, map_id=map_id, exclusions=eff_exclusions,
+                                   slope_limit=slope_limit, epsilon_yd=epsilon_yd,
+                                   bypass_used=bypass_used)
+
+        q_kwargs = dict(map_id=map_id)
+        if query_timeout is not None:
+            q_kwargs['timeout'] = float(query_timeout)
+        direct = self.query_raw(start_xyz, goal_xyz, **q_kwargs)
         best = None
         if direct:
             ms, bad = compute_max_uphill_slope(direct, max_slope_deg=slope_limit)
@@ -397,8 +511,9 @@ class Detour3DNavigator:
                 slope_ok=(ms <= slope_limit and len(ehits) == 0),
             )
             if best['slope_ok'] or not allow_lateral_bypass:
-                simp = rdp_simplify_3d(direct, epsilon_yd=epsilon_yd)
-                return {**best, 'waypoints_world': simp}
+                result = finalize(direct)
+                if result['ok'] or not allow_lateral_bypass:
+                    return result
 
             # If direct path is low-slope and only clips .vmap trees/obstacles or dynamic hazards, weave smoothly around them first
             if best['exclusion_hits'] > 0 and best['max_slope_deg'] <= slope_limit:
@@ -419,8 +534,9 @@ class Detour3DNavigator:
                         slope_ok=(ms_w <= slope_limit and len(eh_w) == 0),
                     )
                     if cand_w['slope_ok']:
-                        simp = rdp_simplify_3d(woven, epsilon_yd=epsilon_yd)
-                        return {k: v for k, v in cand_w.items() if k != 'raw'} | {'waypoints_world': simp}
+                        result = finalize(woven, 'tree_weave')
+                        if result['ok']:
+                            return result
                     if (cand_w['exclusion_hits'], cand_w['max_slope_deg'], cand_w['length_yd']) < (best['exclusion_hits'], best['max_slope_deg'], best['length_yd']):
                         best = cand_w
 
@@ -456,7 +572,10 @@ class Detour3DNavigator:
                     for sign in (1.0, -1.0):
                         mx = pivot[0] + px * offset * sign
                         my = pivot[1] + py * offset * sign
-                        mz = self.estimate_ground_z(mx, my, map_id=map_id)
+                        mz = self.estimate_ground_z(
+                            mx, my, map_id=map_id,
+                            z_hints=(start_xyz[2], goal_xyz[2]) + self.DEFAULT_Z_HINTS,
+                        )
                         if mz is None:
                             continue
                         seg1 = self.query_raw(start_xyz, (mx, my, mz), map_id=map_id)
@@ -530,16 +649,9 @@ class Detour3DNavigator:
                 ms_m = max(p1['max_slope_deg'], p2['max_slope_deg'])
                 eh_m = path_exclusion_hits(merged, map_id, eff_exclusions)
                 if (len(eh_m), ms_m) < (best.get('exclusion_hits', 0), best['max_slope_deg']):
-                    return dict(
-                        ok=True,
-                        waypoints_world=merged,
-                        max_slope_deg=ms_m,
-                        bad_edge_count=p1['bad_edge_count'] + p2['bad_edge_count'],
-                        exclusion_hits=len(eh_m),
-                        length_yd=round(path_length_2d(merged), 1),
-                        bypass_used=best['bypass_used'],
-                        slope_ok=(ms_m <= slope_limit and len(eh_m) == 0),
-                    )
+                    result = finalize(merged, best['bypass_used'])
+                    if result['ok']:
+                        return result
         # Final weave pass on whichever corridor won (direct or lateral bypass) so remaining exclusion clips are cleared
         if allow_lateral_bypass and best.get('exclusion_hits', 0) > 0 and best.get('raw'):
             woven = self._detour_around_exclusions(
@@ -559,10 +671,7 @@ class Detour3DNavigator:
                         bypass_used=best.get('bypass_used') or 'tree_weave',
                         slope_ok=(ms_w <= slope_limit and len(eh_w) == 0),
                     )
-        simp = rdp_simplify_3d(best['raw'], epsilon_yd=epsilon_yd)
-        out = {k: v for k, v in best.items() if k != 'raw'}
-        out['waypoints_world'] = simp
-        return out
+        return finalize(best['raw'], best['bypass_used'])
 
     def plan_path_norm(
         self,
@@ -582,7 +691,11 @@ class Detour3DNavigator:
         sx, sy = zone_norm_to_world(start_norm[0], start_norm[1], zone_hash)
         gx, gy = zone_norm_to_world(goal_norm[0], goal_norm[1], zone_hash)
         sz = self.estimate_ground_z(sx, sy, map_id=mid, thorough=True)
-        gz = self.estimate_ground_z(gx, gy, map_id=mid, thorough=True)
+        gz = self.estimate_ground_z(
+            gx, gy, map_id=mid,
+            z_hints=((sz,) + self.DEFAULT_Z_HINTS) if sz is not None else self.DEFAULT_Z_HINTS,
+            thorough=True,
+        )
         if sz is None or gz is None:
             return dict(ok=False, reason='ground_z_unavailable', waypoints_norm=[], waypoints_world=[])
         res = self.plan_path_world(
@@ -598,7 +711,8 @@ class Detour3DNavigator:
             world_to_zone_norm(wx, wy, zone_hash)
             for wx, wy, _wz in res.get('waypoints_world', ())
         ]
-        res['reason'] = 'ok' if res.get('ok') else 'no_path'
+        res['reason'] = ('ok' if res.get('ok') else
+                         'unsafe_path' if res.get('bad_edge_count') or res.get('exclusion_hits') else 'no_path')
         return res
 
     def replan_unstuck_norm(
@@ -629,14 +743,12 @@ class Detour3DNavigator:
         cache_key = f'{int(zone_hash)}:{int(round(sx / 15.0))},{int(round(sy / 15.0))}->{int(round(gx / 25.0))},{int(round(gy / 25.0))}'
         if not extra_exclusions:
             cached = self._learned.get(cache_key)
-            if cached and cached.get('waypoints_norm'):
-                return dict(
-                    ok=True,
-                    reason='cached_3d_bypass',
-                    waypoints_norm=[tuple(p) for p in cached['waypoints_norm']],
-                    max_slope_deg=cached.get('max_slope_deg', 0.0),
-                    slope_ok=True,
-                )
+            if cached and cached.get('start_norm') == list(cur_norm) and cached.get('goal_norm') == list(goal_norm):
+                points = cached.get('waypoints_world', ())
+                check = validate_execution_path(points, mid, self.exclusions, slope_limit)
+                if check['ok']:
+                    return dict(check, reason='cached_3d_bypass', waypoints_norm=[
+                        world_to_zone_norm(wx, wy, zone_hash) for wx, wy, _ in points[1:]])
 
         res = self.plan_path_norm(
             cur_norm,
@@ -651,8 +763,8 @@ class Detour3DNavigator:
             out_wps = res['waypoints_norm'][1:]
             if not extra_exclusions:
                 self._learned[cache_key] = {
-                    'waypoints_norm': [list(p) for p in out_wps],
-                    'max_slope_deg': res['max_slope_deg'],
+                    'waypoints_world': res['waypoints_world'],
+                    'start_norm': list(cur_norm), 'goal_norm': list(goal_norm),
                 }
                 self._save_cache()
             return dict(
@@ -665,7 +777,11 @@ class Detour3DNavigator:
 
         # Wedged right against a steep slope or obstacle: probe 8 radial open points around `cur`
         sz = self.estimate_ground_z(sx, sy, map_id=mid, thorough=True)
-        gz = self.estimate_ground_z(gx, gy, map_id=mid, thorough=True)
+        gz = self.estimate_ground_z(
+            gx, gy, map_id=mid,
+            z_hints=((sz,) + self.DEFAULT_Z_HINTS) if sz is not None else self.DEFAULT_Z_HINTS,
+            thorough=True,
+        )
         if sz is None or gz is None:
             return dict(ok=False, reason='ground_z_unavailable', waypoints_norm=[])
         eff_exclusions = (
@@ -679,7 +795,9 @@ class Detour3DNavigator:
                 ang = k * (math.tau / 8.0)
                 ex = sx + math.cos(ang) * rad
                 ey = sy + math.sin(ang) * rad
-                ez = self.estimate_ground_z(ex, ey, map_id=mid)
+                ez = self.estimate_ground_z(
+                    ex, ey, map_id=mid, z_hints=(sz,) + self.DEFAULT_Z_HINTS
+                )
                 if ez is None:
                     continue
                 seg_out = self.query_raw((sx, sy, sz), (ex, ey, ez), map_id=mid)
@@ -698,10 +816,14 @@ class Detour3DNavigator:
                     extra_exclusions=extra_exclusions,
                 )
                 if tail.get('ok') and tail.get('slope_ok'):
-                    combined = rdp_simplify_3d(seg_out, epsilon_yd=epsilon_yd) + tail['waypoints_world'][1:]
-                    total_len = path_length_2d(combined)
+                    candidate = _execution_path(seg_out + tail['waypoints_world'][1:],
+                                                map_id=mid, exclusions=eff_exclusions,
+                                                slope_limit=slope_limit, epsilon_yd=epsilon_yd)
+                    if not candidate['ok']:
+                        continue
+                    total_len = candidate['length_yd']
                     if best_escape is None or total_len < best_escape[0]:
-                        best_escape = (total_len, max(ms_out, tail['max_slope_deg']), combined)
+                        best_escape = (total_len, candidate['max_slope_deg'], candidate['waypoints_world'])
             if best_escape is not None:
                 break
 
@@ -712,8 +834,8 @@ class Detour3DNavigator:
             ]
             if not extra_exclusions:
                 self._learned[cache_key] = {
-                    'waypoints_norm': [list(p) for p in out_wps],
-                    'max_slope_deg': best_escape[1],
+                    'waypoints_world': best_escape[2],
+                    'start_norm': list(cur_norm), 'goal_norm': list(goal_norm),
                 }
                 self._save_cache()
             return dict(
@@ -725,3 +847,373 @@ class Detour3DNavigator:
             )
 
         return dict(ok=False, reason='no_low_slope_3d_path', waypoints_norm=[])
+
+    def plan_multihop_rejoin_world(
+        self,
+        start_xyz,
+        goal_candidates_world,
+        *,
+        map_id=0,
+        max_slope_deg=None,
+        epsilon_yd=2.0,
+        extra_exclusions=None,
+        forbidden_boxes_world=None,
+        step_yd=25.0,
+        max_hops=8,
+        max_expansions=60,
+        time_budget_s=8.0,
+        finish_radius_yd=45.0,
+        endpoint_snap_tol_yd=2.5,
+    ):
+        """Universal map-agnostic 3D multi-hop safe rejoin planner (bounded Lazy Weighted A*).
+
+        Finds a slope-validated, exclusion-free, forbidden-box-free 3D Detour path from an
+        arbitrary off-route world coordinate `start_xyz` (2D `(x, y)` or 3D `(x, y, z)`) to
+        any valid candidate in `goal_candidates_world`.
+
+        Every short hop (20-40 yd) is strictly verified via
+        `plan_path_world(..., allow_lateral_bypass=False)` against bidirectional slope
+        `<= max_slope_deg`, `exclusion_hits == 0`, and `box_hits == 0`.
+        """
+        t_start = time.monotonic()
+        deadline = t_start + max(0.05, float(time_budget_s))
+        slope_limit = self.max_slope_deg if max_slope_deg is None else float(max_slope_deg)
+        max_hops_i = max(1, int(max_hops))
+        max_exp_i = max(1, int(max_expansions))
+        step_main = max(10.0, min(40.0, float(step_yd)))
+        finish_r = max(float(finish_radius_yd), step_main * 1.5)
+        snap_tol = max(0.5, float(endpoint_snap_tol_yd))
+        boxes_world = _normalize_boxes_world(forbidden_boxes_world)
+
+        def _fail(reason, *, expansions=0):
+            return dict(
+                ok=False,
+                slope_ok=False,
+                waypoints_world=[],
+                max_slope_deg=999.0,
+                bad_edge_count=0,
+                exclusion_hits=0,
+                box_hits=0,
+                length_yd=0.0,
+                bypass_used=None,
+                reason=reason,
+                hops=0,
+                expansions=expansions,
+                elapsed_s=round(time.monotonic() - t_start, 3),
+                goal_index=None,
+                goal_world=None,
+            )
+
+        if not self.available():
+            return _fail('nav3d_unavailable')
+
+        if not isinstance(start_xyz, (tuple, list)) or len(start_xyz) < 2:
+            return _fail('invalid_start')
+        sx, sy = float(start_xyz[0]), float(start_xyz[1])
+        if not (math.isfinite(sx) and math.isfinite(sy)):
+            return _fail('invalid_start')
+        if len(start_xyz) >= 3 and start_xyz[2] is not None and math.isfinite(float(start_xyz[2])):
+            sz = float(start_xyz[2])
+        else:
+            sz = self.estimate_ground_z(sx, sy, map_id=map_id, thorough=True)
+            if sz is None or not math.isfinite(sz):
+                return _fail('ground_z_unavailable')
+        start_pt = (sx, sy, sz)
+
+        if _point_in_boxes_world(sx, sy, boxes_world):
+            return _fail('start_in_forbidden_box')
+
+        eff_exclusions = (
+            list(self.exclusions) + list(extra_exclusions)
+            if extra_exclusions
+            else list(self.exclusions)
+        )
+        map_exclusions = [
+            e for e in eff_exclusions
+            if int(e.get('map_id', -1)) == int(map_id)
+        ]
+        excl_circles = [
+            (float(e['wx']), float(e['wy']), float(e.get('radius_yd', 0.0)))
+            for e in map_exclusions
+        ]
+
+        goals = []
+        for orig_idx, raw_g in enumerate(goal_candidates_world or ()):
+            if not isinstance(raw_g, (tuple, list)) or len(raw_g) < 2:
+                continue
+            gx, gy = float(raw_g[0]), float(raw_g[1])
+            if not (math.isfinite(gx) and math.isfinite(gy)):
+                continue
+            gz = (
+                float(raw_g[2])
+                if len(raw_g) >= 3 and raw_g[2] is not None and math.isfinite(float(raw_g[2]))
+                else None
+            )
+            if _point_in_boxes_world(gx, gy, boxes_world):
+                continue
+            if any(math.hypot(gx - ox, gy - oy) <= 1.0 for _, ox, oy, _ in goals):
+                continue
+            goals.append((orig_idx, gx, gy, gz))
+        if not goals:
+            return _fail('no_valid_goals')
+
+        def _point_blocked_2d(wx, wy, *, margin_yd=0.5):
+            if _point_in_boxes_world(wx, wy, boxes_world, margin_yd=margin_yd):
+                return True
+            for ex, ey, er in excl_circles:
+                rr = er + margin_yd
+                dx = wx - ex
+                dy = wy - ey
+                if dx * dx + dy * dy <= rr * rr:
+                    return True
+            return False
+
+        def _segment_blocked_2d(ax, ay, bx, by):
+            if _segment_hits_boxes_world((ax, ay), (bx, by), boxes_world):
+                return True
+            if map_exclusions and path_exclusion_hits([(ax, ay, 0.0), (bx, by, 0.0)], map_id, map_exclusions):
+                return True
+            return False
+
+        def _heuristic(wx, wy):
+            return min(math.hypot(gx - wx, gy - wy) for _, gx, gy, _ in goals)
+
+        cell_yd = max(8.0, step_main * 0.55)
+
+        def _cell_key(wx, wy):
+            return (int(round(wx / cell_yd)), int(round(wy / cell_yd)))
+
+        expansions = 0
+        budget_reason = 'multihop_no_path'
+        goal_z_resolved = {}
+
+        def _eval_hop(cur_xyz, dst_x, dst_y, dst_z, *, is_goal=False):
+            nonlocal expansions, budget_reason
+            if time.monotonic() >= deadline:
+                budget_reason = 'multihop_time_budget_exceeded'
+                return None
+            if expansions >= max_exp_i:
+                budget_reason = 'multihop_max_expansions'
+                return None
+            if dst_z is not None:
+                z_hint = dst_z
+            else:
+                z_key = (int(map_id), int(round(dst_x / 5.0)), int(round(dst_y / 5.0)))
+                z_hint = self._z_cache.get(z_key)
+                if z_hint is None:
+                    z_hint = cur_xyz[2]
+            rem_t = max(0.5, min(4.0, deadline - time.monotonic()))
+            expansions += 1
+            leg = self.plan_path_world(
+                cur_xyz,
+                (dst_x, dst_y, z_hint),
+                map_id=map_id,
+                max_slope_deg=slope_limit,
+                epsilon_yd=epsilon_yd,
+                allow_lateral_bypass=False,
+                extra_exclusions=extra_exclusions,
+                query_timeout=rem_t,
+            )
+            if (
+                is_goal
+                and not leg.get('ok')
+                and dst_z is None
+                and leg.get('bad_edge_count', 0) == 0
+                and leg.get('exclusion_hits', 0) == 0
+                and (dst_x, dst_y) not in goal_z_resolved
+                and expansions < max_exp_i
+                and time.monotonic() < deadline
+            ):
+                est_z = self.estimate_ground_z(
+                    dst_x, dst_y, map_id=map_id, z_hints=(cur_xyz[2],) + self.DEFAULT_Z_HINTS
+                )
+                goal_z_resolved[(dst_x, dst_y)] = est_z
+                if est_z is not None and abs(est_z - z_hint) > 1.0:
+                    rem_t = max(0.5, min(4.0, deadline - time.monotonic()))
+                    expansions += 1
+                    leg = self.plan_path_world(
+                        cur_xyz,
+                        (dst_x, dst_y, est_z),
+                        map_id=map_id,
+                        max_slope_deg=slope_limit,
+                        epsilon_yd=epsilon_yd,
+                        allow_lateral_bypass=False,
+                        extra_exclusions=extra_exclusions,
+                        query_timeout=rem_t,
+                    )
+            if (
+                leg.get('ok') is not True
+                or leg.get('slope_ok') is not True
+                or leg.get('exclusion_hits', 0) != 0
+            ):
+                return None
+            wps = leg.get('waypoints_world') or ()
+            if len(wps) < 2:
+                return None
+            if math.hypot(wps[0][0] - cur_xyz[0], wps[0][1] - cur_xyz[1]) > snap_tol:
+                return None
+            end_tol = snap_tol if is_goal else max(snap_tol, 4.0)
+            if math.hypot(wps[-1][0] - dst_x, wps[-1][1] - dst_y) > end_tol:
+                return None
+            if not is_goal:
+                min_prog = max(4.0, step_main * 0.25)
+                if math.hypot(wps[-1][0] - cur_xyz[0], wps[-1][1] - cur_xyz[1]) < min_prog:
+                    return None
+                if _point_in_boxes_world(wps[-1][0], wps[-1][1], boxes_world):
+                    return None
+            if path_forbidden_box_hits(wps, boxes_world):
+                return None
+            return leg
+
+        # Node storage: (xyz, parent_id, hop_wps, g_cost, hops)
+        nodes = [(start_pt, -1, [start_pt], 0.0, 0)]
+        best_g = {_cell_key(sx, sy): 0.0}
+
+        def _finalize_path(node_id, close_wps, orig_idx, gx, gy):
+            chain = []
+            cur_id = node_id
+            while cur_id > 0:
+                chain.append(nodes[cur_id][2])
+                cur_id = nodes[cur_id][1]
+            chain.reverse()
+            raw = []
+            for seg in chain + [close_wps]:
+                for pt in seg:
+                    if not raw or math.hypot(pt[0] - raw[-1][0], pt[1] - raw[-1][1]) > 1e-3 or abs(pt[2] - raw[-1][2]) > 1e-3:
+                        raw.append(tuple(pt))
+            raw_check = validate_execution_path(raw, map_id, eff_exclusions, slope_limit)
+            if not raw_check['ok'] or path_forbidden_box_hits(raw, boxes_world):
+                return None
+            if math.hypot(raw[0][0] - sx, raw[0][1] - sy) > snap_tol:
+                return None
+            if math.hypot(raw[-1][0] - gx, raw[-1][1] - gy) > snap_tol:
+                return None
+            final_pts, final_check = raw, raw_check
+            simplified = rdp_simplify_3d(raw, epsilon_yd=epsilon_yd)
+            simp_check = validate_execution_path(simplified, map_id, eff_exclusions, slope_limit)
+            if simp_check['ok'] and not path_forbidden_box_hits(simplified, boxes_world):
+                final_pts, final_check = simplified, simp_check
+            hops_total = nodes[node_id][4] + 1
+            return dict(
+                final_check,
+                waypoints_world=final_pts,
+                bypass_used='multihop_rejoin',
+                reason='ok',
+                hops=hops_total,
+                expansions=expansions,
+                elapsed_s=round(time.monotonic() - t_start, 3),
+                goal_index=orig_idx,
+                goal_world=tuple(final_pts[-1]),
+                box_hits=0,
+            )
+
+        def _try_close_to_goals(node_id):
+            node_xyz = nodes[node_id][0]
+            close_list = []
+            for orig_idx, gx, gy, gz in goals:
+                d = math.hypot(gx - node_xyz[0], gy - node_xyz[1])
+                if d <= finish_r:
+                    close_list.append((d, orig_idx, gx, gy, gz))
+            close_list.sort(key=lambda item: item[0])
+            for _d, orig_idx, gx, gy, gz in close_list:
+                if time.monotonic() >= deadline or expansions >= max_exp_i:
+                    break
+                if _segment_blocked_2d(node_xyz[0], node_xyz[1], gx, gy):
+                    continue
+                eff_gz = gz if gz is not None else goal_z_resolved.get((gx, gy))
+                leg = _eval_hop(node_xyz, gx, gy, eff_gz, is_goal=True)
+                if leg is None:
+                    continue
+                solved = _finalize_path(node_id, leg['waypoints_world'], orig_idx, gx, gy)
+                if solved is not None:
+                    return solved
+            return None
+
+        # Step 0: if start is already within finish radius of any goal, try direct close first.
+        direct_res = _try_close_to_goals(0)
+        if direct_res is not None:
+            return direct_res
+
+        heap = []
+        seq = 0
+
+        def _push_neighbors(node_id):
+            nonlocal seq
+            node_xyz, _pid, _wps, g_cost, hops = nodes[node_id]
+            if hops >= max_hops_i:
+                return
+            nx, ny = node_xyz[0], node_xyz[1]
+            _, nearest_gx, nearest_gy, _ = min(
+                goals, key=lambda g: math.hypot(g[1] - nx, g[2] - ny)
+            )
+            base_ang = math.atan2(nearest_gy - ny, nearest_gx - nx)
+            rings = [
+                (step_main, tuple(k * (math.tau / 12.0) for k in range(12)), 0.0),
+            ]
+            if step_main >= 18.0:
+                short_step = max(10.0, round(step_main * 0.65, 2))
+                rings.append((
+                    short_step,
+                    (0.0, math.radians(30.0), math.radians(-30.0),
+                     math.radians(60.0), math.radians(-60.0),
+                     math.radians(90.0), math.radians(-90.0)),
+                    2.0,
+                ))
+            for radius, offsets, vpen in rings:
+                for off in offsets:
+                    ang = base_ang + off
+                    cx = nx + math.cos(ang) * radius
+                    cy = ny + math.sin(ang) * radius
+                    if _point_blocked_2d(cx, cy, margin_yd=0.5):
+                        continue
+                    if _segment_blocked_2d(nx, ny, cx, cy):
+                        continue
+                    g_est = g_cost + radius
+                    ck = _cell_key(cx, cy)
+                    prev_g = best_g.get(ck)
+                    if prev_g is not None and g_est >= prev_g - 2.0:
+                        continue
+                    f_val = (g_est + vpen) + 1.25 * _heuristic(cx, cy)
+                    seq += 1
+                    heapq.heappush(heap, (f_val, hops + 1, seq, g_est, node_id, cx, cy))
+
+        _push_neighbors(0)
+
+        while heap:
+            if time.monotonic() >= deadline:
+                budget_reason = 'multihop_time_budget_exceeded'
+                break
+            if expansions >= max_exp_i:
+                budget_reason = 'multihop_max_expansions'
+                break
+            _f, next_hops, _seq, g_est, parent_id, cx, cy = heapq.heappop(heap)
+            if next_hops > max_hops_i:
+                continue
+            ck_cand = _cell_key(cx, cy)
+            prev_cand_g = best_g.get(ck_cand)
+            if prev_cand_g is not None and g_est >= prev_cand_g - 2.0:
+                continue
+            parent_xyz, _, _, parent_g, _ = nodes[parent_id]
+            leg = _eval_hop(parent_xyz, cx, cy, None, is_goal=False)
+            if leg is None:
+                continue
+            wps = leg['waypoints_world']
+            end_xyz = tuple(wps[-1])
+            g_new = parent_g + float(leg['length_yd'])
+            ck_end = _cell_key(end_xyz[0], end_xyz[1])
+            prev_end_g = best_g.get(ck_end)
+            if prev_end_g is not None and g_new >= prev_end_g - 2.0:
+                continue
+            best_g[ck_end] = g_new
+            if ck_cand != ck_end and (prev_cand_g is None or g_new < prev_cand_g):
+                best_g[ck_cand] = g_new
+            node_id = len(nodes)
+            nodes.append((end_xyz, parent_id, wps, g_new, next_hops))
+            solved = _try_close_to_goals(node_id)
+            if solved is not None:
+                return solved
+            if next_hops < max_hops_i:
+                _push_neighbors(node_id)
+
+        return _fail(budget_reason, expansions=expansions)
+

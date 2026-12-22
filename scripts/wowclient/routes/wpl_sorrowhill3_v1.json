@@ -1,0 +1,112 @@
+{
+  "schema": "wowclient-route/v1",
+  "route_id": "wpl_sorrowhill3_v1",
+  "library_map": "western-plaguelands",
+  "library_source": "western-plaguelands",
+  "library_name": "西瘟疫之地 sorrowhill3",
+  "library_patrol_name": "巡逻路线2",
+  "library_patrol_id": "6c9abda7f9e6e0dfb9dfdbdd53f947d1",
+  "library_validated_name": "wpl_sorrowhill3_validated",
+  "route_library": {
+    "schema": "route-plan/v2",
+    "map": "western-plaguelands",
+    "source": "western-plaguelands",
+    "name": "西瘟疫之地 sorrowhill3",
+    "patrol_id": "6c9abda7f9e6e0dfb9dfdbdd53f947d1",
+    "patrol_name": "巡逻路线2",
+    "loop": true,
+    "revision": "a92cfc85a8403341b77cc9eccfe2b9c0f33c730edf45d2d0a9a853c09426f52e"
+  },
+  "map_id": 0,
+  "zone": "Western Plaguelands",
+  "zone_hash": 1821,
+  "subzone": "Sorrow Hill",
+  "subzone_hash": 10970,
+  "loop": true,
+  "baked_waypoint_count": 18,
+  "perimeter_yd": 422.1,
+  "max_slope_deg": 17.8,
+  "world_bbox": [1050.36, 1196.574, -1781.88, -1700.738],
+  "z_range": [60.84, 65.98],
+  "waypoints_world": [
+    [1098.572, -1774.724, 63.288],
+    [1155.559, -1778.475, 60.84],
+    [1165.565, -1779.341, 61.04],
+    [1196.574, -1762.737, 61.605],
+    [1174.026, -1773.971, 61.64],
+    [1092.983, -1781.88, 65.98],
+    [1070.726, -1775.065, 64.603],
+    [1060.757, -1767.364, 63.943],
+    [1060.922, -1762.332, 62.62],
+    [1061.746, -1754.943, 62.172],
+    [1064.5, -1750.5, 61.76],
+    [1052.466, -1742.842, 62.243],
+    [1050.36, -1733.174, 62.666],
+    [1066.0, -1727.0, 62.15],
+    [1054.237, -1720.453, 62.2],
+    [1060.02, -1713.579, 61.37],
+    [1063.181, -1700.738, 60.948],
+    [1087.775, -1763.149, 62.533]
+  ],
+  "escape_paths": [
+    {
+      "name": "撤退路线 1",
+      "waypoints_world": [
+        [1138.872, -1784.235, 61.371],
+        [1116.174, -1792.399, 62.276],
+        [1100.615, -1796.927, 61.723],
+        [1082.068, -1802.671, 64.574],
+        [1034.961, -1826.107, 74.978],
+        [1015.525, -1842.842, 75.192],
+        [1002.714, -1846.675, 76.949],
+        [974.289, -1847.153, 78.76],
+        [964.357, -1846.73, 79.493],
+        [952.975, -1838.493, 78.126],
+        [947.62, -1826.516, 77.84]
+      ]
+    },
+    {
+      "name": "撤退路线 2",
+      "waypoints_world": [
+        [1080.562, -1762.966, 62.592],
+        [1070.612, -1781.102, 65.888],
+        [1062.875, -1790.673, 68.011],
+        [1037.283, -1809.825, 76.371],
+        [1028.737, -1819.466, 77.175],
+        [1019.529, -1830.987, 76.547],
+        [1005.151, -1838.62, 77.754],
+        [981.861, -1843.802, 78.257],
+        [969.708, -1845.291, 78.306],
+        [964.068, -1845.604, 78.901],
+        [962.126, -1844.558, 79.099],
+        [952.379, -1838.102, 78.183],
+        [946.094, -1825.614, 77.924]
+      ]
+    },
+    {
+      "name": "撤退路线 3",
+      "waypoints_world": [
+        [1065.078, -1716.215, 61.345],
+        [1046.662, -1681.997, 61.294],
+        [1039.042, -1655.158, 61.069],
+        [1037.583, -1618.005, 61.992],
+        [1037.096, -1586.308, 62.274],
+        [1036.829, -1549.559, 62.926],
+        [1027.976, -1527.009, 66.639],
+        [1015.514, -1506.957, 72.37]
+      ]
+    }
+  ],
+  "safe_escape_anchor": {
+    "label": "Uther's Tomb Southwest Plateau (Sorrow Hill 3 Retreat Endpoint)",
+    "world_xyz": [952.975, -1838.493, 78.126],
+    "continue_world_xyz": [947.620, -1826.516, 77.840],
+    "notes": "2D fallback safe endpoint on Uther's Tomb southwest plateau matching the user-authored 3D Route Library escape_paths ('撤退路线 1', '撤退路线 2', plus north-road '撤退路线 3')."
+  },
+  "approach_anchors_world": [
+    [1020.0, -1450.0, 62.0],
+    [1035.442, -1585.680, 62.518],
+    [1061.0, -1698.5, 61.59]
+  ],
+  "notes": "Pulled from route-plan/v2 '西瘟疫之地 sorrowhill3' patrol '巡逻路线2' (17 user waypoints, closed loop=true) with all 3 user-authored escape_paths ('撤退路线 1' 11 pts, '撤退路线 2' 13 pts, '撤退路线 3' 8 pts). Offline Detour3DNavigator / VMAP adjustments: (1) WP#4 nudged -1.0 yd S to [1174.026,-1773.971,61.64] to clear Tombstonemonument01 wpl_vmap_78528 on SEG 3->4; (2) WP#5 nudged -3.0 yd S to [1092.983,-1781.88,65.98] to clear Tirisfalltreestump02 wpl_vmap_78250 on SEG 5->6; (3) inserted 1 flat transition waypoint WP#13 [1066.0,-1727.0,62.15] between original WP#12 [1050.36,-1733.174] and WP#13 [1054.237,-1720.453] to bypass the 49.6 deg graveyard stone curb at (1052.18,-1727.20); (4) WP#10 nudged +2.46 yd N to [1064.5,-1750.5,61.76] to clear Tombstonemonument02 wpl_vmap_79404 (1057.429,-1752.105, r=1.813), keep dist(WP#9,WP#10)=5.23 yd > 5 yd, and eliminate 4 yd arrival-radius corner cuts into wpl_vmap_79404. All 18 segments pass bidirectional Detour3DNavigator <= 30 deg (max 17.8 deg), exclusion_hits=0, box_hits=0, and all waypoints >= 48.09 yd from Lv56 rare (1114.7,-1723.3)."
+}

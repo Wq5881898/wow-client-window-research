@@ -441,6 +441,10 @@ class ClientRuntime:
 
         if state.get('power', 0) > self.observed_max_power:
             self.observed_max_power = int(state['power'])
+        t_guid = state.get('target_guid', ZERO_GUID)
+        if t_guid and t_guid != ZERO_GUID and state.get('target_dead'):
+            if t_guid in self.attackers or t_guid not in self._recently_killed:
+                self.remove_attacker(t_guid)
         att_serial = state.get('attacker_serial')
         if att_serial and state.get('combat') and att_serial != self._ignored_attacker_serial:
             age_ms = (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32)
@@ -539,12 +543,12 @@ class ClientRuntime:
             self.attackers.pop(guid, None)
             now = self.clock()
             self._recently_killed[guid] = now
-            # Prune stale killed records older than 30s (covers 15-18s Tiger/Raptor bleed DoTs).
-            stale = [g for g, ts in self._recently_killed.items() if (now - ts) > 30.0]
+            # Prune stale killed records older than 50s (covers long disease/bleed DoTs).
+            stale = [g for g, ts in self._recently_killed.items() if (now - ts) > 50.0]
             for g in stale:
                 self._recently_killed.pop(g, None)
 
-    def recently_killed_guids(self, window_s=25.0):
+    def recently_killed_guids(self, window_s=45.0):
         """Return frozenset of GUIDs explicitly removed/killed within `window_s`."""
         now = self.clock()
         return frozenset(
@@ -552,11 +556,19 @@ class ClientRuntime:
             if g and g != ZERO_GUID and (now - ts) <= window_s
         )
 
-    def multiple_attackers(self, _state, guid, window_s=6.0):
+    def multiple_attackers(self, state, guid, window_s=6.0):
         now = self.clock()
         killed = self.recently_killed_guids()
+        dead_target = (
+            state.get('target_guid', ZERO_GUID)
+            if isinstance(state, dict) and state.get('target_dead')
+            else ZERO_GUID
+        )
         return any(
-            other != guid and other not in killed and (now - seen_at) < window_s
+            other != guid
+            and other != dead_target
+            and other not in killed
+            and (now - seen_at) < window_s
             for other, seen_at in self.attackers.items()
         )
 

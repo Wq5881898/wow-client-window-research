@@ -1,0 +1,50 @@
+{
+  "schema": "wowclient-route/v1",
+  "route_id": "wpl_sorrowhill2_v1",
+  "library_map": "western-plaguelands",
+  "library_source": "western-plaguelands",
+  "library_name": "西瘟疫之地 sorrowhill2",
+  "map_id": 0,
+  "zone": "Western Plaguelands",
+  "zone_hash": 1821,
+  "subzone": "Sorrow Hill",
+  "subzone_hash": 10970,
+  "loop": true,
+  "baked_waypoint_count": 20,
+  "perimeter_yd": 319.7,
+  "max_slope_deg": 5.2,
+  "world_bbox": [1031.210, 1113.136, -1744.263, -1632.834],
+  "z_range": [60.994, 62.340],
+  "waypoints_world": [
+    [1033.386, -1632.834, 62.340],
+    [1040.487, -1634.806, 61.670],
+    [1042.146, -1644.302, 61.552],
+    [1048.656, -1654.234, 61.445],
+    [1053.645, -1662.522, 61.445],
+    [1057.002, -1666.637, 61.612],
+    [1061.326, -1678.876, 61.858],
+    [1065.926, -1702.486, 61.049],
+    [1075.284, -1723.594, 61.395],
+    [1078.734, -1741.290, 62.066],
+    [1095.083, -1744.263, 61.372],
+    [1113.136, -1725.336, 62.017],
+    [1098.331, -1726.241, 61.917],
+    [1062.668, -1725.336, 61.785],
+    [1059.246, -1708.003, 61.177],
+    [1053.992, -1695.889, 60.994],
+    [1041.020, -1691.020, 61.713],
+    [1034.184, -1669.254, 61.505],
+    [1033.164, -1655.445, 61.486],
+    [1031.210, -1643.713, 62.032]
+  ],
+  "safe_escape_anchor": {
+    "label": "Point 15 (Sorrow Hill Retreat Direction toward Chillwind Road)",
+    "world_xyz": [1035.442, -1585.680, 62.518],
+    "notes": "Retained from v1 Point 15 as dedicated retreat anchor (~47 yd along road from WP#1)."
+  },
+  "approach_anchors_world": [
+    [1020.0, -1450.0, 62.0],
+    [1035.442, -1585.680, 62.518]
+  ],
+  "notes": "Pulled from 3D Route Library '西瘟疫之地 sorrowhill2'. 20-point road-hugging loop (319.7 yd, max slope 5.2 deg) minimizing tombstone/fence collisions."
+}

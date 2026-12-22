@@ -148,10 +148,20 @@ def _cursor_on_avoid_strip(state, ty, avoid_y_band):
     return cy is not None and lo <= cy <= hi
 
 
+def _cursor_near_target(state, tx, ty, tol):
+    cx = state.get('ui_cursor_x')
+    cy = state.get('ui_cursor_y')
+    if cx is None or cy is None:
+        return False
+    return abs(float(cx) - tx) <= tol and abs(float(cy) - ty) <= tol
+
+
 def aim_ui_point(target_raw_xy, *, read, move_rel, active,
                  focus_check=None, tolerance=8.0, max_steps=28,
                  budget=4.5, initial_gain=None, strip_nudge=None,
                  avoid_y_band=TELEMETRY_STRIP_AVOID_Y,
+                 require_cursor_near_target=False,
+                 cursor_near_tolerance=None,
                  clock=time.monotonic, sleep=time.sleep):
     """Closed-loop relative servo driving WoW's internal cursor to `target_raw_xy`.
 
@@ -168,8 +178,12 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
         return CursorResult(False, 'cursor_telemetry_unavailable', state, target_raw=target_raw_xy)
 
     tx, ty = float(target_raw_xy[0]), float(target_raw_xy[1])
+    near_tol = max(1.0, float(tolerance if cursor_near_tolerance is None else cursor_near_tolerance))
     trace = []
-    if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
+    if (focus_check is not None
+            and focus_check(state)
+            and _cursor_near_target(state, tx, ty, near_tol)
+            and not _cursor_on_avoid_strip(state, ty, avoid_y_band)):
         return CursorResult(True, 'already_focused', state, steps=0, target_raw=target_raw_xy, trace=trace)
 
     # Step 1: recover out-of-bounds internal cursor (e.g. 8192, -5596 or -17060).
@@ -182,7 +196,10 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
         if not ok:
             return CursorResult(False, 'cursor_out_of_bounds_unrecovered', state,
                                 steps=len(trace), target_raw=target_raw_xy, trace=trace)
-        if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
+        if (focus_check is not None
+                and focus_check(state)
+                and (not require_cursor_near_target or _cursor_near_target(state, tx, ty, near_tol))
+                and not _cursor_on_avoid_strip(state, ty, avoid_y_band)):
             return CursorResult(True, 'focused_after_reset', state,
                                 steps=len(trace), target_raw=target_raw_xy, trace=trace)
 
@@ -205,7 +222,11 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
         cx, cy = state['ui_cursor_x'], state['ui_cursor_y']
         ex, ey = tx - cx, ty - cy
 
-        if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
+        if (focus_check is not None
+                and focus_check(state)
+                and (not require_cursor_near_target or _cursor_near_target(state, tx, ty, near_tol))
+                and (steps > 0 or _cursor_near_target(state, tx, ty, near_tol))
+                and not _cursor_on_avoid_strip(state, ty, avoid_y_band)):
             return CursorResult(True, 'focused', state, steps=steps, target_raw=target_raw_xy, trace=trace)
 
         min_step = 1 if zero_motion_streak == 0 else min(16, 1 << zero_motion_streak)
@@ -229,7 +250,8 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
                 nxt, _ = _wait_next_frame(read, token, active, min(deadline, clock() + 0.30), clock, sleep)
                 if nxt is not None:
                     state = nxt
-                    if focus_check(state):
+                    if (focus_check(state)
+                            and (not require_cursor_near_target or _cursor_near_target(state, tx, ty, near_tol))):
                         return CursorResult(True, 'focused', state, steps=steps,
                                             target_raw=target_raw_xy, trace=trace)
                 return CursorResult(False, 'focus_mismatch_at_target', state,
@@ -314,7 +336,10 @@ def aim_ui_point(target_raw_xy, *, read, move_rel, active,
             return CursorResult(False, 'cursor_unresponsive', state,
                                 steps=steps, target_raw=target_raw_xy, trace=trace)
 
-    if focus_check is not None and focus_check(state) and not _cursor_on_avoid_strip(state, ty, avoid_y_band):
+    if (focus_check is not None
+            and focus_check(state)
+            and (not require_cursor_near_target or _cursor_near_target(state, tx, ty, near_tol))
+            and not _cursor_on_avoid_strip(state, ty, avoid_y_band)):
         return CursorResult(True, 'focused', state, steps=steps, target_raw=target_raw_xy, trace=trace)
     return CursorResult(False, 'step_budget_exhausted', state,
                         steps=steps, target_raw=target_raw_xy, trace=trace)

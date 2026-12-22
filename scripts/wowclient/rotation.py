@@ -31,6 +31,7 @@ from .constants import (
     SPELL_FROST_NOVA,
     SPELL_ICE_BARRIER,
     SPELL_ICY_VEINS,
+    SPELL_MANA_SHIELD,
 )
 
 
@@ -207,6 +208,10 @@ class CombatContext:
         two_mob_kite_attempts=0,
         two_mob_kite_succeeded=0,
         two_mob_primary_kills=0,
+        three_add_kite_attempts=0,
+        three_add_kite_succeeded=0,
+        three_add_primary_kills=0,
+        three_add_abort_low_hp=0,
         second_mob_kites=0,
         second_mob_blink_kites=0,
         second_mob_execute_commits=0,
@@ -1100,6 +1105,12 @@ class FrostNovaEscapeSkill(EscapeSkillModule):
             return None, state
         if not state.get('combat') or state.get('dead'):
             return None, state
+        if int(state.get('gcd_remaining_ms') or 0) > 0:
+            deferred = ctx.setdefault('gcd_deferred', [])
+            tag = f'{phase}:{sp.name}'
+            if tag not in deferred:
+                deferred.append(tag)
+            return None, state
         if ctx.get('nova_require_close', True) and not executors['melee_threat'](state, ctx['retreat_start_hp']):
             return None, state
         tracker = executors['nova_tracker']
@@ -1138,6 +1149,12 @@ class BlinkEscapeSkill(EscapeSkillModule):
         if not state.get('combat') or state.get('dead'):
             return None, state
         if state.get('chat_open') or state.get('game_menu'):
+            return None, state
+        if int(state.get('gcd_remaining_ms') or 0) > 0:
+            deferred = ctx.setdefault('gcd_deferred', [])
+            tag = f'{phase}:{sp.name}'
+            if tag not in deferred:
+                deferred.append(tag)
             return None, state
         tracker = executors.get('blink_tracker')
         now = executors['clock']()
@@ -1195,9 +1212,146 @@ class BlinkEscapeSkill(EscapeSkillModule):
         return event, after
 
 
+class IceBarrierEscapeSkill(EscapeSkillModule):
+    """Non-blocking instant Ice Barrier (spell 11426) refresh while running during retreat.
+
+    Runs only in `while_running` (after `pre_turn` Nova and `post_turn` Blink have already
+    executed or skipped) and strictly requires `gcd_remaining_ms == 0`, learned `11426`,
+    sufficient mana, and cooldown tracker readiness so it never interferes with Nova/Blink
+    or spams keys on cooldown.
+    """
+    phases = ('while_running',)
+
+    def execute(self, phase, state, ctx, executors):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return None, state
+        if not state.get('combat') or state.get('dead'):
+            return None, state
+        if state.get('chat_open') or state.get('game_menu') or state.get('casting'):
+            return None, state
+        if state.get('ice_barrier'):
+            return None, state
+        known = state.get('known_spells') or ()
+        if sp.spell_id not in known:
+            return None, state
+        if int(state.get('power') or 0) < sp.min_mana:
+            return None, state
+        tracker = executors.get('ice_barrier_tracker')
+        now = executors['clock']()
+        if tracker is not None and not tracker.ready(
+            state,
+            now,
+            min_mana=sp.min_mana,
+            spell_id=sp.spell_id,
+            require_known=False,
+        ):
+            return None, state
+        if int(state.get('gcd_remaining_ms') or 0) > 0:
+            deferred = ctx.setdefault('gcd_deferred', [])
+            tag = f'{phase}:{sp.name}'
+            if tag not in deferred:
+                deferred.append(tag)
+            return None, state
+        executor = executors.get('ice_barrier')
+        if executor is None:
+            return None, state
+        res = executor(state, sp)
+        after = res.get('after', state)
+        event = dict(
+            skill=sp.name,
+            phase=phase,
+            submitted=bool(res.get('submitted')),
+            succeeded=bool(res.get('succeeded')),
+            reason=res.get('reason'),
+            confirm=res.get('confirm'),
+            raw=res,
+        )
+        return event, after
+
+
+class ManaShieldEscapeSkill(EscapeSkillModule):
+    """Low-HP Mana Shield (spell 1463) survival fallback while running during retreat.
+
+    Fires ONLY when Ice Barrier is unavailable or on cooldown, the player is unshielded,
+    HP is dangerous (`hp_pct <= max(45, bar.mana_shield_hp_pct)`), mana is sufficient,
+    bounded cooldown is ready, and `gcd_remaining_ms == 0`.
+    """
+    phases = ('while_running',)
+
+    def execute(self, phase, state, ctx, executors):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return None, state
+        if not state.get('combat') or state.get('dead'):
+            return None, state
+        if state.get('chat_open') or state.get('game_menu') or state.get('casting'):
+            return None, state
+        if state.get('mana_shield') or state.get('ice_barrier'):
+            return None, state
+        now = executors['clock']()
+        # Prefer Ice Barrier whenever it is learned, affordable, and off cooldown.
+        ib_key = ctx.get('ice_barrier_key')
+        ib_spell = int(ctx.get('ice_barrier_spell') or SPELL_ICE_BARRIER)
+        ib_min_mana = int(ctx.get('ice_barrier_min_mana') or 305)
+        ib_tracker = executors.get('ice_barrier_tracker')
+        ib_ready = (
+            ib_key is not None
+            and ib_spell in (state.get('known_spells') or ())
+            and int(state.get('power') or 0) >= ib_min_mana
+            and (
+                ib_tracker is None
+                or ib_tracker.ready(
+                    state, now, min_mana=ib_min_mana, spell_id=ib_spell, require_known=False
+                )
+            )
+        )
+        if ib_ready:
+            return None, state
+        max_hp = int(state.get('max_health') or 0)
+        hp = int(state.get('health') or 0)
+        hp_thresh_pct = max(45, int(ctx.get('mana_shield_hp_pct') or 20))
+        if not (max_hp > 0 and hp * 100 <= hp_thresh_pct * max_hp):
+            return None, state
+        if int(state.get('power') or 0) < sp.min_mana:
+            return None, state
+        tracker = executors.get('mana_shield_tracker')
+        if tracker is not None and not tracker.ready(
+            state,
+            now,
+            min_mana=sp.min_mana,
+            spell_id=sp.spell_id,
+            require_known=False,
+        ):
+            return None, state
+        if int(state.get('gcd_remaining_ms') or 0) > 0:
+            deferred = ctx.setdefault('gcd_deferred', [])
+            tag = f'{phase}:{sp.name}'
+            if tag not in deferred:
+                deferred.append(tag)
+            return None, state
+        executor = executors.get('mana_shield')
+        if executor is None:
+            return None, state
+        res = executor(state, sp)
+        after = res.get('after', state)
+        event = dict(
+            skill=sp.name,
+            phase=phase,
+            submitted=bool(res.get('submitted')),
+            succeeded=bool(res.get('succeeded')),
+            reason=res.get('reason'),
+            confirm=res.get('confirm'),
+            raw=res,
+        )
+        return event, after
+
+
 ESCAPE_SKILL_REGISTRY = {
     'frost_nova': FrostNovaEscapeSkill,
     'blink': BlinkEscapeSkill,
+    'ice_barrier': IceBarrierEscapeSkill,
+    'mana_shield': ManaShieldEscapeSkill,
 }
 
 
@@ -1234,12 +1388,19 @@ class EscapePipeline:
 
     def run_phase(self, phase, state, ctx, executors):
         events = []
+        gcd_triggered = False
         for mod in self.modules:
             if not mod.enabled or not mod.supports_phase(phase):
+                continue
+            if (gcd_triggered
+                    and float(getattr(mod.spec, 'gcd_s', 0.0) or 0.0) > 0.0
+                    and int(state.get('gcd_remaining_ms') or 0) <= 0):
                 continue
             ev, state = mod.execute(phase, state, ctx, executors)
             if ev is not None:
                 events.append(ev)
+                if ev.get('succeeded') and float(getattr(mod.spec, 'gcd_s', 0.0) or 0.0) > 0.0:
+                    gcd_triggered = True
             if state.get('dead') or not executors['running']():
                 break
         return events, state
@@ -1279,6 +1440,34 @@ def _default_escape_specs(bar):
             require_known_spell=False,
             failed_backoff_s=2.0,
         ),
+        'ice_barrier': SkillSpec(
+            name='ice_barrier',
+            kind='instant_self',
+            key=bar.ice_barrier_key,
+            spell_id=bar.ice_barrier_spell,
+            slot=5,
+            enabled=(bar.ice_barrier_key is not None),
+            priority=30,
+            cooldown_s=bar.ice_barrier_cooldown_s,
+            gcd_s=1.55,
+            min_mana=bar.ice_barrier_min_mana,
+            require_known_spell=True,
+            failed_backoff_s=4.0,
+        ),
+        'mana_shield': SkillSpec(
+            name='mana_shield',
+            kind='instant_self',
+            key=bar.mana_shield_key,
+            spell_id=bar.mana_shield_spell,
+            slot=0,
+            enabled=(bar.mana_shield_key is not None),
+            priority=40,
+            cooldown_s=10.0,
+            gcd_s=1.55,
+            min_mana=bar.mana_shield_min_mana,
+            require_known_spell=False,
+            failed_backoff_s=4.0,
+        ),
     }
 
 
@@ -1289,6 +1478,14 @@ def build_escape_pipeline(action_bar=None, *, skill_names=None, overrides=None):
     names = parse_skill_names(skill_names if skill_names is not None else bar.escape_skills)
     if names is None:
         names = ('frost_nova', 'blink')
+    if skill_names is None and names:
+        extra = []
+        if bar.ice_barrier_key is not None and 'ice_barrier' not in names:
+            extra.append('ice_barrier')
+        if bar.mana_shield_key is not None and 'mana_shield' not in names:
+            extra.append('mana_shield')
+        if extra:
+            names = tuple(names) + tuple(extra)
     modules = []
     seen = set()
     for idx, raw_name in enumerate(names):

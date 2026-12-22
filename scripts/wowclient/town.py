@@ -21,6 +21,7 @@ from .constants import (
     HASH_ZONE_STORMWIND,
     HASH_ZONE_STRANGLETHORN,
     HASH_ZONE_TANARIS,
+    HASH_ZONE_WESTERN_PLAGUELANDS,
     HASH_ZONE_WESTFALL,
     HASH_ZONE_WETLANDS,
     UI_BASE_HEIGHT,
@@ -284,6 +285,8 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active
         state = _read_advancing(runtime)
         if state['dead'] or state['combat']:
             return dict(ok=False, reason='interrupted_by_combat', state=cancel_chat(state))
+        if not state.get('chat_open'):
+            return dict(ok=False, reason='chat_closed_mid_typing', state=state)
         runtime.type_text(text[idx:idx + chunk_size])
         runtime.sleep(0.02)
 
@@ -302,7 +305,9 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active
         runtime.sleep(wait_after_s)
         state = _read_advancing(runtime)
 
-    return dict(ok=not state.get('chat_open'), reason='sent' if not state.get('chat_open') else 'chat_still_open', state=state)
+    if state.get('chat_open'):
+        return dict(ok=False, reason='chat_still_open', state=cancel_chat(state))
+    return dict(ok=True, reason='sent', state=state)
 
 
 def click_named_button(runtime, target_xy, button_name, *, button='left',
@@ -1528,6 +1533,20 @@ FLIGHT_MASTER_PROFILES = {
         map_id=0,
         zone_hash=HASH_ZONE_STRANGLETHORN,
     ),
+    'chillwind_camp': FlightMasterSpec(
+        key='chillwind_camp',
+        npc_name='Bibilfaz Featherwhistle',
+        node_name='Chillwind Camp, Western Plaguelands',
+        taxi_node_id=66,  # TaxiNodes.dbc ID 66 (Eastern Kingdoms map=0)
+        zone='western_plaguelands',
+        world_xyz=(931.32, -1430.11, 64.67),
+        npc_xy=(0.4295, 0.8495),
+        stand_xy=(0.4307, 0.8503),
+        face_heading=1.70,
+        escape_target_xy=(),
+        map_id=0,
+        zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS,
+    ),
 }
 
 _FLIGHT_MASTER_ALIASES = {
@@ -1540,6 +1559,10 @@ _FLIGHT_MASTER_ALIASES = {
     'duskwood': 'darkshire',
     'redridge': 'lakeshire',
     'westfall': 'sentinel_hill',
+    'western_plaguelands': 'chillwind_camp',
+    'western-plaguelands': 'chillwind_camp',
+    'wpl': 'chillwind_camp',
+    'chillwind': 'chillwind_camp',
 }
 
 
@@ -3848,6 +3871,25 @@ def vendor_sell_junk(
                 pass
         sc.teardown()
 
+    try:
+        rec['final'] = _read_advancing(runtime)
+    except (RuntimeError, ValueError) as exc:
+        rec['final'] = runtime.latest
+        rec['final_read_error'] = str(exc)
+        aborted_reason = aborted_reason or 'interrupted'
+    rec['elapsed_s'] = round(runtime.clock() - started, 2)
+    if aborted_reason in ('combat_or_dead', 'interrupted', 'merchant_closed_mid_sell') or (
+        isinstance(aborted_reason, str) and aborted_reason.startswith('scanner_error:')
+    ):
+        rec['result'] = aborted_reason
+    elif aborted_reason in ('budget_exhausted', 'max_sales_reached'):
+        rec['result'] = 'partial_' + aborted_reason if rec['sold'] else aborted_reason
+    elif rec['failed_slots']:
+        rec['result'] = 'partial_with_failures' if rec['sold'] else 'sell_failed'
+    else:
+        rec['result'] = 'sold_junk' if rec['sold'] else 'no_junk_found'
+    return rec
+
 
 # ---------------------------------------------------------------------------
 # Mailbox Interaction & Batch Gear Equipping Primitives (HR-013)
@@ -4683,25 +4725,6 @@ def loot_mail_and_equip_items(
         equip=equip_res,
         elapsed_s=round(runtime.clock() - started, 2),
     )
-
-
-    final_state = _read_advancing(runtime)
-    rec['final'] = final_state
-    rec['elapsed_s'] = round(runtime.clock() - started, 2)
-
-    if aborted_reason in ('combat_or_dead', 'interrupted', 'merchant_closed_mid_sell') or (
-        isinstance(aborted_reason, str) and aborted_reason.startswith('scanner_error:')
-    ):
-        rec['result'] = aborted_reason
-    elif aborted_reason in ('budget_exhausted', 'max_sales_reached'):
-        rec['result'] = 'partial_' + aborted_reason if rec['sold'] else aborted_reason
-    elif rec['failed_slots']:
-        rec['result'] = 'partial_with_failures' if rec['sold'] else 'sell_failed'
-    elif rec['sold']:
-        rec['result'] = 'sold_junk'
-    else:
-        rec['result'] = 'no_junk_found'
-    return rec
 
 
 def free_bag_slot_destroy_grey(

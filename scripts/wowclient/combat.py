@@ -17,7 +17,9 @@ Key fixes consolidated here (replacing `eastvale_nova_owner_1120.py` + `eastvale
      and patrol.
 """
 from dataclasses import dataclass, field
+import inspect
 import math
+import threading
 import time
 
 from client_ambush_response import AmbushResponse, acquire_attacker, actionable_attacker
@@ -57,10 +59,15 @@ from .constants import (
     SPELL_BLINK,
     SPELL_ICE_BARRIER,
     SPELL_ICY_VEINS,
+    SPELL_MANA_SHIELD,
     VK_A,
     VK_D,
     VK_ESCAPE,
     VK_W,
+    world_to_zone_norm,
+    yards_to_norm_radius,
+    zone_map_id,
+    zone_norm_to_world,
     zone_xy_ratio,
     zone_yd_scale,
 )
@@ -80,6 +87,7 @@ from .navigation import (
 from .rotation import (
     BlinkTracker,
     CombatContext,
+    SkillCooldownTracker,
     build_combat_rotation,
     build_escape_pipeline,
 )
@@ -522,6 +530,100 @@ def ensure_ice_barrier(state, *, read, send, allowed, action_bar=None,
     return res
 
 
+def try_hotkey_retreat_shield(state, *, read, send, allowed, key, spell_id, buff_field,
+                              tracker=None, min_mana=0,
+                              failed_backoff_s=4.0, cooldown_backoff_s=6.0,
+                              tap_s=0.065, confirm_timeout=0.35,
+                              clock=time.monotonic, sleep=time.sleep,
+                              lease_type=TimedKey):
+    """Non-blocking instant self-shield tap (`Ice Barrier` / `Mana Shield`) during retreat.
+
+    Never releases movement keys (`W` stays held in the caller's lease). Enforces
+    `gcd_remaining_ms == 0`, mana, buff absence, and bounded cooldown/backoff tracking
+    so failed or on-CD casts immediately record backoff and let running continue.
+    """
+    before = state
+    if key is None:
+        return dict(submitted=False, succeeded=False, reason='hotkey_unbound', confirm=None, before=before, after=before)
+    if before.get(buff_field):
+        return dict(submitted=False, succeeded=True, reason='already_active', confirm='buff', before=before, after=before)
+    if int(before.get('gcd_remaining_ms') or 0) > 0:
+        return dict(submitted=False, succeeded=False, reason='gcd_active', confirm=None, before=before, after=before)
+    now = clock()
+    if tracker is not None and not tracker.ready(
+        before, now, min_mana=min_mana, spell_id=spell_id, require_known=False
+    ):
+        return dict(submitted=False, succeeded=False, reason='not_ready', confirm=None, before=before, after=before)
+    if not allowed(before) or int(before.get('power') or 0) < int(min_mana):
+        return dict(submitted=False, succeeded=False, reason='gate_closed', confirm=None, before=before, after=before)
+
+    before_serial = before.get('event_serial', 0)
+    with lease_type(lambda down: send(key, down), tap_s):
+        sleep(tap_s)
+
+    end = clock() + confirm_timeout
+    after = before
+    succeeded = False
+    reason = 'unconfirmed'
+    confirm = None
+
+    while clock() < end:
+        after = read()
+        if after.get('dead'):
+            reason = 'player_dead'
+            break
+        if after.get(buff_field):
+            succeeded = True
+            reason = 'succeeded'
+            confirm = 'buff'
+            break
+        events = after.get('events', ())
+        new_events = [
+            e for e in events
+            if 0 < (e['serial'] - before_serial) % 65536 < 32768
+        ]
+        ui_errs = [e['reason'] for e in new_events if e['kind'] == EVENT_UI_ERROR]
+        if REASON_NOT_READY in ui_errs:
+            reason = 'cooldown'
+            break
+        if REASON_MANA in ui_errs:
+            reason = 'low_mana'
+            break
+        if any(e['kind'] == EVENT_CAST_FAILED and e.get('spell', 0) in (0, spell_id) for e in new_events):
+            reason = 'failed_event'
+            break
+        if any(e['kind'] == EVENT_CAST_SUCCEEDED and e.get('spell', 0) in (0, spell_id) for e in new_events):
+            succeeded = True
+            reason = 'succeeded'
+            confirm = 'cast_event'
+            break
+        if (not events
+                and after.get('cast_succeeded', 0) != before.get('cast_succeeded', 0)
+                and after.get('event_spell', 0) in (0, spell_id)):
+            succeeded = True
+            reason = 'succeeded'
+            confirm = 'counter'
+            break
+        sleep(0.03)
+
+    if tracker is not None:
+        if succeeded:
+            tracker.record_success(clock())
+        elif reason == 'cooldown':
+            tracker.record_backoff(clock(), max(float(failed_backoff_s), float(cooldown_backoff_s)))
+        else:
+            tracker.record_backoff(clock(), float(failed_backoff_s))
+
+    return dict(
+        submitted=True,
+        succeeded=succeeded,
+        reason=reason,
+        confirm=confirm,
+        before=before,
+        after=after,
+    )
+
+
 def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
                           action_bar=None, tap_s=0.065, confirm_timeout=0.38,
                           clock=time.monotonic, sleep=time.sleep,
@@ -917,20 +1019,103 @@ def _can_multi_attacker_harvest(state, guid, ctx, bar, *, max_level_delta=1):
     return bool(low_pct or low_abs or low_one_hit or deep_fb_harvest)
 
 
-def _resolve_attacker_count(state, guid, multiple, attacker_count):
-    """Return total active engaged mobs (primary + ADDs), or None if only boolean `multiple` is available."""
+def _normalize_killed_guids(recently_killed_guids):
+    if recently_killed_guids is None:
+        return frozenset()
+    raw = recently_killed_guids() if callable(recently_killed_guids) else recently_killed_guids
+    return frozenset(g for g in (raw or ()) if g and g != ZERO)
+
+
+def _mask_killed_attacker_state(state, killed):
+    if not killed or not isinstance(state, dict):
+        return state
+    att_g = state.get('attacker_guid', ZERO)
+    if att_g and att_g != ZERO and att_g in killed:
+        return dict(state, attacker_guid=ZERO, attacker_serial=0, attacker_at=0)
+    return state
+
+
+def _resolve_attacker_count(state, guid, multiple, attacker_count, *, recently_killed_guids=None):
+    """Return total active engaged mobs (primary + ADDs), excluding dead/recently-killed GUIDs.
+
+    Returns None if only boolean `multiple` is available.
+    """
+    killed = _normalize_killed_guids(recently_killed_guids)
+    eff_state = _mask_killed_attacker_state(state, killed)
+    if killed:
+        cnt_owner = getattr(attacker_count, '__self__', None) if attacker_count is not None else None
+        mul_owner = getattr(multiple, '__self__', None) if multiple is not None else None
+        owner = cnt_owner if attacker_count is not None else mul_owner
+        if owner is not None and (attacker_count is None or cnt_owner is owner):
+            active_fn = getattr(owner, 'active_attackers', None)
+            if callable(active_fn):
+                live = set(active_fn(eff_state, guid)) - killed
+                if isinstance(eff_state, dict) and eff_state.get('target_dead'):
+                    t_g = eff_state.get('target_guid', ZERO)
+                    if t_g and t_g != ZERO:
+                        live.discard(t_g)
+                return len(live)
     if attacker_count is not None:
-        return int(attacker_count(state, guid))
+        return int(attacker_count(eff_state, guid))
     owner = getattr(multiple, '__self__', None)
     cnt_fn = getattr(owner, 'attacker_count', None) if owner is not None else None
     if cnt_fn is not None:
-        return int(cnt_fn(state, guid))
+        return int(cnt_fn(eff_state, guid))
     return None
 
 
-def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_bounds=None):
-    """Select the safe opposite/cleared-trail heading for 2-mob Nova + turn + Blink kiting."""
+def _has_multiple_live_attackers(state, guid, multiple, attacker_count=None, *, recently_killed_guids=None):
+    """True iff at least one live (non-dead, non-recently-killed) attacker exists besides `guid`."""
+    killed = _normalize_killed_guids(recently_killed_guids)
+    eff_state = _mask_killed_attacker_state(state, killed)
+    if killed:
+        cnt_owner = getattr(attacker_count, '__self__', None) if attacker_count is not None else None
+        mul_owner = getattr(multiple, '__self__', None) if multiple is not None else None
+        owner = mul_owner if (attacker_count is None or cnt_owner is mul_owner) else None
+        if owner is not None:
+            active_fn = getattr(owner, 'active_attackers', None)
+            if callable(active_fn):
+                live = set(active_fn(eff_state, guid)) - killed
+                if isinstance(eff_state, dict) and eff_state.get('target_dead'):
+                    t_g = eff_state.get('target_guid', ZERO)
+                    if t_g and t_g != ZERO:
+                        live.discard(t_g)
+                live.discard(guid)
+                return bool(live)
+    if not multiple(eff_state, guid):
+        return False
+    cnt = _resolve_attacker_count(
+        eff_state,
+        guid,
+        multiple,
+        attacker_count,
+        recently_killed_guids=killed if killed else None,
+    )
+    if cnt is not None and cnt <= 1:
+        return False
+    return True
+
+
+def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_bounds=None,
+                               prefer_heading_fn=None):
+    """Select the safe opposite/cleared-trail heading for 2/3-mob Nova + turn + Blink kiting."""
     xy_ratio = zone_xy_ratio(state.get('zone_hash'))
+    if prefer_heading_fn is not None:
+        pref_h = prefer_heading_fn(state)
+        if pref_h is not None:
+            pref_h = float(pref_h) % math.tau
+            if abs(angle_error(pref_h, float(combat_facing) % math.tau)) >= 1.05:
+                safe = True
+                if in_bounds is not None:
+                    px, py = xy(state)
+                    vx, vy = forward_vector(pref_h, xy_ratio)
+                    for d in (0.005, 0.011, 0.018):
+                        probe = dict(state, pos_x=px + vx * d, pos_y=py + vy * d)
+                        if _is_hard_danger(probe, in_bounds):
+                            safe = False
+                            break
+                if safe:
+                    return pref_h, 'prefer_retreat_anchor', None
     if cleared_trail is not None and hasattr(cleared_trail, 'backtrack_candidate'):
         cand = cleared_trail.backtrack_candidate(
             state,
@@ -1078,7 +1263,7 @@ def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None
     if blink_ready:
         kite_mp_costs.append(bar.blink_min_mana + c_cfg.min_cast_mana)
     kite_direct_ok = bool(
-        kite_mp_costs
+        not c_cfg.dense_mob_mode and kite_mp_costs
         and hp * 100 >= c_cfg.second_mob_kite_skill_min_hp_pct * max_hp
         and power >= max(c_cfg.second_mob_engage_min_mana, min(kite_mp_costs))
     )
@@ -1096,6 +1281,7 @@ def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None
 def _execute_kite_step(state, combat_facing, *, read, send, running,
                        nova_tracker, blink_tracker=None,
                        cleared_trail=None, in_bounds=None,
+                       prefer_heading_fn=None,
                        action_bar=None, kite_run_s=0.55,
                        fallback_run_s=1.35, use_blink=True,
                        require_nova=True,
@@ -1195,6 +1381,7 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
         combat_facing,
         cleared_trail=cleared_trail,
         in_bounds=in_bounds,
+        prefer_heading_fn=prefer_heading_fn,
     )
     rec['kite_heading'] = kite_h
     rec['kite_source'] = kite_src
@@ -1357,11 +1544,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                          attacker_count=None,
                          cleared_trail=None,
                          in_bounds=None,
+                         kite_heading_fn=None,
                          enable_two_mob_kite=False,
                          kite_mode=False,
                          combat_config=None,
                          retreat_config=None,
                          session_cooldowns=None,
+                         recently_killed_guids=None,
                          clock=time.monotonic, sleep=time.sleep,
                          lease_type=TimedKey):
     """Single-GUID combat loop driven by pluggable `CombatRotation` skill modules.
@@ -1383,6 +1572,27 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     retreat_low_hp_pct = int(r_cfg.retreat_low_hp_pct)
     min_cast_mp = int(c_cfg.min_cast_mana)
     rot = rotation or build_combat_rotation(bar)
+    raw_multiple = multiple
+    raw_attacker_count = attacker_count
+
+    def _live_attacker_count(cur_s, g=guid):
+        return _resolve_attacker_count(
+            cur_s,
+            g,
+            raw_multiple,
+            raw_attacker_count,
+            recently_killed_guids=recently_killed_guids,
+        )
+
+    def multiple(cur_s, g=guid):
+        return _has_multiple_live_attackers(
+            cur_s,
+            g,
+            raw_multiple,
+            raw_attacker_count,
+            recently_killed_guids=recently_killed_guids,
+        )
+
     before = state
     if (state['target_guid'] != guid or state['dead'] or state['speed']
             or state['spell_range'] not in (0, 1) or state['target_dead']
@@ -1392,6 +1602,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         return FightResult('attacker_gate_rejected', guid, 0, before, state, rotation_skills=rot.names())
 
     cooldowns = session_cooldowns if session_cooldowns is not None else {}
+    if not state.get('combat') or state.get('dead'):
+        cooldowns.pop('dense_mob_combat_kite_used', None)
     for tr in cooldowns.values():
         if hasattr(tr, 'range_retry_after_mono'):
             tr.range_retry_after_mono = -1e9
@@ -1422,12 +1634,29 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     kite_hp_mark = state.get('health', 0)
     initial_attacker_serial = int(state.get('attacker_serial', 0) or 0)
     initial_player_hp = int(state.get('health', 0) or 0)
+    initial_ice_barrier = bool(state.get('ice_barrier'))
+    seen_ice_barrier = initial_ice_barrier
     coc_used_on_melee = False
     mana_shield_used = False
     mana_gem_used = False
     ice_barrier_pre_checked = False
     melee_pushback_sidestep_used = False
     two_mob_burst_active = False
+    three_add_mode_enabled = bool(
+        enable_two_mob_kite
+        and c_cfg.enable_two_mob_kite
+        and c_cfg.three_add_nova_kill_one_then_retreat
+    )
+    effective_burst_max_adds = (
+        max(max_adds, int(c_cfg.three_add_max_attackers))
+        if three_add_mode_enabled
+        else max_adds
+    )
+    three_add_kill_one_active = False
+    three_add_kite_attempted = False
+    if c_cfg.dense_mob_mode and cooldowns.get('dense_mob_combat_kite_used'):
+        ctx.two_mob_kite_used = True
+        three_add_kite_attempted = True
     two_mob_close_steps = 0
     oor_total_close_steps = 0
     second_mob_execute_committed = False
@@ -1436,6 +1665,35 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
 
     def _below_retreat(t):
         return is_below_retreat_health(t, retreat_low_hp_pct)
+
+    def _three_add_hp_safe_to_start(t):
+        if _below_retreat(t):
+            return False
+        mhp = int(t.get('max_health') or 0)
+        hp_ok = mhp > 0 and int(t.get('health') or 0) * 100 >= int(c_cfg.three_add_min_hp_pct) * mhp
+        mp_floor = max(int(c_cfg.three_add_min_mana), bar.nova_min_mana + 40)
+        return bool(hp_ok and int(t.get('power') or 0) >= mp_floor)
+
+    def _three_add_below_abort_hp(t):
+        if _below_retreat(t):
+            return True
+        mhp = int(t.get('max_health') or 0)
+        if mhp <= 0:
+            return True
+        burst_floor_pct = max(retreat_low_hp_pct, min(int(c_cfg.three_add_min_hp_pct), 35))
+        if int(t.get('health') or 0) * 100 < burst_floor_pct * mhp:
+            t_hp = int(t.get('target_health') or 0)
+            t_max = int(t.get('target_max_health') or 0)
+            if t_max <= 0 or t_hp * 100 > 20 * t_max:
+                return True
+        return False
+
+    def _mark_primary_killed_outcome(t):
+        if three_add_kill_one_active:
+            ctx.skill_counts['three_add_primary_kills'] = ctx.skill_counts.get('three_add_primary_kills', 0) + 1
+            return 'three_add_primary_killed' if t.get('combat') else 'target_dead_or_gone'
+        ctx.skill_counts['two_mob_primary_kills'] += 1
+        return 'two_mob_primary_killed' if t.get('combat') else 'target_dead_or_gone'
 
     def _second_mob_execute_commit(t):
         if not kite_mode or two_mob_burst_active:
@@ -1457,6 +1715,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         )
 
     def _effective_below_retreat(t):
+        if three_add_kill_one_active:
+            return _three_add_below_abort_hp(t)
         if _second_mob_execute_commit(t):
             return False
         return _below_retreat(t)
@@ -1489,24 +1749,155 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             outcome = 'out_of_combat'
             break
         if two_mob_burst_active and _primary_down(state):
-            ctx.skill_counts['two_mob_primary_kills'] += 1
-            outcome = 'two_mob_primary_killed' if state.get('combat') else 'target_dead_or_gone'
+            outcome = _mark_primary_killed_outcome(state)
             break
+        if state.get('ice_barrier'):
+            seen_ice_barrier = True
         two_mob_defer_kite = False
         if multiple(state, guid):
-            total_mobs = _resolve_attacker_count(state, guid, multiple, attacker_count)
-            # > max_adds_to_fight (default 3+ mobs): NEVER hard-fight or kite-kill -> immediate safe retreat!
+            total_mobs = _live_attacker_count(state, guid)
+            _tm_dist = float(state.get('target_distance', 0.0) or 0.0)
+            _tm_hp = int(state.get('health', 0) or 0)
+            _tm_max_hp = int(state.get('max_health', 0) or 0)
+            _tm_hp_not_dropped = _tm_hp >= initial_player_hp
+            _tm_hp_not_wounded = (_tm_max_hp <= 0) or (_tm_hp * 100 >= _tm_max_hp * 85)
+            _tm_barrier_intact = (not seen_ice_barrier) or bool(state.get('ice_barrier'))
+            _tm_att_ser = int(state.get('attacker_serial', 0) or 0)
+            _tm_att_fresh = (
+                _tm_att_ser != initial_attacker_serial
+                and _tm_att_ser > 0
+                and (state.get('game_ms', 0) - state.get('attacker_at', 0)) % (1 << 32) <= 2200
+            )
+            _tm_unhit = (
+                _tm_hp_not_dropped
+                and _tm_hp_not_wounded
+                and _tm_barrier_intact
+                and not _tm_att_fresh
+            )
+            _tm_still_ranged = (_tm_dist > 12.0) and _tm_unhit
+            # > max_adds_to_fight (default 3+ mobs):
+            # - Default (three_add_nova_kill_one_then_retreat=False): NEVER hard-fight -> immediate safe retreat!
+            # - When three_add_nova_kill_one_then_retreat=True and total_mobs <= three_add_max_attackers (default 3):
+            #   Frost Nova + kite + burst-kill 1 primary under strict HP/mana safety floor, then immediately retreat!
             if total_mobs is not None and total_mobs > max_adds:
-                outcome = defense_result = 'multiple_attackers_3plus'
-                break
+                if not three_add_mode_enabled or total_mobs > effective_burst_max_adds:
+                    outcome = defense_result = 'multiple_attackers_3plus'
+                    break
+                three_add_kite_blocked = bool(
+                    three_add_kite_attempted
+                    or (c_cfg.dense_mob_mode and ctx.two_mob_kite_used)
+                )
+                if three_add_kill_one_active:
+                    if _three_add_below_abort_hp(state):
+                        ctx.skill_counts['three_add_abort_low_hp'] = ctx.skill_counts.get('three_add_abort_low_hp', 0) + 1
+                        outcome = defense_result = 'three_add_abort_low_hp'
+                        break
+                    if state.get('power', 0) < min_cast_mp:
+                        outcome = defense_result = 'low_mana'
+                        break
+                elif (two_mob_burst_active
+                      and (three_add_kite_blocked
+                           or not c_cfg.kite_nova_enabled
+                           or not combat_nova_tracker.ready(
+                               state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell))):
+                    t_hp = int(state.get('target_health') or 0)
+                    t_max = int(state.get('target_max_health') or 0)
+                    if (_three_add_hp_safe_to_start(state)
+                            and t_max > 0 and t_hp * 100 <= 50 * t_max):
+                        three_add_kill_one_active = True
+                    else:
+                        outcome = defense_result = 'multiple_attackers_3plus'
+                        break
+                elif (not three_add_kite_blocked
+                      and c_cfg.kite_nova_enabled
+                      and _tm_still_ranged
+                      and _three_add_hp_safe_to_start(state)):
+                    two_mob_defer_kite = True
+                elif (not three_add_kite_blocked
+                      and c_cfg.kite_nova_enabled
+                      and _three_add_hp_safe_to_start(state)
+                      and int(state.get('target_class') or 0) in (1, 5)
+                      and state.get('target_name_hash') not in _HIGH_THREAT_NAME_HASHES
+                      and (int(state.get('level') or 0) <= 0
+                           or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + c_cfg.effective_ambush_level_delta())):
+                    three_add_kite_attempted = True
+                    ctx.two_mob_kite_used = True
+                    if c_cfg.dense_mob_mode:
+                        cooldowns['dense_mob_combat_kite_used'] = True
+                    ctx.skill_counts['three_add_kite_attempts'] = ctx.skill_counts.get('three_add_kite_attempts', 0) + 1
+                    ctx.skill_counts['frost_nova_attempts'] += 1
+
+                    def _abort_three_add(cur_s):
+                        if _below_retreat(cur_s):
+                            return True
+                        cnt_now = _live_attacker_count(cur_s, guid)
+                        return cnt_now is not None and cnt_now > effective_burst_max_adds
+
+                    kite_ok, kite_reason, state, kite_rec = _execute_kite_step(
+                        state,
+                        state.get('facing', 0.0),
+                        read=read,
+                        send=send,
+                        running=running,
+                        nova_tracker=combat_nova_tracker,
+                        blink_tracker=combat_blink_tracker,
+                        cleared_trail=cleared_trail,
+                        in_bounds=in_bounds,
+                        prefer_heading_fn=kite_heading_fn,
+                        action_bar=bar,
+                        kite_run_s=c_cfg.kite_run_s,
+                        fallback_run_s=c_cfg.kite_fallback_run_s,
+                        use_blink=c_cfg.kite_blink_enabled,
+                        require_nova=True,
+                        abort_fn=_abort_three_add,
+                        clock=clock,
+                        sleep=sleep,
+                        lease_type=lease_type,
+                    )
+                    if (kite_rec.get('nova') or {}).get('succeeded'):
+                        ctx.skill_counts['frost_nova_succeeded'] += 1
+                    if (kite_rec.get('blink') or {}).get('submitted'):
+                        ctx.skill_counts['kite_blink_attempts'] += 1
+                    if (kite_rec.get('blink') or {}).get('succeeded'):
+                        ctx.skill_counts['kite_blink_succeeded'] += 1
+                    ctx.casts.append(dict(
+                        spell='three_add_kite',
+                        result='succeeded' if kite_ok else kite_reason,
+                        steps=list(kite_rec.get('steps') or ()),
+                        kite_source=kite_rec.get('kite_source'),
+                        kite_heading=kite_rec.get('kite_heading'),
+                        face_back_heading=kite_rec.get('face_back_heading'),
+                        blink_succeeded=bool((kite_rec.get('blink') or {}).get('succeeded')),
+                    ))
+                    if state.get('dead'):
+                        outcome = 'player_dead'
+                        break
+                    if _primary_down(state):
+                        three_add_kill_one_active = True
+                        outcome = _mark_primary_killed_outcome(state)
+                        break
+                    cnt_post = _live_attacker_count(state, guid)
+                    if cnt_post is not None and cnt_post > effective_burst_max_adds:
+                        outcome = defense_result = 'multiple_attackers_3plus'
+                        break
+                    if kite_ok and not _three_add_below_abort_hp(state):
+                        ctx.skill_counts['three_add_kite_succeeded'] = ctx.skill_counts.get('three_add_kite_succeeded', 0) + 1
+                        two_mob_burst_active = True
+                        three_add_kill_one_active = True
+                        ctx.deadline = max(ctx.deadline, clock() + c_cfg.two_mob_burst_extend_s)
+                        continue
+                    if _three_add_below_abort_hp(state):
+                        ctx.skill_counts['three_add_abort_low_hp'] = ctx.skill_counts.get('three_add_abort_low_hp', 0) + 1
+                        outcome = defense_result = 'three_add_abort_low_hp'
+                        break
+                    outcome = defense_result = 'multiple_attackers_3plus'
+                    break
+                else:
+                    outcome = defense_result = 'multiple_attackers_3plus'
+                    break
             # Already in Step 3 (post-Nova/Blink burst on frozen primary while total <= max_adds):
             # keep nuking primary to death unless another mob arrives, HP < retreat_low_hp_pct, or OOM!
-            _tm_dist = float(state.get('target_distance', 0.0) or 0.0)
-            _tm_still_ranged = (
-                12.0 < _tm_dist < 500.0
-                and int(state.get('health', 0) or 0) >= initial_player_hp
-            )
-            if two_mob_burst_active and total_mobs is not None and total_mobs <= max_adds:
+            elif two_mob_burst_active and total_mobs is not None and total_mobs <= max_adds:
                 pass
             elif (enable_two_mob_kite
                   and c_cfg.enable_two_mob_kite
@@ -1530,14 +1921,24 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                   and (int(state.get('level') or 0) <= 0
                        or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + c_cfg.max_target_level_delta)):
                 ctx.two_mob_kite_used = True
+                if c_cfg.dense_mob_mode:
+                    three_add_kite_attempted = True
+                    cooldowns['dense_mob_combat_kite_used'] = True
                 ctx.skill_counts['two_mob_kite_attempts'] += 1
                 ctx.skill_counts['frost_nova_attempts'] += 1
 
                 def _abort_two_mob(cur_s):
                     if _below_retreat(cur_s):
                         return True
-                    cnt_now = _resolve_attacker_count(cur_s, guid, multiple, attacker_count)
-                    return cnt_now is not None and cnt_now > max_adds
+                    cnt_now = _live_attacker_count(cur_s, guid)
+                    if cnt_now is None or cnt_now <= max_adds:
+                        return False
+                    if (three_add_mode_enabled
+                            and cnt_now <= effective_burst_max_adds
+                            and not _three_add_below_abort_hp(cur_s)
+                            and _three_add_hp_safe_to_start(cur_s)):
+                        return False
+                    return True
 
                 kite_ok, kite_reason, state, kite_rec = _execute_kite_step(
                     state,
@@ -1578,11 +1979,17 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     outcome = 'player_dead'
                     break
                 if _primary_down(state):
-                    ctx.skill_counts['two_mob_primary_kills'] += 1
-                    outcome = 'two_mob_primary_killed' if state.get('combat') else 'target_dead_or_gone'
+                    outcome = _mark_primary_killed_outcome(state)
                     break
-                cnt_post = _resolve_attacker_count(state, guid, multiple, attacker_count)
+                cnt_post = _live_attacker_count(state, guid)
                 if cnt_post is not None and cnt_post > max_adds:
+                    if three_add_mode_enabled and cnt_post <= effective_burst_max_adds and kite_ok and _three_add_hp_safe_to_start(state):
+                        ctx.skill_counts['three_add_kite_succeeded'] = ctx.skill_counts.get('three_add_kite_succeeded', 0) + 1
+                        two_mob_burst_active = True
+                        three_add_kill_one_active = True
+                        three_add_kite_attempted = True
+                        ctx.deadline = max(ctx.deadline, clock() + c_cfg.two_mob_burst_extend_s)
+                        continue
                     outcome = defense_result = 'multiple_attackers_3plus'
                     break
                 if kite_ok:
@@ -1921,8 +2328,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             break
         if state['target_guid'] != guid or state['target_dead']:
             if two_mob_burst_active:
-                ctx.skill_counts['two_mob_primary_kills'] += 1
-                outcome = 'two_mob_primary_killed' if state['combat'] else 'target_dead_or_gone'
+                outcome = _mark_primary_killed_outcome(state)
                 break
             if state['combat']:
                 sleep(0.20)
@@ -2087,6 +2493,10 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         low_hp_boundary = _effective_below_retreat(state)
         boundary = low_hp_boundary or clock() > ctx.deadline
         if boundary:
+            if three_add_kill_one_active and low_hp_boundary:
+                ctx.skill_counts['three_add_abort_low_hp'] = ctx.skill_counts.get('three_add_abort_low_hp', 0) + 1
+                outcome = defense_result = 'three_add_abort_low_hp'
+                break
             if ctx.finish_deadline is None:
                 ctx.finish_deadline = clock() + (6.0 if exec_commit_now else 5.0)
             can_finish_execute = bool(
@@ -2191,6 +2601,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         )
         if (c_cfg.melee_pushback_nova_sidestep_enabled
                 and not melee_pushback_sidestep_used
+                and not (c_cfg.dense_mob_mode and ctx.two_mob_kite_used)
                 and not kite_mode
                 and not two_mob_burst_active
                 and state.get('combat')
@@ -2296,6 +2707,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         # Nova is on CD and Blink is ready, turn along `cleared_trail` + Blink 20yd away + turn back
         # to resume Frostbolt slow + Fire Blast R3 execute instead of face-tanking.
         if (kite_mode
+                and not c_cfg.dense_mob_mode
                 and not two_mob_burst_active
                 and state.get('combat')
                 and not state.get('speed')
@@ -2372,8 +2784,9 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
 
         def _multi_abort_for_cast(t, g):
             if two_mob_burst_active:
-                cnt_now = _resolve_attacker_count(t, g, multiple, attacker_count)
-                return bool(cnt_now is not None and cnt_now > max_adds)
+                limit = effective_burst_max_adds if three_add_kill_one_active else max_adds
+                cnt_now = _live_attacker_count(t, g)
+                return bool(cnt_now is not None and cnt_now > limit)
             return bool(multiple(t, g))
 
         def can_act(t):
@@ -2396,7 +2809,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     True if two_mob_burst_active
                     else (
                         binding == guid
-                        if (require_attacker or (opening and t['combat']))
+                        if (require_attacker or (opening and t['combat'] and not (isinstance(t.get('threat'), int) and 2 <= t.get('threat') <= 3)))
                         else binding in (None, guid)
                     )
                 )
@@ -2572,8 +2985,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         )
         action, state = rot.step(state, ctx, executors)
         if two_mob_burst_active and _primary_down(state):
-            ctx.skill_counts['two_mob_primary_kills'] += 1
-            outcome = 'two_mob_primary_killed' if state.get('combat') else 'target_dead_or_gone'
+            outcome = _mark_primary_killed_outcome(state)
             break
         if action == 'continue':
             need_loop_read = False
@@ -2588,6 +3000,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             break
 
     after = state
+    if not after.get('combat') or after.get('dead'):
+        cooldowns.pop('dense_mob_combat_kite_used', None)
     if after['level'] == before['level']:
         xp_gain = max(0, after['xp'] - before['xp'])
     else:
@@ -2799,8 +3213,932 @@ def _pick_boundary_slide_heading(state, current_heading, in_bounds, *,
     return None, None
 
 
+def _normalize_escape_paths_world(escape_paths):
+    """Normalize optional `escape_paths` into `tuple[(name, tuple[(wx, wy, wz_or_None), ...])]`.
+
+    Supports both local format `{'name': ..., 'waypoints_world': [[x, y, z], ...]}` and
+    3D route library format `{'name': ..., 'waypoints': [{'xyz': [x, y, z]}, ...]}` as well
+    as raw coordinate lists. Paths with fewer than 2 finite waypoints are skipped.
+    """
+    if not escape_paths or not isinstance(escape_paths, (list, tuple)):
+        return ()
+    out = []
+    for idx, entry in enumerate(escape_paths):
+        if isinstance(entry, dict):
+            name = str(entry.get('name') or f'escape_path_{idx + 1}').strip() or f'escape_path_{idx + 1}'
+            raw_wps = entry.get('waypoints_world')
+            if not raw_wps:
+                raw_wps = entry.get('waypoints')
+        elif isinstance(entry, (list, tuple)):
+            name = f'escape_path_{idx + 1}'
+            raw_wps = entry
+        else:
+            continue
+        if not isinstance(raw_wps, (list, tuple)):
+            continue
+        pts = []
+        for item in raw_wps:
+            raw = item.get('xyz') if isinstance(item, dict) else item
+            if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+                continue
+            wx, wy = float(raw[0]), float(raw[1])
+            if not (math.isfinite(wx) and math.isfinite(wy)):
+                continue
+            if (len(raw) >= 3
+                    and isinstance(raw[2], (int, float))
+                    and not isinstance(raw[2], bool)
+                    and math.isfinite(raw[2])):
+                pts.append((wx, wy, float(raw[2])))
+            else:
+                pts.append((wx, wy, None))
+        if len(pts) >= 2:
+            out.append((name, tuple(pts)))
+    return tuple(out)
+
+
+def _max_uphill_slope_deg(world_pts):
+    """Return max uphill slope in degrees across consecutive 3D points (or None if <2 Z points)."""
+    best = None
+    for a, b in zip(world_pts[:-1], world_pts[1:]):
+        if len(a) < 3 or len(b) < 3 or a[2] is None or b[2] is None:
+            continue
+        dz = float(b[2]) - float(a[2])
+        dxy = math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
+        slope = 0.0 if dz <= 0.0 else (90.0 if dxy <= 1e-6 else math.degrees(math.atan2(dz, dxy)))
+        if best is None or slope > best:
+            best = slope
+    return round(best, 2) if best is not None else None
+
+
+def _build_retreat_waypoint_tracker(state, raw_wps, *, cur_zone, eff_reach_yd, base_heading_fn=None,
+                                    in_bounds=None, skip_first_if_close=True):
+    """Build monotonic waypoint tracker + heading_fn from a sequence of world waypoints."""
+    xy_r = zone_xy_ratio(cur_zone)
+    start_norm = xy(state)
+    min_lead_norm = yards_to_norm_radius(2.0, cur_zone)
+    wps_norm = []
+    wps_world = []
+    for wp in raw_wps:
+        if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+            continue
+        wx, wy = float(wp[0]), float(wp[1])
+        if not (math.isfinite(wx) and math.isfinite(wy)):
+            continue
+        pt_norm = world_to_zone_norm(wx, wy, cur_zone)
+        if (skip_first_if_close and not wps_norm
+                and world_dist(start_norm, pt_norm, xy_r) <= min_lead_norm
+                and len(raw_wps) > 1):
+            continue
+        if in_bounds is not None and _is_hard_danger(dict(state, pos_x=pt_norm[0], pos_y=pt_norm[1]), in_bounds):
+            return None, None, None, 'waypoint_in_hard_danger'
+        if wps_world and math.hypot(wx - wps_world[-1][0], wy - wps_world[-1][1]) <= 0.5:
+            continue
+        wps_norm.append(pt_norm)
+        if len(wp) >= 3 and wp[2] is not None and math.isfinite(float(wp[2])):
+            wps_world.append([round(wx, 2), round(wy, 2), round(float(wp[2]), 2)])
+        else:
+            wps_world.append([round(wx, 2), round(wy, 2)])
+
+    if not wps_norm:
+        return None, None, None, 'empty_waypoints'
+
+    reach_norm = yards_to_norm_radius(eff_reach_yd, cur_zone)
+    tracker = dict(
+        idx=0,
+        wps_norm=tuple(wps_norm),
+        wps_world=tuple(wps_world),
+        reach_norm=reach_norm,
+        zone=cur_zone,
+        xy_ratio=xy_r,
+    )
+
+    def _advance_tracker(cur_s):
+        pos = xy(cur_s)
+        wps = tracker['wps_norm']
+        idx = tracker['idx']
+        while idx < len(wps):
+            if world_dist(pos, wps[idx], xy_r) <= reach_norm:
+                idx += 1
+                continue
+            if idx + 1 < len(wps):
+                vx = (wps[idx + 1][0] - wps[idx][0]) / xy_r
+                vy = wps[idx + 1][1] - wps[idx][1]
+                rx = (pos[0] - wps[idx][0]) / xy_r
+                ry = pos[1] - wps[idx][1]
+                seg_d = math.hypot(vx, vy)
+                if seg_d > 1e-9 and (rx * vx + ry * vy) >= 0.0 and world_dist(pos, wps[idx + 1], xy_r) < seg_d:
+                    idx += 1
+                    continue
+            break
+        tracker['idx'] = idx
+        return pos, idx
+
+    def nav3d_heading_fn(cur_s):
+        pos, idx = _advance_tracker(cur_s)
+        wps = tracker['wps_norm']
+        if idx < len(wps):
+            return heading_to(pos, wps[idx], xy_r)
+        if base_heading_fn is not None:
+            return base_heading_fn(cur_s)
+        return None
+
+    def nav3d_active_heading(cur_s):
+        pos, idx = _advance_tracker(cur_s)
+        wps = tracker['wps_norm']
+        if idx < len(wps):
+            return heading_to(pos, wps[idx], xy_r)
+        return None
+
+    tracker['active_heading_fn'] = nav3d_active_heading
+    tracker['advance_fn'] = _advance_tracker
+    return nav3d_heading_fn, wps_world, tracker, 'ok'
+
+
+def _plan_escape_paths_3d(state, *, nav3d, escape_paths, base_heading_fn=None,
+                          in_bounds=None, timeout_s=0.30, max_slope_deg=44.0,
+                          reach_yd=7.0,
+                          max_entry_dist_yd=None,
+                          fallback_2d_max_dist_yd=None,
+                          fallback_2d_max_turn_deg=None,
+                          near_rail_dist_yd=18.0,
+                          retreat_config=None):
+    """Generic nearest-rail 3D obstacle-avoiding entry + monotonic retreat along `escape_paths`.
+
+    Runs all 3D lead-in queries inside a single daemon worker thread bounded by `timeout_s`
+    so the main combat/retreat loop is never blocked. Enforces hard physical guardrails:
+      1. Entry distance cap (`max_entry_dist_yd`, default 95 yd, overridable via `retreat_config`):
+         refuses to backtrack into distant `escape_paths` (`reason='escape_path_entry_too_far'`).
+      2. Safe 2D fallback cap: if 3D entry fails/times out, rejects long-range (`> 45 yd`) or
+         steep reverse (`> 110 deg` when not near the rail) blind 2D cuts
+         (`reason='escape_path_2d_fallback_unsafe'`).
+    """
+    t0 = time.perf_counter()
+    cur_zone = state.get('zone_hash')
+    paths = _normalize_escape_paths_world(escape_paths)
+    if not paths or not cur_zone:
+        return None, None, None
+
+    eff_max_entry_dist_yd = float(
+        max_entry_dist_yd
+        if max_entry_dist_yd is not None
+        else (
+            getattr(retreat_config, 'escape_path_max_entry_dist_yd', 95.0)
+            if retreat_config is not None
+            else 95.0
+        )
+    )
+    eff_2d_max_dist_yd = float(
+        fallback_2d_max_dist_yd
+        if fallback_2d_max_dist_yd is not None
+        else (
+            getattr(retreat_config, 'escape_path_2d_fallback_max_dist_yd', 45.0)
+            if retreat_config is not None
+            else 45.0
+        )
+    )
+    eff_2d_max_turn_deg = float(
+        fallback_2d_max_turn_deg
+        if fallback_2d_max_turn_deg is not None
+        else (
+            getattr(retreat_config, 'escape_path_2d_fallback_max_turn_deg', 110.0)
+            if retreat_config is not None
+            else 110.0
+        )
+    )
+    eff_near_rail_dist_yd = max(5.0, float(near_rail_dist_yd))
+
+    start_wx, start_wy = zone_norm_to_world(state['pos_x'], state['pos_y'], cur_zone)
+    eff_reach_yd = max(2.0, float(reach_yd))
+
+    # If already within reach of the safe terminus of any escape path, avoid backtracking.
+    nearest_end = min(
+        ((math.hypot(pts[-1][0] - start_wx, pts[-1][1] - start_wy), p_name, pts[-1]) for p_name, pts in paths),
+        key=lambda item: item[0],
+    )
+    if nearest_end[0] <= eff_reach_yd:
+        end_pt = nearest_end[2]
+        goal_out = (
+            [round(end_pt[0], 2), round(end_pt[1], 2), round(end_pt[2], 2)]
+            if end_pt[2] is not None
+            else [round(end_pt[0], 2), round(end_pt[1], 2)]
+        )
+        return None, dict(
+            attempted=False,
+            used=False,
+            reason='already_at_goal',
+            escape_path_name=nearest_end[1],
+            goal_world=goal_out,
+            plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+
+    # Gather safe candidate entry points (d_k, p_idx, k) across all escape paths.
+    all_cands = []
+    cand_map = {}
+    per_path_best = {}
+    for p_idx, (p_name, pts) in enumerate(paths):
+        end_pt = pts[-1]
+        d_end = math.hypot(end_pt[0] - start_wx, end_pt[1] - start_wy)
+        # Skip rail if any waypoint after entry is hard danger; check per-waypoint safety below.
+        for k, pt in enumerate(pts):
+            d_k = math.hypot(pt[0] - start_wx, pt[1] - start_wy)
+            # Avoid backtracking when already close to the safe terminus of this rail.
+            if k < len(pts) - 1 and d_end <= 20.0 and math.hypot(pt[0] - end_pt[0], pt[1] - end_pt[1]) > d_end + 4.0:
+                continue
+            pt_norm = world_to_zone_norm(pt[0], pt[1], cur_zone)
+            if in_bounds is not None and _is_hard_danger(dict(state, pos_x=pt_norm[0], pos_y=pt_norm[1]), in_bounds):
+                continue
+            item = (d_k, p_idx, k)
+            all_cands.append(item)
+            cand_map[(p_idx, k)] = item
+            if p_idx not in per_path_best or d_k < per_path_best[p_idx][0]:
+                per_path_best[p_idx] = item
+
+    if not all_cands:
+        return None, dict(
+            attempted=False,
+            used=False,
+            reason='no_safe_escape_candidate',
+            plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+
+    all_cands.sort(key=lambda item: (item[0], item[1], -item[2]))
+    nearest_d, nearest_p_idx, nearest_k = all_cands[0]
+    xy_r = zone_xy_ratio(cur_zone)
+    start_norm = xy(state)
+    nearest_entry_pt = paths[nearest_p_idx][1][nearest_k]
+    nearest_entry_norm = world_to_zone_norm(nearest_entry_pt[0], nearest_entry_pt[1], cur_zone)
+    nearest_entry_heading = heading_to(start_norm, nearest_entry_norm, xy_r)
+
+    # Hard physical guardrail #1: refuse to pull player back to distant escape_paths (> max_entry_dist_yd).
+    if eff_max_entry_dist_yd > 0.0 and nearest_d > eff_max_entry_dist_yd:
+        return None, dict(
+            attempted=False,
+            used=False,
+            reason='escape_path_entry_too_far',
+            escape_path_name=paths[nearest_p_idx][0],
+            entry_index=int(nearest_k),
+            nearest_entry_dist_yd=round(nearest_d, 2),
+            max_entry_dist_yd=round(eff_max_entry_dist_yd, 2),
+            nearest_entry_heading=round(nearest_entry_heading, 4),
+            plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+
+    if eff_max_entry_dist_yd > 0.0:
+        all_cands = [item for item in all_cands if item[0] <= eff_max_entry_dist_yd]
+        cand_map = {(item[1], item[2]): item for item in all_cands}
+        per_path_best = {}
+        for item in all_cands:
+            if item[1] not in per_path_best or item[0] < per_path_best[item[1]][0]:
+                per_path_best[item[1]] = item
+    ordered_cands = []
+    seen_pairs = set()
+
+    def _push_cand(p_idx, k):
+        pair = (p_idx, k)
+        if pair in cand_map and pair not in seen_pairs:
+            seen_pairs.add(pair)
+            ordered_cands.append(cand_map[pair])
+
+    _, p0, k0 = all_cands[0]
+    _push_cand(p0, k0)
+    _push_cand(p0, k0 + 1)
+    for other_item in sorted(
+        (item for pid, item in per_path_best.items() if pid != p0),
+        key=lambda item: item[0],
+    ):
+        _push_cand(other_item[1], other_item[2])
+        _push_cand(other_item[1], other_item[2] + 1)
+    for item in all_cands:
+        _push_cand(item[1], item[2])
+        if len(ordered_cands) >= 6:
+            break
+
+    # Fast path: already within 5 yd of nearest rail waypoint E_k -> directly follow rail monotonically.
+    d0 = all_cands[0][0]
+    if d0 <= 5.0:
+        p_name, pts = paths[p0]
+        rail_wps = list(pts[k0 + 1:]) if (k0 + 1 < len(pts)) else [pts[k0]]
+        fn, wps_world, tracker, tr_why = _build_retreat_waypoint_tracker(
+            state,
+            rail_wps,
+            cur_zone=cur_zone,
+            eff_reach_yd=eff_reach_yd,
+            base_heading_fn=base_heading_fn,
+            in_bounds=in_bounds,
+            skip_first_if_close=True,
+        )
+        if fn is not None:
+            end_pt = pts[-1]
+            goal_out = (
+                [round(end_pt[0], 2), round(end_pt[1], 2), round(end_pt[2], 2)]
+                if end_pt[2] is not None
+                else [round(end_pt[0], 2), round(end_pt[1], 2)]
+            )
+            info = dict(
+                attempted=True,
+                used=True,
+                reason='escape_path',
+                escape_path_name=p_name,
+                entry_index=int(k0),
+                entry_mode='on_rail',
+                lead_in_3d=False,
+                goal_world=goal_out,
+                waypoints_world=wps_world,
+                waypoint_count=len(wps_world),
+                max_slope_deg=_max_uphill_slope_deg(list(pts[k0:])),
+                exclusion_hits=0,
+                plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                waypoints_reached=0,
+            )
+            return fn, info, tracker
+
+    # Otherwise, attempt bounded 3D obstacle-avoiding rail entry inside a single worker thread.
+    nav3d_avail = False
+    if nav3d is not None:
+        try:
+            nav3d_avail = bool(nav3d.available()) if hasattr(nav3d, 'available') else True
+        except Exception:
+            nav3d_avail = False
+
+    map_id = zone_map_id(cur_zone)
+    raw_start_z = state.get('pos_z')
+    start_z = (
+        float(raw_start_z)
+        if isinstance(raw_start_z, (int, float)) and not isinstance(raw_start_z, bool) and math.isfinite(raw_start_z) and raw_start_z != 0.0
+        else None
+    )
+    eff_timeout_s = max(0.02, float(timeout_s))
+    use_query_timeout = False
+    if nav3d_avail:
+        try:
+            sig = inspect.signature(nav3d.plan_path_world)
+            if 'query_timeout' in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                use_query_timeout = True
+        except (TypeError, ValueError):
+            pass
+
+    chosen = None
+    last_fail_reason = 'unavailable' if not nav3d_avail else 'plan_failed'
+    if nav3d_avail:
+        box = {'chosen': None, 'last_reason': 'plan_failed', 'attempts': 0}
+        timed_out = threading.Event()
+
+        def _run_escape_entry():
+            for d_k, p_idx, k in ordered_cands:
+                if timed_out.is_set():
+                    return
+                rem = eff_timeout_s - (time.perf_counter() - t0)
+                if rem <= 0.015:
+                    box['last_reason'] = 'timeout'
+                    return
+                p_name, pts = paths[p_idx]
+                entry_pt = pts[k]
+                if d_k <= 5.0:
+                    rail_wps = list(pts[k + 1:]) if (k + 1 < len(pts)) else [entry_pt]
+                    box['chosen'] = dict(
+                        p_idx=p_idx,
+                        p_name=p_name,
+                        entry_idx=k,
+                        entry_mode='on_rail',
+                        lead_in_3d=False,
+                        combined=rail_wps,
+                        max_slope_deg=_max_uphill_slope_deg(list(pts[k:])),
+                        exclusion_hits=0,
+                    )
+                    return
+                eff_entry_z = entry_pt[2]
+                if eff_entry_z is None and hasattr(nav3d, 'estimate_ground_z'):
+                    base_hints = getattr(nav3d, 'DEFAULT_Z_HINTS', None)
+                    if not isinstance(base_hints, (tuple, list)):
+                        base_hints = (35.0, 20.0, 10.0, 45.0, 65.0)
+                    z_hints = ((start_z,) + tuple(base_hints)) if start_z is not None else tuple(base_hints)
+                    try:
+                        est_gz = nav3d.estimate_ground_z(
+                            entry_pt[0], entry_pt[1], map_id=map_id, z_hints=z_hints, thorough=True,
+                        )
+                    except Exception:
+                        est_gz = None
+                    if isinstance(est_gz, (int, float)) and not isinstance(est_gz, bool) and math.isfinite(est_gz):
+                        eff_entry_z = float(est_gz)
+                if eff_entry_z is None:
+                    eff_entry_z = start_z if start_z is not None else 0.0
+                eff_start_z = start_z if start_z is not None else eff_entry_z
+                if timed_out.is_set():
+                    return
+                rem = eff_timeout_s - (time.perf_counter() - t0)
+                if rem <= 0.015:
+                    box['last_reason'] = 'timeout'
+                    return
+                run_kwargs = dict(
+                    map_id=map_id,
+                    max_slope_deg=float(max_slope_deg),
+                    allow_lateral_bypass=False,
+                )
+                if use_query_timeout:
+                    run_kwargs['query_timeout'] = max(0.02, rem)
+                box['attempts'] += 1
+                try:
+                    plan = nav3d.plan_path_world(
+                        (start_wx, start_wy, eff_start_z),
+                        (entry_pt[0], entry_pt[1], eff_entry_z),
+                        **run_kwargs,
+                    )
+                except Exception as exc:
+                    box['last_reason'] = f'error:{exc}'
+                    continue
+                raw_lead = plan.get('waypoints_world') if isinstance(plan, dict) else None
+                if (not isinstance(plan, dict)
+                        or plan.get('ok') is not True
+                        or plan.get('slope_ok', True) is not True
+                        or not isinstance(raw_lead, (list, tuple))
+                        or len(raw_lead) < 2):
+                    box['last_reason'] = (
+                        plan.get('reason') if isinstance(plan, dict) and plan.get('reason') else 'plan_failed'
+                    )
+                    continue
+                lead_wps = list(raw_lead[1:])
+                # Ensure lead-in waypoints avoid hard danger boxes before accepting.
+                bad_lead = False
+                if in_bounds is not None:
+                    for wp in lead_wps:
+                        if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+                            continue
+                        w_norm = world_to_zone_norm(float(wp[0]), float(wp[1]), cur_zone)
+                        if _is_hard_danger(dict(state, pos_x=w_norm[0], pos_y=w_norm[1]), in_bounds):
+                            bad_lead = True
+                            break
+                if bad_lead:
+                    box['last_reason'] = 'waypoint_in_hard_danger'
+                    continue
+                rail_tail = list(pts[k + 1:])
+                combined = lead_wps + rail_tail
+                lead_slope = plan.get('max_slope_deg')
+                rail_slope = _max_uphill_slope_deg([lead_wps[-1]] + rail_tail) if rail_tail else None
+                eff_slope = lead_slope
+                if rail_slope is not None and (eff_slope is None or rail_slope > eff_slope):
+                    eff_slope = rail_slope
+                box['chosen'] = dict(
+                    p_idx=p_idx,
+                    p_name=p_name,
+                    entry_idx=k,
+                    entry_mode='nav3d_lead_in',
+                    lead_in_3d=True,
+                    lead_in_count=len(lead_wps),
+                    combined=combined,
+                    max_slope_deg=eff_slope,
+                    exclusion_hits=plan.get('exclusion_hits', 0),
+                )
+                return
+
+        worker = threading.Thread(target=_run_escape_entry, daemon=True)
+        worker.start()
+        worker.join(timeout=eff_timeout_s)
+        if worker.is_alive():
+            timed_out.set()
+            last_fail_reason = 'timeout'
+        else:
+            chosen = box['chosen']
+            last_fail_reason = box['last_reason']
+
+    plan_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if chosen is not None:
+        pts = paths[chosen['p_idx']][1]
+        fn, wps_world, tracker, _tr_why = _build_retreat_waypoint_tracker(
+            state,
+            chosen['combined'],
+            cur_zone=cur_zone,
+            eff_reach_yd=eff_reach_yd,
+            base_heading_fn=base_heading_fn,
+            in_bounds=in_bounds,
+            skip_first_if_close=True,
+        )
+        if fn is not None:
+            end_pt = pts[-1]
+            goal_out = (
+                [round(end_pt[0], 2), round(end_pt[1], 2), round(end_pt[2], 2)]
+                if end_pt[2] is not None
+                else [round(end_pt[0], 2), round(end_pt[1], 2)]
+            )
+            info = dict(
+                attempted=True,
+                used=True,
+                reason='escape_path',
+                escape_path_name=chosen['p_name'],
+                entry_index=int(chosen['entry_idx']),
+                entry_mode=chosen['entry_mode'],
+                lead_in_3d=bool(chosen['lead_in_3d']),
+                lead_in_count=int(chosen.get('lead_in_count', 0)),
+                goal_world=goal_out,
+                waypoints_world=wps_world,
+                waypoint_count=len(wps_world),
+                max_slope_deg=chosen.get('max_slope_deg'),
+                exclusion_hits=chosen.get('exclusion_hits', 0),
+                plan_ms=plan_ms,
+                waypoints_reached=0,
+            )
+            return fn, info, tracker
+
+    # Hard physical guardrail #2: if 3D lead-in fails/times out, allow 2D rail fallback ONLY
+    # for short, non-reversing entries; never blindly U-turn (> 110 deg when off-rail) or cut > 45 yd in 2D.
+    raw_facing = state.get('facing')
+    cur_facing = (
+        float(raw_facing) % math.tau
+        if isinstance(raw_facing, (int, float)) and not isinstance(raw_facing, bool) and math.isfinite(raw_facing)
+        else None
+    )
+    max_2d_turn_rad = math.radians(eff_2d_max_turn_deg)
+    rejected_2d = []
+    for d_k, p_idx, k in ordered_cands:
+        p_name, pts = paths[p_idx]
+        start_k = (k + 1) if (d_k <= 5.0 and k + 1 < len(pts)) else k
+        target_pt = pts[start_k]
+        if d_k > eff_2d_max_dist_yd:
+            rejected_2d.append(dict(
+                escape_path_name=p_name,
+                entry_index=int(k),
+                dist_yd=round(d_k, 2),
+                why='dist_exceeds_2d_limit',
+            ))
+            continue
+        if cur_facing is not None and d_k > eff_near_rail_dist_yd:
+            target_norm = world_to_zone_norm(target_pt[0], target_pt[1], cur_zone)
+            entry_h = heading_to(start_norm, target_norm, xy_r)
+            turn_rad = abs(angle_error(entry_h, cur_facing))
+            if turn_rad > max_2d_turn_rad:
+                rejected_2d.append(dict(
+                    escape_path_name=p_name,
+                    entry_index=int(k),
+                    dist_yd=round(d_k, 2),
+                    turn_deg=round(math.degrees(turn_rad), 1),
+                    why='reverse_turn_exceeds_2d_limit',
+                ))
+                continue
+        rail_wps = list(pts[start_k:])
+        fn, wps_world, tracker, _tr_why = _build_retreat_waypoint_tracker(
+            state,
+            rail_wps,
+            cur_zone=cur_zone,
+            eff_reach_yd=eff_reach_yd,
+            base_heading_fn=base_heading_fn,
+            in_bounds=in_bounds,
+            skip_first_if_close=True,
+        )
+        if fn is not None:
+            end_pt = pts[-1]
+            goal_out = (
+                [round(end_pt[0], 2), round(end_pt[1], 2), round(end_pt[2], 2)]
+                if end_pt[2] is not None
+                else [round(end_pt[0], 2), round(end_pt[1], 2)]
+            )
+            info = dict(
+                attempted=True,
+                used=True,
+                reason='escape_path_2d_fallback',
+                escape_path_name=p_name,
+                entry_index=int(k),
+                entry_mode='2d_fallback',
+                lead_in_3d=False,
+                fallback_reason=last_fail_reason,
+                goal_world=goal_out,
+                waypoints_world=wps_world,
+                waypoint_count=len(wps_world),
+                max_slope_deg=_max_uphill_slope_deg(list(pts[k:])),
+                exclusion_hits=0,
+                plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                waypoints_reached=0,
+            )
+            return fn, info, tracker
+
+    if rejected_2d:
+        return None, dict(
+            attempted=True,
+            used=False,
+            reason='escape_path_2d_fallback_unsafe',
+            fallback_reason=last_fail_reason,
+            fallback_2d_max_dist_yd=round(eff_2d_max_dist_yd, 2),
+            fallback_2d_max_turn_deg=round(eff_2d_max_turn_deg, 1),
+            rejected_candidates=rejected_2d,
+            plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+
+    return None, dict(
+        attempted=True,
+        used=False,
+        reason=last_fail_reason,
+        plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+    ), None
+
+
+def _plan_retreat_3d_path(state, *, nav3d, retreat_goal_world, base_heading_fn=None,
+                          in_bounds=None, timeout_s=0.30, max_slope_deg=44.0,
+                          reach_yd=7.0, escape_paths=None, retreat_config=None):
+    """Bounded single-call 3D Detour retreat planner with smooth 2D fallback.
+
+    When `escape_paths` is supplied (optional; default None preserves 100% legacy behavior),
+    plans a nearest-rail 3D obstacle-avoiding entry + monotonic rail-following retreat
+    within `timeout_s`, enforcing entry-distance and safe-2D-fallback physical guardrails.
+    Otherwise runs at most one fast `nav3d.plan_path_world(..., allow_lateral_bypass=False)`
+    call bounded by `timeout_s` (target < 0.3s).
+    """
+    if escape_paths:
+        fn, info, tracker = _plan_escape_paths_3d(
+            state,
+            nav3d=nav3d,
+            escape_paths=escape_paths,
+            base_heading_fn=base_heading_fn,
+            in_bounds=in_bounds,
+            timeout_s=timeout_s,
+            max_slope_deg=max_slope_deg,
+            reach_yd=reach_yd,
+            retreat_config=retreat_config,
+        )
+        if fn is not None:
+            return fn, info, tracker
+        if info is not None:
+            ep_reason = info.get('reason')
+            if ep_reason != 'escape_path_entry_too_far':
+                return fn, info, tracker
+            # Escape paths were rejected as too far away (> max_entry_dist_yd).
+            # Only allow falling through to 3D `retreat_goal_world` if that goal is itself
+            # nearby and does not force a steep reverse U-turn back into the mob zone.
+            cur_z = state.get('zone_hash')
+            allow_goal_3d = False
+            if nav3d is not None and retreat_goal_world is not None and cur_z:
+                try:
+                    g_raw = retreat_goal_world(state) if callable(retreat_goal_world) else retreat_goal_world
+                except Exception:
+                    g_raw = None
+                if g_raw and len(g_raw) >= 2:
+                    s_wx, s_wy = zone_norm_to_world(state['pos_x'], state['pos_y'], cur_z)
+                    g_dist = math.hypot(float(g_raw[0]) - s_wx, float(g_raw[1]) - s_wy)
+                    eff_cap = float(info.get('max_entry_dist_yd') or 95.0)
+                    raw_f = state.get('facing')
+                    if g_dist <= eff_cap:
+                        if isinstance(raw_f, (int, float)) and not isinstance(raw_f, bool) and math.isfinite(raw_f):
+                            g_norm = world_to_zone_norm(float(g_raw[0]), float(g_raw[1]), cur_z)
+                            g_h = heading_to(xy(state), g_norm, zone_xy_ratio(cur_z))
+                            max_turn = math.radians(
+                                float(getattr(retreat_config, 'escape_path_2d_fallback_max_turn_deg', 110.0))
+                                if retreat_config is not None else 110.0
+                            )
+                            allow_goal_3d = abs(angle_error(g_h, float(raw_f) % math.tau)) <= max_turn
+                        else:
+                            allow_goal_3d = True
+            if not allow_goal_3d:
+                return None, info, None
+    t0 = time.perf_counter()
+    cur_zone = state.get('zone_hash')
+    if nav3d is None or retreat_goal_world is None or not cur_zone:
+        return None, None, None
+    try:
+        goal_raw = retreat_goal_world(state) if callable(retreat_goal_world) else retreat_goal_world
+    except Exception as exc:
+        return None, dict(
+            attempted=False, used=False, reason='goal_error',
+            error=str(exc), plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+    if not goal_raw or len(goal_raw) < 2:
+        return None, dict(
+            attempted=False, used=False, reason='no_goal',
+            plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+    try:
+        avail = nav3d.available() if hasattr(nav3d, 'available') else True
+    except Exception:
+        avail = False
+    if not avail:
+        return None, dict(
+            attempted=False, used=False, reason='unavailable',
+            plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+
+    start_wx, start_wy = zone_norm_to_world(state['pos_x'], state['pos_y'], cur_zone)
+    goal_wx, goal_wy = float(goal_raw[0]), float(goal_raw[1])
+    eff_reach_yd = max(2.0, float(reach_yd))
+    if math.hypot(goal_wx - start_wx, goal_wy - start_wy) <= eff_reach_yd:
+        return None, dict(
+            attempted=False, used=False, reason='already_at_goal',
+            goal_world=[round(goal_wx, 2), round(goal_wy, 2)],
+            plan_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        ), None
+
+    map_id = zone_map_id(cur_zone)
+    raw_goal_z = goal_raw[2] if len(goal_raw) >= 3 else None
+    goal_z = (
+        float(raw_goal_z)
+        if isinstance(raw_goal_z, (int, float)) and not isinstance(raw_goal_z, bool) and math.isfinite(raw_goal_z)
+        else None
+    )
+    raw_start_z = state.get('pos_z')
+    start_z = (
+        float(raw_start_z)
+        if isinstance(raw_start_z, (int, float)) and not isinstance(raw_start_z, bool) and math.isfinite(raw_start_z) and raw_start_z != 0.0
+        else None
+    )
+    need_goal_ground_z = (
+        goal_z is None
+        or (goal_z == 0.0 and (start_z is None or abs(start_z - goal_z) > 12.0))
+    )
+
+    eff_timeout_s = max(0.02, float(timeout_s))
+    call_kwargs = dict(
+        map_id=map_id,
+        max_slope_deg=float(max_slope_deg),
+        allow_lateral_bypass=False,
+    )
+    use_query_timeout = False
+    try:
+        sig = inspect.signature(nav3d.plan_path_world)
+        if 'query_timeout' in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            use_query_timeout = True
+    except (TypeError, ValueError):
+        pass
+
+    box = {'plan': None, 'error': None, 'goal_z': goal_z}
+    timed_out = threading.Event()
+
+    def _run_plan():
+        try:
+            eff_start_z = start_z
+            eff_goal_z = goal_z
+            if need_goal_ground_z and hasattr(nav3d, 'estimate_ground_z'):
+                base_hints = getattr(nav3d, 'DEFAULT_Z_HINTS', None)
+                if not isinstance(base_hints, (tuple, list)):
+                    base_hints = (35.0, 20.0, 10.0, 45.0, 65.0)
+                z_hints = ((eff_start_z,) + tuple(base_hints)) if eff_start_z is not None else tuple(base_hints)
+                try:
+                    est_gz = nav3d.estimate_ground_z(
+                        goal_wx,
+                        goal_wy,
+                        map_id=map_id,
+                        z_hints=z_hints,
+                        thorough=True,
+                    )
+                except Exception:
+                    est_gz = None
+                if isinstance(est_gz, (int, float)) and not isinstance(est_gz, bool) and math.isfinite(est_gz):
+                    eff_goal_z = float(est_gz)
+            if eff_goal_z is None or (eff_goal_z == 0.0 and eff_start_z is not None and abs(eff_start_z - eff_goal_z) > 12.0):
+                eff_goal_z = eff_start_z if eff_start_z is not None else 0.0
+            if eff_start_z is None:
+                eff_start_z = eff_goal_z
+            box['goal_z'] = eff_goal_z
+            if timed_out.is_set():
+                return
+            run_kwargs = dict(call_kwargs)
+            if use_query_timeout:
+                run_kwargs['query_timeout'] = max(0.02, eff_timeout_s - (time.perf_counter() - t0))
+            box['plan'] = nav3d.plan_path_world(
+                (start_wx, start_wy, eff_start_z),
+                (goal_wx, goal_wy, eff_goal_z),
+                **run_kwargs,
+            )
+        except Exception as exc:
+            box['error'] = exc
+
+    worker = threading.Thread(target=_run_plan, daemon=True)
+    worker.start()
+    worker.join(timeout=eff_timeout_s)
+    plan_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    resolved_goal_z = box.get('goal_z')
+    goal_world_out = (
+        [round(goal_wx, 2), round(goal_wy, 2), round(float(resolved_goal_z), 2)]
+        if isinstance(resolved_goal_z, (int, float)) and not isinstance(resolved_goal_z, bool) and math.isfinite(resolved_goal_z)
+        else [round(goal_wx, 2), round(goal_wy, 2)]
+    )
+    if worker.is_alive():
+        timed_out.set()
+        return None, dict(
+            attempted=True, used=False, reason='timeout',
+            goal_world=goal_world_out,
+            plan_ms=plan_ms,
+        ), None
+    if box['error'] is not None:
+        return None, dict(
+            attempted=True, used=False, reason='error',
+            error=str(box['error']),
+            goal_world=goal_world_out,
+            plan_ms=plan_ms,
+        ), None
+
+    plan = box['plan']
+    raw_wps = plan.get('waypoints_world') if isinstance(plan, dict) else None
+    if (not isinstance(plan, dict)
+            or plan.get('ok') is not True
+            or plan.get('slope_ok', True) is not True
+            or not isinstance(raw_wps, (list, tuple))
+            or len(raw_wps) < 2):
+        return None, dict(
+            attempted=True, used=False,
+            reason=(plan.get('reason') if isinstance(plan, dict) and plan.get('reason') else 'plan_failed'),
+            goal_world=goal_world_out,
+            max_slope_deg=(plan.get('max_slope_deg') if isinstance(plan, dict) else None),
+            exclusion_hits=(plan.get('exclusion_hits') if isinstance(plan, dict) else None),
+            plan_ms=plan_ms,
+        ), None
+
+    xy_r = zone_xy_ratio(cur_zone)
+    start_norm = xy(state)
+    min_lead_norm = yards_to_norm_radius(2.0, cur_zone)
+    wps_norm = []
+    wps_world = []
+    for wp in raw_wps[1:]:
+        if not isinstance(wp, (list, tuple)) or len(wp) < 2:
+            continue
+        wx, wy = float(wp[0]), float(wp[1])
+        if not (math.isfinite(wx) and math.isfinite(wy)):
+            continue
+        pt_norm = world_to_zone_norm(wx, wy, cur_zone)
+        if not wps_norm and world_dist(start_norm, pt_norm, xy_r) <= min_lead_norm and len(raw_wps) > 2:
+            continue
+        if in_bounds is not None and _is_hard_danger(dict(state, pos_x=pt_norm[0], pos_y=pt_norm[1]), in_bounds):
+            return None, dict(
+                attempted=True, used=False, reason='waypoint_in_hard_danger',
+                goal_world=goal_world_out,
+                plan_ms=plan_ms,
+            ), None
+        wps_norm.append(pt_norm)
+        wps_world.append([round(wx, 2), round(wy, 2), round(float(wp[2]), 2)] if len(wp) >= 3 else [round(wx, 2), round(wy, 2)])
+
+    if not wps_norm:
+        return None, dict(
+            attempted=True, used=False, reason='empty_waypoints',
+            goal_world=goal_world_out,
+            plan_ms=plan_ms,
+        ), None
+
+    reach_norm = yards_to_norm_radius(eff_reach_yd, cur_zone)
+    tracker = dict(
+        idx=0,
+        wps_norm=tuple(wps_norm),
+        wps_world=tuple(wps_world),
+        reach_norm=reach_norm,
+        zone=cur_zone,
+        xy_ratio=xy_r,
+    )
+
+    def _advance_tracker(cur_s):
+        pos = xy(cur_s)
+        wps = tracker['wps_norm']
+        idx = tracker['idx']
+        while idx < len(wps):
+            if world_dist(pos, wps[idx], xy_r) <= reach_norm:
+                idx += 1
+                continue
+            if idx + 1 < len(wps):
+                vx = (wps[idx + 1][0] - wps[idx][0]) / xy_r
+                vy = wps[idx + 1][1] - wps[idx][1]
+                rx = (pos[0] - wps[idx][0]) / xy_r
+                ry = pos[1] - wps[idx][1]
+                seg_d = math.hypot(vx, vy)
+                if seg_d > 1e-9 and (rx * vx + ry * vy) >= 0.0 and world_dist(pos, wps[idx + 1], xy_r) < seg_d:
+                    idx += 1
+                    continue
+            break
+        tracker['idx'] = idx
+        return pos, idx
+
+    def nav3d_heading_fn(cur_s):
+        pos, idx = _advance_tracker(cur_s)
+        wps = tracker['wps_norm']
+        if idx < len(wps):
+            return heading_to(pos, wps[idx], xy_r)
+        if base_heading_fn is not None:
+            return base_heading_fn(cur_s)
+        return None
+
+    def nav3d_active_heading(cur_s):
+        pos, idx = _advance_tracker(cur_s)
+        wps = tracker['wps_norm']
+        if idx < len(wps):
+            return heading_to(pos, wps[idx], xy_r)
+        return None
+
+    tracker['active_heading_fn'] = nav3d_active_heading
+    tracker['advance_fn'] = _advance_tracker
+    info = dict(
+        attempted=True,
+        used=True,
+        reason='ok',
+        goal_world=goal_world_out,
+        waypoints_world=wps_world,
+        waypoint_count=len(wps_norm),
+        max_slope_deg=plan.get('max_slope_deg'),
+        exclusion_hits=plan.get('exclusion_hits', 0),
+        plan_ms=plan_ms,
+        waypoints_reached=0,
+    )
+    return nav3d_heading_fn, info, tracker
+
+
 def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       blink_tracker=None, escape_pipeline=None,
+                      ice_barrier_tracker=None, mana_shield_tracker=None,
+                      session_cooldowns=None,
                       heading_fn=None, in_bounds=None, allow_nova=None,
                       nova_require_close=True,
                       cleared_trail=None, avoid_forward_facing=None,
@@ -2812,6 +4150,10 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
                       cross_water_to_westfall=True,
                       retreat_config=None,
+                      nav3d=None, retreat_goal_world=None,
+                      escape_paths=None,
+                      retreat_nav_timeout_s=0.30,
+                      retreat_nav_waypoint_reach_yd=7.0,
                       clock=time.monotonic, sleep=time.sleep,
                       lease_type=TimedKey):
     """Single-turn forward escape driven by a pluggable `EscapePipeline` (`frost_nova`, `blink`, ...).
@@ -2825,8 +4167,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
          (e.g. `blink` forward 20 yards along the safe escape heading; never blindly into
          pursuers or hard danger).
       5. Hold `W` continuously until `ForwardEscape` confirms >= 3 advancing out-of-combat
-         frames over >= 2s, running `'while_running'` modules (reactive Nova / refreshed Blink)
-         and sliding along open tangents (<= 90 deg) on soft boundaries.
+         frames over >= 2s, running `'while_running'` modules (reactive Nova / refreshed Blink /
+         non-blocking Ice Barrier + low-HP Mana Shield refresh) and sliding along open
+         tangents (<= 90 deg) on soft boundaries.
     """
     prev_retreating = None
     if cleared_trail is not None and hasattr(cleared_trail, 'retreating'):
@@ -2841,6 +4184,9 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             nova_tracker=nova_tracker,
             blink_tracker=blink_tracker,
             escape_pipeline=escape_pipeline,
+            ice_barrier_tracker=ice_barrier_tracker,
+            mana_shield_tracker=mana_shield_tracker,
+            session_cooldowns=session_cooldowns,
             heading_fn=heading_fn,
             in_bounds=in_bounds,
             allow_nova=allow_nova,
@@ -2859,6 +4205,11 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             westfall_dry_x=westfall_dry_x,
             cross_water_to_westfall=cross_water_to_westfall,
             retreat_config=retreat_config,
+            nav3d=nav3d,
+            retreat_goal_world=retreat_goal_world,
+            escape_paths=escape_paths,
+            retreat_nav_timeout_s=retreat_nav_timeout_s,
+            retreat_nav_waypoint_reach_yd=retreat_nav_waypoint_reach_yd,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -2870,6 +4221,8 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
 
 def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                             blink_tracker=None, escape_pipeline=None,
+                            ice_barrier_tracker=None, mana_shield_tracker=None,
+                            session_cooldowns=None,
                             heading_fn=None, in_bounds=None, allow_nova=None,
                             nova_require_close=True,
                             cleared_trail=None, avoid_forward_facing=None,
@@ -2881,6 +4234,10 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                             westfall_dry_x=WESTFALL_EAST_DRY_LAND_X,
                             cross_water_to_westfall=True,
                             retreat_config=None,
+                            nav3d=None, retreat_goal_world=None,
+                            escape_paths=None,
+                            retreat_nav_timeout_s=0.30,
+                            retreat_nav_waypoint_reach_yd=7.0,
                             clock=time.monotonic, sleep=time.sleep,
                             lease_type=TimedKey):
     r_cfg = retreat_config or RetreatPolicyConfig()
@@ -2898,20 +4255,37 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
         )
     tracker = nova_tracker or NovaTracker(bar.nova_cooldown_s)
     b_tracker = blink_tracker or BlinkTracker(bar.blink_cooldown_s)
+    if ice_barrier_tracker is not None:
+        ib_tracker = ice_barrier_tracker
+    elif isinstance(session_cooldowns, dict):
+        ib_tracker = session_cooldowns.setdefault('ice_barrier', SkillCooldownTracker(bar.ice_barrier_cooldown_s))
+    else:
+        ib_tracker = SkillCooldownTracker(bar.ice_barrier_cooldown_s)
+    if mana_shield_tracker is not None:
+        ms_tracker = mana_shield_tracker
+    elif isinstance(session_cooldowns, dict):
+        ms_tracker = session_cooldowns.setdefault('mana_shield', SkillCooldownTracker(10.0))
+    else:
+        ms_tracker = SkillCooldownTracker(10.0)
     pipeline = escape_pipeline or build_escape_pipeline(bar)
     retreat_start_hp = state.get('health', 0)
     rec = dict(
         before=state,
         nova=None,
         blink=None,
+        ice_barrier=None,
+        mana_shield=None,
         blink_events=[],
         blink_count=0,
         blink_zero_disp_rotations=[],
         escape_pipeline=pipeline.names(),
         escape_skills=[],
+        gcd_deferred_skills=[],
         turned=None,
         motion=[],
         boundary_slides=[],
+        dynamic_heading_turns=[],
+        nav3d_retreat=None,
         combat_exit_passed=False,
         stalled=False,
         frame_read_stats=dict(
@@ -2942,6 +4316,11 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
         nova_require_close=nova_require_close,
         retreat_start_hp=retreat_start_hp,
         current_heading=None,
+        gcd_deferred=rec['gcd_deferred_skills'],
+        ice_barrier_key=bar.ice_barrier_key,
+        ice_barrier_spell=bar.ice_barrier_spell,
+        ice_barrier_min_mana=bar.ice_barrier_min_mana,
+        mana_shield_hp_pct=bar.mana_shield_hp_pct,
     )
 
     def _forward_blink_safe(cur_s, heading):
@@ -2999,15 +4378,53 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
             lease_type=lease_type,
         )
 
+    def _exec_esc_ice_barrier(cur_s, spec):
+        return try_hotkey_retreat_shield(
+            cur_s,
+            read=read,
+            send=send,
+            allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+            key=spec.key,
+            spell_id=spec.spell_id,
+            buff_field='ice_barrier',
+            tracker=ib_tracker,
+            min_mana=spec.min_mana,
+            failed_backoff_s=spec.failed_backoff_s,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+
+    def _exec_esc_mana_shield(cur_s, spec):
+        return try_hotkey_retreat_shield(
+            cur_s,
+            read=read,
+            send=send,
+            allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+            key=spec.key,
+            spell_id=spec.spell_id,
+            buff_field='mana_shield',
+            tracker=ms_tracker,
+            min_mana=spec.min_mana,
+            failed_backoff_s=spec.failed_backoff_s,
+            clock=clock,
+            sleep=sleep,
+            lease_type=lease_type,
+        )
+
     esc_executors = dict(
         clock=clock,
         running=running,
         nova_tracker=tracker,
         blink_tracker=b_tracker,
+        ice_barrier_tracker=ib_tracker,
+        mana_shield_tracker=ms_tracker,
         melee_threat=_melee_threat_for_nova,
         forward_safe=_forward_blink_safe,
         frost_nova=_exec_esc_nova,
         blink=_exec_esc_blink,
+        ice_barrier=_exec_esc_ice_barrier,
+        mana_shield=_exec_esc_mana_shield,
     )
 
     def _record_escape_events(events):
@@ -3024,6 +4441,10 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                 rec['blink_events'].append(clean)
                 if ev.get('succeeded'):
                     rec['blink_count'] += 1
+            elif ev['skill'] == 'ice_barrier':
+                rec['ice_barrier'] = ev.get('raw') or clean
+            elif ev['skill'] == 'mana_shield':
+                rec['mana_shield'] = ev.get('raw') or clean
 
     pre_evs, state = pipeline.run_phase('pre_turn', state, esc_ctx, esc_executors)
     _record_escape_events(pre_evs)
@@ -3033,18 +4454,47 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
 
     plan = ForwardEscape(state['facing'], clock(), budget=max_run_s)
     before_facing = float(state.get('facing', 0.0) or 0.0) % math.tau
+    nav3d_heading_fn, nav3d_info, nav3d_tracker = _plan_retreat_3d_path(
+        state,
+        nav3d=nav3d,
+        retreat_goal_world=retreat_goal_world,
+        base_heading_fn=heading_fn,
+        in_bounds=in_bounds,
+        timeout_s=retreat_nav_timeout_s,
+        reach_yd=retreat_nav_waypoint_reach_yd,
+        escape_paths=escape_paths,
+        retreat_config=r_cfg,
+    )
+    if nav3d_info is not None:
+        rec['nav3d_retreat'] = nav3d_info
+    eff_heading_fn = nav3d_heading_fn if nav3d_heading_fn is not None else heading_fn
     if prev_escape_heading is None and cleared_trail is not None:
         _last_h = getattr(cleared_trail, 'last_retreat_heading', None)
         _last_at = getattr(cleared_trail, 'last_retreat_at', None)
         if _last_h is not None and _last_at is not None and (clock() - _last_at) <= 20.0:
             prev_escape_heading = _last_h
     use_smart_retreat = (cleared_trail is not None) or (avoid_forward_facing is True) or (retreat_config is not None and r_cfg.avoid_forward_facing)
-    if use_smart_retreat:
+    nav3d_directed = nav3d_heading_fn(state) if nav3d_heading_fn is not None else None
+    if nav3d_heading_fn is not None and nav3d_directed is not None:
+        # C1-10: Once 3D Detour produces a verified wall/slope-avoiding retreat path,
+        # NEVER allow legacy 2D `choose_safe_retreat_decision` (`safe_rear_turn`) to
+        # overwrite `plan.target` and drive the character uphill off the 3D path.
+        directed = float(nav3d_directed) % math.tau
+        plan.target = directed
+        rec['retreat_mode'] = 'nav3d_retreat'
+        rec['retreat_reason'] = (
+            'escape_path'
+            if isinstance(nav3d_info, dict) and nav3d_info.get('escape_path_name')
+            else 'nav3d_path'
+        )
+        rec['retreat_anchor'] = None
+        rec['retreat_river_bank'] = None
+    elif use_smart_retreat:
         dec = choose_safe_retreat_decision(
             state,
             cleared_trail=cleared_trail,
             in_bounds=in_bounds,
-            fallback_heading_fn=heading_fn,
+            fallback_heading_fn=eff_heading_fn,
             attempt=retreat_attempt,
             prev_heading=prev_escape_heading,
             avoid_forward_facing=(r_cfg.avoid_forward_facing if avoid_forward_facing is None else bool(avoid_forward_facing)),
@@ -3058,10 +4508,34 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
         rec['retreat_anchor'] = dec['anchor']
         rec['retreat_river_bank'] = dec['river_bank']
     else:
-        directed = heading_fn(state) if heading_fn is not None else None
+        directed = eff_heading_fn(state) if eff_heading_fn is not None else None
         if directed is not None:
             plan.target = directed
         rec['retreat_mode'] = 'directed' if directed is not None else 'opposite'
+    # C3-5 anti-reversal guardrail: when `escape_paths` was rejected because the character has
+    # already escaped far away (`escape_path_entry_too_far`), do NOT let a distant fallback
+    # escape anchor execute a >110 deg U-turn back toward the rejected escape_path / mob zone.
+    if (nav3d_heading_fn is None
+            and isinstance(nav3d_info, dict)
+            and nav3d_info.get('reason') == 'escape_path_entry_too_far'):
+        rej_entry_h = nav3d_info.get('nearest_entry_heading')
+        max_rev_rad = math.radians(getattr(r_cfg, 'escape_path_2d_fallback_max_turn_deg', 110.0))
+        ref_heading = (prev_escape_heading % math.tau) if prev_escape_heading is not None else before_facing
+        if (abs(angle_error(plan.target % math.tau, ref_heading)) > max_rev_rad
+                and (rej_entry_h is None or abs(angle_error(plan.target % math.tau, float(rej_entry_h) % math.tau)) <= 1.35)):
+            xy_r = zone_xy_ratio(state.get('zone_hash'))
+            safe_cont = None
+            for delta in (0.0, 0.35, -0.35, 0.70, -0.70, 1.05, -1.05):
+                cand_h = (ref_heading + delta) % math.tau
+                if not _ray_hits_hard_danger(state, cand_h, in_bounds, xy_ratio=xy_r):
+                    safe_cont = cand_h
+                    break
+            if safe_cont is not None:
+                rec['heading_clamped_from'] = plan.target
+                plan.target = safe_cont
+                directed = safe_cont
+                rec['retreat_mode'] = 'continue_away'
+                rec['retreat_reason'] = 'escape_path_entry_too_far_no_reversal'
     if prev_escape_heading is not None and max_turn_rad is not None:
         delta = angle_error(plan.target % math.tau, prev_escape_heading % math.tau)
         if abs(delta) > max_turn_rad:
@@ -3085,6 +4559,13 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
     rec['target_heading'] = current_heading
     rec['final_heading'] = current_heading
     rec['directed'] = directed is not None
+
+    # C1-8: Unconditionally refresh telemetry after _plan_retreat_3d_path before turn_and_confirm
+    # (and any key input) so foreground observation freshness never expires (>0.7s).
+    state = read()
+    if state['dead'] or not running():
+        rec['after'] = state
+        return rec
 
     confirmed, pulses = turn_and_confirm(
         current_heading,
@@ -3195,6 +4676,24 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
     westfall_dry_land = False
     shore_push_cap_reached = False
     water_corridor_active = False
+    heading_fn_active = (
+        eff_heading_fn is not None
+        and rec.get('retreat_mode') in ('directed', 'safe_fallback', 'nav3d_directed', 'nav3d_retreat')
+    )
+    last_directed_heading = (
+        (float(directed) % math.tau)
+        if (heading_fn_active and directed is not None)
+        else None
+    )
+    dynamic_heading_turns = 0
+    max_dynamic_heading_turns = (
+        max(8, len(nav3d_tracker['wps_norm']) + 4)
+        if nav3d_tracker is not None
+        else 8
+    )
+    last_dynamic_turn_at = -1e9
+    heading_turn_threshold_rad = 0.35
+    heading_turn_max_reversal_rad = 2.6
 
     while running() and not state['dead']:
         remaining_s = max(0.0, plan.deadline - clock())
@@ -3264,7 +4763,7 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                                     state,
                                     current_heading,
                                     in_bounds,
-                                    heading_fn=heading_fn,
+                                    heading_fn=eff_heading_fn,
                                     anchor_heading=anchor_heading,
                                     max_turn=max_turn_rad if max_turn_rad is not None else math.pi / 2,
                                     allow_soft_continue=True,
@@ -3288,7 +4787,7 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                                         state,
                                         current_heading,
                                         in_bounds,
-                                        heading_fn=heading_fn,
+                                        heading_fn=eff_heading_fn,
                                         anchor_heading=anchor_heading,
                                         max_turn=max_turn_rad if max_turn_rad is not None else math.pi / 2,
                                         allow_soft_continue=True,
@@ -3309,7 +4808,7 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                                 state,
                                 current_heading,
                                 in_bounds,
-                                heading_fn=heading_fn,
+                                heading_fn=eff_heading_fn,
                                 anchor_heading=anchor_heading,
                                 max_turn=max_turn_rad if max_turn_rad is not None else math.pi / 2,
                                 allow_soft_continue=entered_bounds,
@@ -3357,6 +4856,44 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                                 delta_rad=round(rot_delta, 4),
                             ))
                             break
+                if (heading_fn_active
+                        and state.get('combat')
+                        and dynamic_heading_turns < max_dynamic_heading_turns
+                        and (clock() - last_dynamic_turn_at) >= 0.25):
+                    desired_h = eff_heading_fn(state)
+                    if desired_h is not None:
+                        desired_h = float(desired_h) % math.tau
+                        delta_cur = abs(angle_error(desired_h, current_heading))
+                        deflected = bool(boundary_slides > 0 or rec['blink_zero_disp_rotations'])
+                        delta_prev_dir = (
+                            abs(angle_error(desired_h, last_directed_heading))
+                            if last_directed_heading is not None
+                            else delta_cur
+                        )
+                        eff_turn_thresh = (
+                            0.22
+                            if (nav3d_tracker is not None and nav3d_tracker['idx'] < len(nav3d_tracker['wps_norm']))
+                            else heading_turn_threshold_rad
+                        )
+                        turn_probe_dists = (
+                            (
+                                yards_to_norm_radius(8.0, cur_zone),
+                                yards_to_norm_radius(16.0, cur_zone),
+                                yards_to_norm_radius(24.0, cur_zone),
+                            )
+                            if cur_zone
+                            else (0.004, 0.008, 0.012)
+                        )
+                        if (delta_cur >= eff_turn_thresh
+                                and not (dynamic_heading_turns > 0 and delta_cur > heading_turn_max_reversal_rad)
+                                and (not deflected or delta_prev_dir >= eff_turn_thresh)
+                                and not _ray_hits_hard_danger(
+                                    state, desired_h, in_bounds, xy_ratio=xy_ratio, dists=turn_probe_dists
+                                )):
+                            slide_heading = desired_h
+                            slide_mode = 'heading_fn_turn'
+                            last_directed_heading = desired_h
+                            break
                 if clock() - motion_at > 0.75:
                     if abs(state['pos_x'] - motion_anchor['pos_x']) + abs(state['pos_y'] - motion_anchor['pos_y']) < 0.00004:
                         rec['collision'] = state
@@ -3386,17 +4923,29 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                     motion_at = clock()
 
         if slide_heading is not None and running() and not state['dead'] and state['combat']:
-            boundary_slides += 1
             prev_h = current_heading
             turn_delta = angle_error(slide_heading, prev_h)
-            rec['boundary_slides'].append(dict(
-                slide=boundary_slides,
-                mode=slide_mode,
-                from_heading=prev_h,
-                to_heading=slide_heading,
-                turn_rad=turn_delta,
-                pos=list(xy(state)),
-            ))
+            if slide_mode == 'heading_fn_turn':
+                dynamic_heading_turns += 1
+                last_dynamic_turn_at = clock()
+                rec['dynamic_heading_turns'].append(dict(
+                    turn=dynamic_heading_turns,
+                    mode=slide_mode,
+                    from_heading=prev_h,
+                    to_heading=slide_heading,
+                    turn_rad=turn_delta,
+                    pos=list(xy(state)),
+                ))
+            else:
+                boundary_slides += 1
+                rec['boundary_slides'].append(dict(
+                    slide=boundary_slides,
+                    mode=slide_mode,
+                    from_heading=prev_h,
+                    to_heading=slide_heading,
+                    turn_rad=turn_delta,
+                    pos=list(xy(state)),
+                ))
             if abs(angle_error(slide_heading, state['facing'])) > 0.12:
                 confirmed, slide_pulses = turn_and_confirm(
                     slide_heading,
@@ -3465,6 +5014,10 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
     state = read()
     rec['after'] = state
     rec['final_heading'] = current_heading
+    if nav3d_tracker is not None and isinstance(rec.get('nav3d_retreat'), dict):
+        if state.get('zone_hash') == nav3d_tracker.get('zone') and callable(nav3d_tracker.get('advance_fn')):
+            nav3d_tracker['advance_fn'](state)
+        rec['nav3d_retreat']['waypoints_reached'] = int(nav3d_tracker.get('idx', 0))
     rec['stalled'] = bool(rec.get('collision'))
     if cleared_trail is not None:
         if state.get('combat') and not state.get('dead'):
@@ -3491,6 +5044,8 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                 break
             sleep(0.10)
         rec['after'] = state
+    if session_cooldowns is not None and (not state.get('combat') or state.get('dead')):
+        session_cooldowns.pop('dense_mob_combat_kite_used', None)
     return rec
 
 
@@ -3602,6 +5157,54 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
         sleep=sleep,
     )
 
+    def _known_live_attackers(s, killed_guids):
+        eff_s = _mask_killed_attacker_state(s, killed_guids)
+        live = set()
+        cnt_owner = getattr(attacker_count, '__self__', None) if attacker_count is not None else None
+        mul_owner = getattr(multiple, '__self__', None) if multiple is not None else None
+        owner = cnt_owner if cnt_owner is not None else mul_owner
+        if owner is not None:
+            active_fn = getattr(owner, 'active_attackers', None)
+            if callable(active_fn):
+                live.update(active_fn(eff_s, None))
+        att_g = eff_s.get('attacker_guid', ZERO)
+        att_ser = eff_s.get('attacker_serial')
+        ignored_ser = getattr(owner, '_ignored_attacker_serial', None) if owner is not None else None
+        if (att_g and att_g != ZERO
+                and att_g not in killed_guids
+                and att_ser
+                and att_ser != ignored_ser
+                and (eff_s['game_ms'] - eff_s.get('attacker_at', 0)) % (1 << 32) <= 2500):
+            live.add(att_g)
+        if eff_s.get('target_dead'):
+            t_dead_g = eff_s.get('target_guid', ZERO)
+            if t_dead_g and t_dead_g != ZERO:
+                live.discard(t_dead_g)
+        live -= killed_guids
+        live.discard(ZERO)
+        return live
+
+    def _allow_multi_bind(s, g, *, killed_guids=None):
+        cnt = _resolve_attacker_count(
+            s,
+            g,
+            multiple,
+            attacker_count,
+            recently_killed_guids=killed_guids if killed_guids is not None else recently_killed_guids,
+        )
+        if cnt is not None and cnt <= 1:
+            return True
+        if not (enable_two_mob_kite and c_cfg.enable_two_mob_kite and cnt is not None):
+            return False
+        if cnt <= c_cfg.max_adds_to_fight:
+            return True
+        if c_cfg.three_add_nova_kill_one_then_retreat and cnt <= c_cfg.three_add_max_attackers:
+            mhp = int(s.get('max_health') or 0)
+            hp_ok = mhp > 0 and int(s.get('health') or 0) * 100 >= int(c_cfg.three_add_min_hp_pct) * mhp
+            mp_ok = int(s.get('power') or 0) >= int(c_cfg.three_add_min_mana)
+            return bool(hp_ok and mp_ok)
+        return False
+
     while running() and clock() < (bound_grace_deadline if bound_grace_deadline is not None else deadline):
         if state['player_guid'] != player:
             return state, None, 'identity_changed'
@@ -3630,15 +5233,12 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                 and state.get('attacker_serial')
                 and (state['game_ms'] - state.get('attacker_at', 0)) % (1 << 32) <= 2500
             )
-            known = bound or (incoming if recent else None)
-            if known and multiple(state, known):
-                allow_two_mob_bind = bool(
-                    enable_two_mob_kite
-                    and c_cfg.enable_two_mob_kite
-                    and attacker_count is not None
-                    and attacker_count(state, known) <= c_cfg.max_adds_to_fight
-                )
-                if not allow_two_mob_bind:
+            known_live = _known_live_attackers(state, killed_set)
+            known = bound or (incoming if recent else (next(iter(known_live)) if known_live else None))
+            if known and _has_multiple_live_attackers(
+                state, known, multiple, attacker_count, recently_killed_guids=killed_set
+            ):
+                if not _allow_multi_bind(state, known, killed_guids=killed_set):
                     return state, None, 'multiple_attackers'
             if bound:
                 if not wilderness_counterattack_target(
@@ -3671,17 +5271,29 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
             #      high HP (>= 80%) once multiple-attackers and recently-killed GUID conflicts are
             #      explicitly excluded (fixes full-HP `patrol_after_fight` binding_timeout).
             # Explicit low threat (0 or 1) still NEVER fast-binds.
+            # Guard against bystander Tab targets (WowProbeLive.lua falls back to
+            # UnitThreatSituation("player")==3 on non-aggroed units): when known live
+            # attackers exist and target is not among them (and not attacking player),
+            # skip fast-bind completely so we neither count the bystander as an attacker
+            # nor pull it, and keep Tabbing for the real attacker.
             t_guid = state.get('target_guid', ZERO)
+            is_bystander = bool(
+                known_live
+                and t_guid != ZERO
+                and t_guid not in known_live
+                and not state.get('target_attacking_player')
+            )
             threat_val = state.get('threat', 0)
             max_hp = int(state.get('max_health') or 0)
             hp_high = max_hp > 0 and int(state.get('health') or 0) * 100 >= max_hp * 80
             is_threat_locked = isinstance(threat_val, int) and 2 <= threat_val <= 3
             is_threat_unknown = isinstance(threat_val, int) and threat_val == 255
-            if (hp_high
+            if (not is_bystander
+                    and hp_high
                     and state.get('target_exists', True)
                     and t_guid != ZERO
                     and t_guid not in killed_set
-                    and (not recent or incoming == t_guid)
+                    and (not recent or incoming == t_guid or t_guid in known_live)
                     and state.get('spell_range') == 1
                     and (is_threat_locked or is_threat_unknown)
                     and wilderness_counterattack_target(
@@ -3692,15 +5304,11 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                         target_max_hp=target_max_hp,
                         combat_config=c_cfg,
                     )):
-                if multiple(state, t_guid):
+                if _has_multiple_live_attackers(
+                    state, t_guid, multiple, attacker_count, recently_killed_guids=killed_set
+                ):
                     if is_threat_locked:
-                        allow_two_mob_bind = bool(
-                            enable_two_mob_kite
-                            and c_cfg.enable_two_mob_kite
-                            and attacker_count is not None
-                            and attacker_count(state, t_guid) <= c_cfg.max_adds_to_fight
-                        )
-                        if not allow_two_mob_bind:
+                        if not _allow_multi_bind(state, t_guid, killed_guids=killed_set):
                             return state, None, 'multiple_attackers'
                     else:
                         # For THREAT_UNKNOWN (255) solo fallback, strictly exclude multi-mob.
@@ -3792,6 +5400,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   combat_config=None, retreat_config=None,
                   max_hp_cap=None, max_level_delta=None, target_max_hp=None,
                   recently_killed_guids=None,
+                  nav3d=None, retreat_goal_world=None,
+                  escape_paths=None,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
 
@@ -3865,11 +5475,13 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             attacker_count=attacker_count,
             cleared_trail=cleared_trail,
             in_bounds=in_bounds,
+            kite_heading_fn=heading_fn if c_cfg.three_add_nova_kill_one_then_retreat else None,
             enable_two_mob_kite=enable_two_mob_kite,
             kite_mode=kite_mode,
             combat_config=c_cfg,
             retreat_config=r_cfg,
             session_cooldowns=session_cooldowns,
+            recently_killed_guids=recently_killed_guids,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -3888,6 +5500,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             nova_tracker=nova_tracker,
             blink_tracker=blink_tracker,
             escape_pipeline=escape_pipeline,
+            session_cooldowns=session_cooldowns,
             heading_fn=heading_fn,
             in_bounds=in_bounds,
             allow_nova=r_cfg.allow_nova,
@@ -3899,6 +5512,9 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             max_run_s=max_run_s,
             cross_water_to_westfall=cross_water_to_westfall,
             retreat_config=r_cfg,
+            nav3d=nav3d,
+            retreat_goal_world=retreat_goal_world,
+            escape_paths=escape_paths,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -3927,7 +5543,9 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
         running=running,
         recheck=lambda s: wilderness_actionable_attacker(
             s,
-            multiple,
+            lambda s2, g2: _has_multiple_live_attackers(
+                s2, g2, multiple, attacker_count, recently_killed_guids=recently_killed_guids
+            ),
             retreat_low_hp_pct=eff_acq_hp_pct,
             max_hp_cap=max_hp_cap,
             max_level_delta=max_level_delta,

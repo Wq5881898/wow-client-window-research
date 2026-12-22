@@ -12,22 +12,27 @@ stack with composable functions that:
   5. Log out safely via UI menu buttons (`MainMenuMicroButton` -> `GameMenuButtonLogout`),
      never pressing Esc on fullscreen or login screens.
 """
+from collections.abc import Sequence
 import inspect
 import math
+import os
+from pathlib import Path
 import time
 
 from client_ambush_response import AmbushResponse
 from client_forward_escape import angle_error
 from client_frame_guard import FrameGuard
-from client_live_state import name_hash
+from client_live_state import decode as decode_live_telemetry, name_hash
 from client_read_fresh import find_logout_button, game_menu_open
 from client_resurrection import accept_once
 from client_survival_watch import SurvivalWatch
 from client_timed_key import TimedKey
 
-from .combat import NovaTracker, ensure_frost_armor, handle_ambush, retreat_with_nova
+from .combat import NovaTracker, ensure_frost_armor, ensure_ice_barrier, handle_ambush, retreat_with_nova
 from .constants import (
+    ELWYNN_XY_RATIO,
     ActionBarConfig,
+    DEFAULT_TELEMETRY_ROWS,
     DUSKWOOD_XY_RATIO,
     HASH_STATIC_POPUP_BUTTON1,
     HASH_ZONE_DUSKWOOD,
@@ -38,6 +43,8 @@ from .constants import (
     SCREEN_MENU_RETURN_BUTTON,
     VK_RETURN,
     VK_W,
+    ZERO_GUID,
+    yards_to_norm_radius,
 )
 from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
 from .navigation import (
@@ -53,6 +60,7 @@ from .navigation import (
     is_in_water,
     is_westfall_river_dry_land,
     needs_duskwood_east_bank_return,
+    project_segment,
     swim_to_duskwood_east_bank,
     trim_waypoints_from_position,
     turn_to,
@@ -75,21 +83,146 @@ SELECTION_BOTTOM_ANCHOR_BOXES = (
     (880, 980, 1036, 1004),   # Enter World button
     (1707, 1011, 1850, 1027), # Back button
 )
+SELECTION_RIGHT_UI_ANCHOR_BOXES = (
+    (1656, 69, 1800, 81),     # Change Realm button (opaque 2D red button interior)
+    (1632, 860, 1824, 876),   # Create New Character button (opaque 2D red button interior)
+    (1538, 1012, 1695, 1024), # Delete Character button (opaque 2D red button interior)
+)
 
 
-def selection_screen_matches(image, reference, max_channel_diff=3.0, *, max_full_diff=8.0):
+def _has_live_telemetry_strip(image):
+    """Return True iff ``image`` contains a valid in-world telemetry strip on DEFAULT_TELEMETRY_ROWS.
+
+    Scans strictly ``DEFAULT_TELEMETRY_ROWS`` without triggering full-frame fallback so
+    Layer 0 immediately rejects live in-world frames while keeping character-select checks fast.
+    """
+    if image is None or getattr(image, 'size', None) != (1920, 1080):
+        return False
+    try:
+        decode_live_telemetry(image, rows=DEFAULT_TELEMETRY_ROWS)
+        return True
+    except ValueError:
+        return False
+
+
+def selection_screen_metrics(
+    image,
+    reference,
+    max_channel_diff=3.0,
+    *,
+    max_full_diff=8.0,
+    max_lighting_full_diff=40.0,
+    max_lighting_anchor_diff=4.0,
+):
+    """Compute lightweight 4-layer character-select matching metrics and decision."""
+    from PIL import ImageChops, ImageStat
+
+    if (
+        image is None
+        or reference is None
+        or getattr(image, 'size', None) != (1920, 1080)
+        or getattr(reference, 'size', None) != image.size
+    ):
+        return dict(
+            matched=False,
+            tier='invalid_size',
+            has_telemetry_strip=False,
+            full_diff=None,
+            strict_diffs=None,
+            bottom_anchor_diffs=None,
+            right_ui_anchor_diffs=None,
+            max_bottom_anchor_diff=None,
+            max_right_ui_anchor_diff=None,
+        )
+
+    if _has_live_telemetry_strip(image):
+        return dict(
+            matched=False,
+            tier='telemetry_strip',
+            has_telemetry_strip=True,
+            full_diff=None,
+            strict_diffs=None,
+            bottom_anchor_diffs=None,
+            right_ui_anchor_diffs=None,
+            max_bottom_anchor_diff=None,
+            max_right_ui_anchor_diff=None,
+        )
+
+    img_rgb = image.convert('RGB')
+    ref_rgb = reference.convert('RGB')
+
+    def _mean_max_diff(box=None):
+        a = img_rgb.crop(box) if box is not None else img_rgb
+        b = ref_rgb.crop(box) if box is not None else ref_rgb
+        return max(ImageStat.Stat(ImageChops.difference(a, b)).mean)
+
+    strict_diffs = [_mean_max_diff(box) for box in SELECTION_STRICT_BOXES]
+    bottom_diffs = [_mean_max_diff(box) for box in SELECTION_BOTTOM_ANCHOR_BOXES]
+    right_diffs = [_mean_max_diff(box) for box in SELECTION_RIGHT_UI_ANCHOR_BOXES]
+    full_diff = _mean_max_diff(None)
+    lighting_anchor_limit = max(max_channel_diff, max_lighting_anchor_diff)
+
+    if all(d <= max_channel_diff for d in strict_diffs):
+        matched, tier = True, 'strict_3box'
+    elif full_diff <= max_full_diff and all(d <= max_channel_diff for d in bottom_diffs):
+        matched, tier = True, 'bottom_anchor_mild'
+    elif (
+        full_diff <= max_lighting_full_diff
+        and all(d <= lighting_anchor_limit for d in bottom_diffs)
+        and all(d <= lighting_anchor_limit for d in right_diffs)
+    ):
+        matched, tier = True, 'multi_ui_lighting'
+    else:
+        matched, tier = False, 'mismatch'
+
+    return dict(
+        matched=matched,
+        tier=tier,
+        has_telemetry_strip=False,
+        full_diff=round(full_diff, 3),
+        strict_diffs=[round(d, 3) for d in strict_diffs],
+        bottom_anchor_diffs=[round(d, 3) for d in bottom_diffs],
+        right_ui_anchor_diffs=[round(d, 3) for d in right_diffs],
+        max_bottom_anchor_diff=round(max(bottom_diffs), 3),
+        max_right_ui_anchor_diff=round(max(right_diffs), 3),
+    )
+
+
+def selection_screen_matches(
+    image,
+    reference,
+    max_channel_diff=3.0,
+    *,
+    max_full_diff=8.0,
+    max_lighting_full_diff=40.0,
+    max_lighting_anchor_diff=4.0,
+):
     """Recognize the selected character on character-select UI (ignoring animated 3D scene).
 
-    Retains the original strict 3-box check (Enter World / character slot / Back).
-    When the character slot or background drifts slightly across a level-up
-    (e.g. Level 19 -> Level 20) or minor sky/cloud drift, accepts the match if
-    the full-image mean diff stays within ``max_full_diff`` AND the bottom static
-    UI anchor buttons (AddOns / Enter World / Back) remain tightly matched
-    (``<= max_channel_diff``).
+    Four-layer defense against dusk/night sky lighting drift while guaranteeing zero
+    in-world false positives:
+      - Layer 0: Immediately returns ``False`` if ``_has_live_telemetry_strip(image)``
+        decodes an active in-world telemetry strip on ``DEFAULT_TELEMETRY_ROWS``.
+      - Tier 1: Original strict 3-box check (Enter World / character slot / Back)
+        ``<= max_channel_diff`` (3.0).
+      - Tier 2: Mild drift / level-up fallback: ``full_diff <= max_full_diff`` (8.0)
+        AND ``SELECTION_BOTTOM_ANCHOR_BOXES <= max_channel_diff``.
+      - Tier 3: Day/night sky lighting fallback: ``full_diff <= max_lighting_full_diff``
+        (40.0) AND both ``SELECTION_BOTTOM_ANCHOR_BOXES`` and
+        ``SELECTION_RIGHT_UI_ANCHOR_BOXES`` remain within
+        ``max(max_channel_diff, max_lighting_anchor_diff)`` (default 4.0).
     """
     from PIL import ImageChops, ImageStat
 
-    if image is None or reference is None or image.size != (1920, 1080) or reference.size != image.size:
+    if (
+        image is None
+        or reference is None
+        or getattr(image, 'size', None) != (1920, 1080)
+        or getattr(reference, 'size', None) != image.size
+    ):
+        return False
+
+    if _has_live_telemetry_strip(image):
         return False
 
     img_rgb = image.convert('RGB')
@@ -103,17 +236,76 @@ def selection_screen_matches(image, reference, max_channel_diff=3.0, *, max_full
     if all(_mean_max_diff(box) <= max_channel_diff for box in SELECTION_STRICT_BOXES):
         return True
 
-    if _mean_max_diff(None) <= max_full_diff:
+    full_diff = _mean_max_diff(None)
+    if full_diff <= max_full_diff:
         if all(_mean_max_diff(box) <= max_channel_diff for box in SELECTION_BOTTOM_ANCHOR_BOXES):
+            return True
+
+    lighting_anchor_limit = max(max_channel_diff, max_lighting_anchor_diff)
+    if full_diff <= max_lighting_full_diff:
+        if (
+            all(_mean_max_diff(box) <= lighting_anchor_limit for box in SELECTION_BOTTOM_ANCHOR_BOXES)
+            and all(_mean_max_diff(box) <= lighting_anchor_limit for box in SELECTION_RIGHT_UI_ANCHOR_BOXES)
+        ):
             return True
     return False
 
 
+def _resolve_selection_candidates(reference_image, *, allow_ghost_fallback=False):
+    if reference_image is None:
+        return []
+    if isinstance(reference_image, (str, bytes, os.PathLike)) or not isinstance(reference_image, Sequence):
+        candidates = [reference_image]
+        if allow_ghost_fallback and isinstance(reference_image, (str, os.PathLike)):
+            ref_path = Path(reference_image)
+            if ref_path.name == 'park_before.png':
+                ghost_sibling = ref_path.with_name('pilgrim_logout_state.png')
+                if ghost_sibling.is_file():
+                    candidates.append(ghost_sibling)
+        return candidates
+    return list(reference_image)
+
+
+def _match_selection_references(image, reference_image, *, allow_ghost_fallback=False):
+    """Match ``image`` against one reference or a sequence of references.
+
+    Each candidate may be a PIL Image, a file path (``str`` / ``os.PathLike``), or ``None``.
+    When ``allow_ghost_fallback=True`` and a single default ``park_before.png`` path was given,
+    automatically checks sibling ``pilgrim_logout_state.png`` if present and the first missed.
+    Returns ``(matched: bool, matched_index: int | None)``.
+    """
+    candidates = _resolve_selection_candidates(
+        reference_image,
+        allow_ghost_fallback=allow_ghost_fallback,
+    )
+    for idx, cand in enumerate(candidates):
+        if cand is None:
+            continue
+        if isinstance(cand, (str, os.PathLike)):
+            ref_path = Path(cand)
+            if not ref_path.is_file():
+                continue
+            from PIL import Image
+            with Image.open(ref_path) as raw_ref:
+                ref_img = raw_ref.convert('RGB')
+            matched = selection_screen_matches(image, ref_img)
+        else:
+            matched = selection_screen_matches(image, cand)
+        if matched:
+            return True, idx
+    return False, None
+
+
 def enter_world_from_selection(runtime, *, reference_image, expect_ghost=False,
+                               allow_ghost_or_alive=False,
                                timeout=15.0, desktop_check=None):
     """Verify selected character on char-select, send one Enter, and wait for 3 world frames.
 
-    If the client is already in-world (does not match `reference_image`), skips sending
+    ``reference_image`` accepts a PIL Image, a file path (``str`` / ``Path``), ``None``, or a
+    sequence of candidate references checked in order (e.g. alive ``park_before.png`` + ghost
+    ``pilgrim_logout_state.png`` when ``allow_ghost_or_alive=True``).
+
+    If the client is already in-world (does not match any reference), skips sending
     Enter and directly validates 3 advancing world frames.
     """
     from .telemetry import is_interactive_desktop_ready
@@ -134,8 +326,43 @@ def enter_world_from_selection(runtime, *, reference_image, expect_ghost=False,
     runtime.phase('world_entry_preflight')
     image = runtime.telemetry.capture()
     runtime.io.capture(lambda: image, 'entry_before.png')
-    on_selection = selection_screen_matches(image, reference_image) if reference_image is not None else False
+    on_selection, matched_idx = _match_selection_references(
+        image,
+        reference_image,
+        allow_ghost_fallback=allow_ghost_or_alive,
+    )
     rec['on_selection_screen'] = on_selection
+    if matched_idx is not None:
+        rec['matched_reference_index'] = matched_idx
+    else:
+        candidates = _resolve_selection_candidates(
+            reference_image,
+            allow_ghost_fallback=allow_ghost_or_alive,
+        )
+        has_strip = _has_live_telemetry_strip(image)
+        cand_metrics = []
+        if not has_strip:
+            for idx, cand in enumerate(candidates):
+                if cand is None:
+                    continue
+                if isinstance(cand, (str, os.PathLike)):
+                    ref_path = Path(cand)
+                    if not ref_path.is_file():
+                        continue
+                    from PIL import Image
+                    with Image.open(ref_path) as raw_ref:
+                        ref_img = raw_ref.convert('RGB')
+                    m = selection_screen_metrics(image, ref_img)
+                    ref_label = ref_path.name
+                else:
+                    m = selection_screen_metrics(image, cand)
+                    ref_label = 'in_memory'
+                cand_metrics.append(dict(index=idx, reference=ref_label, **m))
+        rec['selection_match_metrics'] = dict(
+            has_telemetry_strip=has_strip,
+            tier='telemetry_strip' if has_strip else (cand_metrics[0]['tier'] if cand_metrics else 'no_reference'),
+            candidates=cand_metrics,
+        )
 
     if on_selection:
         if not runtime.running or not runtime.telemetry.display_check()['ready']:
@@ -151,6 +378,8 @@ def enter_world_from_selection(runtime, *, reference_image, expect_ghost=False,
     runtime.phase('world_entry_wait_frames')
 
     def expected_state(s):
+        if allow_ghost_or_alive:
+            return bool(not s['chat_open'] and not s['game_menu'])
         if expect_ghost:
             return bool(
                 s['dead']
@@ -172,11 +401,15 @@ def enter_world_from_selection(runtime, *, reference_image, expect_ghost=False,
     if frames:
         rec['first_world_frame_mono'] = runtime.clock()
         rec['state'] = frames[-1]
+        rec['entered_dead'] = bool(frames[-1].get('dead'))
     if err is not None:
         rec['result'] = 'world_frame_timeout' if err == 'timeout' else err
         return rec
     rec['ready_mono'] = runtime.clock()
-    rec['result'] = 'entered_ghost' if expect_ghost else 'entered_alive'
+    if allow_ghost_or_alive:
+        rec['result'] = 'entered_world'
+    else:
+        rec['result'] = 'entered_ghost' if expect_ghost else 'entered_alive'
     return rec
 
 
@@ -351,6 +584,20 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0
     Fixes the 12-01 `SetCursorPos` -> `(8192, -5596)` cursor desync bug by servoing
     directly in WoW's native raw UI space (`corpse_popup_x/y` vs `ui_cursor_x/y`).
     """
+    cursor_nudge_count = [0]
+    last_aim_nudge_count = [0]
+    popup_coord_tol = 8.0
+
+    def _cursor_near_popup(s, pt):
+        cx = s.get('ui_cursor_x')
+        cy = s.get('ui_cursor_y')
+        if cx is None or cy is None:
+            return False
+        return (
+            abs(float(cx) - float(pt[0])) <= popup_coord_tol
+            and abs(float(cy) - float(pt[1])) <= popup_coord_tol
+        )
+
     def read_accept(read_timeout=3.0):
         # Clicking Accept or exiting ghost shader can cause a brief client render hitch
         # or single-frame strip decode hiccup; tolerate bounded transient retries so
@@ -374,6 +621,7 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0
                         raise
                     if not nudged and runtime.telemetry.display_check()['ready']:
                         nudged = True
+                        cursor_nudge_count[0] += 1
                         runtime.input_backend.move_mouse_rel(0, -60)
                         runtime.sleep(0.08)
                         continue
@@ -428,18 +676,24 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0
             read=read_accept,
             move_rel=runtime.move_mouse_rel,
             active=lambda: runtime.running and runtime.can_send_input(),
-            focus_check=lambda s: bool(s.get('corpse_popup_focused')),
+            focus_check=lambda s: bool(s.get('corpse_popup_focused')) and _cursor_near_popup(s, raw_point),
             tolerance=3.0,
             max_steps=max_steps,
             budget=aim_budget,
+            require_cursor_near_target=True,
+            cursor_near_tolerance=popup_coord_tol,
             clock=runtime.clock,
             sleep=runtime.sleep,
         )
         aim_trace.extend(res.trace)
-        if res.ok or not (runtime.running and runtime.can_send_input()):
-            return res.ok
+        if res.ok:
+            last_aim_nudge_count[0] = cursor_nudge_count[0]
+            return True
+        if not (runtime.running and runtime.can_send_input()):
+            return False
         # Cursor can occasionally clamp at the top UI edge (`ui_cursor_y >= ui_height - 20`).
         # Nudge downward into mid-screen and retry servo aiming once.
+        cursor_nudge_count[0] += 1
         runtime.move_mouse_rel(0, 240, require_fresh=False)
         runtime.sleep(0.06)
         retry = aim_ui_point(
@@ -447,14 +701,18 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0
             read=read_accept,
             move_rel=runtime.move_mouse_rel,
             active=lambda: runtime.running and runtime.can_send_input(),
-            focus_check=lambda s: bool(s.get('corpse_popup_focused')),
+            focus_check=lambda s: bool(s.get('corpse_popup_focused')) and _cursor_near_popup(s, raw_point),
             tolerance=3.0,
             max_steps=max_steps,
             budget=aim_budget,
+            require_cursor_near_target=True,
+            cursor_near_tolerance=popup_coord_tol,
             clock=runtime.clock,
             sleep=runtime.sleep,
         )
         aim_trace.extend(retry.trace)
+        if retry.ok:
+            last_aim_nudge_count[0] = cursor_nudge_count[0]
         return retry.ok
 
     try:
@@ -465,6 +723,8 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0
             click=lambda: runtime.click_mouse('left', hold_s=0.05),
             active=active,
             inspect=inspect,
+            cursor_check=_cursor_near_popup,
+            reaim_needed=lambda: cursor_nudge_count[0] != last_aim_nudge_count[0],
             clock=runtime.clock,
             sleep=runtime.sleep,
         )
@@ -482,9 +742,13 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0
 
 def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                            require_full_hp=True, ambush_state=None,
-                           nova_tracker=None, exit_heading_fn=None,
+                           nova_tracker=None, blink_tracker=None, exit_heading_fn=None,
                            in_bounds=None, action_bar=None,
                            flee_only=False,
+                           escape_paths=None, nav3d=None,
+                           retreat_goal_world=None, retreat_config=None,
+                           combat_config=None,
+                           cleared_trail=None,
                            lease_type=TimedKey):
     """Certify continuous alive, out-of-combat, stationary survival via `SurvivalWatch`."""
     runtime.phase('certify_quiet_survival')
@@ -496,7 +760,8 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
         from .constants import load_live_action_bar_config
         bar = load_live_action_bar_config()
     ambush = ambush_state or AmbushResponse(clock=runtime.clock)
-    nova = nova_tracker or NovaTracker(bar.nova_cooldown_s)
+    nova = nova_tracker if nova_tracker is not None else NovaTracker(bar.nova_cooldown_s)
+    blink = blink_tracker if blink_tracker is not None else BlinkTracker(bar.blink_cooldown_s)
     deadline = runtime.clock() + max_wait_s
     ambushes = []
     rest_done_for_stretch = False
@@ -568,11 +833,17 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                     send=runtime.send_key,
                     running=lambda: runtime.running,
                     nova_tracker=nova,
+                    blink_tracker=blink,
                     heading_fn=exit_heading_fn,
                     in_bounds=in_bounds,
                     allow_nova=True,
                     nova_require_close=False,
+                    cleared_trail=cleared_trail,
                     action_bar=bar,
+                    retreat_config=retreat_config,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                     lease_type=lease_type,
@@ -593,10 +864,29 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
                     send=runtime.send_key,
                     running=lambda: runtime.running,
                     multiple=runtime.multiple_attackers,
+                    attacker_count=getattr(runtime, 'attacker_count', None),
+                    recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
                     nova_tracker=nova,
+                    blink_tracker=blink,
                     heading_fn=exit_heading_fn,
                     in_bounds=in_bounds,
+                    cleared_trail=cleared_trail,
                     action_bar=bar,
+                    combat_config=combat_config,
+                    retreat_config=retreat_config,
+                    max_level_delta=(
+                        combat_config.effective_ambush_level_delta()
+                        if combat_config is not None
+                        else None
+                    ),
+                    max_hp_cap=(
+                        combat_config.counterattack_max_hp
+                        if combat_config is not None
+                        else None
+                    ),
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                     lease_type=lease_type,
@@ -652,6 +942,72 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
     return dict(passed=False, reason='certification_timeout', state=state, summary=watcher.summary(), ambushes=ambushes)
 
 
+def _make_live_exit_heading_fn(
+    exit_route,
+    *,
+    start_idx=0,
+    exit_heading_fn=None,
+    xy_ratio=ELWYNN_XY_RATIO,
+    waypoint_switch_radius=0.0018,
+    end_switch_radius=None,
+):
+    """Build a stateful multi-waypoint escape heading callback for `live_corpse_exit`.
+
+    Tracks live progression along `exit_route` from `start_idx` so a fleeing
+    character advances through each remaining safe waypoint and, upon reaching
+    or approaching the final safe waypoint (e.g., WP#12), smoothly hands off to
+    `exit_heading_fn(state)` (e.g., `escape_continue`) instead of running straight
+    past the corner into a fence/wall.
+    """
+    pts = list(exit_route)
+    cursor = [max(0, min(int(start_idx), len(pts) - 1))] if pts else [0]
+    handed_off = [False]
+
+    def _heading(s):
+        if not pts:
+            return exit_heading_fn(s) if exit_heading_fn is not None else None
+        pos = xy(s)
+        zh = s.get('zone_hash')
+        wp_rad = max(float(waypoint_switch_radius), yards_to_norm_radius(4.5, zh)) if zh else float(waypoint_switch_radius)
+        base_end_rad = 0.0020 if end_switch_radius is None else float(end_switch_radius)
+        end_rad = max(base_end_rad, yards_to_norm_radius(6.0, zh)) if zh else base_end_rad
+
+        while cursor[0] < len(pts) - 1:
+            cur_wp = pts[cursor[0]]
+            nxt_wp = pts[cursor[0] + 1]
+            if world_dist(pos, cur_wp, xy_ratio) <= wp_rad:
+                cursor[0] += 1
+                continue
+            along, _, seg_len = project_segment(pos, cur_wp, nxt_wp)
+            if (seg_len > 1e-9 and along > 0.0
+                    and world_dist(pos, nxt_wp, xy_ratio) < world_dist(cur_wp, nxt_wp, xy_ratio)):
+                cursor[0] += 1
+                continue
+            break
+
+        if not handed_off[0] and cursor[0] >= len(pts) - 1:
+            end_wp = pts[-1]
+            reached_end = world_dist(pos, end_wp, xy_ratio) <= end_rad
+            passed_end = False
+            if not reached_end and len(pts) >= 2:
+                prev_wp = pts[-2]
+                along, _, seg_len = project_segment(pos, prev_wp, end_wp)
+                if seg_len > 1e-9 and along >= max(0.0, seg_len - end_rad):
+                    passed_end = True
+            if reached_end or passed_end:
+                handed_off[0] = True
+
+        if handed_off[0]:
+            if exit_heading_fn is not None:
+                return exit_heading_fn(s)
+            return None
+        return heading_to(pos, pts[cursor[0]], xy_ratio)
+
+    _heading.cursor_ref = cursor
+    _heading.handed_off_ref = handed_off
+    return _heading
+
+
 def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOINTS,
                               exit_waypoints=EASTVALE_GRASS_TO_WEST_EXIT,
                               direct_corpse_approach=True,
@@ -664,8 +1020,19 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                               in_bounds=None,
                               action_bar=None,
                               flee_only=True,
+                              ghost_detour_strafe=True,
+                              ghost_xy_ratio=ELWYNN_XY_RATIO,
+                              live_exit_segment_allowed=None,
                               ghost_timeout=110.0,
-                              exit_timeout=85.0):
+                              exit_timeout=85.0,
+                              escape_paths=None,
+                              nav3d=None,
+                              retreat_goal_world=None,
+                              retreat_config=None,
+                              combat_config=None,
+                              cleared_trail=None,
+                              nova_tracker=None,
+                              blink_tracker=None):
     """End-to-end ghost corpse run -> pre-align -> closed-loop accept -> live exit -> 32s certify.
 
     Safe to call from ANY point along the ghost run — including standing directly in
@@ -736,7 +1103,8 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
         runtime.phase('ghost_to_corpse')
         route = []
         if waypoints:
-            route.extend(trim_waypoints_from_position(waypoints, xy(state)))
+            route.extend(trim_waypoints_from_position(waypoints, xy(state), xy_ratio=ghost_xy_ratio)
+                         if direct_corpse_approach else waypoints)
         if direct_corpse_approach:
             route.append(corpse)
         ok, walk_reason, state, leg_records = follow_waypoints(
@@ -747,8 +1115,9 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             allowed=ghost_valid,
             stop_if=popup_present,
             arrival_radius=0.00045,
-            detour_strafe=True,
+            detour_strafe=ghost_detour_strafe,
             ghost=True,
+            xy_ratio=ghost_xy_ratio,
             total_timeout=ghost_timeout,
             clock=runtime.clock,
             sleep=runtime.sleep,
@@ -779,9 +1148,9 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             state = runtime.read(allow_ui_open=True)
         elif exit_waypoints:
             runtime.phase('ghost_prealign_exit')
-            exit_route = trim_waypoints_from_position(exit_waypoints, xy(state))
+            exit_route = trim_waypoints_from_position(exit_waypoints, xy(state), xy_ratio=ghost_xy_ratio)
             if exit_route:
-                face_out = heading_to(xy(state), exit_route[0])
+                face_out = heading_to(xy(state), exit_route[0], ghost_xy_ratio)
                 turn_to(
                     face_out,
                     state,
@@ -814,7 +1183,8 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
 
     # Step 4: immediate live exit with flee-only hotkey Frost Nova defense.
     ambush = AmbushResponse(clock=runtime.clock)
-    nova = NovaTracker((action_bar or ActionBarConfig()).nova_cooldown_s)
+    nova = nova_tracker if nova_tracker is not None else NovaTracker((action_bar or ActionBarConfig()).nova_cooldown_s)
+    blink = blink_tracker if blink_tracker is not None else BlinkTracker((action_bar or ActionBarConfig()).blink_cooldown_s)
     use_west_river_exit = _should_use_duskwood_west_river_exit(
         state, expected_zone_hash, exit_heading_fn, in_bounds
     )
@@ -831,12 +1201,18 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                     send=runtime.send_key,
                     running=lambda: runtime.running,
                     nova_tracker=nova,
+                    blink_tracker=blink,
                     heading_fn=exit_heading_fn or duskwood_nw_escape_heading,
                     in_bounds=in_bounds,
                     allow_nova=True,
                     nova_require_close=False,
+                    cleared_trail=cleared_trail,
                     action_bar=action_bar,
                     max_run_s=min(35.0, max(1.5, exit_deadline - runtime.clock())),
+                    retreat_config=retreat_config,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                 )
@@ -938,25 +1314,99 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             return rec
     elif exit_waypoints:
         runtime.phase('live_corpse_exit')
-        exit_route = trim_waypoints_from_position(exit_waypoints, xy(state))
+        exit_arrival_radius = 0.00095
+        exit_safe_end = exit_waypoints[-1]
+        at_safe_end = world_dist(xy(state), exit_safe_end, ghost_xy_ratio) <= exit_arrival_radius
+        if at_safe_end:
+            rec['post_revive_ice_barrier'] = dict(
+                submitted=False,
+                succeeded=bool(state.get('ice_barrier')),
+                reason='at_safe_end',
+            )
+            exit_route = []
+        else:
+            bar = action_bar or ActionBarConfig()
+            known_spells = state.get('known_spells') or ()
+            if (not state.get('dead')
+                    and bar.ice_barrier_key is not None
+                    and bar.ice_barrier_spell in known_spells
+                    and not state.get('ice_barrier')
+                    and int(state.get('power') or 0) >= int(bar.ice_barrier_min_mana)
+                    and not state.get('casting')
+                    and not state.get('chat_open')
+                    and not state.get('game_menu')):
+                try:
+                    barrier_res = ensure_ice_barrier(
+                        state,
+                        read=lambda: runtime.read(allow_ui_open=True),
+                        send=runtime.send_key,
+                        allowed=lambda s: runtime.running and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                        action_bar=bar,
+                        allow_in_combat=True,
+                        clock=runtime.clock,
+                        sleep=runtime.sleep,
+                    )
+                except RuntimeError as exc:
+                    barrier_res = dict(
+                        submitted=False,
+                        succeeded=False,
+                        reason='error',
+                        error=str(exc),
+                        before=state,
+                        after=state,
+                    )
+                rec['post_revive_ice_barrier'] = barrier_res
+                state = barrier_res.get('after') or state
+                if state.get('dead'):
+                    rec.update(result='died_on_live_exit', final=state)
+                    return rec
+            else:
+                rec['post_revive_ice_barrier'] = dict(
+                    submitted=False,
+                    succeeded=bool(state.get('ice_barrier')),
+                    reason='already_active' if state.get('ice_barrier') else 'skipped',
+                )
+            exit_route = trim_waypoints_from_position(exit_waypoints, xy(state), xy_ratio=ghost_xy_ratio)
         exit_deadline = runtime.clock() + exit_timeout
-        for goal in exit_route:
+        goal_idx = 0
+        while goal_idx < len(exit_route) and runtime.running and runtime.clock() < exit_deadline and not state['dead']:
+            goal = exit_route[goal_idx]
+            reached_goal = False
+            exited_past_end = False
             while runtime.running and runtime.clock() < exit_deadline and not state['dead']:
                 if state['combat']:
+                    live_exit_heading = (
+                        _make_live_exit_heading_fn(
+                            exit_route,
+                            start_idx=goal_idx,
+                            exit_heading_fn=exit_heading_fn,
+                            xy_ratio=ghost_xy_ratio,
+                        )
+                        if (live_exit_segment_allowed or exit_route)
+                        else (exit_heading_fn or (lambda s: heading_to(xy(s), goal, ghost_xy_ratio)))
+                    )
                     if _should_flee_only(state, flee_only):
                         # Freshly resurrected / low-HP / unbuffed: fire instant Frost Nova
-                        # and sprint along the verified exit vector instead of hard-casting in melee.
+                        # and sprint along the verified multi-waypoint exit vector (or 3D escape_paths),
+                        # turning smoothly into `exit_heading_fn` at the final waypoint.
                         esc = retreat_with_nova(
                             state,
                             read=lambda: runtime.read(allow_ui_open=True),
                             send=runtime.send_key,
                             running=lambda: runtime.running,
                             nova_tracker=nova,
-                            heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), goal)),
+                            blink_tracker=blink,
+                            heading_fn=live_exit_heading,
                             in_bounds=in_bounds,
                             allow_nova=True,
                             nova_require_close=False,
+                            cleared_trail=cleared_trail,
                             action_bar=action_bar,
+                            max_run_s=min(55.0, max(10.0, exit_deadline - runtime.clock())),
+                            retreat_config=retreat_config,
+                            nav3d=nav3d,
+                            retreat_goal_world=retreat_goal_world,
+                            escape_paths=escape_paths,
                             clock=runtime.clock,
                             sleep=runtime.sleep,
                         )
@@ -970,10 +1420,30 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                             send=runtime.send_key,
                             running=lambda: runtime.running,
                             multiple=runtime.multiple_attackers,
+                            attacker_count=getattr(runtime, 'attacker_count', None),
+                            recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
                             nova_tracker=nova,
-                            heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), goal)),
+                            blink_tracker=blink,
+                            heading_fn=live_exit_heading,
                             in_bounds=in_bounds,
+                            cleared_trail=cleared_trail,
                             action_bar=action_bar,
+                            max_run_s=min(55.0, max(10.0, exit_deadline - runtime.clock())),
+                            combat_config=combat_config,
+                            retreat_config=retreat_config,
+                            max_level_delta=(
+                                combat_config.effective_ambush_level_delta()
+                                if combat_config is not None
+                                else None
+                            ),
+                            max_hp_cap=(
+                                combat_config.counterattack_max_hp
+                                if combat_config is not None
+                                else None
+                            ),
+                            nav3d=nav3d,
+                            retreat_goal_world=retreat_goal_world,
+                            escape_paths=escape_paths,
                             clock=runtime.clock,
                             sleep=runtime.sleep,
                         )
@@ -985,8 +1455,17 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                     if state['combat']:
                         rec.update(result='exit_combat_unresolved', final=state)
                         return rec
+                    if hasattr(live_exit_heading, 'handed_off_ref') and live_exit_heading.handed_off_ref[0]:
+                        exited_past_end = True
+                        break
+                    if hasattr(live_exit_heading, 'cursor_ref') and live_exit_heading.cursor_ref[0] > goal_idx:
+                        goal_idx = live_exit_heading.cursor_ref[0]
+                        goal = exit_route[goal_idx]
                     continue
 
+                if live_exit_segment_allowed and not live_exit_segment_allowed(xy(state), goal):
+                    rec.update(result='live_exit_segment_unsafe', final=state)
+                    return rec
                 leg = walk_to_waypoint(
                     goal,
                     state,
@@ -996,7 +1475,8 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                     arrival_radius=0.00095,
                     heading_tolerance=0.14,
                     stop_if=lambda s: bool(s['combat']),
-                    detour_strafe=True,
+                    detour_strafe=live_exit_segment_allowed is None,
+                    xy_ratio=ghost_xy_ratio,
                     max_step_s=0.65,
                     timeout=max(1.0, exit_deadline - runtime.clock()),
                     ghost=False,
@@ -1007,12 +1487,17 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                 if state['combat']:
                     continue
                 if leg.reached:
+                    reached_goal = True
                     break
                 rec.update(result='live_exit_' + leg.reason, final=state)
                 return rec
             if state['dead']:
                 rec.update(result='died_on_live_exit', final=state)
                 return rec
+            if exited_past_end:
+                break
+            if reached_goal:
+                goal_idx += 1
 
     # Step 5: 32-second continuous quiet certification.
     if certify_seconds > 0:
@@ -1021,10 +1506,17 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             required_s=certify_seconds,
             ambush_state=ambush,
             nova_tracker=nova,
+            blink_tracker=blink,
             exit_heading_fn=exit_heading_fn,
             in_bounds=in_bounds,
             action_bar=action_bar,
             flee_only=flee_only,
+            escape_paths=escape_paths,
+            nav3d=nav3d,
+            retreat_goal_world=retreat_goal_world,
+            retreat_config=retreat_config,
+            combat_config=combat_config,
+            cleared_trail=cleared_trail,
         )
         rec['final'] = cert['state']
         gear_damaged, gear_detail = _detect_gear_damaged(cert['state'], baseline_max_health=expected_max_health)
@@ -1043,7 +1535,9 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                        stop_if=None, snap_every=0,
                        max_stalls=3, detour_strafe=True, max_step_s=0.85,
                        trim_start=True, rest_after_ambush=True,
-                       nav3d=None,
+                       nav3d=None, escape_paths=None,
+                       retreat_goal_world=None, retreat_config=None,
+                       combat_config=None,
                        lease_type=TimedKey, leg_guard=None, xy_ratio=None):
     """Walk a verified live route with automatic Frost Armor buff and ambush defense.
 
@@ -1076,6 +1570,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
         if cur_state['combat'] or cur_state['dead']:
             out_of_combat_since = None
             return
+        session_cooldowns.pop('dense_mob_combat_kite_used', None)
         ambush.observe_clear(cur_state)
         now = runtime.clock()
         if out_of_combat_since is None:
@@ -1127,6 +1622,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     running=lambda: runtime.running,
                     multiple=runtime.multiple_attackers,
                     attacker_count=getattr(runtime, 'attacker_count', None),
+                    recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
                     enable_two_mob_kite=True,
                     nova_tracker=nova,
                     blink_tracker=blink,
@@ -1134,6 +1630,11 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), goal)),
                     in_bounds=in_bounds,
                     action_bar=bar,
+                    combat_config=combat_config,
+                    retreat_config=retreat_config,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                     lease_type=lease_type,
@@ -1419,6 +1920,10 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                         attempt_offset=0, max_read_failures=3,
                         prev_escape_heading=None, max_turn_rad=math.pi / 2,
                         flee_only=False, cleared_trail=None,
+                        combat_config=None, retreat_config=None,
+                        recently_killed_guids=None,
+                        nav3d=None, retreat_goal_world=None,
+                        escape_paths=None,
                         active_fn=None, lease_type=TimedKey):
     """Counterattack-first combat drain: never abandon an active wilderness fight."""
     is_active = active_fn or (lambda: not runtime.handed_off and runtime.command != 'stop')
@@ -1475,6 +1980,19 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
         before_xp = state.get('xp', 0)
         before_lvl = state.get('level', 0)
         before_max = state.get('xp_max', 0)
+        before_target_guid = state.get('target_guid', ZERO_GUID)
+        before_attacker_guid = state.get('attacker_guid', ZERO_GUID)
+        eff_killed_guids = (
+            recently_killed_guids
+            if recently_killed_guids is not None
+            else getattr(runtime, 'recently_killed_guids', None)
+        )
+        eff_attacker_count = getattr(runtime, 'attacker_count', None)
+        eff_enable_two_mob_kite = (
+            bool(combat_config.enable_two_mob_kite)
+            if combat_config is not None
+            else True
+        )
         round_attempt = attempt_offset + round_idx
         round_heading_fn = _heading_fn_for_attempt(
             escape_heading_fn,
@@ -1493,6 +2011,7 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                     running=is_active,
                     nova_tracker=nova_tracker,
                     blink_tracker=blink_tracker,
+                    session_cooldowns=session_cooldowns,
                     heading_fn=round_heading_fn,
                     in_bounds=escape_bounds_fn,
                     allow_nova=True,
@@ -1502,6 +2021,10 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                     cleared_trail=cleared_trail,
                     action_bar=bar,
                     max_run_s=round_run_s,
+                    retreat_config=retreat_config,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                     lease_type=lease_type,
@@ -1522,6 +2045,21 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                     send=runtime.send_key,
                     running=is_active,
                     multiple=runtime.multiple_attackers,
+                    attacker_count=eff_attacker_count,
+                    enable_two_mob_kite=eff_enable_two_mob_kite,
+                    combat_config=combat_config,
+                    retreat_config=retreat_config,
+                    recently_killed_guids=eff_killed_guids,
+                    max_level_delta=(
+                        combat_config.effective_ambush_level_delta()
+                        if combat_config is not None
+                        else None
+                    ),
+                    max_hp_cap=(
+                        combat_config.counterattack_max_hp
+                        if combat_config is not None
+                        else None
+                    ),
                     nova_tracker=nova_tracker,
                     blink_tracker=blink_tracker,
                     session_cooldowns=session_cooldowns,
@@ -1532,6 +2070,9 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
                     prev_escape_heading=active_escape_heading,
                     max_turn_rad=max_turn_rad,
                     cleared_trail=cleared_trail,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                     lease_type=lease_type,
@@ -1570,10 +2111,28 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
         else:
             xp_gain = max(0, before_max - before_xp + state.get('xp', 0))
         out['xp_gain'] = xp_gain
+        fight_obj = out.get('fight')
+        fight_outcome = getattr(fight_obj, 'outcome', None) if fight_obj is not None else None
+        killed_in_round = bool(
+            xp_gain > 0
+            or state.get('target_dead')
+            or fight_outcome in ('two_mob_primary_killed', 'three_add_primary_killed', 'multi_harvest_kill')
+        )
+        if killed_in_round and hasattr(runtime, 'remove_attacker'):
+            killed_guid = (
+                (getattr(fight_obj, 'guid', None) if fight_obj is not None else None)
+                or (before_target_guid if before_target_guid != ZERO_GUID else None)
+                or (before_attacker_guid if before_attacker_guid != ZERO_GUID else None)
+                or state.get('target_guid')
+            )
+            if killed_guid and killed_guid != ZERO_GUID:
+                runtime.remove_attacker(killed_guid)
         if xp_gain > 0:
             runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=state.get('attacker_guid'))
         ambushes.append(out)
         if state['dead']:
+            if session_cooldowns is not None:
+                session_cooldowns.pop('dense_mob_combat_kite_used', None)
             break
         if not state['combat']:
             cleared, state = _confirm_out_of_combat(
@@ -1584,9 +2143,15 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
             )
             if cleared:
                 ambush_state.observe_clear(state)
+                if session_cooldowns is not None:
+                    session_cooldowns.pop('dense_mob_combat_kite_used', None)
+                if hasattr(runtime, 'clear_attackers'):
+                    runtime.clear_attackers()
                 active_escape_heading = None
                 break
             if state['dead']:
+                if session_cooldowns is not None:
+                    session_cooldowns.pop('dense_mob_combat_kite_used', None)
                 break
         # If combat continues after one AmbushResponse cycle, re-read fresh frame before next round.
         runtime.sleep(0.15)
@@ -1606,9 +2171,15 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
             )
             if cleared:
                 ambush_state.observe_clear(state)
+                if session_cooldowns is not None:
+                    session_cooldowns.pop('dense_mob_combat_kite_used', None)
+                if hasattr(runtime, 'clear_attackers'):
+                    runtime.clear_attackers()
                 active_escape_heading = None
                 break
             if state['dead']:
+                if session_cooldowns is not None:
+                    session_cooldowns.pop('dense_mob_combat_kite_used', None)
                 break
         # Allow a fresh defense cycle if combat persists or a new add engaged.
         ambush_state.fight_used = False
@@ -1623,6 +2194,13 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                     escape_heading_fn=eastvale_safe_escape_heading,
                     escape_bounds_fn=eastvale_safe_escape_bounds,
                     flee_only=False,
+                    cleared_trail=None,
+                    combat_config=None,
+                    retreat_config=None,
+                    recently_killed_guids=None,
+                    nav3d=None,
+                    retreat_goal_world=None,
+                    escape_paths=None,
                     max_combat_retries=3, lease_type=TimedKey):
     """Safe normal logout via UI buttons (`MainMenuMicroButton` -> `GameMenuButtonLogout`).
 
@@ -1670,6 +2248,13 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
             escape_bounds_fn=escape_bounds_fn,
             origin=origin_tag,
             flee_only=flee_only,
+            cleared_trail=cleared_trail,
+            combat_config=combat_config,
+            retreat_config=retreat_config,
+            recently_killed_guids=recently_killed_guids,
+            nav3d=nav3d,
+            retreat_goal_world=retreat_goal_world,
+            escape_paths=escape_paths,
             active_fn=can_act,
             lease_type=lease_type,
         )
@@ -1769,6 +2354,13 @@ def logout_via_menu(runtime, *, selection_reference, allow_open_menu=False,
                         escape_bounds_fn=escape_bounds_fn,
                         origin=f'{origin_tag}_rest_ambush',
                         flee_only=flee_only,
+                        cleared_trail=cleared_trail,
+                        combat_config=combat_config,
+                        retreat_config=retreat_config,
+                        recently_killed_guids=recently_killed_guids,
+                        nav3d=nav3d,
+                        retreat_goal_world=retreat_goal_world,
+                        escape_paths=escape_paths,
                         active_fn=can_act,
                         lease_type=lease_type,
                     )
@@ -2162,6 +2754,10 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
                   logout_on_exit=True, selection_reference=None,
                   enable_loot=True, auto_loot=False,
                   cleared_trail=None, nova_tracker=None, blink_tracker=None,
+                  combat_config=None, retreat_config=None,
+                  recently_killed_guids=None,
+                  nav3d=None, retreat_goal_world=None,
+                  escape_paths=None,
                   poll_s=0.10, lease_type=TimedKey):
     """Active wilderness guardian: never leave the character idle and undefended.
 
@@ -2228,6 +2824,12 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
                 escape_bounds_fn=escape_bounds_fn,
                 origin='guard_standby',
                 cleared_trail=cleared_trail,
+                combat_config=combat_config,
+                retreat_config=retreat_config,
+                recently_killed_guids=recently_killed_guids,
+                nav3d=nav3d,
+                retreat_goal_world=retreat_goal_world,
+                escape_paths=escape_paths,
                 active_fn=lambda: not runtime.handed_off and runtime.command != 'stop',
                 lease_type=lease_type,
             )
@@ -2273,6 +2875,13 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
             action_bar=bar,
             escape_heading_fn=escape_heading_fn,
             escape_bounds_fn=escape_bounds_fn,
+            cleared_trail=cleared_trail,
+            combat_config=combat_config,
+            retreat_config=retreat_config,
+            recently_killed_guids=recently_killed_guids,
+            nav3d=nav3d,
+            retreat_goal_world=retreat_goal_world,
+            escape_paths=escape_paths,
             lease_type=lease_type,
         )
         rec['result'] = rec['logout']['result']
@@ -2294,6 +2903,12 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                        cleared_trail=None,
                        nova_tracker=None,
                        blink_tracker=None,
+                       combat_config=None,
+                       retreat_config=None,
+                       recently_killed_guids=None,
+                       nav3d=None,
+                       retreat_goal_world=None,
+                       escape_paths=None,
                        lease_type=TimedKey):
     """Mandatory post-task safety net: drain active combat FIRST, then logout or guard.
 
@@ -2384,6 +2999,12 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     prev_escape_heading=prev_escape_heading,
                     flee_only=flee_only,
                     cleared_trail=cleared_trail,
+                    combat_config=combat_config,
+                    retreat_config=retreat_config,
+                    recently_killed_guids=recently_killed_guids,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     active_fn=is_drain_active,
                     lease_type=lease_type,
                 )
@@ -2449,6 +3070,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     running=is_drain_active,
                     nova_tracker=nova,
                     blink_tracker=blink,
+                    session_cooldowns=session_cooldowns,
                     heading_fn=alt_heading,
                     in_bounds=escape_bounds_fn,
                     allow_nova=True,
@@ -2457,6 +3079,10 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     cleared_trail=cleared_trail,
                     action_bar=bar,
                     max_run_s=run_s,
+                    retreat_config=retreat_config,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
                     lease_type=lease_type,
@@ -2665,6 +3291,13 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
                     escape_heading_fn=escape_heading_fn,
                     escape_bounds_fn=escape_bounds_fn,
                     flee_only=flee_only,
+                    cleared_trail=cleared_trail,
+                    combat_config=combat_config,
+                    retreat_config=retreat_config,
+                    recently_killed_guids=recently_killed_guids,
+                    nav3d=nav3d,
+                    retreat_goal_world=retreat_goal_world,
+                    escape_paths=escape_paths,
                     lease_type=lease_type,
                 )
             except (RuntimeError, ValueError) as exc:
@@ -2733,6 +3366,12 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
             cleared_trail=cleared_trail,
             nova_tracker=nova,
             blink_tracker=blink,
+            combat_config=combat_config,
+            retreat_config=retreat_config,
+            recently_killed_guids=recently_killed_guids,
+            nav3d=nav3d,
+            retreat_goal_world=retreat_goal_world,
+            escape_paths=escape_paths,
             lease_type=lease_type,
         )
         rec['result'] = rec['guard']['result']

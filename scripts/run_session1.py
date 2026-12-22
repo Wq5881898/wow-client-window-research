@@ -1,4 +1,4 @@
-"""Bounded Session-1 launcher for WoW 3.3.5a client commands (5..3600s).
+"""Bounded Session-1 launcher for WoW 3.3.5a client commands (5..7200s).
 
 Uses on-demand Task Scheduler XML (`InteractiveToken`, zero triggers,
 `AllowHardTerminate=true`, `ExecutionTimeLimit=PT<seconds>S`) so long
@@ -68,14 +68,14 @@ def _task_result(name):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--limit', type=int, required=True, help='Hard OS ExecutionTimeLimit in seconds (5..3600)')
+    parser.add_argument('--limit', type=int, required=True, help='Hard OS ExecutionTimeLimit in seconds (5..7200)')
     parser.add_argument('--user', default=DEFAULT_USER)
     parser.add_argument('script', help='Target script path relative to workspace root (e.g. scripts/wow_cli.py)')
     parser.add_argument('args', nargs=argparse.REMAINDER, help='Arguments passed to target script')
     parsed = parser.parse_args(argv)
 
-    if not (5 <= parsed.limit <= 3600):
-        raise SystemExit('--limit must be between 5 and 3600 seconds')
+    if not (5 <= parsed.limit <= 7200):
+        raise SystemExit('--limit must be between 5 and 7200 seconds')
 
     script_args = list(parsed.args)
     if script_args and script_args[0] == '--':

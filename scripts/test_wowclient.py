@@ -891,7 +891,7 @@ class CombatTests(unittest.TestCase):
             send=send,
             running=lambda: True,
             multiple=lambda _s, _g: False,
-            action_bar=ActionBarConfig(fire_blast_key=VK_8, fire_blast_after_fireballs=1),
+            action_bar=ActionBarConfig(fire_blast_key=VK_8, fire_blast_after_fireballs=1, fire_blast_weave_require_close=False),
             clock=lambda: now[0],
             sleep=lambda dt: now.__setitem__(0, now[0] + dt),
             lease_type=InstantLease,
@@ -4382,7 +4382,7 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
                 combat=combat[0],
                 facing=facing[0],
                 speed=0.0,
-                target_distance=25.0,
+                target_distance=25.0 if hp[0] == 232 else 5.0,
                 event_serial=ev_serial[0],
                 events=evs,
             )
@@ -5565,6 +5565,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 target_level=18,
                 target_health=hp[0],
                 target_max_health=500,
+                fire_blast_in_range=1,
                 spell_range=1,
                 known_spells=[116, 122, 133, 168, 1459, 2136],
                 event_serial=event_serial[0],
@@ -8729,6 +8730,139 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             too_different.paste((40, 50, 60), box)
         self.assertFalse(selection_screen_matches(too_different, ref))
 
+    def test_selection_screen_matches_accepts_dusk_and_night_sky_drift_with_multi_ui_anchors(self):
+        from wowclient.recovery import (
+            SELECTION_BOTTOM_ANCHOR_BOXES,
+            SELECTION_RIGHT_UI_ANCHOR_BOXES,
+            selection_screen_matches,
+            selection_screen_metrics,
+        )
+
+        ref = Image.new('RGB', (1920, 1080), (40, 50, 60))
+        all_anchors = SELECTION_BOTTOM_ANCHOR_BOXES + SELECTION_RIGHT_UI_ANCHOR_BOXES
+
+        # Dusk sky drift (full_diff ~ 11) + character slot level/zone change + minor 6-anchor drift (2.0 <= 4.0).
+        dusk = Image.new('RGB', (1920, 1080), (51, 61, 71))
+        dusk.paste((130, 130, 130), (1577, 440, 1711, 485))
+        for box in all_anchors:
+            dusk.paste((42, 52, 62), box)
+        self.assertTrue(selection_screen_matches(dusk, ref))
+        dusk_metrics = selection_screen_metrics(dusk, ref)
+        self.assertTrue(dusk_metrics['matched'], dusk_metrics)
+        self.assertEqual(dusk_metrics['tier'], 'multi_ui_lighting', dusk_metrics)
+        self.assertFalse(dusk_metrics['has_telemetry_strip'])
+        self.assertGreaterEqual(dusk_metrics['full_diff'], 10.0)
+        self.assertLessEqual(dusk_metrics['full_diff'], 12.0)
+        self.assertLessEqual(dusk_metrics['max_bottom_anchor_diff'], 4.0)
+        self.assertLessEqual(dusk_metrics['max_right_ui_anchor_diff'], 4.0)
+
+        # Deep night sky drift (full_diff ~ 28) + character slot change + 6-anchor micro-drift (<= 4.0).
+        night = Image.new('RGB', (1920, 1080), (12, 22, 32))
+        night.paste((140, 140, 140), (1577, 440, 1711, 485))
+        for box in all_anchors:
+            night.paste((43, 54, 63), box)  # max channel diff = 4.0
+        self.assertTrue(selection_screen_matches(night, ref))
+        night_metrics = selection_screen_metrics(night, ref)
+        self.assertTrue(night_metrics['matched'], night_metrics)
+        self.assertEqual(night_metrics['tier'], 'multi_ui_lighting', night_metrics)
+        self.assertGreaterEqual(night_metrics['full_diff'], 25.0)
+        self.assertLessEqual(night_metrics['full_diff'], 30.0)
+
+        # Exceeding max_lighting_anchor_diff on any right-column UI anchor must still be rejected.
+        drifted_right = dusk.copy()
+        drifted_right.paste((46, 56, 66), SELECTION_RIGHT_UI_ANCHOR_BOXES[0])
+        self.assertFalse(selection_screen_matches(drifted_right, ref))
+
+    def test_selection_screen_matches_zero_false_positive_on_world_login_and_partial_anchors(self):
+        from unittest import mock
+        from wowclient.recovery import (
+            SELECTION_BOTTOM_ANCHOR_BOXES,
+            SELECTION_RIGHT_UI_ANCHOR_BOXES,
+            enter_world_from_selection,
+            selection_screen_matches,
+            selection_screen_metrics,
+        )
+
+        ref = Image.new('RGB', (1920, 1080), (40, 50, 60))
+
+        # 1. Layer 0 mutual exclusion: valid live telemetry strip in DEFAULT_TELEMETRY_ROWS
+        # immediately returns False even when every UI anchor matches reference pixel-for-pixel.
+        world_with_strip = ref.copy()
+        payload = bytearray(36)
+        payload[0] = 1
+        payload[1], payload[2] = 200, 0
+        payload[7], payload[8] = 52, 0
+        payload[9], payload[10] = 52, 0
+        payload[19] = 2
+        payload[20] = 1
+        payload[35] = sum(payload[:35]) % 256
+        colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255)] + [(b, b, b) for b in payload]
+        pitch, origin, top, height = 16.875, 28.125, 666, 12
+        for idx, color in enumerate(colors):
+            left = round(origin + idx * pitch)
+            right = round(origin + (idx + 1) * pitch)
+            world_with_strip.paste(color, (left, top, right, top + height))
+        self.assertFalse(selection_screen_matches(world_with_strip, ref))
+        strip_metrics = selection_screen_metrics(world_with_strip, ref)
+        self.assertFalse(strip_metrics['matched'], strip_metrics)
+        self.assertTrue(strip_metrics['has_telemetry_strip'], strip_metrics)
+        self.assertEqual(strip_metrics['tier'], 'telemetry_strip', strip_metrics)
+
+        # 2. Partial anchors: bottom 3 match, but right 3 UI anchors drift >= 20 -> False.
+        partial = Image.new('RGB', (1920, 1080), (62, 72, 82))
+        for box in SELECTION_BOTTOM_ANCHOR_BOXES:
+            partial.paste((40, 50, 60), box)
+        self.assertFalse(selection_screen_matches(partial, ref))
+        partial_metrics = selection_screen_metrics(partial, ref)
+        self.assertFalse(partial_metrics['matched'], partial_metrics)
+        self.assertEqual(partial_metrics['tier'], 'mismatch', partial_metrics)
+        self.assertGreaterEqual(partial_metrics['max_right_ui_anchor_diff'], 20.0)
+
+        # 3. Full-image diff > 40.0 -> False even when all 6 UI anchors match.
+        over_limit = Image.new('RGB', (1920, 1080), (90, 100, 110))
+        over_limit.paste((160, 160, 160), (1577, 440, 1711, 485))
+        for box in SELECTION_BOTTOM_ANCHOR_BOXES + SELECTION_RIGHT_UI_ANCHOR_BOXES:
+            over_limit.paste((40, 50, 60), box)
+        self.assertFalse(selection_screen_matches(over_limit, ref))
+        over_metrics = selection_screen_metrics(over_limit, ref)
+        self.assertFalse(over_metrics['matched'], over_metrics)
+        self.assertGreater(over_metrics['full_diff'], 40.0)
+
+        # 4. enter_world_from_selection records lightweight selection_match_metrics on miss.
+        for cap_img, expected_strip, expected_tier in (
+            (partial, False, 'mismatch'),
+            (world_with_strip, True, 'telemetry_strip'),
+        ):
+            clk = [0.0]
+
+            def tick():
+                clk[0] += 0.05
+                return clk[0]
+
+            rt = mock.Mock(running=True)
+            rt.clock = tick
+            rt.sleep = lambda _s: None
+            rt.telemetry.display_check.return_value = dict(ready=True)
+            rt.telemetry.capture.return_value = cap_img.copy()
+            rt.input_backend.modifier_held.return_value = False
+            rt.read.side_effect = [
+                dict(sequence=10, game_ms=1000, dead=False, chat_open=False, game_menu=False),
+                dict(sequence=11, game_ms=1050, dead=False, chat_open=False, game_menu=False),
+                dict(sequence=12, game_ms=1100, dead=False, chat_open=False, game_menu=False),
+            ]
+            rec = enter_world_from_selection(
+                rt,
+                reference_image=ref,
+                desktop_check=lambda: True,
+            )
+            self.assertFalse(rec['on_selection_screen'], rec)
+            self.assertFalse(rec['enter_sent'], rec)
+            self.assertEqual(rec['result'], 'entered_alive', rec)
+            self.assertIn('selection_match_metrics', rec)
+            m = rec['selection_match_metrics']
+            self.assertEqual(m['has_telemetry_strip'], expected_strip, m)
+            self.assertEqual(m['tier'], expected_tier, m)
+
     def test_patrol_persists_accumulated_summary_to_runtime_report_on_capture_interrupted(self):
         import json
         from wowclient.constants import HASH_ZONE_WESTFALL
@@ -9943,6 +10077,8 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
             if vk == VK_3:
                 events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, at=int(now[0] * 1000), reason=0))
                 hp[0] = max(0, hp[0] - 85)
+                # Represent elapsed cast time, rather than six instant damage events.
+                now[0] += 2.5
             elif vk == VK_8:
                 events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, at=int(now[0] * 1000), reason=0))
                 hp[0] = max(0, hp[0] - 115)
@@ -9968,6 +10104,7 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
                 target_level=21,
                 target_health=hp[0],
                 target_max_health=532,
+                fire_blast_in_range=1,
                 target_attacking_player=combat[0] and not dead_t,
                 spell_range=1,
                 known_spells=[116, 122, 133, 168, 1459, 2136],
@@ -9998,7 +10135,7 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
         )
         self.assertEqual(res.xp_gain, 152)
         self.assertEqual(res.rotation_skills, ['fire_blast', 'frostbolt'])
-        # Expect 2x Frostbolt -> weave Fire Blast -> 3x Frostbolt -> execute Fire Blast (zero 6th Frostbolt!)
+        # In range: weave after two bolts, then execute once the cooldown expires.
         self.assertEqual(keys[:3], [VK_3, VK_3, VK_8])
         self.assertEqual(keys[-1], VK_8)
         self.assertEqual(res.skill_stats['fire_blast_succeeded'], 2)
@@ -10656,10 +10793,10 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
         st2 = _base_state(bytes(buf), V19_OFFSETS)
         self.assertFalse(st2['icy_veins'])
 
-        # Lua probe file stays strictly Protocol v19 (194 data bytes) and includes new IDs + UnitChannelInfo.
+        # The v19 decoder remains compatible; current Lua emits v21 and retains the original bits.
         lua_text = (Path(__file__).resolve().parent.parent / 'probes' / 'WowProbeWotLK' / 'WowProbeLive.lua').read_text(encoding='utf-8')
-        self.assertIn('local PROTOCOL = 19', lua_text)
-        self.assertIn('local DATA_BYTES = 194', lua_text)
+        self.assertIn('local PROTOCOL = 21', lua_text)
+        self.assertIn('local DATA_BYTES = 215', lua_text)
         self.assertIn('[1953]  = 8', lua_text)
         self.assertIn('[12472] = 9', lua_text)
         self.assertIn('[12051] = 10', lua_text)
@@ -10703,7 +10840,7 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
                     return
                 keys.append((guid, vk, round(now[0], 2)))
                 ev_serial[0] += 1
-                if vk == VK_OEM_PLUS:
+                if vk == bar.icy_veins_key:
                     iv_buff_until[0] = now[0] + 20.0
                     events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_ICY_VEINS, at=int(now[0] * 1000), reason=0))
                 elif vk == VK_3:
@@ -10766,7 +10903,7 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
         r1 = run_one_fight('0xMOB1', 480)
         self.assertEqual(r1.skill_stats['icy_veins_succeeded'], 1)
         f1_keys = [vk for g, vk, _t in keys if g == '0xMOB1']
-        self.assertEqual(f1_keys[:3], [VK_3, VK_OEM_PLUS, VK_3], f1_keys)
+        self.assertEqual(f1_keys[:3], [VK_3, bar.icy_veins_key, VK_3], f1_keys)
         self.assertTrue(session_cd['icy_veins'].is_active({}, now[0]))
 
         # Fight 2 (30s later, well inside 180s CD): must NOT press VK_OEM_PLUS again!
@@ -10774,7 +10911,7 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
         r2 = run_one_fight('0xMOB2', 480)
         self.assertEqual(r2.skill_stats['icy_veins_attempts'], 0)
         f2_keys = [vk for g, vk, _t in keys if g == '0xMOB2']
-        self.assertNotIn(VK_OEM_PLUS, f2_keys)
+        self.assertNotIn(bar.icy_veins_key, f2_keys)
 
         # Fight 3 (190s after Fight 1, off CD, but low-HP mob 140 < 180 min_target_hp_abs): must NOT waste CD!
         now[0] += 190.0
@@ -10816,7 +10953,7 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
         self.assertEqual(bar.water_key, VK_9)
         self.assertEqual(bar.food_key, VK_0)
         self.assertEqual(bar.blink_key, VK_OEM_MINUS)
-        self.assertEqual(bar.icy_veins_key, VK_OEM_PLUS)
+        self.assertEqual(bar.icy_veins_key, 0x34)
         # Bar 2 mapped to F1..F6
         self.assertEqual(bar.evocation_key, VK_F1)
         self.assertEqual(bar.frost_armor_key, VK_F2)
@@ -11113,6 +11250,7 @@ class DuskwoodEfficiencyFixTests(unittest.TestCase):
             target_distance=25.0,
         )
         self.assertIsNone(skill.trigger_mode(st_far, ctx, 10.0))
+        self.assertIsNone(skill.trigger_mode(dict(st_low, fire_blast_in_range=0), ctx, 10.0))
 
         # 2. End-to-end engage_single_target with live probe target_distance=6552.6:
         #    Frostbolt x2 -> Fire Blast OOR (falls through to Frostbolt #3) -> Fire Blast weave ->
@@ -11181,6 +11319,7 @@ class DuskwoodEfficiencyFixTests(unittest.TestCase):
             fire_blast_execute_hp_abs=125,
             fire_blast_execute_min_casts=1,
             fire_blast_cooldown_s=8.5,
+            fire_blast_weave_require_close=False,
             combat_skills=('fire_blast', 'frostbolt'),
         )
         res = engage_single_target(
@@ -11199,9 +11338,9 @@ class DuskwoodEfficiencyFixTests(unittest.TestCase):
         self.assertEqual(res.skill_stats['fire_blast_attempts'], 3)
         self.assertEqual(res.skill_stats['fire_blast_out_of_range'], 1)
         self.assertEqual(res.skill_stats['fire_blast_succeeded'], 2)
-        self.assertEqual(res.skill_stats['fire_blast_executes'], 1)
-        # First 6 keys: FBolt, FBolt, FBlast(OOR -> 4.5s backoff), FBolt, FBolt, FBlast(weave succeed)
-        self.assertEqual(keys[:6], [VK_3, VK_3, VK_8, VK_3, VK_3, VK_8])
+        self.assertEqual(res.skill_stats['fire_blast_executes'], 2)
+        # After the OOR backoff, the target is already in execute territory.
+        self.assertEqual(keys[:7], [VK_3, VK_3, VK_8, VK_3, VK_3, VK_3, VK_8])
         self.assertEqual(keys[-1], VK_8)
 
     def test_acquire_wilderness_attacker_binds_flank_ambusher_and_charging_mob_without_binding_timeout(self):
@@ -11872,8 +12011,10 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
         st_sven = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.108, pos_y=0.340, swimming=False, in_water=False)
         h_sven = duskwood_nw_escape_heading(st_sven, attempt=0)
         vx_s, vy_s = forward_vector(h_sven, DUSKWOOD_XY_RATIO)
-        self.assertLess(vx_s, -0.45, (vx_s, vy_s))
+        self.assertLess(vx_s, 0.0, (vx_s, vy_s))
         self.assertGreater(vy_s, 0.0, (vx_s, vy_s))
+        # The trajectory must pass south of the tents before crossing their eastern edge.
+        self.assertGreater(0.340 + (0.108 - 0.096) * vy_s / -vx_s, 0.3580)
 
         # Already in water (x < 0.100 or swimming=True): keeps immediate West River crossing.
         st_wet = make_state(map_id=0, zone_hash=HASH_ZONE_DUSKWOOD, pos_x=0.094, pos_y=0.380, swimming=True)
@@ -12224,14 +12365,14 @@ class P0P1P2DuskwoodOptimizationTests(unittest.TestCase):
 
 
 class Top123EfficiencyOptimizationTests(unittest.TestCase):
-    def test_top1_rest_hp_only_skips_water_and_exits_at_82pct(self):
+    def test_top1_rest_hp_only_drinks_opportunistically_and_exits_at_hp_target(self):
         from wowclient.constants import VK_0, VK_9, VK_F1, VK_F4
         from wowclient.targeting import rest_until_ready
 
         now = [0.0]
         tapped = []
         hp = [780]   # 78% < 85% triggers HP-only rest
-        mp = [1500]  # 75% of 2000 (>= 70% min_mana_pct AND >= 260 min_mana -> MUST NOT drink!)
+        mp = [1500]  # Enough mana to pull, but HR-008 permits simultaneous drinking.
         eating = [False]
 
         class _HpOnlyRT:
@@ -12269,7 +12410,7 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
 
         after = rest_until_ready(_HpOnlyRT())
         self.assertIn(VK_0, tapped)
-        self.assertNotIn(VK_9, tapped)
+        self.assertIn(VK_9, tapped)
         self.assertNotIn(VK_F1, tapped)
         self.assertNotIn(VK_F4, tapped)
         # Stops right after reaching >= 87% HP without waiting to drink to 80% mana (1600)
@@ -12343,7 +12484,7 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
         self.assertEqual(auto_args.min_mana_pct, 70)
         cfg, _, _, _ = _build_patrol_spec('duskwood-nw')
         self.assertEqual(cfg.target_policy.min_player_hp_pct, 85)
-        self.assertEqual(cfg.target_policy.min_player_mana_pct, 70)
+        self.assertEqual(cfg.target_policy.min_player_mana_pct, 48)
 
         # At Lv22 (6 bottles/cast), default conjure_water_batch (target_bottles=20) casts 4 times (24 bottles).
         now = [0.0]
@@ -12459,7 +12600,9 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
             now = [0.0]
             casting = [False]
             t_hp = [target_hp]
-            ctx = CombatContext(guid='0xWOLF', start_hp=967, deadline=30.0, observed_hit=observed_hit, last_target_hp=target_hp)
+            ctx = CombatContext(guid='0xWOLF', start_hp=967, deadline=30.0, last_target_hp=target_hp)
+            ctx.record_damage_sample(130)
+            ctx.record_damage_sample(observed_hit)
             rot = build_combat_rotation(ActionBarConfig(prefer_frostbolt=True, combat_skills=('frostbolt',)))
             fb_mod = rot.get('frostbolt')
 
@@ -12940,12 +13083,12 @@ class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
                     eating=sim['eating'],
                 )
 
-        after_mp = rest_until_ready(_LowMpRestRT())
+        after_mp = rest_until_ready(_LowMpRestRT(), min_mana_pct=70, mp_trigger_pct=70)
         self.assertIn(VK_9, tapped)
         self.assertGreaterEqual(after_mp['power'], 1600)
 
         # 2) MP >= 70% (75% = 1500/2000) and HP < 85% (80% = 800/1000): NOT ready to pull,
-        #    rest recovers HP ONLY without tapping water or Evocation!
+        #    rest recovers HP, drinks opportunistically, and does not invoke Evocation!
         st_hp_only = make_state(level=22, health=800, max_health=1000, power=1500, max_power=2000)
         self.assertFalse(player_ready_to_pull(st_hp_only, pol, max_power=2000))
 
@@ -12990,7 +13133,7 @@ class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
 
         after_hp = rest_until_ready(_HpOnlyRestRT())
         self.assertIn(VK_0, tapped2)
-        self.assertNotIn(VK_9, tapped2)
+        self.assertIn(VK_9, tapped2)
         self.assertNotIn(VK_F1, tapped2)
         self.assertNotIn(VK_F4, tapped2)
         self.assertGreaterEqual(after_hp['health'], 870)
@@ -13301,6 +13444,30 @@ class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
         self.assertEqual(res2.skill_stats['second_mob_kites'], 1)
         self.assertEqual(res2.skill_stats['frost_nova_succeeded'], 1)
         self.assertEqual(res2.xp_gain, 140)
+
+        from wowclient.config import CombatKiteConfig
+        k_sim.update(pos_x=0.280, pos_y=0.274, facing=1.5 * math.pi,
+                     health=720, target_health=220, target_dead=False, combat=True, xp=13140, reads=0)
+        events.clear()
+        sent = []
+        def dense_send(vk, down):
+            if down:
+                sent.append(vk)
+            k_send(vk, down)
+        with patch('wowclient.combat.turn_and_confirm', side_effect=lambda g, s, **_kw: (dict(s, facing=g % math.tau), [])):
+            dense = engage_single_target(
+                k_read(), '0xMOB2', read=k_read, send=dense_send,
+                running=lambda: True, multiple=lambda *_: False,
+                action_bar=k_bar, nova_tracker=NovaTracker(25.0), blink_tracker=BlinkTracker(15.5),
+                cleared_trail=trail, in_bounds=duskwood_north_escape_bounds,
+                kite_mode=True, combat_config=CombatKiteConfig(dense_mob_mode=True),
+                clock=lambda: now[0], sleep=lambda dt: now.__setitem__(0, now[0] + dt), lease_type=InstantLease,
+            )
+        self.assertEqual(dense.xp_gain, 140)
+        self.assertEqual(dense.skill_stats['second_mob_kites'], 0)
+        self.assertNotIn(VK_W, sent)
+        self.assertNotIn(k_bar.frost_nova_key, sent)
+        self.assertNotIn(k_bar.blink_key, sent)
 
         # Part B: Verify `run_patrol` post-primary routing with configurable policy:
         #   - HP >= 60% & MP >= 100 -> kite_mode=True, force_retreat=False
@@ -13798,13 +13965,13 @@ class PolicyConfigAndSecondMobExecuteTests(unittest.TestCase):
 
             return _RT(), taps
 
-        # 1) decoupled: HP=70% (<85%), MP=75% (>=70%) -> eats to target_hp_pct (87%), MUST NOT drink!
+        # 1) decoupled: HP=70% (<85%), MP=75% (>=70%) -> eats to target_hp_pct (87%), with free drinking.
         rt_dec, taps_dec = _make_rest_rt(700, 1500)
         rc_dec = RestPolicyConfig(min_hp_pct=85, min_mana_pct=70, target_hp_pct=87, target_mana_pct=80, rest_sync_mode='decoupled')
         st_dec = rest_until_ready(rt_dec, rest_config=rc_dec, action_bar=bar, timeout=30.0)
         self.assertGreaterEqual(st_dec['health'], 870)
         self.assertIn(bar.food_key, taps_dec)
-        self.assertNotIn(bar.water_key, taps_dec)
+        self.assertIn(bar.water_key, taps_dec)
 
         # 2) sync_both: HP=70% (<85%), MP=75% (below target_mana_pct=80%) -> eats AND drinks until HP>=87% AND MP>=80%!
         rt_sync, taps_sync = _make_rest_rt(700, 1500)
@@ -14051,7 +14218,7 @@ class PolicyConfigAndSecondMobExecuteTests(unittest.TestCase):
         from wowclient.config import CombatKiteConfig, RetreatPolicyConfig
         from wowclient.constants import HASH_ZONE_DUSKWOOD
 
-        c_cfg = CombatKiteConfig()
+        c_cfg = CombatKiteConfig(dense_mob_mode=True)
         r_cfg = RetreatPolicyConfig(retreat_low_hp_pct=30)
 
         # Case A: Player at 26% HP (<30%) while Mob #2 is still at 80% HP -> low_health_or_budget
@@ -14896,7 +15063,7 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertFalse(ambush_calls[0]['kite_mode'])
         self.assertEqual(ambush_calls[1]['origin'], 'patrol_ambush_second_add_kite')
         self.assertTrue(ambush_calls[1]['kite_mode'])
-        self.assertFalse(ambush_calls[1]['enable_two_mob_kite'])
+        self.assertTrue(ambush_calls[1]['enable_two_mob_kite'])
         self.assertEqual(summary['kills_with_xp'], 2)
         self.assertEqual(summary['xp_total_gain'], 252)
         decisions = [i for i in summary['incidents'] if i.get('kind') == 'two_mob_second_decision']
@@ -15331,9 +15498,9 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         from wowclient.config import BotPolicyConfig, PatrolPolicyConfig
         from wowclient.targeting import DEFAULT_LOOT_SCREEN_POINTS, LOOT_SUCCESS_RESULTS, loot_corpse_by_guid
 
-        # 1) All 3 new blind-spot points are front-loaded (first 6 points) and strictly outside telemetry strip
+        # 1) Blind-spot points remain in the early scan after adding wide-body corpse points.
         for pt in ((875, 515), (820, 612), (1095, 612)):
-            self.assertIn(pt, DEFAULT_LOOT_SCREEN_POINTS[:6])
+            self.assertIn(pt, DEFAULT_LOOT_SCREEN_POINTS[:13])
         for sx, sy in DEFAULT_LOOT_SCREEN_POINTS:
             self.assertFalse(637 <= sy <= 742, f'loot point {(sx, sy)} overlaps telemetry strip')
 
@@ -15873,7 +16040,7 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertEqual(len(alloc_cap), 2)
         self.assertEqual([a['talent_name'] for a in alloc_cap], ['Precision', 'Permafrost'])
 
-        # Once 15 pts spent (Precision 3/3 + Permafrost 3/3), Lv25-26 immediately unlocks Arctic Reach 2/2!
+        # Current talent profile prioritizes Ice Shards at Lv25-26.
         alloc26 = compute_next_talent_allocations(
             current_spell_ids=[12472, 12497, 16766, 29440, 12571],
             level=26,
@@ -15881,8 +16048,8 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertEqual(
             [(a['talent_name'], a['to_rank'], a['button_name']) for a in alloc26],
             [
-                ('Arctic Reach', 1, 'PlayerTalentFrameTalent11'),
-                ('Arctic Reach', 2, 'PlayerTalentFrameTalent11'),
+                ('Ice Shards', 1, 'PlayerTalentFrameTalent4'),
+                ('Ice Shards', 2, 'PlayerTalentFrameTalent4'),
             ],
         )
 
@@ -16714,7 +16881,7 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
 
         # casts_started == 1, combat=True, target alive & >= 50% HP -> triggers cleanly!
         self.assertTrue(iv_mod.can_trigger(dict(base_st, target_health=480, target_max_health=665), ctx1, 100.0))
-        self.assertEqual(iv_mod.spec.key, VK_OEM_PLUS)
+        self.assertEqual(iv_mod.spec.key, 0x34)
 
     def test_wetlands_greenbelt_loop_covers_both_high_density_raptor_nests_safely(self):
         from wowclient.constants import HASH_ZONE_WETLANDS
@@ -16872,11 +17039,12 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
             )
             return res, cast_attempts[0], turns
 
-        # 1. Single cast_spell_failed at safe HP (88%) recovers on retry #1 WITHOUT turning!
+        # 1. In-progress collision at safe HP uses the dedicated fast retry WITHOUT turning!
         r1, att1, turns1 = run_case(fail_times=1, player_hp=880, err_reason=7)
         self.assertEqual(r1.outcome, 'out_of_combat')
         self.assertEqual(r1.xp_gain, 173)
-        self.assertEqual(r1.cast_spell_failed_retries, 1)
+        self.assertEqual(r1.cast_spell_failed_retries, 0)
+        self.assertEqual(r1.skill_stats['in_progress_fast_retries'], 1)
         self.assertEqual(r1.last_error_reason, 7)
         self.assertEqual(att1, 2)
         self.assertEqual(turns1, [])
@@ -16897,7 +17065,7 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
         self.assertEqual(att3, 4)
 
         # 4. Unsafe HP (< 50%) must NOT retry spell_failed (zero tolerance retreat).
-        r4, att4, _turns4 = run_case(fail_times=1, player_hp=450, max_hp=998, err_reason=7)
+        r4, att4, _turns4 = run_case(fail_times=1, player_hp=450, max_hp=998, err_reason=9)
         self.assertEqual(r4.outcome, 'cast_spell_failed')
         self.assertEqual(r4.cast_spell_failed_retries, 0)
         self.assertEqual(att4, 1)
@@ -16968,11 +17136,14 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
             ev_serial = [10]
             events = []
             w_presses = []
+            walking = [False]
             cast_started_at = [None]
             oor_started_at = [None]
             target_hp = [600]
 
             def send(vk, down):
+                if vk == VK_W:
+                    walking[0] = down
                 if not down:
                     return
                 if vk == VK_W:
@@ -17020,7 +17191,7 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
                     combat=in_combat,
                     dead=False,
                     casting=casting_now,
-                    speed=0.0,
+                    speed=7.0 if walking[0] else 0.0,
                     spell_range=(0 if in_oor else 1),
                     spell_learned=True,
                     target_guid='0xMOB_EDGE',
@@ -17036,6 +17207,12 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
                     xp=20 if not dead_t else 185,
                 )
 
+            class TimedFakeLease(InstantLease):
+                def wait(self, timeout=0.0):
+                    now[0] += timeout
+                    self._polls += 1
+                    return self._polls * timeout >= self.seconds
+
             res = engage_single_target(
                 read(),
                 '0xMOB_EDGE',
@@ -17047,22 +17224,22 @@ class WetlandsSeg2CombatAndRouteFixesTests(unittest.TestCase):
                 error_grace_s=0.05,
                 clock=lambda: now[0],
                 sleep=lambda dt: now.__setitem__(0, now[0] + dt),
-                lease_type=InstantLease,
+                lease_type=TimedFakeLease,
             )
             return res, casts[0], w_presses
 
         # 1. Bolt in flight (combat=False initially), mob steps outside 33yd for 1.8s then chilled
-        #    mob walks back into range (with bounded forward step at >=1.0s) -> resumes & kills!
+        #    mob walks back into range during the two bounded forward steps -> resumes & kills!
         r1, c1, w1 = run_oor_case(recover_at_s=1.8, combat_during_flight=False)
         self.assertEqual(r1.outcome, 'out_of_combat')
         self.assertEqual(r1.xp_gain, 165)
         self.assertEqual(c1, 2)
         self.assertEqual(r1.skill_stats['out_of_range_recoveries'], 1)
-        self.assertEqual(r1.skill_stats['out_of_range_close_steps'], 1)
-        self.assertEqual(len(w1), 1)
+        self.assertEqual(r1.skill_stats['out_of_range_close_steps'], 2)
+        self.assertEqual(len(w1), 2)
 
-        # 2. Fast recovery (<1.0s) recovers passively WITHOUT needing VK_W step.
-        r2, c2, w2 = run_oor_case(recover_at_s=0.6, combat_during_flight=True)
+        # 2. Recovery inside the 0.30s charging-mob grace needs no VK_W step.
+        r2, c2, w2 = run_oor_case(recover_at_s=0.2, combat_during_flight=True)
         self.assertEqual(r2.outcome, 'out_of_combat')
         self.assertEqual(r2.xp_gain, 165)
         self.assertEqual(c2, 2)

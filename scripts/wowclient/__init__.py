@@ -293,8 +293,11 @@ from .telemetry import (
 )
 from .route_library import (
     DEFAULT_ROUTE_LIBRARY_URL,
+    DEFAULT_ROUTE_PLAN_V2_URL,
     ROUTE_LIBRARY_URL_ENV,
+    ROUTE_PLAN_V2_URL_ENV,
     ROUTE_SCHEMA_V1,
+    ROUTE_SCHEMA_V2,
     RouteAlreadyExistsError,
     RouteLibraryError,
     RouteNotFoundError,
@@ -302,7 +305,9 @@ from .route_library import (
     RouteValidationError,
     build_sequential_edges,
     detect_library_data_loop,
+    extract_v2_patrol_and_escape_paths,
     fetch_route_sources,
+    get_plan_v2,
     get_route,
     library_data_to_waypoints_world,
     list_routes,
@@ -311,6 +316,7 @@ from .route_library import (
     push_local_route,
     resolve_base_url,
     resolve_route_source,
+    resolve_v2_base_url,
     save_route,
 )
 
@@ -530,8 +536,11 @@ __all__ = [
     'segment_hits_hazard',
     'route_library',
     'DEFAULT_ROUTE_LIBRARY_URL',
+    'DEFAULT_ROUTE_PLAN_V2_URL',
     'ROUTE_LIBRARY_URL_ENV',
+    'ROUTE_PLAN_V2_URL_ENV',
     'ROUTE_SCHEMA_V1',
+    'ROUTE_SCHEMA_V2',
     'RouteAlreadyExistsError',
     'RouteLibraryError',
     'RouteNotFoundError',
@@ -539,7 +548,9 @@ __all__ = [
     'RouteValidationError',
     'build_sequential_edges',
     'detect_library_data_loop',
+    'extract_v2_patrol_and_escape_paths',
     'fetch_route_sources',
+    'get_plan_v2',
     'get_route',
     'library_data_to_waypoints_world',
     'list_routes',
@@ -548,5 +559,6 @@ __all__ = [
     'push_local_route',
     'resolve_base_url',
     'resolve_route_source',
+    'resolve_v2_base_url',
     'save_route',
 ]

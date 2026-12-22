@@ -307,6 +307,8 @@ def _defend_if_ambushed(runtime, state, ambush, nova, action_bar):
         send=runtime.send_key,
         running=lambda: runtime.running,
         multiple=runtime.multiple_attackers,
+        attacker_count=getattr(runtime, 'attacker_count', None),
+        recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
         nova_tracker=nova,
         action_bar=action_bar,
         clock=runtime.clock,

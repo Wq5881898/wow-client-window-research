@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .constants import ZONE_WORLD_MAP_BOUNDS, world_to_zone_norm, zone_map_id
 from .nav3d import (
+    DEFAULT_EXCLUSIONS_PATH,
     DEFAULT_MAX_SLOPE_DEG,
     compute_max_uphill_slope,
     path_exclusion_hits,
@@ -32,6 +33,9 @@ from .nav3d import (
 DEFAULT_ROUTE_LIBRARY_URL = 'http://100.116.145.92:8817'
 ROUTE_LIBRARY_URL_ENV = 'WOW_ROUTE_LIBRARY_URL'
 ROUTE_SCHEMA_V1 = 'patrol-draft/v1'
+DEFAULT_ROUTE_PLAN_V2_URL = 'http://100.116.145.92:8820'
+ROUTE_PLAN_V2_URL_ENV = 'WOW_ROUTE_PLAN_V2_URL'
+ROUTE_SCHEMA_V2 = 'route-plan/v2'
 DEFAULT_TIMEOUT_S = 10.0
 
 
@@ -67,6 +71,15 @@ def resolve_base_url(base_url=None):
     url = (raw or DEFAULT_ROUTE_LIBRARY_URL).strip().rstrip('/')
     if not url:
         url = DEFAULT_ROUTE_LIBRARY_URL
+    return url
+
+
+def resolve_v2_base_url(base_url=None):
+    """Return normalized route-plan/v2 base URL (explicit arg > WOW_ROUTE_PLAN_V2_URL > default)."""
+    raw = base_url if base_url is not None else os.environ.get(ROUTE_PLAN_V2_URL_ENV)
+    url = (raw or DEFAULT_ROUTE_PLAN_V2_URL).strip().rstrip('/')
+    if not url:
+        url = DEFAULT_ROUTE_PLAN_V2_URL
     return url
 
 
@@ -304,6 +317,174 @@ def get_route(
     return None
 
 
+def _plan_v2_url(base_url, map_group, name):
+    mg = str(map_group or '').strip()
+    if not mg:
+        raise RouteValidationError('map_group must be a non-empty string')
+    plan_name = str(name or '').strip()
+    if not plan_name:
+        raise RouteValidationError('name must be a non-empty string')
+    return (
+        f'{resolve_v2_base_url(base_url)}/api/v2/plans/'
+        f'{urllib.parse.quote(mg, safe="")}/{urllib.parse.quote(plan_name, safe="")}'
+    )
+
+
+def get_plan_v2(
+    map_group,
+    name,
+    *,
+    base_url=None,
+    timeout=DEFAULT_TIMEOUT_S,
+    opener=None,
+    bypass_proxy=True,
+):
+    """Fetch a `route-plan/v2` multi-route plan via `GET /api/v2/plans/{map}/{quote(name)}`."""
+    url = _plan_v2_url(base_url, map_group, name)
+    try:
+        resp = _request_json(
+            'GET',
+            url,
+            timeout=timeout,
+            opener=opener,
+            bypass_proxy=bypass_proxy,
+        )
+    except RouteLibraryError as exc:
+        if exc.status_code == 404:
+            raise RouteNotFoundError(
+                f'Plan {name!r} not found in map group {map_group!r}',
+                status_code=404,
+                body=exc.body,
+                url=url,
+            ) from exc
+        raise
+    if not isinstance(resp, dict):
+        raise RouteLibraryError(
+            f'Unexpected /api/v2/plans response payload: {type(resp).__name__}',
+            url=url,
+        )
+    data = resp.get('data') if isinstance(resp.get('data'), dict) else resp
+    schema = data.get('schema')
+    if schema != ROUTE_SCHEMA_V2 or not isinstance(data.get('routes'), list):
+        raise RouteValidationError(
+            f'Expected {ROUTE_SCHEMA_V2!r} payload with routes list, got schema={schema!r}',
+            url=url,
+        )
+    return resp
+
+
+def extract_v2_patrol_and_escape_paths(
+    plan_or_data,
+    *,
+    patrol_name=None,
+    patrol_id=None,
+):
+    """Parse a `route-plan/v2` plan (or its `data` dict) into patrol waypoints and `escape_paths`.
+
+    Selects the target patrol route by `patrol_id` and/or `patrol_name` (or falls back to
+    `data['default_patrol_id']`, then the first `type == 'patrol'` route), orders waypoints
+    via its `edges` graph, and automatically extracts all `type == 'escape'` routes as
+    normalized `escape_paths` (`[{'name': ..., 'waypoints_world': [[x, y, z], ...]}, ...]`).
+    """
+    if not isinstance(plan_or_data, dict):
+        raise RouteValidationError('plan_or_data must be a dict')
+    if isinstance(plan_or_data.get('data'), dict) and 'routes' in plan_or_data['data']:
+        plan_name = plan_or_data.get('name')
+        revision = plan_or_data.get('revision')
+        data = plan_or_data['data']
+    else:
+        plan_name = plan_or_data.get('name')
+        revision = plan_or_data.get('revision')
+        data = plan_or_data
+
+    schema = data.get('schema')
+    routes = data.get('routes')
+    if schema != ROUTE_SCHEMA_V2 or not isinstance(routes, list):
+        raise RouteValidationError(
+            f'Expected {ROUTE_SCHEMA_V2!r} payload with routes list, got schema={schema!r}'
+        )
+
+    patrol_routes = [r for r in routes if isinstance(r, dict) and r.get('type') == 'patrol']
+    if not patrol_routes:
+        raise RouteValidationError('route-plan/v2 contains no patrol routes')
+
+    target_id = str(patrol_id).strip() if patrol_id is not None else None
+    target_name = str(patrol_name).strip() if patrol_name is not None else None
+
+    selected = None
+    if target_id or target_name:
+        for r in patrol_routes:
+            id_ok = (not target_id) or (str(r.get('id') or '') == target_id)
+            name_ok = (not target_name) or (str(r.get('name') or '') == target_name)
+            if id_ok and name_ok:
+                selected = r
+                break
+        if selected is None:
+            available = [(r.get('id'), r.get('name')) for r in patrol_routes]
+            raise RouteNotFoundError(
+                f'Patrol route not found (patrol_id={target_id!r}, patrol_name={target_name!r}); '
+                f'available={available}'
+            )
+    else:
+        default_id = str(data.get('default_patrol_id') or '').strip()
+        if default_id:
+            for r in patrol_routes:
+                if str(r.get('id') or '') == default_id:
+                    selected = r
+                    break
+        if selected is None:
+            selected = patrol_routes[0]
+
+    patrol_wps = library_data_to_waypoints_world(selected)
+    if not patrol_wps:
+        raise RouteValidationError(
+            f'Selected patrol route {selected.get("name")!r} contains no waypoints'
+        )
+    is_loop = detect_library_data_loop(selected)
+
+    escape_paths = []
+    esc_idx = 0
+    for r in routes:
+        if not isinstance(r, dict) or r.get('type') != 'escape':
+            continue
+        esc_idx += 1
+        pts = library_data_to_waypoints_world(r)
+        if len(pts) >= 2:
+            ep_name = str(r.get('name') or r.get('id') or f'escape_path_{esc_idx}').strip() or f'escape_path_{esc_idx}'
+            escape_paths.append({
+                'name': ep_name,
+                'waypoints_world': pts,
+            })
+
+    entry_paths = []
+    ent_idx = 0
+    for r in routes:
+        if not isinstance(r, dict) or r.get('type') != 'entry':
+            continue
+        ent_idx += 1
+        pts = library_data_to_waypoints_world(r)
+        if len(pts) >= 2:
+            en_name = str(r.get('name') or r.get('id') or f'entry_path_{ent_idx}').strip() or f'entry_path_{ent_idx}'
+            entry_paths.append({
+                'name': en_name,
+                'waypoints_world': pts,
+            })
+
+    return {
+        'schema': ROUTE_SCHEMA_V2,
+        'plan_name': plan_name,
+        'source': data.get('source'),
+        'revision': revision,
+        'patrol_id': selected.get('id'),
+        'patrol_name': selected.get('name'),
+        'loop': bool(is_loop),
+        'waypoints_world': patrol_wps,
+        'escape_paths': escape_paths,
+        'entry_paths': entry_paths,
+        'patrol_route': selected,
+    }
+
+
 def _normalize_xyz_list(waypoints_xyz):
     pts = []
     for idx, item in enumerate(waypoints_xyz or ()):
@@ -319,6 +500,70 @@ def _normalize_xyz_list(waypoints_xyz):
     if not pts:
         raise RouteValidationError('waypoints_xyz must contain at least 1 waypoint')
     return pts
+
+
+def library_data_to_escape_paths(data):
+    """Extract and normalize optional `escape_paths` from library `data` or a local route dict.
+
+    Supports both `patrol-draft/v1` (`escape_paths` list) and `route-plan/v2`
+    (`routes` list with `type == 'escape'`).
+    Returns a list of `{'name': str, 'waypoints_world': [[x, y, z], ...]}` dicts.
+    Backwards-compatible: returns `[]` when `escape_paths` is absent or empty.
+    """
+    if isinstance(data, dict):
+        v2_data = data.get('data') if isinstance(data.get('data'), dict) and data['data'].get('schema') == ROUTE_SCHEMA_V2 else data
+        if (
+            isinstance(v2_data, dict)
+            and v2_data.get('schema') == ROUTE_SCHEMA_V2
+            and isinstance(v2_data.get('routes'), list)
+        ):
+            out = []
+            esc_idx = 0
+            for r in v2_data['routes']:
+                if not isinstance(r, dict) or r.get('type') != 'escape':
+                    continue
+                esc_idx += 1
+                pts = library_data_to_waypoints_world(r)
+                if len(pts) >= 2:
+                    name = str(r.get('name') or r.get('id') or f'escape_path_{esc_idx}').strip() or f'escape_path_{esc_idx}'
+                    out.append({'name': name, 'waypoints_world': pts})
+            return out
+    raw_list = data.get('escape_paths') if isinstance(data, dict) else data
+    if not isinstance(raw_list, (list, tuple)) or not raw_list:
+        return []
+    out = []
+    for idx, entry in enumerate(raw_list):
+        if isinstance(entry, dict):
+            name = str(entry.get('name') or f'escape_path_{idx + 1}').strip() or f'escape_path_{idx + 1}'
+            raw_wps = entry.get('waypoints_world')
+            if not raw_wps:
+                raw_wps = entry.get('waypoints')
+        elif isinstance(entry, (list, tuple)):
+            name = f'escape_path_{idx + 1}'
+            raw_wps = entry
+        else:
+            continue
+        if not raw_wps:
+            continue
+        pts = _normalize_xyz_list(raw_wps)
+        if len(pts) >= 2:
+            out.append({
+                'name': name,
+                'waypoints_world': pts,
+            })
+    return out
+
+
+def escape_paths_to_library_data(escape_paths):
+    """Convert normalized/raw `escape_paths` into `patrol-draft/v1` library format."""
+    norm = library_data_to_escape_paths(escape_paths)
+    return [
+        {
+            'name': ep['name'],
+            'waypoints': [{'xyz': list(p)} for p in ep['waypoints_world']],
+        }
+        for ep in norm
+    ]
 
 
 def build_sequential_edges(count, *, loop=True):
@@ -361,6 +606,7 @@ def save_route(
     source,
     loop=True,
     edges=None,
+    escape_paths=None,
     overwrite=False,
     base_url=None,
     timeout=DEFAULT_TIMEOUT_S,
@@ -381,17 +627,21 @@ def save_route(
 
     pts = _normalize_xyz_list(waypoints_xyz)
     norm_edges = _normalize_edges(edges, len(pts), loop=bool(loop))
+    data_obj = {
+        'schema': ROUTE_SCHEMA_V1,
+        'source': src,
+        'loop': bool(loop),
+        'waypoints': [{'xyz': p} for p in pts],
+        'edges': norm_edges,
+    }
+    lib_escape_paths = escape_paths_to_library_data(escape_paths)
+    if lib_escape_paths:
+        data_obj['escape_paths'] = lib_escape_paths
     payload = {
         'action': 'save',
         'name': route_name,
         'overwrite': bool(overwrite),
-        'data': {
-            'schema': ROUTE_SCHEMA_V1,
-            'source': src,
-            'loop': bool(loop),
-            'waypoints': [{'xyz': p} for p in pts],
-            'edges': norm_edges,
-        },
+        'data': data_obj,
     }
     url = _route_library_url(base_url, map_group)
     return _request_json(
@@ -416,13 +666,17 @@ def local_route_to_library_data(route_dict, *, source, loop=True):
     if not raw_wps and isinstance(route_dict.get('waypoints_annotated'), list):
         raw_wps = [w.get('world_xyz') for w in route_dict['waypoints_annotated'] if isinstance(w, dict)]
     pts = _normalize_xyz_list(raw_wps)
-    return {
+    out = {
         'schema': ROUTE_SCHEMA_V1,
         'source': src,
         'loop': bool(loop),
         'waypoints': [{'xyz': p} for p in pts],
         'edges': build_sequential_edges(len(pts), loop=bool(loop)),
     }
+    lib_escape_paths = escape_paths_to_library_data(route_dict.get('escape_paths'))
+    if lib_escape_paths:
+        out['escape_paths'] = lib_escape_paths
+    return out
 
 
 def _traverse_edges(edges, n):
@@ -602,7 +856,7 @@ def pull_route_to_local(
     exclusions=None,
     validate_nav3d=True,
     max_slope_deg=DEFAULT_MAX_SLOPE_DEG,
-    strict_validate=False,
+    strict_validate=True,
     map_id=None,
     zone_hash=None,
     source=None,
@@ -687,16 +941,28 @@ def pull_route_to_local(
         max_slope_obs, bad_edges = compute_max_uphill_slope(
             check_pts,
             max_slope_deg=float(max_slope_deg),
+            min_horiz_yd=0.0,
             bidirectional=True,
         )
-        eff_exclusions = list(exclusions) if exclusions is not None else _load_exclusions_file(exclusions_path)
+        default_table = {
+            'tanaris': DEFAULT_EXCLUSIONS_PATH.with_name('tanaris_vmap_exclusions.json'),
+            'dustwallow': DEFAULT_EXCLUSIONS_PATH,
+        }.get(str(map_group).lower())
+        try:
+            eff_exclusions = (list(exclusions) if exclusions is not None
+                              else _load_exclusions_file(exclusions_path or default_table))
+        except (OSError, ValueError) as exc:
+            raise RouteValidationError(f'Cannot load route exclusions: {exc}') from exc
+        has_obstacle_table = any(int(e.get('map_id', -1)) == eff_map_id for e in eff_exclusions)
+        if strict_validate and not has_obstacle_table:
+            raise RouteValidationError(f'No obstacle table for {map_group!r}, map_id={eff_map_id}')
         excl_hits = path_exclusion_hits(check_pts, eff_map_id, eff_exclusions)
         validation.update(
             max_abs_slope_deg=max_slope_obs,
             bad_slope_edges=bad_edges,
             exclusion_hits=excl_hits,
             exclusion_hit_count=len(excl_hits),
-            ok=(len(bad_edges) == 0 and len(excl_hits) == 0),
+            ok=(has_obstacle_table and not bad_edges and not excl_hits),
         )
         if strict_validate and not validation['ok']:
             raise RouteValidationError(
@@ -713,11 +979,14 @@ def pull_route_to_local(
     if eff_zone_hash is not None and 'zone_hash' not in updated:
         updated['zone_hash'] = eff_zone_hash
 
+    remote_escape_paths = library_data_to_escape_paths(data)
     updated['waypoints_world'] = new_wps
     updated['baked_waypoint_count'] = new_count
     updated['perimeter_yd'] = perimeter_yd
     updated['world_bbox'] = world_bbox
     updated['z_range'] = z_range
+    if remote_escape_paths:
+        updated['escape_paths'] = remote_escape_paths
     if 'estimated_walk_only_min' in updated:
         updated['estimated_walk_only_min'] = round(perimeter_yd / (7.0 * 60.0), 1)
     if validate_nav3d:
@@ -743,7 +1012,7 @@ def pull_route_to_local(
         'loop': bool(is_loop),
     }
 
-    if write:
+    if write and validate_nav3d and validation['ok']:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
             json.dumps(updated, ensure_ascii=False, indent=2) + '\n',
@@ -764,7 +1033,7 @@ def pull_route_to_local(
     }
     return {
         'ok': True,
-        'written': bool(write),
+        'written': bool(write and validate_nav3d and validation['ok']),
         'local_path': str(out_path),
         'map': str(map_group),
         'source': data.get('source'),
@@ -803,6 +1072,7 @@ def push_local_route(
         source=lib_data['source'],
         loop=lib_data['loop'],
         edges=lib_data['edges'],
+        escape_paths=lib_data.get('escape_paths'),
         overwrite=bool(overwrite),
         base_url=base_url,
         timeout=timeout,
@@ -854,8 +1124,8 @@ def _build_arg_parser():
     p_pull.add_argument('--out', required=True, help='Output local route JSON path')
     p_pull.add_argument('--source', default=None, help='Optional filter by data.source')
     p_pull.add_argument('--exclusions', default=None, help='Optional .vmap exclusions JSON path')
-    p_pull.add_argument('--no-validate', action='store_true', help='Skip offline 3D slope/exclusion checks')
-    p_pull.add_argument('--strict', action='store_true', help='Refuse to write if 3D slope/exclusion check fails')
+    p_pull.add_argument('--no-validate', action='store_true', help='Inspect route without validating or writing it')
+    p_pull.add_argument('--strict', action='store_true', help='Compatibility flag; validated writes are always strict')
     return parser
 
 
@@ -905,7 +1175,7 @@ def main(argv=None):
                 args.out,
                 exclusions_path=args.exclusions,
                 validate_nav3d=not args.no_validate,
-                strict_validate=bool(args.strict),
+                strict_validate=True,
                 source=args.source,
                 base_url=args.url,
             )
