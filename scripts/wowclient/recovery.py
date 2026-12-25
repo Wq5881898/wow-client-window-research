@@ -28,7 +28,7 @@ from client_resurrection import accept_once
 from client_survival_watch import SurvivalWatch
 from client_timed_key import TimedKey
 
-from .combat import NovaTracker, ensure_frost_armor, ensure_ice_barrier, handle_ambush, has_active_armor, retreat_with_nova
+from .combat import NovaTracker, ensure_arcane_intellect, ensure_frost_armor, ensure_ice_barrier, handle_ambush, has_active_armor, retreat_with_nova
 from .constants import (
     ELWYNN_XY_RATIO,
     ActionBarConfig,
@@ -1606,6 +1606,24 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
             lease_type=lease_type,
         )
         state = rec['armor']['after']
+        # HR-102: align Arcane Intellect refresh with Frost Armor before guarded transit.
+        if (
+            not state['dead']
+            and not state['combat']
+            and getattr(bar, 'arcane_intellect_key', None) is not None
+            and not state.get('arcane_intellect', True)
+        ):
+            rec['arcane_intellect'] = ensure_arcane_intellect(
+                state,
+                read=runtime.read,
+                send=runtime.send_key,
+                allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+                action_bar=bar,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            state = rec['arcane_intellect']['after']
 
     route = (
         trim_waypoints_from_position(waypoints, xy(state), arrival_radius=arrival_radius)
