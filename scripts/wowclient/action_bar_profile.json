@@ -19,8 +19,8 @@
   "spell_timing_profile": "mage_frost_lv40",
   "armor_mode": "frost_armor",
   "wand_finisher": {
-    "enabled": false,
-    "wand_key": null,
+    "enabled": true,
+    "wand_key": "Shift+1",
     "target_hp_pct_max": 5.0,
     "min_player_hp_pct": 50.0,
     "max_attackers": 1,
