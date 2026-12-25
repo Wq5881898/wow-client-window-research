@@ -1482,6 +1482,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                          kite_mode=False,
                          combat_config=None,
                          retreat_config=None,
+                         wand_finisher_config=None,
                          session_cooldowns=None,
                          recently_killed_guids=None,
                          clock=time.monotonic, sleep=time.sleep,
@@ -1594,8 +1595,14 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     oor_total_close_steps = 0
     second_mob_execute_committed = False
     execute_kite_used = False
+    wand_shots_used = 0
     outcome = 'completed'
     defense_result = None
+
+    from .constants import load_live_wand_finisher_config, parse_key_spec
+    from .wand_finisher import should_use_wand_finisher, try_wand_finish
+
+    _wand_cfg = load_live_wand_finisher_config() if wand_finisher_config is None else wand_finisher_config
 
     def _below_retreat(t):
         return is_below_retreat_health(t, retreat_low_hp_pct)
@@ -3122,6 +3129,72 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             adjust_facing=exec_adjust_facing,
             step_forward_out_of_range=exec_step_forward_oor,
         )
+        # Optional config-driven Wand Finisher: when single mob is in <=5% execute band,
+        # player HP is healthy, and instant Fire Blast is on cooldown, shoot with wand instead
+        # of committing a full Frostbolt cast.
+        if (
+            _wand_cfg is not None
+            and _wand_cfg.enabled
+            and _wand_cfg.wand_key
+            and not two_mob_burst_active
+            and not multiple(state, guid)
+            and can_act(state)
+        ):
+            _fb_tr_w = ctx.tracker_for('fire_blast', bar.fire_blast_cooldown_s)
+            _fb_ready_w = _fb_tr_w.ready(
+                state,
+                clock(),
+                min_mana=bar.fire_blast_min_mana,
+                spell_id=bar.fire_blast_spell,
+                require_known=False,
+            )
+            _wf_ok, _wf_why = should_use_wand_finisher(
+                state,
+                _wand_cfg,
+                fire_blast_ready=_fb_ready_w,
+                attacker_count=1,
+                shots_used=wand_shots_used,
+            )
+            if _wf_ok:
+                _wf_parsed_key = parse_key_spec(_wand_cfg.wand_key)
+
+                def _tap_wand(_k):
+                    with lease_type(lambda down: send(_wf_parsed_key, down), 0.065):
+                        sleep(0.065)
+
+                _wf_res = try_wand_finish(
+                    state,
+                    _wand_cfg,
+                    tap_key_fn=_tap_wand,
+                    read_fn=read,
+                    sleep_fn=sleep,
+                    clock_fn=clock,
+                    fire_blast_ready=_fb_ready_w,
+                    attacker_count=1,
+                    shots_used=wand_shots_used,
+                )
+                state = _wf_res['state']
+                _wf_shots = int(_wf_res.get('shots') or 0)
+                wand_shots_used += _wf_shots
+                ctx.skill_counts['wand_finisher_attempts'] = ctx.skill_counts.get('wand_finisher_attempts', 0) + 1
+                ctx.skill_counts['wand_finisher_shots'] = ctx.skill_counts.get('wand_finisher_shots', 0) + _wf_shots
+                ctx.casts.append(dict(
+                    spell='wand_shoot',
+                    result=_wf_res.get('reason'),
+                    shots=_wf_shots,
+                    killed=bool(_wf_res.get('killed')),
+                ))
+                if _wf_res.get('killed'):
+                    ctx.skill_counts['wand_finisher_kills'] = ctx.skill_counts.get('wand_finisher_kills', 0) + 1
+                    outcome = 'target_dead_or_gone'
+                    break
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+                if _wf_shots > 0 and not state.get('combat'):
+                    outcome = 'target_dead_or_gone'
+                    break
+
         action, state = rot.step(state, ctx, executors)
         if two_mob_burst_active and _primary_down(state):
             outcome = _mark_primary_killed_outcome(state)

@@ -649,3 +649,17 @@ def load_live_action_bar_config(profile_path=None, **overrides):
             kwargs[field_name] = parse_key_spec(key_spec)
     kwargs.update(overrides)
     return ActionBarConfig(**kwargs)
+
+
+def load_live_wand_finisher_config(profile_path=None):
+    """Load `WandFinisherConfig` from `action_bar_profile.json['wand_finisher']`."""
+    import json
+    from .wand_finisher import WandFinisherConfig
+    path = Path(profile_path) if profile_path is not None else DEFAULT_ACTION_BAR_PROFILE_PATH
+    if not path.is_file():
+        return WandFinisherConfig()
+    data = json.loads(path.read_text(encoding='utf-8'))
+    section = data.get('wand_finisher')
+    if not isinstance(section, dict):
+        return WandFinisherConfig()
+    return WandFinisherConfig.from_dict(section)

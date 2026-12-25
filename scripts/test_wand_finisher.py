@@ -396,5 +396,96 @@ class TestWandFinisherConfigParsing(unittest.TestCase):
         self.assertIsNone(blank.wand_key)
 
 
+class TestWandFinisherLiveConfigAndCombatHook(unittest.TestCase):
+    def test_load_live_wand_finisher_config_reads_profile(self):
+        from wowclient.constants import load_live_wand_finisher_config, parse_key_spec, KeyChord
+
+        cfg = load_live_wand_finisher_config()
+        self.assertTrue(cfg.enabled)
+        self.assertEqual(cfg.wand_key, 'Shift+1')
+        self.assertAlmostEqual(cfg.target_hp_pct_max, 5.0)
+        parsed = parse_key_spec(cfg.wand_key)
+        self.assertIsInstance(parsed, KeyChord)
+
+    def test_combat_hook_fires_wand_finisher_and_exits_on_kill(self):
+        import contextlib
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, parse_key_spec
+        from wowclient.rotation import SkillCooldownTracker
+
+        guid = 0xF130000000000001
+        states = [
+            dict(
+                guid=1, target_guid=guid, health=2000, max_health=2000,
+                power=3000, max_power=3000, level=60, xp=1000,
+                combat=True, dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                target_dead=False, target_attackable=True,
+                target_health=100, target_max_health=4000,
+                target_distance=15.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid, game_ms=1000, attacker_at=900,
+            ),
+            dict(
+                guid=1, target_guid=guid, health=2000, max_health=2000,
+                power=3000, max_power=3000, level=60, xp=1300,
+                combat=False, dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                target_dead=True, target_attackable=False,
+                target_health=0, target_max_health=4000,
+                target_distance=15.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=0, game_ms=1200, attacker_at=900,
+            ),
+        ]
+        idx = [0]
+
+        def read_fn():
+            return dict(states[min(idx[0], len(states) - 1)])
+
+        sent = []
+
+        def send_fn(key, down):
+            sent.append((key, down))
+            if down:
+                idx[0] = 1
+
+        now = [10.0]
+
+        def fake_clock():
+            return now[0]
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        @contextlib.contextmanager
+        def fake_lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        fb_tr = SkillCooldownTracker(8.0)
+        fb_tr.record_success(now[0])
+        wf_cfg = WandFinisherConfig(enabled=True, wand_key='Shift+1', target_hp_pct_max=5.0)
+        res = engage_single_target(
+            read_fn(),
+            guid,
+            read=read_fn,
+            send=send_fn,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(prefer_frostbolt=True),
+            wand_finisher_config=wf_cfg,
+            session_cooldowns={'fire_blast': fb_tr},
+            clock=fake_clock,
+            sleep=fake_sleep,
+            lease_type=fake_lease,
+        )
+        expected_key = parse_key_spec('Shift+1')
+        self.assertTrue(any(k == expected_key and d for k, d in sent))
+        self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertEqual(res.outcome, 'target_dead_or_gone')
+
+
 if __name__ == '__main__':
     unittest.main()
