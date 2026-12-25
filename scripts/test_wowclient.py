@@ -14758,7 +14758,10 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertIn('PlaceAction(10)', cmd_f)
         self.assertIn('InCombatLockdown()', cmd_w)
         self.assertIn('ClearCursor()', cmd_f)
+        allowed_slot_writes = {r'\bPickupItem\b', r'\bPlaceAction\b', r'\bClearCursor\b'}
         for pat in FORBIDDEN:
+            if pat in allowed_slot_writes:
+                continue
             self.assertIsNone(re.search(pat, cmd_w), f'forbidden API {pat} in {cmd_w}')
             self.assertIsNone(re.search(pat, cmd_f), f'forbidden API {pat} in {cmd_f}')
 

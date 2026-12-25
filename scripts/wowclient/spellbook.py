@@ -183,6 +183,26 @@ def sync_conjured_consumables_to_bar(runtime, state=None, *, sync_water=True, sy
         return rec
 
     has_tel = bool(cur.get('consumables_telemetry'))
+    # Protocol v22 zero-chat short-circuit: inspect exact slot item IDs before waiting or opening chat.
+    if not force and cur.get('consumable_sync_telemetry'):
+        from .consumable_sync import build_v22_consumable_audit, plan_consumable_slot_sync
+        v22_audit = build_v22_consumable_audit(
+            _read,
+            water_slot=water_slot,
+            food_slot=food_slot,
+            max_reads=30,
+        )
+        v22_plan = plan_consumable_slot_sync(
+            v22_audit,
+            water_slot=water_slot,
+            food_slot=food_slot,
+        )
+        if v22_plan.get('ok'):
+            planned_kinds = {a['kind'] for a in (v22_plan.get('actions') or ())}
+            if not (sync_water and 'water' in planned_kinds) and not (sync_food and 'food' in planned_kinds):
+                rec['reason'] = 'already_synced_v22'
+                rec['v22_audit'] = v22_audit
+                return rec
     need_water = bool(sync_water and (force or (has_tel and not cur.get('has_water'))))
     need_food = bool(sync_food and (force or (has_tel and not cur.get('has_food'))))
     # WowProbeLive refreshes action-bar item counts every ~1.0s; wait briefly before opening chat

@@ -1,9 +1,10 @@
 """Static guard for the WotLK baseline probe (WowProbeWotLK + WowProbeLive).
 
-Enforces read-only boundaries (no protected/action/chat-send APIs) across BOTH
-`WowProbeWotLK.lua` and `WowProbeLive.lua`, plus structural regression guards
-for `WowProbeLive.lua` (Frost Armor multi-return bug, duplicate `local last`,
-idempotent `spell_bits`, and Lua/Python `KNOWN_SPELLS` synchronization).
+Enforces read-only boundaries (no protected/action/cursor-mutation/chat-send APIs)
+across `WowProbeWotLK.lua`, `WowProbeLive.lua`, and `WowProbeTown.lua`, plus
+structural regression guards for `WowProbeLive.lua` (Frost Armor multi-return bug,
+duplicate `local last`, idempotent `spell_bits`, Lua/Python `KNOWN_SPELLS` sync,
+and Protocol v22 rank-table / `PROBE_SLOTS` / `DATA_BYTES` / wire-layout sync).
 Does not load the addon or talk to a WoW client.
 """
 
@@ -47,6 +48,10 @@ FORBIDDEN = [
     r"\bSetTracking\b",
     r"\bUseContainerItem\b",
     r"\bPickupContainerItem\b",
+    r"\bPickupItem\b",
+    r"\bPickupSpell\b",
+    r"\bPlaceAction\b",
+    r"\bClearCursor\b",
     r"\bRepairAllItems\b",
     r"\bRunMacroText\b",
     r"\bRunMacro\b",
@@ -131,6 +136,119 @@ def check_live_source(live_text: str) -> list[str]:
     return issues
 
 
+EXPECTED_PROBE_SLOTS = [6, 9, 10, 67, 68]
+MAX_DATA_BYTES = 255
+
+
+def _ensure_scripts_on_path() -> None:
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+
+def _strip_lua_line_comments(text: str) -> str:
+    return re.sub(r"--[^\n]*", "", text)
+
+
+def extract_lua_table_body(live_text: str, table_name: str) -> str | None:
+    """Return the raw interior of `local <table_name> = { ... }`, supporting nested braces."""
+    m = re.search(rf"\blocal\s+{re.escape(table_name)}\s*=\s*\{{", live_text)
+    if not m:
+        return None
+    i = m.end()
+    n = len(live_text)
+    depth = 1
+    while i < n and depth > 0:
+        if live_text[i:i + 2] == "--":
+            nl = live_text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        ch = live_text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return live_text[m.end():i]
+        i += 1
+    return None
+
+
+def parse_lua_pair_table(live_text: str, table_name: str) -> tuple[tuple[int, int], ...] | None:
+    """Parse `local <table_name> = { {a, b}, ... }` into a tuple of `(int, int)` pairs."""
+    body = extract_lua_table_body(live_text, table_name)
+    if body is None:
+        return None
+    cleaned = _strip_lua_line_comments(body)
+    return tuple(
+        (int(a), int(b))
+        for a, b in re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", cleaned)
+    )
+
+
+def parse_lua_int_list(live_text: str, table_name: str) -> list[int] | None:
+    """Parse `local <table_name> = { 1, 2, 3 }` into a list of ints."""
+    body = extract_lua_table_body(live_text, table_name)
+    if body is None:
+        return None
+    cleaned = _strip_lua_line_comments(body)
+    return [int(tok) for tok in re.findall(r"\d+", cleaned)]
+
+
+def parse_lua_data_bytes(live_text: str) -> int | None:
+    """Extract the integer declared by `local DATA_BYTES = <N>`."""
+    m = re.search(r"^\s*local\s+DATA_BYTES\s*=\s*(\d+)\b", live_text, re.M)
+    return int(m.group(1)) if m else None
+
+
+def check_v22_sync(live_text: str) -> list[str]:
+    """Validate Protocol v22 Lua/Python rank tables, PROBE_SLOTS, DATA_BYTES, and layout."""
+    issues: list[str] = []
+    try:
+        _ensure_scripts_on_path()
+        from client_live_layout import CURRENT_LAYOUT, parse_lua_layout
+        from wowclient.consumable_sync import FOOD_RANKS_ASC, WATER_RANKS_ASC
+        from wowclient.mana_gem import GEMS
+    except Exception as exc:
+        issues.append(f"V22_SYNC_IMPORT_ERROR {exc!r}")
+        return issues
+
+    pair_checks = (
+        ("GEM_RANKS", tuple(GEMS)),
+        ("WATER_RANKS", tuple(WATER_RANKS_ASC)),
+        ("FOOD_RANKS", tuple(FOOD_RANKS_ASC)),
+    )
+    for table_name, expected in pair_checks:
+        parsed = parse_lua_pair_table(live_text, table_name)
+        if parsed is None:
+            issues.append(f"MISSING_LUA_TABLE {table_name}")
+        elif parsed != expected:
+            issues.append(f"{table_name}_MISMATCH lua={parsed} py={expected}")
+
+    probe_slots = parse_lua_int_list(live_text, "PROBE_SLOTS")
+    if probe_slots is None:
+        issues.append("MISSING_LUA_TABLE PROBE_SLOTS")
+    elif probe_slots != EXPECTED_PROBE_SLOTS:
+        issues.append(f"PROBE_SLOTS_MISMATCH lua={probe_slots} expected={EXPECTED_PROBE_SLOTS}")
+
+    data_bytes = parse_lua_data_bytes(live_text)
+    if data_bytes is None:
+        issues.append("MISSING_DATA_BYTES")
+    elif data_bytes > MAX_DATA_BYTES:
+        issues.append(f"DATA_BYTES_EXCEEDS_255 data_bytes={data_bytes} max={MAX_DATA_BYTES}")
+
+    try:
+        lua_layout = parse_lua_layout(live_text)
+        if lua_layout != CURRENT_LAYOUT:
+            issues.append(
+                f"LUA_LAYOUT_MISMATCH lua_len={len(lua_layout)} py_len={len(CURRENT_LAYOUT)}"
+            )
+    except Exception as exc:
+        issues.append(f"LUA_LAYOUT_PARSE_ERROR {exc!r}")
+
+    return issues
+
+
 def main() -> int:
     text = PROBE.read_text(encoding="utf-8")
     live_text = LIVE_PROBE.read_text(encoding="utf-8")
@@ -138,6 +256,7 @@ def main() -> int:
     hits = [pat for pat in FORBIDDEN if re.search(pat, text + "\n" + live_text + "\n" + town_text)]
     missing = [name for name in REQUIRED if name not in text]
     live_issues = check_live_source(live_text)
+    live_issues.extend(check_v22_sync(live_text))
     if not town_text:
         live_issues.append("MISSING_TOWN_PROBE")
     print(f"probe: {PROBE}")
