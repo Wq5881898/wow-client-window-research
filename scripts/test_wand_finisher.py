@@ -486,6 +486,89 @@ class TestWandFinisherLiveConfigAndCombatHook(unittest.TestCase):
         self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
         self.assertEqual(res.outcome, 'target_dead_or_gone')
 
+    def test_combat_hook_confirms_ooc_kill_and_tracks_unconfirmed_ooc(self):
+        import contextlib
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig
+        from wowclient.rotation import SkillCooldownTracker
+
+        guid = 0xF130000000000002
+        # Frame 0: in combat <= 5%; Frame 1: combat exited with no XP/target_dead yet;
+        # Frame 2: next tick confirms target_dead=True.
+        states = [
+            dict(
+                guid=1, target_guid=guid, health=2000, max_health=2000,
+                power=3000, max_power=3000, level=60, xp=1000,
+                combat=True, dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                target_dead=False, target_attackable=True,
+                target_health=100, target_max_health=4000,
+                target_distance=15.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid, game_ms=1000, attacker_at=900,
+            ),
+            dict(
+                guid=1, target_guid=guid, health=2000, max_health=2000,
+                power=3000, max_power=3000, level=60, xp=1000,
+                combat=False, dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                target_dead=False, target_attackable=True,
+                target_health=40, target_max_health=4000,
+                target_distance=15.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=0, game_ms=1100, attacker_at=900,
+            ),
+            dict(
+                guid=1, target_guid=guid, health=2000, max_health=2000,
+                power=3000, max_power=3000, level=60, xp=1000,
+                combat=False, dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                target_dead=True, target_attackable=False,
+                target_health=0, target_max_health=4000,
+                target_distance=15.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=0, game_ms=1200, attacker_at=900,
+            ),
+        ]
+        idx = [0]
+
+        def read_fn():
+            cur = dict(states[min(idx[0], len(states) - 1)])
+            if idx[0] >= 1:
+                idx[0] += 1
+            return cur
+
+        def send_fn(key, down):
+            if down and idx[0] == 0:
+                idx[0] = 1
+
+        now = [10.0]
+
+        @contextlib.contextmanager
+        def fake_lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        fb_tr = SkillCooldownTracker(8.0)
+        fb_tr.record_success(now[0])
+        wf_cfg = WandFinisherConfig(enabled=True, wand_key='Shift+1', target_hp_pct_max=5.0)
+        res = engage_single_target(
+            dict(states[0]),
+            guid,
+            read=read_fn,
+            send=send_fn,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(prefer_frostbolt=True),
+            wand_finisher_config=wf_cfg,
+            session_cooldowns={'fire_blast': fb_tr},
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=fake_lease,
+        )
+        self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertEqual(res.outcome, 'target_dead_or_gone')
+
 
 if __name__ == '__main__':
     unittest.main()

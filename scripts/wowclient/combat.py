@@ -3162,6 +3162,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     with lease_type(lambda down: send(_wf_parsed_key, down), 0.065):
                         sleep(0.065)
 
+                _wf_start_xp = int(state.get('xp') or 0)
+                _wf_start_lvl = int(state.get('level') or 0)
                 _wf_res = try_wand_finish(
                     state,
                     _wand_cfg,
@@ -3175,16 +3177,33 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 )
                 state = _wf_res['state']
                 _wf_shots = int(_wf_res.get('shots') or 0)
+                _wf_killed = bool(_wf_res.get('killed'))
+                _wf_reason = _wf_res.get('reason')
+                if not _wf_killed and _wf_shots > 0 and not state.get('dead') and not state.get('combat'):
+                    # Confirm target_dead / XP gain across 1-2 frames after exiting combat.
+                    _wf_confirm_end = clock() + 0.25
+                    while clock() < _wf_confirm_end and not state.get('dead'):
+                        if (
+                            state.get('target_dead')
+                            or (state.get('target_health') is not None and int(state.get('target_health') or 0) <= 0 and state.get('target_guid') in (guid, 0))
+                            or (_wf_start_xp > 0 and int(state.get('xp') or 0) > _wf_start_xp)
+                            or (_wf_start_lvl > 0 and int(state.get('level') or 0) > _wf_start_lvl)
+                        ):
+                            _wf_killed = True
+                            _wf_reason = 'target_killed_after_ooc'
+                            break
+                        sleep(0.05)
+                        state = read()
                 wand_shots_used += _wf_shots
                 ctx.skill_counts['wand_finisher_attempts'] = ctx.skill_counts.get('wand_finisher_attempts', 0) + 1
                 ctx.skill_counts['wand_finisher_shots'] = ctx.skill_counts.get('wand_finisher_shots', 0) + _wf_shots
                 ctx.casts.append(dict(
                     spell='wand_shoot',
-                    result=_wf_res.get('reason'),
+                    result=_wf_reason,
                     shots=_wf_shots,
-                    killed=bool(_wf_res.get('killed')),
+                    killed=_wf_killed,
                 ))
-                if _wf_res.get('killed'):
+                if _wf_killed:
                     ctx.skill_counts['wand_finisher_kills'] = ctx.skill_counts.get('wand_finisher_kills', 0) + 1
                     outcome = 'target_dead_or_gone'
                     break
@@ -3192,6 +3211,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     outcome = 'player_dead'
                     break
                 if _wf_shots > 0 and not state.get('combat'):
+                    ctx.skill_counts['wand_finisher_exited_ooc'] = ctx.skill_counts.get('wand_finisher_exited_ooc', 0) + 1
                     outcome = 'target_dead_or_gone'
                     break
 
