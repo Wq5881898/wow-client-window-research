@@ -47,6 +47,7 @@ def plan_next_campaign_action(
     cfg: CampaignConfig | None = None,
     *,
     last_trained_level: int | None = None,
+    last_mail_level: int | None = None,
     unlocked_flights: set[str] | frozenset[str] | None = None,
     current_flight_hub_key: str | None = None,
 ) -> CampaignDecision:
@@ -80,21 +81,36 @@ def plan_next_campaign_action(
     if hub is None:
         hub = find_town_hub_for_zone(target_zone.zone_hash)
 
-    # Check if town maintenance (sell/repair/train) is required before grinding more.
+    # Check if town maintenance (sell/repair/train/mail-gear) is required before grinding more.
     service = should_visit_town(
         snapshot,
         config.town_policy,
         last_trained_level=last_trained_level,
+        last_mail_level=last_mail_level,
     )
     if service['visit_needed']:
-        # If training is needed and current hub has no trainer, prefer Ironforge/Stormwind/Theramore by continent.
+        # Prefer hub with trainer (and mailbox when a mail-gear milestone is due).
         chosen_hub = hub
+        cur_map_id = chosen_hub.map_id if chosen_hub is not None else target_zone.map_id
         if service['needs_train'] and (chosen_hub is None or not chosen_hub.trainer_keys):
-            cur_map_id = chosen_hub.map_id if chosen_hub is not None else target_zone.map_id
-            preferred_key = 'theramore' if cur_map_id == 1 else 'ironforge'
-            alt = find_town_hub_for_zone('dustwallow' if preferred_key == 'theramore' else 'ironforge')
+            if cur_map_id == 1:
+                preferred_key = 'dustwallow'
+            elif service['needs_mailbox']:
+                preferred_key = 'stormwind'
+            else:
+                preferred_key = 'ironforge'
+            alt = find_town_hub_for_zone(preferred_key)
             if alt is not None:
                 chosen_hub = alt
+        if service['needs_mailbox'] and (chosen_hub is None or not chosen_hub.mailbox_key):
+            if cur_map_id == 0:
+                alt = find_town_hub_for_zone('stormwind')
+                if alt is not None:
+                    chosen_hub = alt
+            elif not service['needs_train']:
+                alt = find_town_hub_for_zone('tanaris')
+                if alt is not None:
+                    chosen_hub = alt
         if chosen_hub is None:
             return CampaignDecision(
                 action='blocked',
@@ -107,6 +123,8 @@ def plan_next_campaign_action(
             needs_sell=service['needs_sell'],
             needs_repair=service['needs_repair'],
             needs_train=service['needs_train'],
+            needs_mailbox=service['needs_mailbox'],
+            mail_milestone_level=service.get('mail_milestone_level'),
         )
         return CampaignDecision(
             action='town_service',

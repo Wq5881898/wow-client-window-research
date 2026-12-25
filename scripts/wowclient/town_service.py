@@ -22,6 +22,7 @@ class TownServiceTriggerPolicy:
     max_bag_slots: int = 80
     durability_repair_pct: float = 30.0
     train_even_levels: bool = True
+    mail_gear_milestones: tuple[int, ...] = (10, 20, 30, 40, 50)
 
 
 def should_visit_town(
@@ -29,6 +30,7 @@ def should_visit_town(
     policy: TownServiceTriggerPolicy | None = None,
     *,
     last_trained_level: int | None = None,
+    last_mail_level: int | None = None,
 ) -> dict:
     """Evaluate whether the character should return to a hub for service."""
     pol = policy or TownServiceTriggerPolicy()
@@ -48,6 +50,19 @@ def should_visit_town(
         and (last_trained_level is None or level > int(last_trained_level))
     )
 
+    mail_milestone_level = None
+    if pol.mail_gear_milestones and level > 0:
+        milestones = tuple(sorted({int(m) for m in pol.mail_gear_milestones if int(m) > 0}))
+        reached = [m for m in milestones if m <= level]
+        if reached:
+            latest = reached[-1]
+            if last_mail_level is None:
+                if level in milestones:
+                    mail_milestone_level = latest
+            elif latest > int(last_mail_level):
+                mail_milestone_level = latest
+    needs_mailbox = mail_milestone_level is not None
+
     reasons = []
     if needs_sell:
         reasons.append(f'bags_high:{bag_items}/{pol.max_bag_slots}')
@@ -55,6 +70,8 @@ def should_visit_town(
         reasons.append(f'durability_low:{float(min_durability):.1f}%')
     if needs_train:
         reasons.append(f'even_level_train:{level}')
+    if needs_mailbox:
+        reasons.append(f'mail_gear_milestone:{mail_milestone_level}')
 
     return dict(
         visit_needed=bool(reasons),
@@ -62,6 +79,8 @@ def should_visit_town(
         needs_sell=needs_sell,
         needs_repair=needs_repair,
         needs_train=needs_train,
+        needs_mailbox=needs_mailbox,
+        mail_milestone_level=mail_milestone_level,
     )
 
 
@@ -73,6 +92,7 @@ def build_town_visit_plan(
     needs_repair: bool = False,
     needs_train: bool = False,
     needs_mailbox: bool = False,
+    mail_milestone_level: int | None = None,
     needs_sync_consumables: bool = True,
     needs_sync_mana_gem: bool = True,
 ) -> dict:
@@ -120,11 +140,17 @@ def build_town_visit_plan(
         ))
 
     if needs_mailbox and hub.mailbox_key:
-        steps.append(dict(
+        mail_step = dict(
             step='mailbox_loot_equip',
             mailbox_key=hub.mailbox_key,
             halt_on_failure=False,
-        ))
+        )
+        if mail_milestone_level is not None:
+            lvl_i = int(mail_milestone_level)
+            mail_step['mail_milestone_level'] = lvl_i
+            mail_step['mail_subject_filter'] = str(lvl_i)
+            mail_step['loot_all_matching'] = True
+        steps.append(mail_step)
 
     if needs_sync_consumables:
         steps.append(dict(step='sync_consumables', halt_on_failure=False))

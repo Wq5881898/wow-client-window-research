@@ -155,6 +155,50 @@ class TestTownServiceRunner(unittest.TestCase):
         self.assertEqual(res['failed_step'], 'train_mage')
         self.assertNotIn('sync_consumables', seen)
 
+    def test_mail_gear_milestones_trigger_multi_mail_pickup(self):
+        pol = TownServiceTriggerPolicy()
+        for lvl in (10, 20, 30, 40, 50):
+            d = should_visit_town(
+                {'bag_items': 20, 'min_durability_pct': 95.0, 'level': lvl},
+                pol,
+                last_trained_level=lvl,
+                last_mail_level=None if lvl == 10 else lvl - 10,
+            )
+            self.assertTrue(d['visit_needed'], f'expected visit at lv{lvl}')
+            self.assertTrue(d['needs_mailbox'], f'expected mailbox at lv{lvl}')
+            self.assertEqual(d['mail_milestone_level'], lvl)
+            self.assertIn(f'mail_gear_milestone:{lvl}', d['reasons'])
+
+        # Already collected Lv20 mail -> quiet at Lv20 and Lv21.
+        quiet_20 = should_visit_town(
+            {'bag_items': 20, 'level': 20}, pol, last_trained_level=20, last_mail_level=20
+        )
+        self.assertFalse(quiet_20['needs_mailbox'])
+        quiet_21 = should_visit_town(
+            {'bag_items': 20, 'level': 21}, pol, last_trained_level=20, last_mail_level=20
+        )
+        self.assertFalse(quiet_21['needs_mailbox'])
+
+        # Missed Lv20 milestone while leveling from 10 -> 21 still triggers Lv20 pickup.
+        catchup = should_visit_town(
+            {'bag_items': 20, 'level': 21}, pol, last_trained_level=20, last_mail_level=10
+        )
+        self.assertTrue(catchup['needs_mailbox'])
+        self.assertEqual(catchup['mail_milestone_level'], 20)
+
+        # Build Stormwind plan with multi-mail filter attached.
+        plan = build_town_visit_plan(
+            'stormwind',
+            needs_train=True,
+            needs_mailbox=True,
+            mail_milestone_level=20,
+        )
+        mail_step = next(s for s in plan['steps'] if s['step'] == 'mailbox_loot_equip')
+        self.assertEqual(mail_step['mailbox_key'], 'stormwind_mage_quarter')
+        self.assertEqual(mail_step['mail_milestone_level'], 20)
+        self.assertEqual(mail_step['mail_subject_filter'], '20')
+        self.assertTrue(mail_step['loot_all_matching'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,400 @@
+"""Unit tests for the pluggable Frost Mage wand finisher module."""
+import sys
+import unittest
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from wowclient.wand_finisher import (
+    WandFinisherConfig,
+    should_use_wand_finisher,
+    try_wand_finish,
+)
+
+
+def _base_state(**overrides):
+    state = dict(
+        health=1600,
+        max_health=2000,
+        power=1500,
+        max_power=3000,
+        combat=True,
+        dead=False,
+        casting=False,
+        chat_open=False,
+        game_menu=False,
+        target_exists=True,
+        target_dead=False,
+        target_attackable=True,
+        target_guid='0xMOB1',
+        target_health=90,
+        target_max_health=2000,
+        spell_range=1,
+        target_distance=18.0,
+        xp=1000,
+        level=48,
+    )
+    state.update(overrides)
+    return state
+
+
+def _enabled_cfg(**overrides):
+    kwargs = dict(enabled=True, wand_key='F8')
+    kwargs.update(overrides)
+    return WandFinisherConfig(**kwargs)
+
+
+class TestWandFinisherDecision(unittest.TestCase):
+    def test_disabled_by_default_and_missing_wand_key(self):
+        default_cfg = WandFinisherConfig()
+        self.assertFalse(default_cfg.enabled)
+        self.assertIsNone(default_cfg.wand_key)
+
+        ok, reason = should_use_wand_finisher(_base_state(), default_cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'disabled')
+
+        no_key_cfg = WandFinisherConfig(enabled=True, wand_key=None)
+        ok, reason = should_use_wand_finisher(_base_state(), no_key_cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'no_wand_key')
+
+        blank_key_cfg = WandFinisherConfig(enabled=True, wand_key='   ')
+        ok, reason = should_use_wand_finisher(_base_state(), blank_key_cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'no_wand_key')
+
+    def test_healthy_single_mob_at_or_below_5pct_with_fire_blast_on_cd(self):
+        cfg = _enabled_cfg()
+        # 90 / 2000 = 4.5% <= 5.0%
+        ok, reason = should_use_wand_finisher(
+            _base_state(target_health=90, target_max_health=2000),
+            cfg,
+            fire_blast_ready=False,
+            attacker_count=1,
+            shots_used=0,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, 'wand_execute_ok')
+
+        # Exact 5.0% boundary (100 / 2000) and exact 50.0% player HP (1000 / 2000)
+        ok_edge, reason_edge = should_use_wand_finisher(
+            _base_state(health=1000, max_health=2000, target_health=100, target_max_health=2000),
+            cfg,
+            fire_blast_ready=False,
+            attacker_count=1,
+        )
+        self.assertTrue(ok_edge)
+        self.assertEqual(reason_edge, 'wand_execute_ok')
+
+    def test_fire_blast_ready_defers_to_fire_blast(self):
+        cfg = _enabled_cfg(fire_blast_on_cd=True)
+        ok, reason = should_use_wand_finisher(
+            _base_state(),
+            cfg,
+            fire_blast_ready=True,
+            attacker_count=1,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'fire_blast_ready')
+
+        # When fire_blast_on_cd gate is explicitly disabled, wand is allowed
+        cfg_no_defer = _enabled_cfg(fire_blast_on_cd=False)
+        ok2, reason2 = should_use_wand_finisher(
+            _base_state(),
+            cfg_no_defer,
+            fire_blast_ready=True,
+            attacker_count=1,
+        )
+        self.assertTrue(ok2)
+        self.assertEqual(reason2, 'wand_execute_ok')
+
+    def test_refuses_when_player_hp_below_50pct(self):
+        cfg = _enabled_cfg(min_player_hp_pct=50.0)
+        ok, reason = should_use_wand_finisher(
+            _base_state(health=999, max_health=2000),  # 49.95%
+            cfg,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'player_hp_too_low')
+
+    def test_refuses_on_multi_mob_attackers(self):
+        cfg = _enabled_cfg(max_attackers=1)
+        for count in (2, 3):
+            ok, reason = should_use_wand_finisher(
+                _base_state(),
+                cfg,
+                attacker_count=count,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(reason, 'too_many_attackers')
+
+    def test_refuses_when_target_hp_above_5pct(self):
+        cfg = _enabled_cfg(target_hp_pct_max=5.0)
+        ok, reason = should_use_wand_finisher(
+            _base_state(target_health=101, target_max_health=2000),  # 5.05%
+            cfg,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'target_hp_pct_too_high')
+
+    def test_target_hp_abs_max_cap(self):
+        cfg = _enabled_cfg(target_hp_pct_max=5.0, target_hp_abs_max=180)
+        # 250 / 10000 = 2.5% (passes pct), but 250 > 180 (fails abs cap)
+        ok_high, reason_high = should_use_wand_finisher(
+            _base_state(target_health=250, target_max_health=10000),
+            cfg,
+        )
+        self.assertFalse(ok_high)
+        self.assertEqual(reason_high, 'target_hp_abs_too_high')
+
+        # Exact 180 boundary passes
+        ok_eq, reason_eq = should_use_wand_finisher(
+            _base_state(target_health=180, target_max_health=10000),
+            cfg,
+        )
+        self.assertTrue(ok_eq)
+        self.assertEqual(reason_eq, 'wand_execute_ok')
+
+    def test_range_combat_casting_and_shot_budget_guards(self):
+        cfg = _enabled_cfg(require_in_range=True, max_shots=2)
+
+        ok, reason = should_use_wand_finisher(_base_state(spell_range=0), cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'out_of_range')
+
+        # Frostbolt 36yd spell_range==1 but target is 33yd (> 30yd wand max)
+        ok, reason = should_use_wand_finisher(
+            _base_state(spell_range=1, target_distance=33.0), cfg
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'out_of_range')
+
+        # Range check skipped when require_in_range=False
+        ok, reason = should_use_wand_finisher(
+            _base_state(spell_range=0, target_distance=35.0),
+            _enabled_cfg(require_in_range=False),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, 'wand_execute_ok')
+
+        ok, reason = should_use_wand_finisher(_base_state(combat=False), cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'not_in_combat')
+
+        ok, reason = should_use_wand_finisher(_base_state(dead=True), cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'player_dead')
+
+        ok, reason = should_use_wand_finisher(_base_state(casting=True), cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'player_casting')
+
+        ok, reason = should_use_wand_finisher(_base_state(chat_open=True), cfg)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'ui_blocked')
+
+        ok, reason = should_use_wand_finisher(_base_state(), cfg, shots_used=2)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'max_shots_reached')
+
+
+class TestTryWandFinishExecutor(unittest.TestCase):
+    def test_kills_target_in_one_shot(self):
+        cfg = _enabled_cfg(wand_key='F8', max_shots=2, shoot_wait_s=1.6)
+        taps = []
+        now = [0.0]
+
+        def tap(k):
+            taps.append(k)
+
+        def sleep(dt):
+            now[0] += dt
+
+        def read():
+            # Target dies on the second tick (0.4s after shot)
+            if now[0] >= 0.39:
+                return _base_state(target_health=0, target_dead=True, combat=False, xp=1250)
+            return _base_state(target_health=90)
+
+        res = try_wand_finish(
+            _base_state(target_health=90),
+            cfg,
+            tap_key_fn=tap,
+            read_fn=read,
+            sleep_fn=sleep,
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res['used'])
+        self.assertTrue(res['killed'])
+        self.assertEqual(res['shots'], 1)
+        self.assertEqual(res['reason'], 'target_killed')
+        self.assertTrue(res['state']['target_dead'])
+        self.assertEqual(taps, ['F8'])
+        self.assertLess(now[0], cfg.shoot_wait_s)
+
+    def test_stops_cleanly_on_player_hp_drop(self):
+        cfg = _enabled_cfg(wand_key='F8', min_player_hp_pct=50.0, max_shots=2, shoot_wait_s=1.6)
+        taps = []
+        now = [0.0]
+
+        def sleep(dt):
+            now[0] += dt
+
+        def read():
+            # Mob crits player below 50% on tick 2
+            if now[0] >= 0.39:
+                return _base_state(health=800, max_health=2000, target_health=45)
+            return _base_state(health=1600, max_health=2000, target_health=90)
+
+        res = try_wand_finish(
+            _base_state(health=1600, max_health=2000, target_health=90),
+            cfg,
+            tap_key_fn=taps.append,
+            read_fn=read,
+            sleep_fn=sleep,
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res['used'])
+        self.assertFalse(res['killed'])
+        self.assertEqual(res['shots'], 1)
+        self.assertEqual(res['reason'], 'player_hp_too_low')
+        self.assertEqual(res['state']['health'], 800)
+        self.assertEqual(taps, ['F8'])
+
+    def test_stops_cleanly_at_max_shots(self):
+        cfg = _enabled_cfg(wand_key='F8', max_shots=2, shoot_wait_s=1.0)
+        taps = []
+        now = [0.0]
+
+        def sleep(dt):
+            now[0] += dt
+
+        def read():
+            hp = max(10, 90 - 30 * len(taps))
+            return _base_state(target_health=hp)
+
+        res = try_wand_finish(
+            _base_state(target_health=90),
+            cfg,
+            tap_key_fn=taps.append,
+            read_fn=read,
+            sleep_fn=sleep,
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res['used'])
+        self.assertFalse(res['killed'])
+        self.assertEqual(res['shots'], 2)
+        self.assertEqual(res['reason'], 'max_shots_reached')
+        self.assertEqual(taps, ['F8', 'F8'])
+        self.assertAlmostEqual(now[0], 2.0, places=5)
+
+    def test_stops_cleanly_on_player_death_and_combat_exit(self):
+        cfg = _enabled_cfg(wand_key='F8', max_shots=2, shoot_wait_s=1.0)
+
+        # Player dies on first tick
+        res_dead = try_wand_finish(
+            _base_state(),
+            cfg,
+            tap_key_fn=lambda _: None,
+            read_fn=lambda: _base_state(dead=True, health=0),
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res_dead['used'])
+        self.assertFalse(res_dead['killed'])
+        self.assertEqual(res_dead['shots'], 1)
+        self.assertEqual(res_dead['reason'], 'player_dead')
+
+        # Combat exits without kill confirmation (e.g. evade/reset)
+        res_exit = try_wand_finish(
+            _base_state(),
+            cfg,
+            tap_key_fn=lambda _: None,
+            read_fn=lambda: _base_state(combat=False, target_dead=False, target_health=90),
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res_exit['used'])
+        self.assertFalse(res_exit['killed'])
+        self.assertEqual(res_exit['shots'], 1)
+        self.assertEqual(res_exit['reason'], 'combat_exited')
+
+    def test_refuses_without_tapping_when_gate_blocks_or_budget_partial(self):
+        taps = []
+        res_blocked = try_wand_finish(
+            _base_state(),
+            _enabled_cfg(),
+            tap_key_fn=taps.append,
+            read_fn=_base_state,
+            sleep_fn=lambda _: None,
+            fire_blast_ready=True,
+        )
+        self.assertFalse(res_blocked['used'])
+        self.assertFalse(res_blocked['killed'])
+        self.assertEqual(res_blocked['shots'], 0)
+        self.assertEqual(res_blocked['reason'], 'fire_blast_ready')
+        self.assertEqual(taps, [])
+
+        # Respects pre-existing shots_used=1 with max_shots=2 -> fires only 1 more shot
+        res_partial = try_wand_finish(
+            _base_state(),
+            _enabled_cfg(max_shots=2, shoot_wait_s=0.4),
+            tap_key_fn=taps.append,
+            read_fn=lambda: _base_state(target_health=40),
+            sleep_fn=lambda _: None,
+            shots_used=1,
+        )
+        self.assertTrue(res_partial['used'])
+        self.assertFalse(res_partial['killed'])
+        self.assertEqual(res_partial['shots'], 1)
+        self.assertEqual(res_partial['reason'], 'max_shots_reached')
+        self.assertEqual(taps, ['F8'])
+
+
+class TestWandFinisherConfigParsing(unittest.TestCase):
+    def test_from_dict_round_trip_and_immutability(self):
+        original = WandFinisherConfig(
+            enabled=True,
+            wand_key='F8',
+            target_hp_pct_max=6.5,
+            target_hp_abs_max=180,
+            min_player_hp_pct=55.0,
+            max_attackers=1,
+            require_in_range=True,
+            fire_blast_on_cd=False,
+            max_shots=3,
+            shoot_wait_s=1.4,
+        )
+        as_dict = original.to_dict()
+        restored = WandFinisherConfig.from_dict(as_dict)
+        self.assertEqual(restored, original)
+
+        # Frozen dataclass immutability
+        with self.assertRaises(FrozenInstanceError):
+            restored.enabled = False  # type: ignore[misc]
+
+    def test_from_dict_defaults_unknown_keys_and_nested_keys_fallback(self):
+        self.assertEqual(WandFinisherConfig.from_dict({}), WandFinisherConfig())
+        self.assertEqual(WandFinisherConfig.from_dict(None), WandFinisherConfig())
+
+        profile_like = {
+            'enabled': True,
+            'target_hp_abs_max': '180',
+            'unknown_future_field': 12345,
+            'keys': {'wand_key': ' F9 '},
+        }
+        cfg = WandFinisherConfig.from_dict(profile_like)
+        self.assertTrue(cfg.enabled)
+        self.assertEqual(cfg.wand_key, 'F9')
+        self.assertEqual(cfg.target_hp_abs_max, 180)
+        self.assertEqual(cfg.target_hp_pct_max, 5.0)
+        self.assertEqual(cfg.min_player_hp_pct, 50.0)
+        self.assertEqual(cfg.max_shots, 2)
+        self.assertEqual(cfg.shoot_wait_s, 1.6)
+
+        blank = WandFinisherConfig.from_dict({'enabled': True, 'wand_key': '  '})
+        self.assertIsNone(blank.wand_key)
+
+
+if __name__ == '__main__':
+    unittest.main()

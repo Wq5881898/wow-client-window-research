@@ -102,6 +102,7 @@ def run_campaign_loop(
             snap,
             config,
             last_trained_level=context.last_trained_level,
+            last_mail_level=context.last_mail_level,
             unlocked_flights=unlocked or None,
             current_flight_hub_key=cur_hub,
         )
@@ -139,6 +140,15 @@ def run_campaign_loop(
                 )
             if 'train_mage' in (res.get('completed') or ()):
                 context.last_trained_level = int(snap.get('level', 0) or 0)
+            if 'mailbox_loot_equip' in (res.get('completed') or ()):
+                mail_step = next(
+                    (s for s in (dec.town_plan or {}).get('steps', ()) if s.get('step') == 'mailbox_loot_equip'),
+                    None,
+                )
+                if mail_step and mail_step.get('mail_milestone_level') is not None:
+                    context.last_mail_level = int(mail_step['mail_milestone_level'])
+                else:
+                    context.last_mail_level = int(snap.get('level', 0) or 0)
             if 'unlock_flight' in (res.get('completed') or ()):
                 fm_step = next(
                     (s for s in (dec.town_plan or {}).get('steps', ()) if s.get('step') == 'unlock_flight'),

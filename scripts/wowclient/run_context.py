@@ -43,6 +43,7 @@ class RunContext:
     recently_killed_guids: set = field(default_factory=set)
     last_escape_heading: float | None = None
     last_trained_level: int | None = None
+    last_mail_level: int | None = None
 
     def as_recovery_kwargs(self) -> dict[str, Any]:
         """Return non-None keyword arguments for recovery / corpse-run routines."""
