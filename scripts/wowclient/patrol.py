@@ -2136,7 +2136,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             state,
             rest_config=eff_rest_cfg,
             use_consumables=cfg.use_consumables,
-            auto_conjure=True,
+            auto_conjure=bool(cfg.use_consumables),
             evocation_tracker=evocation_tracker,
             bag_full_slots=cfg.max_bag_slots,
             action_bar=cfg.action_bar,
@@ -4119,15 +4119,19 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 if (chase_rng0_guid is None
                         and t['speed'] > 0 and not lease.expired.is_set()
                         and (now - last_scan_mono) >= interval
-                        and (last_scan_token is None or FrameGuard.advances(last_scan_token, cur_token))):
-                    tab_or_macro_select(
-                        runtime.send_key,
-                        t,
-                        action_bar=cfg.action_bar,
-                        prefer_macro=cfg.prefer_target_macro,
-                        sleep=runtime.sleep,
-                        lease_type=lease_type,
-                    )
+                        and (last_scan_token is None or FrameGuard.advances(last_scan_token, cur_token))
+                        and (not hasattr(runtime, 'can_send_input') or runtime.can_send_input())):
+                    try:
+                        tab_or_macro_select(
+                            runtime.send_key,
+                            t,
+                            action_bar=cfg.action_bar,
+                            prefer_macro=cfg.prefer_target_macro,
+                            sleep=runtime.sleep,
+                            lease_type=lease_type,
+                        )
+                    except RuntimeError:
+                        continue
                     summary['tabs'] += 1
                     awaiting_tab_sample = True
                     last_scan_mono = runtime.clock()

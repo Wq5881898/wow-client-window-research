@@ -2337,10 +2337,13 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
             and state.get('power', 0) < water_min_mp
         )
         low_startup_mp = bool(max_mp > 0 and min_mana_pct and state.get('power', 0) * 100 < min_mana_pct * max_mp)
+        effective_min_mana = (
+            int(max_mp * 0.9) if (max_mp > 0 and min_mana >= max_mp) else min_mana
+        )
         min_mp_abs = (
-            max(min_mana, int(min_mana_pct * max_mp / 100))
+            max(effective_min_mana, int(min_mana_pct * max_mp / 100))
             if (min_mana_pct and max_mp > 0)
-            else min_mana
+            else effective_min_mana
         )
         mp_gate = (
             _target_mp_for(state) if conjured_batch
