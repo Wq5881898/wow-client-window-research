@@ -298,15 +298,15 @@ end
 
 local function append_trainer_packets(items)
   local open_flag = (ClassTrainerFrame and ClassTrainerFrame:IsShown()) and 1 or 0
-  local num_services = GetNumTrainerServices and (tonumber(GetNumTrainerServices()) or 0) or 0
+  local num_services = GetNumTrainerServices and (tonumber((GetNumTrainerServices())) or 0) or 0
   local scroll_offset = 0
   if FauxScrollFrame_GetOffset and ClassTrainerListScrollFrame then
-    scroll_offset = tonumber(FauxScrollFrame_GetOffset(ClassTrainerListScrollFrame)) or 0
+    scroll_offset = tonumber((FauxScrollFrame_GetOffset(ClassTrainerListScrollFrame))) or 0
   end
-  local selected_idx = GetTrainerSelectionIndex and (tonumber(GetTrainerSelectionIndex()) or 0) or 0
+  local selected_idx = GetTrainerSelectionIndex and (tonumber((GetTrainerSelectionIndex())) or 0) or 0
   local selected_cost = 0
   if selected_idx > 0 and GetTrainerServiceCost then
-    selected_cost = tonumber(select(1, GetTrainerServiceCost(selected_idx))) or 0
+    selected_cost = tonumber((select(1, GetTrainerServiceCost(selected_idx))) or 0) or 0
   end
 
   local services = {}
@@ -314,7 +314,7 @@ local function append_trainer_packets(items)
     for i = 1, num_services do
       local sname, srank, stype = GetTrainerServiceInfo(i)
       if stype ~= "header" and sname and sname ~= "" then
-        local cost = GetTrainerServiceCost and (tonumber(select(1, GetTrainerServiceCost(i))) or 0) or 0
+        local cost = GetTrainerServiceCost and (tonumber((select(1, GetTrainerServiceCost(i))) or 0) or 0) or 0
         services[#services + 1] = {
           i,
           trainer_status_code(stype),
@@ -351,7 +351,7 @@ local function append_trainer_packets(items)
 
   local spells = {}
   local spell_digest = 0
-  local n_tabs = GetNumSpellTabs and (tonumber(GetNumSpellTabs()) or 0) or 0
+  local n_tabs = GetNumSpellTabs and (tonumber((GetNumSpellTabs())) or 0) or 0
   if GetSpellTabInfo and GetSpellName then
     for t = 1, n_tabs do
       local _, _, tab_off, tab_cnt = GetSpellTabInfo(t)
@@ -504,7 +504,7 @@ local function append_mail_packets(items)
   if open_mail_shown == 1 then
     local cod = 0
     if open_mail_id > 0 and GetInboxHeaderInfo then
-      cod = tonumber(select(6, GetInboxHeaderInfo(open_mail_id))) or 0
+      cod = tonumber((select(6, GetInboxHeaderInfo(open_mail_id))) or 0) or 0
     end
     local attach_mask = 0
     local entries = {}
@@ -617,7 +617,8 @@ local function append_paperdoll_pages(items)
     push_int(p, 3, 1)
     push_int(p, s1 - s0 + 1, 1)
     for slot_id = s0, s1 do
-      local worn_id = GetInventoryItemID and (tonumber(GetInventoryItemID("player", slot_id)) or 0) or 0
+      local raw_worn = GetInventoryItemID and GetInventoryItemID("player", slot_id) or nil
+      local worn_id = tonumber(raw_worn) or 0
       local rx, ry = raw_center(_G[PAPERDOLL_SLOT_NAMES[slot_id]])
       push_int(p, slot_id, 1)
       push_int(p, worn_id, 4)
@@ -631,11 +632,13 @@ end
 local function append_equip_bag_pages(items)
   local equip_items = {}
   for b = 0, 4 do
-    local n = GetContainerNumSlots and (tonumber(GetContainerNumSlots(b)) or 0) or 0
+    local raw_n = GetContainerNumSlots and GetContainerNumSlots(b) or nil
+    local n = tonumber(raw_n) or 0
     local f = open_bag_frame_index(b)
     for s = 1, n do
       local link = GetContainerItemLink and GetContainerItemLink(b, s)
-      local item_id = GetContainerItemID and (tonumber(GetContainerItemID(b, s)) or 0) or 0
+      local raw_iid = GetContainerItemID and GetContainerItemID(b, s) or nil
+      local item_id = tonumber(raw_iid) or 0
       if item_id == 0 and link then
         item_id = tonumber(link:match("item:(%d+)")) or 0
       end
