@@ -1,0 +1,1444 @@
+import struct
+import sys
+import unittest
+from collections import deque
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from wowclient.town_probes_client import BuiltinEquipProbe, BuiltinMailboxProbe
+from wowclient.town_probes_codec import (
+    CURSOR_TYPE_ITEM,
+    CURSOR_TYPE_NONE,
+    PAPERDOLL_SLOT_WIDGETS,
+    RO_STRIP_KIND_EQUIP_BAG_PAGE,
+    RO_STRIP_KIND_EQUIP_STATUS,
+    RO_STRIP_KIND_MAIL_ROW,
+    RO_STRIP_KIND_MAIL_STATUS,
+    RO_STRIP_KIND_OPEN_MAIL_ATTACH,
+    RO_STRIP_KIND_PAPERDOLL_PAGE,
+)
+from wowclient.town_zero_chat_ops import (
+    batch_equip_items_builtin,
+    loot_mailbox_attachments_builtin,
+)
+
+
+# ---------------------------------------------------------------------------
+# Binary packet builders matching WowProbeTown.lua / town_probes_codec.py
+# ---------------------------------------------------------------------------
+
+_MAIL_STATUS_STRUCT = struct.Struct("<BBHHBHBHHHHHHHHHH")
+_MAIL_ROW_HEADER_STRUCT = struct.Struct("<HBBIIHHB")
+_OPEN_MAIL_ATTACH_HEADER_STRUCT = struct.Struct("<HIHB")
+_OPEN_MAIL_ATTACH_ENTRY_STRUCT = struct.Struct("<BHH")
+_EQUIP_STATUS_STRUCT = struct.Struct("<BBBBBHHBIB5BHH")
+_PAPERDOLL_ENTRY_STRUCT = struct.Struct("<BIHH")
+_EQUIP_BAG_ENTRY_STRUCT = struct.Struct("<BBBBHHIB")
+
+
+def _pack_mail_status(
+    *,
+    mail_open=True,
+    open_mail_shown=False,
+    num_items=1,
+    total_items=1,
+    page_num=1,
+    open_mail_id=0,
+    visible_rows=1,
+    prev_xy=(0, 0),
+    next_xy=(0, 0),
+    close_xy=(395, 115),
+    open_close_xy=(720, 115),
+    open_money_xy=(0, 0),
+):
+    payload = _MAIL_STATUS_STRUCT.pack(
+        1 if mail_open else 0,
+        1 if open_mail_shown else 0,
+        num_items,
+        total_items,
+        page_num,
+        open_mail_id,
+        visible_rows,
+        prev_xy[0],
+        prev_xy[1],
+        next_xy[0],
+        next_xy[1],
+        close_xy[0],
+        close_xy[1],
+        open_close_xy[0],
+        open_close_xy[1],
+        open_money_xy[0],
+        open_money_xy[1],
+    )
+    return (RO_STRIP_KIND_MAIL_STATUS, payload)
+
+
+def _pack_mail_row(
+    *,
+    mail_idx,
+    row_idx,
+    has_item=1,
+    money=0,
+    cod=0,
+    btn_xy=(220, 200),
+    subject="Test Mail",
+):
+    subj_bytes = subject.encode("utf-8")[:60]
+    payload = (
+        _MAIL_ROW_HEADER_STRUCT.pack(
+            mail_idx,
+            row_idx,
+            has_item,
+            money,
+            cod,
+            btn_xy[0],
+            btn_xy[1],
+            len(subj_bytes),
+        )
+        + subj_bytes
+    )
+    return (RO_STRIP_KIND_MAIL_ROW, payload)
+
+
+def _pack_open_mail_attach(*, open_mail_id, cod=0, attachments=()):
+    attach_mask = 0
+    buf = bytearray()
+    for slot, rx, ry in attachments:
+        attach_mask |= 1 << (slot - 1)
+        buf.extend(_OPEN_MAIL_ATTACH_ENTRY_STRUCT.pack(slot, rx, ry))
+    header = _OPEN_MAIL_ATTACH_HEADER_STRUCT.pack(
+        open_mail_id, cod, attach_mask, len(attachments)
+    )
+    return (RO_STRIP_KIND_OPEN_MAIL_ATTACH, bytes(header) + bytes(buf))
+
+
+def _pack_equip_status(
+    *,
+    char_shown=True,
+    paperdoll_shown=True,
+    merchant_shown=False,
+    mail_shown=False,
+    popup_shown=False,
+    popup_xy=(0, 0),
+    cursor_type=CURSOR_TYPE_NONE,
+    cursor_item_id=0,
+    open_bags_mask=0,
+    bag_slots=(16, 12, 12, 0, 0),
+    char_close_xy=(380, 95),
+):
+    payload = _EQUIP_STATUS_STRUCT.pack(
+        1 if char_shown else 0,
+        1 if paperdoll_shown else 0,
+        1 if merchant_shown else 0,
+        1 if mail_shown else 0,
+        1 if popup_shown else 0,
+        popup_xy[0],
+        popup_xy[1],
+        cursor_type,
+        cursor_item_id,
+        open_bags_mask,
+        bag_slots[0],
+        bag_slots[1],
+        bag_slots[2],
+        bag_slots[3],
+        bag_slots[4],
+        char_close_xy[0],
+        char_close_xy[1],
+    )
+    return (RO_STRIP_KIND_EQUIP_STATUS, payload)
+
+
+def _pack_paperdoll_pages(worn_map):
+    """Pack slots 1..19 into the 3 standard KIND_PAPERDOLL_PAGE packets."""
+    packets = []
+    slot_groups = [range(1, 9), range(9, 17), range(17, 20)]
+    for page_idx, group in enumerate(slot_groups, start=1):
+        slot_ids = list(group)
+        buf = bytearray([page_idx, 3, len(slot_ids)])
+        for sid in slot_ids:
+            worn_id = int(worn_map.get(sid, 0))
+            rx, ry = 100 + sid * 10, 200 + sid * 5
+            buf.extend(_PAPERDOLL_ENTRY_STRUCT.pack(sid, worn_id, rx, ry))
+        packets.append((RO_STRIP_KIND_PAPERDOLL_PAGE, bytes(buf)))
+    return packets
+
+
+def _pack_equip_bag_pages(entries):
+    if not entries:
+        return [(RO_STRIP_KIND_EQUIP_BAG_PAGE, bytes([1, 1, 0]))]
+    per_page = 5
+    total_pages = (len(entries) + per_page - 1) // per_page
+    packets = []
+    for page_idx in range(1, total_pages + 1):
+        chunk = entries[(page_idx - 1) * per_page : page_idx * per_page]
+        buf = bytearray([page_idx, total_pages, len(chunk)])
+        for e in chunk:
+            rx, ry = e["raw_xy"]
+            buf.extend(
+                _EQUIP_BAG_ENTRY_STRUCT.pack(
+                    e["bag"],
+                    e["slot"],
+                    e.get("frame_idx", 1),
+                    e.get("item_idx", 1),
+                    rx,
+                    ry,
+                    e["item_id"],
+                    1 if e.get("locked", False) else 0,
+                )
+            )
+        packets.append((RO_STRIP_KIND_EQUIP_BAG_PAGE, bytes(buf)))
+    return packets
+
+
+def _make_queue_reader(packets):
+    queue = deque(packets)
+
+    def _reader(accepted_kinds, *, timeout_s=0.0):
+        while queue:
+            kind, payload = queue.popleft()
+            if kind in accepted_kinds:
+                return (kind, payload)
+        return None
+
+    return _reader
+
+
+# ---------------------------------------------------------------------------
+# Stateful fake probes for multi-step interaction testing
+# ---------------------------------------------------------------------------
+
+
+class _FakeMailboxWorld:
+    """Simulates multi-page WoW MailFrame + OpenMailFrame state for tests."""
+
+    def __init__(
+        self,
+        pages,
+        *,
+        mail_open=True,
+        close_xy=(395, 115),
+        open_close_xy=(720, 115),
+        bags_start=10,
+    ):
+        # pages: list of page dicts -> [{"rows": [...], "attachments": {mail_idx: {...}}}]
+        self.pages = pages
+        self.page_idx = 0
+        self.mail_open = mail_open
+        self.open_mail_shown = False
+        self.open_mail_id = 0
+        self.close_xy = close_xy
+        self.open_close_xy = open_close_xy
+        self.bag_items = bags_start
+        self.clicks = []
+        self.escapes = 0
+        self.sleeps = []
+        self.close_button_fails = False
+
+    def _current_page(self):
+        return self.pages[self.page_idx]
+
+    def read_status(self):
+        if not self.mail_open:
+            return {
+                "kind": RO_STRIP_KIND_MAIL_STATUS,
+                "mail_open": False,
+                "open_mail_shown": False,
+                "num_items": 0,
+                "total_items": 0,
+                "page_num": 1,
+                "open_mail_id": 0,
+                "visible_rows": 0,
+                "prev_xy": (0, 0),
+                "next_xy": (0, 0),
+                "close_xy": (0, 0),
+                "open_close_xy": (0, 0),
+                "open_money_xy": (0, 0),
+            }
+        page = self._current_page()
+        has_next = self.page_idx + 1 < len(self.pages)
+        return {
+            "kind": RO_STRIP_KIND_MAIL_STATUS,
+            "mail_open": True,
+            "open_mail_shown": self.open_mail_shown,
+            "num_items": len(page["rows"]),
+            "total_items": sum(len(p["rows"]) for p in self.pages),
+            "page_num": self.page_idx + 1,
+            "open_mail_id": self.open_mail_id,
+            "visible_rows": len(page["rows"]),
+            "prev_xy": (140, 420) if self.page_idx > 0 else (0, 0),
+            "next_xy": (380, 420) if has_next else (0, 0),
+            "close_xy": self.close_xy,
+            "open_close_xy": self.open_close_xy,
+            "open_money_xy": (0, 0),
+        }
+
+    def read_visible_rows(self, status=None):
+        if not self.mail_open:
+            return []
+        return [dict(r) for r in self._current_page()["rows"]]
+
+    def read_open_mail_attachments(self):
+        if not self.open_mail_shown:
+            return None
+        att_info = self._current_page()["attachments"].get(self.open_mail_id)
+        if att_info is None:
+            return None
+        return {
+            "kind": RO_STRIP_KIND_OPEN_MAIL_ATTACH,
+            "open_mail_id": self.open_mail_id,
+            "cod": att_info.get("cod", 0),
+            "attach_mask": sum(1 << (a["attach_slot"] - 1) for a in att_info["items"]),
+            "count": len(att_info["items"]),
+            "attachments": [dict(a) for a in att_info["items"]],
+        }
+
+    def click_raw(self, xy, label):
+        self.clicks.append((tuple(xy), label))
+        if label.startswith("MailItem") and label.endswith("Button"):
+            row_idx = int(label[len("MailItem") : -len("Button")])
+            for row in self._current_page()["rows"]:
+                if row["row_idx"] == row_idx:
+                    self.open_mail_shown = True
+                    self.open_mail_id = row["mail_idx"]
+                    return True
+            return False
+        if label.startswith("OpenMailAttachmentButton"):
+            slot = int(label[len("OpenMailAttachmentButton") :])
+            att_info = self._current_page()["attachments"][self.open_mail_id]
+            att_info["items"] = [a for a in att_info["items"] if a["attach_slot"] != slot]
+            self.bag_items += 1
+            if not att_info["items"] and att_info.get("auto_close", False):
+                self.open_mail_shown = False
+                self.open_mail_id = 0
+            return True
+        if label == "OpenMailCloseButton":
+            self.open_mail_shown = False
+            self.open_mail_id = 0
+            return True
+        if label == "InboxNextPageButton":
+            if self.page_idx + 1 < len(self.pages):
+                self.page_idx += 1
+                self.open_mail_shown = False
+                self.open_mail_id = 0
+                return True
+            return False
+        if label == "InboxCloseButton":
+            if self.close_button_fails:
+                return False
+            self.mail_open = False
+            self.open_mail_shown = False
+            return True
+        return True
+
+    def read_state(self):
+        return {"bag_items": self.bag_items, "dead": False, "combat": False, "game_menu": False}
+
+    def escape(self):
+        self.escapes += 1
+        self.mail_open = False
+        self.open_mail_shown = False
+
+    def sleep(self, dt):
+        self.sleeps.append(dt)
+
+
+class _FakeEquipWorld:
+    """Simulates WoW CharacterFrame, bags, BoE popup, and cursor state."""
+
+    def __init__(
+        self,
+        *,
+        worn=None,
+        bag_items=None,
+        char_shown=False,
+        merchant_shown=False,
+        mail_shown=False,
+        escape_closes_unsafe=True,
+        boe_item_ids=(),
+        fail_equip_ids=(),
+        stuck_cursor_ids=(),
+        auto_slot_map=None,
+        locked_once_ids=(),
+    ):
+        self.worn = dict(worn or {})
+        # bag_items: list of {"bag": int, "slot": int, "item_id": int, "raw_xy": (x, y), "frame_idx": int, "item_idx": int}
+        self.bag_items = [dict(e) for e in (bag_items or [])]
+        self.char_shown = char_shown
+        self.merchant_shown = merchant_shown
+        self.mail_shown = mail_shown
+        self.escape_closes_unsafe = escape_closes_unsafe
+        self.boe_item_ids = set(boe_item_ids)
+        self.fail_equip_ids = set(fail_equip_ids)
+        self.stuck_cursor_ids = set(stuck_cursor_ids)
+        self.auto_slot_map = dict(auto_slot_map or {})
+        self.locked_once_ids = set(locked_once_ids)
+
+        self.open_bags = set()
+        self.max_simultaneous_open_bags = 0
+        self.bag_toggle_history = []
+        self.char_toggles = 0
+        self.escapes = 0
+        self.left_clicks = []
+        self.right_clicks = []
+        self.popup_confirms = []
+        self.sleeps = []
+
+        self.popup_shown = False
+        self.popup_xy = (512, 340)
+        self._pending_boe = None  # (item_id, target_slot, bag_entry)
+        self.cursor_type = CURSOR_TYPE_NONE
+        self.cursor_item_id = 0
+        self._cursor_entry = None
+
+    def read_status(self):
+        if not self.char_shown and not self.merchant_shown and not self.mail_shown and not self.popup_shown:
+            return None
+        mask = 0
+        for b in self.open_bags:
+            mask |= 1 << b
+        return {
+            "kind": RO_STRIP_KIND_EQUIP_STATUS,
+            "char_shown": self.char_shown,
+            "paperdoll_shown": self.char_shown,
+            "merchant_shown": self.merchant_shown,
+            "mail_shown": self.mail_shown,
+            "popup_shown": self.popup_shown,
+            "popup_xy": self.popup_xy if self.popup_shown else (0, 0),
+            "cursor_type": self.cursor_type,
+            "cursor_item_id": self.cursor_item_id,
+            "open_bags_mask": mask,
+            "bag_slots": [16, 12, 12, 0, 0],
+            "char_close_xy": (380, 95) if self.char_shown else (0, 0),
+        }
+
+    def read_paperdoll(self):
+        result = {}
+        for sid in range(1, 20):
+            worn_id = int(self.worn.get(sid, 0))
+            result[sid] = {
+                "slot_id": sid,
+                "worn_item_id": worn_id,
+                "item_id": worn_id,
+                "raw_xy": (100 + sid * 10, 200 + sid * 5),
+                "widget_name": PAPERDOLL_SLOT_WIDGETS[sid],
+            }
+        return result
+
+    def read_equippable_bag_items(self):
+        out = []
+        for e in self.bag_items:
+            is_open = e["bag"] in self.open_bags
+            locked = False
+            if is_open and e["item_id"] in self.locked_once_ids:
+                locked = True
+                self.locked_once_ids.remove(e["item_id"])
+            out.append(
+                {
+                    "bag": e["bag"],
+                    "slot": e["slot"],
+                    "frame_idx": e.get("frame_idx", 1) if is_open else 0,
+                    "item_idx": e.get("item_idx", e["slot"]),
+                    "raw_xy": e["raw_xy"] if is_open else (0, 0),
+                    "item_id": e["item_id"],
+                    "locked": locked,
+                }
+            )
+        return out
+
+    def toggle_char(self):
+        self.char_toggles += 1
+        self.char_shown = not self.char_shown
+
+    def toggle_bag(self, bag_idx):
+        self.bag_toggle_history.append(bag_idx)
+        if bag_idx in self.open_bags:
+            self.open_bags.remove(bag_idx)
+        else:
+            self.open_bags.add(bag_idx)
+        self.max_simultaneous_open_bags = max(
+            self.max_simultaneous_open_bags, len(self.open_bags)
+        )
+
+    def escape(self):
+        self.escapes += 1
+        if self.escape_closes_unsafe:
+            self.merchant_shown = False
+            self.mail_shown = False
+
+    def _finish_equip(self, item_id, target_slot, bag_entry):
+        if item_id in self.fail_equip_ids:
+            return
+        if target_slot is None:
+            target_slot = self.auto_slot_map.get(item_id, 5)
+            if isinstance(target_slot, list):
+                # Pick first free slot in list, else first slot.
+                chosen = next((s for s in target_slot if not self.worn.get(s)), target_slot[0])
+                target_slot = chosen
+        self.worn[target_slot] = item_id
+        if bag_entry in self.bag_items:
+            self.bag_items.remove(bag_entry)
+
+    def right_click_raw(self, raw_xy, item_id):
+        assert len(self.open_bags) <= 1, f"Multiple bags open simultaneously: {self.open_bags}"
+        self.right_clicks.append((tuple(raw_xy), item_id))
+        entry = next(
+            (e for e in self.bag_items if e["bag"] in self.open_bags and tuple(e["raw_xy"]) == tuple(raw_xy) and e["item_id"] == item_id),
+            None,
+        )
+        if entry is None:
+            return False
+        if item_id in self.stuck_cursor_ids:
+            self.cursor_type = CURSOR_TYPE_ITEM
+            self.cursor_item_id = item_id
+            self._cursor_entry = entry
+            return True
+        if item_id in self.boe_item_ids:
+            self.popup_shown = True
+            self._pending_boe = (item_id, None, entry)
+            return True
+        self._finish_equip(item_id, None, entry)
+        return True
+
+    def click_raw(self, raw_xy, label):
+        self.left_clicks.append((tuple(raw_xy), label))
+        if label == "StaticPopup1Button1":
+            self.confirm_popup(raw_xy)
+            return True
+        # Clicking a bag slot either picks up item or returns stuck cursor item.
+        if label.startswith("ContainerFrame") or label.startswith("Bag"):
+            if self.cursor_type == CURSOR_TYPE_ITEM:
+                self.cursor_type = CURSOR_TYPE_NONE
+                self.cursor_item_id = 0
+                self._cursor_entry = None
+                return True
+            entry = next(
+                (e for e in self.bag_items if e["bag"] in self.open_bags and tuple(e["raw_xy"]) == tuple(raw_xy)),
+                None,
+            )
+            if entry is not None:
+                self.cursor_type = CURSOR_TYPE_ITEM
+                self.cursor_item_id = entry["item_id"]
+                self._cursor_entry = entry
+                return True
+            return False
+        # Clicking a paperdoll slot drops cursor item onto that slot.
+        for sid, widget_name in PAPERDOLL_SLOT_WIDGETS.items():
+            if label == widget_name and self.cursor_type == CURSOR_TYPE_ITEM:
+                entry = self._cursor_entry
+                iid = self.cursor_item_id
+                if iid in self.stuck_cursor_ids:
+                    # Leave item stuck on cursor to test recovery!
+                    return True
+                self.cursor_type = CURSOR_TYPE_NONE
+                self.cursor_item_id = 0
+                self._cursor_entry = None
+                if iid in self.boe_item_ids:
+                    self.popup_shown = True
+                    self._pending_boe = (iid, sid, entry)
+                else:
+                    self._finish_equip(iid, sid, entry)
+                return True
+        return True
+
+    def confirm_popup(self, popup_xy):
+        self.popup_confirms.append(tuple(popup_xy))
+        if self.popup_shown and self._pending_boe is not None:
+            iid, slot, entry = self._pending_boe
+            self.popup_shown = False
+            self._pending_boe = None
+            self._finish_equip(iid, slot, entry)
+
+    def sleep(self, dt):
+        self.sleeps.append(dt)
+
+
+# ---------------------------------------------------------------------------
+# Tests for loot_mailbox_attachments_builtin
+# ---------------------------------------------------------------------------
+
+
+class TestLootMailboxAttachmentsBuiltin(unittest.TestCase):
+    def test_multi_attachment_looting_with_real_builtin_mailbox_probe(self):
+        packets = [
+            # Initial read_status -> MailFrame open, 1 visible row
+            _pack_mail_status(mail_open=True, visible_rows=1, close_xy=(395, 115)),
+            # read_visible_rows -> 1 matching row with 3 attachments
+            _pack_mail_row(
+                mail_idx=1, row_idx=1, has_item=3, cod=0, btn_xy=(220, 210), subject="Gear Pack"
+            ),
+            # Poll read_status after clicking MailItem1Button -> OpenMailFrame shown
+            _pack_mail_status(
+                mail_open=True,
+                open_mail_shown=True,
+                open_mail_id=1,
+                visible_rows=1,
+                close_xy=(395, 115),
+                open_close_xy=(720, 115),
+            ),
+            # read_open_mail_attachments -> 3 attachments
+            _pack_open_mail_attach(
+                open_mail_id=1,
+                cod=0,
+                attachments=[(1, 520, 310), (2, 560, 310), (3, 600, 310)],
+            ),
+            # Post-loot read_status -> OpenMailFrame still open (mail has body text)
+            _pack_mail_status(
+                mail_open=True,
+                open_mail_shown=True,
+                open_mail_id=1,
+                visible_rows=1,
+                close_xy=(395, 115),
+                open_close_xy=(720, 115),
+            ),
+        ]
+        probe = BuiltinMailboxProbe(_make_queue_reader(packets))
+        clicks = []
+        bag_count = {"n": 10}
+
+        def _click(xy, label):
+            clicks.append((xy, label))
+            if label.startswith("OpenMailAttachmentButton"):
+                bag_count["n"] += 1
+            return True
+
+        res = loot_mailbox_attachments_builtin(
+            probe,
+            click_raw_fn=_click,
+            read_state_fn=lambda: {"bag_items": bag_count["n"]},
+            close_mail_after=True,
+        )
+
+        self.assertEqual(
+            set(res.keys()),
+            {"ok", "reason", "bags_before", "bags_after", "items_looted", "passes", "mode"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "looted_mail_items")
+        self.assertEqual(res["bags_before"], 10)
+        self.assertEqual(res["bags_after"], 13)
+        self.assertEqual(res["items_looted"], 3)
+        self.assertEqual(res["mode"], "builtin_addon")
+        self.assertEqual(len(res["passes"]), 1)
+        self.assertEqual(
+            clicks,
+            [
+                ((220, 210), "MailItem1Button"),
+                ((520, 310), "OpenMailAttachmentButton1"),
+                ((560, 310), "OpenMailAttachmentButton2"),
+                ((600, 310), "OpenMailAttachmentButton3"),
+                ((720, 115), "OpenMailCloseButton"),
+                ((395, 115), "InboxCloseButton"),
+            ],
+        )
+
+    def test_bodyless_mail_auto_close_skips_open_close_button(self):
+        world = _FakeMailboxWorld(
+            pages=[
+                {
+                    "rows": [
+                        {
+                            "mail_idx": 1,
+                            "row_idx": 1,
+                            "has_item": 2,
+                            "cod": 0,
+                            "btn_xy": (220, 210),
+                            "subject": "AutoClose",
+                        }
+                    ],
+                    "attachments": {
+                        1: {
+                            "cod": 0,
+                            "auto_close": True,
+                            "items": [
+                                {"attach_slot": 1, "raw_xy": (520, 310)},
+                                {"attach_slot": 2, "raw_xy": (560, 310)},
+                            ],
+                        }
+                    },
+                }
+            ]
+        )
+        res = loot_mailbox_attachments_builtin(
+            world,
+            click_raw_fn=world.click_raw,
+            read_state_fn=world.read_state,
+            close_mail_after=True,
+            sleep_fn=world.sleep,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items_looted"], 2)
+        labels = [lbl for _, lbl in world.clicks]
+        self.assertNotIn("OpenMailCloseButton", labels)
+        self.assertIn("InboxCloseButton", labels)
+
+    def test_cod_and_itemless_rows_skipped_plus_open_mail_cod_recheck(self):
+        # Row 1: COD -> excluded by find_matching_rows
+        # Row 2: itemless -> excluded by find_matching_rows
+        # Row 3: valid -> looted (1 item)
+        # Row 4: row says cod=0, but OpenMailAttach reports cod=9999 -> MUST NOT click attachment
+        world = _FakeMailboxWorld(
+            pages=[
+                {
+                    "rows": [
+                        {
+                            "mail_idx": 1,
+                            "row_idx": 1,
+                            "has_item": 1,
+                            "cod": 5000,
+                            "btn_xy": (220, 210),
+                            "subject": "COD Trap",
+                        },
+                        {
+                            "mail_idx": 2,
+                            "row_idx": 2,
+                            "has_item": 0,
+                            "cod": 0,
+                            "btn_xy": (220, 250),
+                            "subject": "Plain Letter",
+                        },
+                        {
+                            "mail_idx": 3,
+                            "row_idx": 3,
+                            "has_item": 1,
+                            "cod": 0,
+                            "btn_xy": (220, 290),
+                            "subject": "Free Sword",
+                        },
+                        {
+                            "mail_idx": 4,
+                            "row_idx": 4,
+                            "has_item": 1,
+                            "cod": 0,
+                            "btn_xy": (220, 330),
+                            "subject": "Delayed COD",
+                        },
+                    ],
+                    "attachments": {
+                        3: {
+                            "cod": 0,
+                            "items": [{"attach_slot": 1, "raw_xy": (520, 310)}],
+                        },
+                        4: {
+                            "cod": 9999,
+                            "items": [{"attach_slot": 1, "raw_xy": (520, 350)}],
+                        },
+                    },
+                }
+            ]
+        )
+        res = loot_mailbox_attachments_builtin(
+            world,
+            click_raw_fn=world.click_raw,
+            read_state_fn=world.read_state,
+            close_mail_after=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items_looted"], 1)
+        labels = [lbl for _, lbl in world.clicks]
+        self.assertNotIn("MailItem1Button", labels)
+        self.assertNotIn("MailItem2Button", labels)
+        self.assertIn("MailItem3Button", labels)
+        self.assertIn("MailItem4Button", labels)
+        # Only attachment from mail 3 (at (520, 310)) was clicked; mail 4's (520, 350) was NOT.
+        attach_clicks = [xy for xy, lbl in world.clicks if lbl.startswith("OpenMailAttachmentButton")]
+        self.assertEqual(attach_clicks, [(520, 310)])
+        self.assertFalse(world.open_mail_shown)
+
+    def test_subject_filter_matches_substring_and_iterable(self):
+        world = _FakeMailboxWorld(
+            pages=[
+                {
+                    "rows": [
+                        {
+                            "mail_idx": 1,
+                            "row_idx": 1,
+                            "has_item": 1,
+                            "cod": 0,
+                            "btn_xy": (220, 210),
+                            "subject": "拍卖行: 蓝装",
+                        },
+                        {
+                            "mail_idx": 2,
+                            "row_idx": 2,
+                            "has_item": 1,
+                            "cod": 0,
+                            "btn_xy": (220, 250),
+                            "subject": "新手装备补给",
+                        },
+                        {
+                            "mail_idx": 3,
+                            "row_idx": 3,
+                            "has_item": 1,
+                            "cod": 0,
+                            "btn_xy": (220, 290),
+                            "subject": "AH Refund",
+                        },
+                    ],
+                    "attachments": {
+                        1: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 310)}]},
+                        2: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 320)}]},
+                        3: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 330)}]},
+                    },
+                }
+            ]
+        )
+        res = loot_mailbox_attachments_builtin(
+            world,
+            click_raw_fn=world.click_raw,
+            read_state_fn=world.read_state,
+            subject_filter=["装备", "AH"],
+            close_mail_after=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items_looted"], 2)
+        opened = [lbl for _, lbl in world.clicks if lbl.startswith("MailItem")]
+        self.assertEqual(opened, ["MailItem2Button", "MailItem3Button"])
+
+    def test_page_advance_across_multiple_pages_and_max_passes(self):
+        def _make_world():
+            return _FakeMailboxWorld(
+                pages=[
+                    {
+                        "rows": [
+                            {
+                                "mail_idx": 1,
+                                "row_idx": 1,
+                                "has_item": 1,
+                                "cod": 0,
+                                "btn_xy": (220, 210),
+                                "subject": "Page1",
+                            }
+                        ],
+                        "attachments": {
+                            1: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 310)}]}
+                        },
+                    },
+                    {
+                        "rows": [
+                            {
+                                "mail_idx": 8,
+                                "row_idx": 1,
+                                "has_item": 2,
+                                "cod": 0,
+                                "btn_xy": (220, 210),
+                                "subject": "Page2",
+                            }
+                        ],
+                        "attachments": {
+                            8: {
+                                "cod": 0,
+                                "items": [
+                                    {"attach_slot": 1, "raw_xy": (520, 310)},
+                                    {"attach_slot": 2, "raw_xy": (560, 310)},
+                                ],
+                            }
+                        },
+                    },
+                    {
+                        "rows": [
+                            {
+                                "mail_idx": 15,
+                                "row_idx": 1,
+                                "has_item": 1,
+                                "cod": 0,
+                                "btn_xy": (220, 210),
+                                "subject": "Page3",
+                            }
+                        ],
+                        "attachments": {
+                            15: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 310)}]}
+                        },
+                    },
+                ]
+            )
+
+        # All 3 pages looted when max_passes=5
+        world = _make_world()
+        res = loot_mailbox_attachments_builtin(
+            world,
+            click_raw_fn=world.click_raw,
+            read_state_fn=world.read_state,
+            max_passes=5,
+            close_mail_after=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items_looted"], 4)
+        self.assertEqual(len(res["passes"]), 3)
+        next_clicks = [lbl for _, lbl in world.clicks if lbl == "InboxNextPageButton"]
+        self.assertEqual(len(next_clicks), 2)
+
+        # Capped at max_passes=2
+        world2 = _make_world()
+        res2 = loot_mailbox_attachments_builtin(
+            world2,
+            click_raw_fn=world2.click_raw,
+            read_state_fn=world2.read_state,
+            max_passes=2,
+            close_mail_after=False,
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["items_looted"], 3)
+        self.assertEqual(len(res2["passes"]), 2)
+        self.assertEqual(
+            [lbl for _, lbl in world2.clicks if lbl == "InboxNextPageButton"],
+            ["InboxNextPageButton"],
+        )
+
+    def test_mail_not_open_returns_exact_shape(self):
+        # Case 1: read_status() returns None
+        probe_none = BuiltinMailboxProbe(_make_queue_reader([]))
+        clicks = []
+        res_none = loot_mailbox_attachments_builtin(
+            probe_none,
+            click_raw_fn=lambda xy, lbl: clicks.append((xy, lbl)),
+            read_state_fn=lambda: {"bag_items": 7},
+        )
+        self.assertEqual(
+            res_none,
+            {
+                "ok": False,
+                "reason": "mail_not_open",
+                "bags_before": 7,
+                "bags_after": 7,
+                "items_looted": 0,
+                "passes": [],
+                "mode": "builtin_addon",
+            },
+        )
+        self.assertEqual(clicks, [])
+
+        # Case 2: read_status() returns mail_open=False
+        world = _FakeMailboxWorld(pages=[], mail_open=False, bags_start=4)
+        res_closed = loot_mailbox_attachments_builtin(
+            world,
+            click_raw_fn=world.click_raw,
+            read_state_fn=world.read_state,
+        )
+        self.assertFalse(res_closed["ok"])
+        self.assertEqual(res_closed["reason"], "mail_not_open")
+        self.assertEqual(res_closed["bags_before"], 4)
+        self.assertEqual(res_closed["bags_after"], 4)
+        self.assertEqual(world.clicks, [])
+
+    def test_close_mail_after_flag_and_escape_fallback(self):
+        base_page = {
+            "rows": [
+                {
+                    "mail_idx": 1,
+                    "row_idx": 1,
+                    "has_item": 1,
+                    "cod": 0,
+                    "btn_xy": (220, 210),
+                    "subject": "Loot",
+                }
+            ],
+            "attachments": {
+                1: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 310)}]}
+            },
+        }
+
+        # close_mail_after=False -> stays open, no InboxCloseButton, no escape
+        w1 = _FakeMailboxWorld(pages=[{"rows": list(base_page["rows"]), "attachments": {1: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 310)}]}}}])
+        loot_mailbox_attachments_builtin(
+            w1,
+            click_raw_fn=w1.click_raw,
+            read_state_fn=w1.read_state,
+            close_mail_after=False,
+            escape_fn=w1.escape,
+        )
+        self.assertTrue(w1.mail_open)
+        self.assertEqual(w1.escapes, 0)
+        self.assertNotIn("InboxCloseButton", [lbl for _, lbl in w1.clicks])
+
+        # close_mail_after=True with close_xy=(0, 0) -> falls back to escape_fn
+        w2 = _FakeMailboxWorld(
+            pages=[{"rows": list(base_page["rows"]), "attachments": {1: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 310)}]}}}],
+            close_xy=(0, 0),
+        )
+        loot_mailbox_attachments_builtin(
+            w2,
+            click_raw_fn=w2.click_raw,
+            read_state_fn=w2.read_state,
+            close_mail_after=True,
+            escape_fn=w2.escape,
+        )
+        self.assertFalse(w2.mail_open)
+        self.assertEqual(w2.escapes, 1)
+        self.assertNotIn("InboxCloseButton", [lbl for _, lbl in w2.clicks])
+
+        # close_mail_after=True when InboxCloseButton click fails -> falls back to escape_fn
+        w3 = _FakeMailboxWorld(
+            pages=[{"rows": list(base_page["rows"]), "attachments": {1: {"cod": 0, "items": [{"attach_slot": 1, "raw_xy": (520, 310)}]}}}],
+            close_xy=(395, 115),
+        )
+        w3.close_button_fails = True
+        loot_mailbox_attachments_builtin(
+            w3,
+            click_raw_fn=w3.click_raw,
+            read_state_fn=w3.read_state,
+            close_mail_after=True,
+            escape_fn=w3.escape,
+        )
+        self.assertFalse(w3.mail_open)
+        self.assertEqual(w3.escapes, 1)
+        self.assertIn("InboxCloseButton", [lbl for _, lbl in w3.clicks])
+
+    def test_unsafe_state_aborts_immediately(self):
+        world = _FakeMailboxWorld(pages=[])
+        res = loot_mailbox_attachments_builtin(
+            world,
+            click_raw_fn=world.click_raw,
+            read_state_fn=lambda: {"bag_items": 5, "combat": True},
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "unsafe_state")
+        self.assertEqual(res["items_looted"], 0)
+        self.assertEqual(res["mode"], "builtin_addon")
+        self.assertEqual(world.clicks, [])
+
+    def test_expected_item_count_early_stop(self):
+        world = _FakeMailboxWorld(
+            pages=[
+                {
+                    "rows": [
+                        {
+                            "mail_idx": 1,
+                            "row_idx": 1,
+                            "has_item": 4,
+                            "cod": 0,
+                            "btn_xy": (220, 210),
+                            "subject": "Many Items",
+                        }
+                    ],
+                    "attachments": {
+                        1: {
+                            "cod": 0,
+                            "items": [
+                                {"attach_slot": 1, "raw_xy": (520, 310)},
+                                {"attach_slot": 2, "raw_xy": (560, 310)},
+                                {"attach_slot": 3, "raw_xy": (600, 310)},
+                                {"attach_slot": 4, "raw_xy": (640, 310)},
+                            ],
+                        }
+                    },
+                }
+            ]
+        )
+        res = loot_mailbox_attachments_builtin(
+            world,
+            click_raw_fn=world.click_raw,
+            read_state_fn=world.read_state,
+            expected_item_count=2,
+            close_mail_after=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "looted_expected_items")
+        self.assertEqual(res["items_looted"], 2)
+        attach_clicks = [lbl for _, lbl in world.clicks if lbl.startswith("OpenMailAttachmentButton")]
+        self.assertEqual(attach_clicks, ["OpenMailAttachmentButton1", "OpenMailAttachmentButton2"])
+
+
+# ---------------------------------------------------------------------------
+# Tests for batch_equip_items_builtin
+# ---------------------------------------------------------------------------
+
+
+class TestBatchEquipItemsBuiltin(unittest.TestCase):
+    def test_refuses_open_merchant_or_mail_unsafe_ui_open(self):
+        bag_items = [{"bag": 0, "slot": 1, "item_id": 1001, "raw_xy": (640, 480)}]
+
+        # 1. Merchant stays open even after escape_fn -> abort with unsafe_ui_open, 0 right-clicks
+        w1 = _FakeEquipWorld(
+            bag_items=bag_items,
+            char_shown=True,
+            merchant_shown=True,
+            escape_closes_unsafe=False,
+        )
+        res1 = batch_equip_items_builtin(
+            w1,
+            [(1001, None)],
+            click_raw_fn=w1.click_raw,
+            right_click_raw_fn=w1.right_click_raw,
+            toggle_char_fn=w1.toggle_char,
+            toggle_bag_fn=w1.toggle_bag,
+            close_ui_first=True,
+            escape_fn=w1.escape,
+        )
+        self.assertFalse(res1["ok"])
+        self.assertEqual(res1["reason"], "unsafe_ui_open")
+        self.assertEqual(res1["mode"], "builtin_addon")
+        self.assertEqual(w1.escapes, 1)
+        self.assertEqual(w1.right_clicks, [])
+        self.assertEqual(w1.bag_toggle_history, [])
+
+        # 2. Mail is open and escape_fn is None -> abort immediately
+        w2 = _FakeEquipWorld(bag_items=bag_items, char_shown=True, mail_shown=True)
+        res2 = batch_equip_items_builtin(
+            w2,
+            [(1001, None)],
+            click_raw_fn=w2.click_raw,
+            right_click_raw_fn=w2.right_click_raw,
+            toggle_char_fn=w2.toggle_char,
+            toggle_bag_fn=w2.toggle_bag,
+            close_ui_first=True,
+            escape_fn=None,
+        )
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["reason"], "unsafe_ui_open")
+        self.assertEqual(w2.right_clicks, [])
+
+        # 3. close_ui_first=False while mail_shown=True -> still refuses without calling escape_fn
+        w3 = _FakeEquipWorld(bag_items=bag_items, char_shown=True, mail_shown=True)
+        res3 = batch_equip_items_builtin(
+            w3,
+            [(1001, None)],
+            click_raw_fn=w3.click_raw,
+            right_click_raw_fn=w3.right_click_raw,
+            toggle_char_fn=w3.toggle_char,
+            toggle_bag_fn=w3.toggle_bag,
+            close_ui_first=False,
+            escape_fn=w3.escape,
+        )
+        self.assertFalse(res3["ok"])
+        self.assertEqual(res3["reason"], "unsafe_ui_open")
+        self.assertEqual(w3.escapes, 0)
+        self.assertEqual(w3.right_clicks, [])
+
+        # 4. Merchant open initially, escape_fn closes it -> proceeds and equips safely!
+        w4 = _FakeEquipWorld(
+            bag_items=bag_items,
+            char_shown=True,
+            merchant_shown=True,
+            escape_closes_unsafe=True,
+            auto_slot_map={1001: 5},
+        )
+        res4 = batch_equip_items_builtin(
+            w4,
+            [(1001, None)],
+            click_raw_fn=w4.click_raw,
+            right_click_raw_fn=w4.right_click_raw,
+            toggle_char_fn=w4.toggle_char,
+            toggle_bag_fn=w4.toggle_bag,
+            close_ui_first=True,
+            escape_fn=w4.escape,
+        )
+        self.assertTrue(res4["ok"])
+        self.assertEqual(res4["reason"], "batch_equipped")
+        self.assertEqual(w4.escapes, 1)
+        self.assertEqual(res4["equipped"], [(1001, None)])
+
+    def test_idempotent_skip_already_worn_and_duplicate_item_ids(self):
+        # All items already worn -> zero bag opens or clicks
+        w1 = _FakeEquipWorld(
+            worn={5: 1001, 11: 2001},
+            bag_items=[{"bag": 0, "slot": 1, "item_id": 1001, "raw_xy": (640, 480)}],
+            char_shown=False,
+        )
+        res1 = batch_equip_items_builtin(
+            w1,
+            [(1001, None), (2001, 11)],
+            click_raw_fn=w1.click_raw,
+            right_click_raw_fn=w1.right_click_raw,
+            toggle_char_fn=w1.toggle_char,
+            toggle_bag_fn=w1.toggle_bag,
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["reason"], "all_already_equipped")
+        self.assertEqual(res1["skipped"], [(1001, None), (2001, 11)])
+        self.assertEqual(res1["equipped"], [])
+        self.assertEqual(res1["missing"], [])
+        self.assertEqual(res1["unverified"], [])
+        self.assertEqual(w1.bag_toggle_history, [])
+        self.assertEqual(w1.right_clicks, [])
+        # Opened CharacterFrame once to read paperdoll, closed it at cleanup
+        self.assertEqual(w1.char_toggles, 2)
+        self.assertFalse(w1.char_shown)
+
+        # Duplicate ring ID: one already worn in slot 11, second in bag 0 -> skip first, equip second to slot 12
+        w2 = _FakeEquipWorld(
+            worn={11: 5001},
+            bag_items=[{"bag": 0, "slot": 2, "item_id": 5001, "raw_xy": (640, 480)}],
+            char_shown=True,
+            auto_slot_map={5001: [11, 12]},
+        )
+        res2 = batch_equip_items_builtin(
+            w2,
+            [(5001, None), (5001, None)],
+            click_raw_fn=w2.click_raw,
+            right_click_raw_fn=w2.right_click_raw,
+            toggle_char_fn=w2.toggle_char,
+            toggle_bag_fn=w2.toggle_bag,
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["skipped"], [(5001, None)])
+        self.assertEqual(res2["equipped"], [(5001, None)])
+        self.assertEqual(w2.worn[11], 5001)
+        self.assertEqual(w2.worn[12], 5001)
+        self.assertEqual(w2.char_toggles, 0)
+
+    def test_single_bag_grouping_opens_one_bag_at_a_time(self):
+        world = _FakeEquipWorld(
+            bag_items=[
+                {"bag": 0, "slot": 1, "item_id": 1001, "raw_xy": (600, 400)},
+                {"bag": 2, "slot": 4, "item_id": 1003, "raw_xy": (700, 450)},
+                {"bag": 0, "slot": 3, "item_id": 1002, "raw_xy": (640, 400)},
+            ],
+            char_shown=False,
+            auto_slot_map={1001: 1, 1002: 5, 1003: 7},
+        )
+        res = batch_equip_items_builtin(
+            world,
+            [(1001, None), (1003, None), (1002, None)],
+            click_raw_fn=world.click_raw,
+            right_click_raw_fn=world.right_click_raw,
+            toggle_char_fn=world.toggle_char,
+            toggle_bag_fn=world.toggle_bag,
+            sleep_fn=world.sleep,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "batch_equipped")
+        self.assertEqual(set(res["equipped"]), {(1001, None), (1002, None), (1003, None)})
+        self.assertEqual(res["missing"], [])
+        self.assertEqual(res["unverified"], [])
+        # Strictly one bag open at a time: open 0 -> close 0 -> open 2 -> close 2
+        self.assertEqual(world.max_simultaneous_open_bags, 1)
+        self.assertEqual(world.bag_toggle_history, [0, 0, 2, 2])
+        self.assertEqual(world.open_bags, set())
+        self.assertFalse(world.char_shown)
+
+    def test_boe_popup_confirm_callback_and_default_click_fallback(self):
+        # 1. Explicit confirm_popup_fn provided
+        w1 = _FakeEquipWorld(
+            bag_items=[{"bag": 1, "slot": 2, "item_id": 3001, "raw_xy": (620, 460)}],
+            char_shown=True,
+            boe_item_ids={3001},
+            auto_slot_map={3001: 16},
+        )
+        res1 = batch_equip_items_builtin(
+            w1,
+            [(3001, None)],
+            click_raw_fn=w1.click_raw,
+            right_click_raw_fn=w1.right_click_raw,
+            toggle_char_fn=w1.toggle_char,
+            toggle_bag_fn=w1.toggle_bag,
+            confirm_popup_fn=w1.confirm_popup,
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["equipped"], [(3001, None)])
+        self.assertEqual(w1.popup_confirms, [(512, 340)])
+        self.assertEqual(w1.worn[16], 3001)
+
+        # 2. confirm_popup_fn=None -> falls back to click_raw_fn(popup_xy, 'StaticPopup1Button1')
+        w2 = _FakeEquipWorld(
+            bag_items=[{"bag": 1, "slot": 2, "item_id": 3002, "raw_xy": (620, 460)}],
+            char_shown=True,
+            boe_item_ids={3002},
+            auto_slot_map={3002: 16},
+        )
+        res2 = batch_equip_items_builtin(
+            w2,
+            [(3002, None)],
+            click_raw_fn=w2.click_raw,
+            right_click_raw_fn=w2.right_click_raw,
+            toggle_char_fn=w2.toggle_char,
+            toggle_bag_fn=w2.toggle_bag,
+            confirm_popup_fn=None,
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["equipped"], [(3002, None)])
+        self.assertIn(((512, 340), "StaticPopup1Button1"), w2.left_clicks)
+        self.assertEqual(w2.worn[16], 3002)
+
+    def test_explicit_slot_equip_and_stuck_cursor_recovery(self):
+        # Explicit dual-ring placement into slot 12 (CharacterFinger1Slot)
+        w1 = _FakeEquipWorld(
+            worn={11: 4001},
+            bag_items=[{"bag": 0, "slot": 5, "item_id": 4002, "raw_xy": (650, 470), "frame_idx": 1, "item_idx": 12}],
+            char_shown=True,
+        )
+        res1 = batch_equip_items_builtin(
+            w1,
+            [(4002, 12)],
+            click_raw_fn=w1.click_raw,
+            right_click_raw_fn=w1.right_click_raw,
+            toggle_char_fn=w1.toggle_char,
+            toggle_bag_fn=w1.toggle_bag,
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["equipped"], [(4002, 12)])
+        self.assertEqual(w1.worn[12], 4002)
+        self.assertEqual(w1.right_clicks, [])
+        self.assertEqual(
+            [lbl for _, lbl in w1.left_clicks],
+            ["ContainerFrame1Item12", "CharacterFinger1Slot"],
+        )
+
+        # Stuck cursor recovery: item remains on cursor -> returned to bag slot, reported unverified
+        w2 = _FakeEquipWorld(
+            bag_items=[{"bag": 0, "slot": 5, "item_id": 4003, "raw_xy": (650, 470), "frame_idx": 1, "item_idx": 12}],
+            char_shown=True,
+            stuck_cursor_ids={4003},
+        )
+        res2 = batch_equip_items_builtin(
+            w2,
+            [(4003, None)],
+            click_raw_fn=w2.click_raw,
+            right_click_raw_fn=w2.right_click_raw,
+            toggle_char_fn=w2.toggle_char,
+            toggle_bag_fn=w2.toggle_bag,
+        )
+        self.assertFalse(res2["ok"])
+        self.assertEqual(res2["reason"], "equip_unverified")
+        self.assertEqual(res2["unverified"], [(4003, None)])
+        self.assertEqual(w2.cursor_type, CURSOR_TYPE_NONE)
+        self.assertIn(((650, 470), "ContainerFrame1Item12"), w2.left_clicks)
+
+    def test_final_paperdoll_verification_missing_and_unverified_cases(self):
+        # Mixed batch: 1001 skipped, 1002 equipped, 9999 missing, 1003 unverified (never appeared on paperdoll)
+        world = _FakeEquipWorld(
+            worn={1: 1001},
+            bag_items=[
+                {"bag": 0, "slot": 1, "item_id": 1002, "raw_xy": (610, 410)},
+                {"bag": 0, "slot": 2, "item_id": 1003, "raw_xy": (650, 410)},
+            ],
+            char_shown=True,
+            fail_equip_ids={1003},
+            auto_slot_map={1002: 5, 1003: 7},
+        )
+        res = batch_equip_items_builtin(
+            world,
+            [(1001, None), (1002, None), (9999, None), (1003, None)],
+            click_raw_fn=world.click_raw,
+            right_click_raw_fn=world.right_click_raw,
+            toggle_char_fn=world.toggle_char,
+            toggle_bag_fn=world.toggle_bag,
+        )
+        self.assertEqual(
+            set(res.keys()),
+            {"ok", "reason", "equipped", "skipped", "missing", "unverified", "mode"},
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "batch_equip_incomplete")
+        self.assertEqual(res["skipped"], [(1001, None)])
+        self.assertEqual(res["equipped"], [(1002, None)])
+        self.assertEqual(res["missing"], [(9999, None)])
+        self.assertEqual(res["unverified"], [(1003, None)])
+        self.assertEqual(res["mode"], "builtin_addon")
+
+        # Missing-only case
+        w_miss = _FakeEquipWorld(bag_items=[], char_shown=True)
+        res_miss = batch_equip_items_builtin(
+            w_miss,
+            [(8888, None)],
+            click_raw_fn=w_miss.click_raw,
+            right_click_raw_fn=w_miss.right_click_raw,
+            toggle_char_fn=w_miss.toggle_char,
+            toggle_bag_fn=w_miss.toggle_bag,
+        )
+        self.assertFalse(res_miss["ok"])
+        self.assertEqual(res_miss["reason"], "missing_items")
+        self.assertEqual(res_miss["missing"], [(8888, None)])
+        self.assertEqual(res_miss["unverified"], [])
+
+    def test_locked_bag_slot_retries_until_unlocked(self):
+        world = _FakeEquipWorld(
+            bag_items=[{"bag": 0, "slot": 1, "item_id": 6001, "raw_xy": (610, 410)}],
+            char_shown=True,
+            locked_once_ids={6001},
+            auto_slot_map={6001: 5},
+        )
+        res = batch_equip_items_builtin(
+            world,
+            [(6001, None)],
+            click_raw_fn=world.click_raw,
+            right_click_raw_fn=world.right_click_raw,
+            toggle_char_fn=world.toggle_char,
+            toggle_bag_fn=world.toggle_bag,
+            sleep_fn=world.sleep,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["equipped"], [(6001, None)])
+        self.assertEqual(world.worn[5], 6001)
+
+    def test_real_builtin_equip_probe_binary_packets_end_to_end(self):
+        packets = [
+            # Initial read_status -> char open, safe UI, no bags open
+            _pack_equip_status(char_shown=True, merchant_shown=False, mail_shown=False, open_bags_mask=0),
+            # Initial read_paperdoll -> empty slots
+            *_pack_paperdoll_pages({}),
+            # Initial read_equippable_bag_items -> item 7001 in bag 1 (closed, raw_xy=(0,0))
+            *_pack_equip_bag_pages(
+                [{"bag": 1, "slot": 3, "frame_idx": 0, "item_idx": 10, "raw_xy": (0, 0), "item_id": 7001}]
+            ),
+            # After toggle_bag_fn(1): read_equippable_bag_items -> live raw_xy=(680, 490)
+            *_pack_equip_bag_pages(
+                [{"bag": 1, "slot": 3, "frame_idx": 1, "item_idx": 10, "raw_xy": (680, 490), "item_id": 7001}]
+            ),
+            # Post-equip read_status -> BoE popup shown!
+            _pack_equip_status(
+                char_shown=True,
+                popup_shown=True,
+                popup_xy=(512, 340),
+                open_bags_mask=(1 << 1),
+            ),
+            # Post-popup read_status -> popup cleared, cursor clean
+            _pack_equip_status(char_shown=True, popup_shown=False, open_bags_mask=(1 << 1)),
+            # Final read_paperdoll -> item 7001 now worn in slot 16
+            *_pack_paperdoll_pages({16: 7001}),
+        ]
+        probe = BuiltinEquipProbe(_make_queue_reader(packets))
+        bag_toggles = []
+        right_clicks = []
+        popup_confirms = []
+
+        res = batch_equip_items_builtin(
+            probe,
+            [(7001, None)],
+            click_raw_fn=lambda xy, lbl: True,
+            right_click_raw_fn=lambda xy, iid: right_clicks.append((xy, iid)) or True,
+            toggle_char_fn=lambda: None,
+            toggle_bag_fn=lambda b: bag_toggles.append(b),
+            confirm_popup_fn=lambda xy: popup_confirms.append(xy),
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "batch_equipped")
+        self.assertEqual(res["equipped"], [(7001, None)])
+        self.assertEqual(res["skipped"], [])
+        self.assertEqual(res["missing"], [])
+        self.assertEqual(res["unverified"], [])
+        self.assertEqual(res["mode"], "builtin_addon")
+        self.assertEqual(bag_toggles, [1, 1])
+        self.assertEqual(right_clicks, [((680, 490), 7001)])
+        self.assertEqual(popup_confirms, [(512, 340)])
+
+    def test_empty_items_noop(self):
+        world = _FakeEquipWorld(char_shown=False)
+        res = batch_equip_items_builtin(
+            world,
+            [],
+            click_raw_fn=world.click_raw,
+            right_click_raw_fn=world.right_click_raw,
+            toggle_char_fn=world.toggle_char,
+            toggle_bag_fn=world.toggle_bag,
+        )
+        self.assertEqual(
+            res,
+            {
+                "ok": True,
+                "reason": "no_items_requested",
+                "equipped": [],
+                "skipped": [],
+                "missing": [],
+                "unverified": [],
+                "mode": "builtin_addon",
+            },
+        )
+        self.assertEqual(world.char_toggles, 0)
+        self.assertEqual(world.bag_toggle_history, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
