@@ -2888,7 +2888,7 @@ class ReadOnlyLuaMerchantScanner:
     def scan_bag_command(bag_idx, start_slot, seq):
         return f'/run _WSB({int(bag_idx)},{int(start_slot)},{int(seq)})'
 
-    def _detect_builtin_strip(self):
+    def _detect_builtin_strip(self, accepted_kinds=(RO_STRIP_KIND_MERCHANT_STATUS, RO_STRIP_KIND_BAG_BAR, RO_STRIP_KIND_BAG_PAGE)):
         """Passively detect if built-in `WowProbeTown.lua` is already emitting top micro-strip."""
         deadline = self.runtime.clock() + self.builtin_detect_timeout
         while self.runtime.running and self.runtime.clock() < deadline:
@@ -2897,7 +2897,7 @@ class ReadOnlyLuaMerchantScanner:
             if img is not None:
                 try:
                     kind, seq, _payload = self.decode_strip(img)
-                    if kind in (RO_STRIP_KIND_MERCHANT_STATUS, RO_STRIP_KIND_BAG_BAR, RO_STRIP_KIND_BAG_PAGE):
+                    if kind in accepted_kinds:
                         self._last_builtin_seq = seq
                         return True
                 except ValueError:
@@ -3226,10 +3226,55 @@ def _trainer_term(value):
     return value.strip()
 
 
+def make_builtin_packet_reader(scanner):
+    """Adapt a `ReadOnlyLuaMerchantScanner` to `town_probes_client` `packet_reader` signature."""
+    def _read_packet(accepted_kinds, *, timeout_s=2.5):
+        kind_set = set(int(k) for k in accepted_kinds)
+        try:
+            kind, _seq, payload = scanner._poll_builtin_strip(
+                lambda k, _p: int(k) in kind_set,
+                timeout=timeout_s,
+                require_new_seq=True,
+            )
+            return int(kind), payload
+        except RuntimeError:
+            return None
+    return _read_packet
+
+
+def make_builtin_mailbox_probe(runtime, *, decode_strip=decode_town_strip_image, builtin_detect_timeout=1.5):
+    """Create a zero-chat `BuiltinMailboxProbe` reading `WowProbeTown.lua` kinds 9..11."""
+    from .town_probes_client import BuiltinMailboxProbe
+    scanner = ReadOnlyLuaMerchantScanner(
+        runtime,
+        decode_strip=decode_strip,
+        scanner_mode='builtin_addon',
+        builtin_detect_timeout=builtin_detect_timeout,
+    )
+    return scanner, BuiltinMailboxProbe(make_builtin_packet_reader(scanner))
+
+
+def make_builtin_equip_probe(runtime, *, decode_strip=decode_town_strip_image, builtin_detect_timeout=1.5):
+    """Create a zero-chat `BuiltinEquipProbe` reading `WowProbeTown.lua` kinds 12..14."""
+    from .town_probes_client import BuiltinEquipProbe
+    scanner = ReadOnlyLuaMerchantScanner(
+        runtime,
+        decode_strip=decode_strip,
+        scanner_mode='builtin_addon',
+        builtin_detect_timeout=builtin_detect_timeout,
+    )
+    return scanner, BuiltinEquipProbe(make_builtin_packet_reader(scanner))
+
+
 class _TrainerControlProbe(ReadOnlyLuaMerchantScanner):
-    """Inspect trainer rows, selection and spellbook without buying through Lua."""
+    """Inspect trainer rows, selection and spellbook without buying through Lua.
+
+    Defaults to zero-chat `WowProbeTown.lua` kinds 6/7/8 via `BuiltinTrainerProbe`
+    when `scanner_mode='builtin_addon'`; preserves legacy `/run` path for `'chat_run'`.
+    """
 
     KIND = 5
+    BUILTIN_KINDS = (6, 7, 8)
     SETUP_COMMANDS = _TaxiControlProbe.SETUP_COMMANDS[:5] + (
         '/run function _WNM(n,r)return n and n:lower()==_WNN and (_WNR=="" or (r or ""):lower()==_WNR)end',
         '/run function _WNH(r)local h=0 for i=1,#r do h=(h*31+r:byte(i))%65521 end return h end',
@@ -3243,7 +3288,21 @@ class _TrainerControlProbe(ReadOnlyLuaMerchantScanner):
         '/run function _WNS(p,j)local s=GetTrainerSelectionIndex()_WP(p,s,2)_WP(p,j>0 and GetTrainerServiceCost(j) or 0,4)_WNC(p,ClassTrainerTrainButton)end',
     )
 
+    def _detect_builtin_strip(self, accepted_kinds=None):
+        return super()._detect_builtin_strip(accepted_kinds or self.BUILTIN_KINDS)
+
+    def _get_builtin_client(self):
+        client = getattr(self, '_builtin_trainer_client', None)
+        if client is None:
+            from .town_probes_client import BuiltinTrainerProbe
+            client = BuiltinTrainerProbe(make_builtin_packet_reader(self))
+            self._builtin_trainer_client = client
+        return client
+
     def set_target(self, name, rank):
+        if self._builtin:
+            self._get_builtin_client().set_target(name, rank)
+            return
         for var, text in (('_WNN', name), ('_WNR', rank or '')):
             # Escape bytes before interpolating into Lua; lower in the client to match its locale.
             literal = ''.join(f'\\{byte:03d}' for byte in text.encode('utf-8'))
@@ -3252,6 +3311,8 @@ class _TrainerControlProbe(ReadOnlyLuaMerchantScanner):
                 raise RuntimeError('trainer_name_query_' + sent['reason'])
 
     def snapshot(self):
+        if self._builtin:
+            return self._get_builtin_client().snapshot()
         seq = self._next_seq()
         payload = self._query_strip(f'/run _WNQ({seq})', self.KIND, seq)
         if len(payload) == 5 and payload[0] == 0:
@@ -3266,12 +3327,17 @@ class _TrainerControlProbe(ReadOnlyLuaMerchantScanner):
                     known=_parse_u16(payload, 22)[0], rank_sum=_parse_u16(payload, 24)[0])
 
 
-def train_named_spell(runtime, spell_name, *, rank=None, max_scroll_steps=60):
-    """Buy one exact skill in an open trainer window. Names and ranks use the client language."""
+def train_named_spell(runtime, spell_name, *, rank=None, max_scroll_steps=60,
+                      scanner_mode='builtin_addon', allow_chat_probe=False):
+    """Buy one exact skill in an open trainer window. Names and ranks use the client language.
+
+    Defaults to zero-chat `scanner_mode='builtin_addon'` (WowProbeTown.lua kinds 6/7/8).
+    """
     name = _trainer_term(spell_name)
     rank = _trainer_term(rank) if rank is not None else None
     rec = dict(result='not_started', spell_name=name, rank=rank, spent=0)
-    probe = _TrainerControlProbe(runtime, scanner_mode='chat_run')
+    eff_mode = 'chat_run' if (allow_chat_probe and scanner_mode == 'builtin_addon') else scanner_mode
+    probe = _TrainerControlProbe(runtime, scanner_mode=eff_mode)
     scroll_limit = max(0, int(max_scroll_steps))
     try:
         setup = probe.setup()
