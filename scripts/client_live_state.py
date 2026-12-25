@@ -6,7 +6,7 @@ from client_live_layout import (V3_LAYOUT, V4_LAYOUT, V5_LAYOUT, V6_LAYOUT,
                                  V10_LAYOUT, V11_LAYOUT, V12_LAYOUT,
                                  V13_LAYOUT, V14_LAYOUT, V15_LAYOUT, V16_LAYOUT,
                                  V17_LAYOUT, V18_LAYOUT, V19_LAYOUT, V20_LAYOUT,
-                                 V21_LAYOUT, offsets)
+                                 V21_LAYOUT, V22_LAYOUT, offsets)
 
 UI_BASE_HEIGHT = 768
 LEGACY_CELL_UNITS = 12
@@ -33,6 +33,7 @@ V18_OFFSETS, V18_TOTAL = offsets(V18_LAYOUT)
 V19_OFFSETS, V19_TOTAL = offsets(V19_LAYOUT)
 V20_OFFSETS, V20_TOTAL = offsets(V20_LAYOUT)
 V21_OFFSETS, V21_TOTAL = offsets(V21_LAYOUT)
+V22_OFFSETS, V22_TOTAL = offsets(V22_LAYOUT)
 V3_CELLS = 107            # 3 markers + payload + end marker
 V4_CELLS = 110
 V5_CELLS = 111
@@ -72,7 +73,7 @@ V14_OFFSETS, V14_TOTAL = offsets(V14_LAYOUT)
 
 # Canonical 3.3.5a Mage spells reported in the 16-bit spell_bits field
 # (synchronized with KNOWN_SPELLS in probes/WowProbeWotLK/WowProbeLive.lua).
-SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958)
+SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958, 6117)
 SPELL_BITS = {
     116: 'Frostbolt',
     120: 'Cone of Cold',
@@ -88,6 +89,7 @@ SPELL_BITS = {
     11426: 'Ice Barrier',
     759: 'Conjure Mana Gem',
     11958: 'Cold Snap',
+    6117: 'Mage Armor',
 }
 
 # The classification of the target as reported by the client.
@@ -194,6 +196,9 @@ def _decode_v2(data):
                   ui_errors=n(44, 2), event_spell=n(46, 2),
                   event_kind=data[48], event_ms=n(49, 4),
                   frost_armor=bool(data[53] & 1),
+                  armor_active=bool(data[53] & 1),
+                  mage_armor=False,
+                  mage_armor_telemetry=False,
                   arcane_intellect=bool(data[53] & 2),
                   drinking=bool(data[53] & 4),
                   eating=bool(data[53] & 8),
@@ -231,6 +236,9 @@ def _base_state(data, table):
                   event_spell=n('last_spell'), event_ms=n('last_at'),
                   last_reason=data[table['last_reason'][0]],
                   frost_armor=bool(data[table['frost_armor'][0]] & 1),
+                  armor_active=bool(data[table['frost_armor'][0]] & 1),
+                  mage_armor=False,
+                  mage_armor_telemetry=False,
                   arcane_intellect=bool(data[table['frost_armor'][0]] & 2),
                   drinking=bool(data[table['frost_armor'][0]] & 4),
                   eating=bool(data[table['frost_armor'][0]] & 8),
@@ -516,9 +524,9 @@ def _attempt(pixels, image, y, x, pitch):
         if data is None or not _checksum_ok(data, V13_DATA_BYTES):
             return None
         return version, _decode_v13(data)
-    if version in (16, 17, 18, 19, 20, 21):
+    if version in (16, 17, 18, 19, 20, 21, 22):
         total = {16: V16_TOTAL, 17: V17_TOTAL, 18: V18_TOTAL,
-                 19: V19_TOTAL, 20: V20_TOTAL, 21: V21_TOTAL}[version]
+                 19: V19_TOTAL, 20: V20_TOTAL, 21: V21_TOTAL, 22: V22_TOTAL}[version]
         if header[1] != total:
             return None
         data = _read_cells(pixels, y, x, pitch, total, image.width)
@@ -566,6 +574,14 @@ def _attempt(pixels, image, y, x, pitch):
             else:
                 result['nameplate_cvar_telemetry'] = False
                 result['enemy_nameplates_on'] = None
+            if fb_raw & 32:
+                result['mage_armor_telemetry'] = True
+                result['mage_armor'] = bool(fb_raw & 16)
+                result['armor_active'] = bool(result['frost_armor'] or result['mage_armor'])
+            else:
+                result['mage_armor_telemetry'] = False
+                result['mage_armor'] = False
+                result['armor_active'] = bool(result['frost_armor'])
             result['frostbolt_cast_ms'] = data[V20_OFFSETS['frostbolt_cast_time_20ms'][0]] * 20
             # Protocol v21 taxi telemetry defaults (strict v20 backward compatibility).
             result['taxi_telemetry'] = False
@@ -580,6 +596,18 @@ def _attempt(pixels, image, y, x, pitch):
             result['gossip_taxi_index'] = 0
             result['gossip_taxi_x'] = 0
             result['gossip_taxi_y'] = 0
+            # Protocol v22 consumable / mana gem / slot carousel defaults (v20/v21 compat).
+            result['consumable_sync_telemetry'] = False
+            result['cursor_busy'] = False
+            result['gem_known_mask'] = 0
+            result['gem_stock_mask'] = 0
+            result['highest_water_rank_idx'] = 0
+            result['highest_food_rank_idx'] = 0
+            result['highest_water_count'] = 0
+            result['highest_food_count'] = 0
+            result['action_slot_probe_slot'] = 0
+            result['action_slot_probe_kind'] = 0
+            result['action_slot_probe_id'] = 0
         if version >= 21:
             tf = data[V21_OFFSETS['taxi_flags'][0]]
             result['taxi_telemetry'] = bool(tf & 128)
@@ -593,6 +621,21 @@ def _attempt(pixels, image, y, x, pitch):
                 start, size = V21_OFFSETS[key]
                 result[key] = int.from_bytes(data[start:start + size], 'little')
             result['gossip_taxi_index'] = data[V21_OFFSETS['gossip_taxi_index'][0]]
+        if version >= 22:
+            cf = data[V22_OFFSETS['cons_flags'][0]]
+            result['consumable_sync_telemetry'] = bool(cf & 128)
+            result['cursor_busy'] = bool(cf & 1)
+            result['action_slot_probe_kind'] = (cf >> 1) & 3
+            result['gem_known_mask'] = data[V22_OFFSETS['gem_known_mask'][0]]
+            result['gem_stock_mask'] = data[V22_OFFSETS['gem_stock_mask'][0]]
+            wfr = data[V22_OFFSETS['water_food_ranks'][0]]
+            result['highest_water_rank_idx'] = wfr & 0x0F
+            result['highest_food_rank_idx'] = (wfr >> 4) & 0x0F
+            result['highest_water_count'] = data[V22_OFFSETS['highest_water_count'][0]]
+            result['highest_food_count'] = data[V22_OFFSETS['highest_food_count'][0]]
+            result['action_slot_probe_slot'] = data[V22_OFFSETS['slot_probe_slot'][0]]
+            sp_off, sp_sz = V22_OFFSETS['slot_probe_id']
+            result['action_slot_probe_id'] = int.from_bytes(data[sp_off:sp_off + sp_sz], 'little')
         return version, result
     if version == 15:
         if header[1] != V15_DATA_BYTES:
@@ -618,7 +661,7 @@ def decode(image, rows=None):
         trio_pitch = (blue - x) / 2
         # The trailing marker fixes the exact cell pitch for the whole strip.
         for trailer_left in _yellow_runs(pixels, y, blue, image.width):
-            for offset in (V21_TOTAL + 3, V20_TOTAL + 3, V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
+            for offset in (V22_TOTAL + 3, V21_TOTAL + 3, V20_TOTAL + 3, V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
                            V12_TRAILER_OFFSET,
                            V11_TRAILER_OFFSET,
                            V10_TRAILER_OFFSET,

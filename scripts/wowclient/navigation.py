@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 import math
 import time
 
-from client_facing_cast import turn_and_confirm
 from client_forward_escape import angle_error
 from client_four_directions import wrap as wrap_angle
 from client_frame_guard import FrameGuard
 from client_timed_key import TimedKey
+
+from .turning import turn_and_confirm_pluggable as turn_and_confirm
 
 from .config import RetreatPolicyConfig
 from .constants import (
@@ -146,7 +147,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                      arrival_radius=0.00050, heading_tolerance=0.12,
                      stop_if=None, max_stalls=2, detour_strafe=True,
                      wide_detour=False, continuous_run=False,
-                     steer_while_running=False, steer_deadband_rad=0.28,
+                     steer_while_running=False, steer_deadband_rad=0.175,
                      steer_stop_turn_rad=0.78, steer_cooldown_s=0.25,
                      in_bounds=None, exclusion_boxes=(),
                      downstream_goals=(),
@@ -170,7 +171,11 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
     stalls = 0
     strafe_side = 0
     last_stall_pos = None
-    eff_deadband = max(float(steer_deadband_rad), float(heading_tolerance))
+    eff_deadband = (
+        float(steer_deadband_rad)
+        if float(steer_deadband_rad) > 0.0
+        else float(heading_tolerance)
+    )
     eff_stop_turn = max(eff_deadband, float(steer_stop_turn_rad))
 
     while clock() < deadline:
@@ -245,21 +250,32 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                         break
                     now_s = clock()
                     if abs_steer_err > eff_deadband and (now_s - last_steer_mono) >= steer_cooldown_s:
-                        steer_vk = VK_LEFT if steer_err > 0 else VK_RIGHT
-                        pulse_s = min(0.090, max(0.040, (abs_steer_err / 3.24) * 0.55))
-                        abort_step = False
-                        with lease_type(lambda down, _vk=steer_vk: send(_vk, down), pulse_s) as steer_lease:
-                            while not steer_lease.expired.wait(0.02):
-                                cur_p = read()
-                                result.steps.append(cur_p)
-                                if (not allowed(cur_p)
-                                        or (stop_if is not None and stop_if(cur_p))
-                                        or world_dist(xy(cur_p), goal, xy_ratio) <= arrival_radius):
-                                    abort_step = True
-                                    break
-                        last_steer_mono = clock()
-                        if abort_step:
-                            break
+                        from .turning import get_active_turn_controller
+                        steered = get_active_turn_controller().steer_while_running(steer_err, sleep=sleep, state=cur)
+                        if steered is not None:
+                            cur_p = read()
+                            result.steps.append(cur_p)
+                            last_steer_mono = clock()
+                            if (not allowed(cur_p)
+                                    or (stop_if is not None and stop_if(cur_p))
+                                    or world_dist(xy(cur_p), goal, xy_ratio) <= arrival_radius):
+                                break
+                        else:
+                            steer_vk = VK_LEFT if steer_err > 0 else VK_RIGHT
+                            pulse_s = min(0.090, max(0.040, (abs_steer_err / 3.24) * 0.55))
+                            abort_step = False
+                            with lease_type(lambda down, _vk=steer_vk: send(_vk, down), pulse_s) as steer_lease:
+                                while not steer_lease.expired.wait(0.02):
+                                    cur_p = read()
+                                    result.steps.append(cur_p)
+                                    if (not allowed(cur_p)
+                                            or (stop_if is not None and stop_if(cur_p))
+                                            or world_dist(xy(cur_p), goal, xy_ratio) <= arrival_radius):
+                                        abort_step = True
+                                        break
+                            last_steer_mono = clock()
+                            if abort_step:
+                                break
 
         if not continuous_run:
             sleep(0.08)

@@ -1,5 +1,6 @@
 """Audit and refresh both normal and legacy mana-gem action slots."""
 from .constants import load_live_action_bar_config
+from .consumable_sync import collect_action_slots_v22
 from .town import ReadOnlyLuaMerchantScanner, _read_advancing, send_chat_command
 
 # Highest first: Sapphire, Emerald, Ruby, Citrine, Jade, Agate.
@@ -51,12 +52,60 @@ class GemProbe(ReadOnlyLuaMerchantScanner):
         super().teardown()
 
 
+class LiveGemProbe:
+    """Zero-chat Protocol v22 read-only replacement for `GemProbe`."""
+
+    def __init__(self, runtime, *, max_reads=80):
+        self.runtime = runtime
+        self.max_reads = int(max_reads)
+
+    def setup(self):
+        st = _read_advancing(self.runtime)
+        if not st.get('consumable_sync_telemetry'):
+            return dict(ok=False, reason='v22_telemetry_unavailable')
+        return dict(ok=True, mode='v22_live')
+
+    def audit(self, *, min_sequence=None):
+        st, slots = collect_action_slots_v22(
+            lambda: _read_advancing(self.runtime),
+            {6, 67, 68},
+            min_sequence=min_sequence,
+            max_reads=self.max_reads,
+        )
+        known_mask = int(st.get('gem_known_mask', 0) or 0)
+        stock_mask = int(st.get('gem_stock_mask', 0) or 0)
+        norm_slots = {}
+        for s in USE_SLOTS:
+            k, aid = slots.get(s, (0, 0))
+            norm_slots[s] = (1 if k == 1 else (2 if k else 0), aid)
+        c_kind, c_id = slots.get(67, (0, 0))
+        return dict(
+            known=[spell for idx, (spell, _) in enumerate(GEMS) if known_mask & (1 << idx)],
+            stock={item: int(bool(stock_mask & (1 << idx))) for idx, (_, item) in enumerate(GEMS)},
+            slots=norm_slots,
+            cursor_busy=bool(st.get('cursor_busy', False)),
+            conjure_id=c_id if c_kind == 2 else 0,
+        )
+
+    def ui_error(self):
+        st = getattr(self.runtime, 'latest', None) or {}
+        return f"last_error_reason={st.get('last_error_reason', 0)}"
+
+    def teardown(self):
+        return None
+
+
 def sync_mana_gem(runtime, *, scanner=None, submit=send_chat_command, action_bar=None):
     """Never overwrite a non-gem action or claim success without item-ID readback."""
     state = _read_advancing(runtime)
     if state['dead'] or state['combat'] or state.get('speed'):
         return dict(ok=False, result='unsafe_state', final=state)
-    sc = scanner or GemProbe(runtime, scanner_mode='chat_run', chunk_size=GEM_CHAT_CHUNK_SIZE)
+    use_v22 = scanner is None and bool(state.get('consumable_sync_telemetry'))
+    sc = scanner or (
+        LiveGemProbe(runtime)
+        if use_v22
+        else GemProbe(runtime, scanner_mode='chat_run', chunk_size=GEM_CHAT_CHUNK_SIZE)
+    )
     try:
         setup = sc.setup()
         if not setup['ok']:
@@ -97,6 +146,7 @@ def sync_mana_gem(runtime, *, scanner=None, submit=send_chat_command, action_bar
             else:
                 return dict(rec, result='highest_gem_missing', final=runtime.latest,
                             ui_error=sc.ui_error() if hasattr(sc, 'ui_error') else None)
+        rebound = False
         for slot, (kind, old) in before['slots'].items():
             if (kind, old) == (1, item):
                 continue
@@ -106,7 +156,12 @@ def sync_mana_gem(runtime, *, scanner=None, submit=send_chat_command, action_bar
                    f'PickupItem({item}) PlaceAction({slot}) ClearCursor() end')
             if not submit(runtime, cmd, chunk_size=GEM_CHAT_CHUNK_SIZE).get('ok'):
                 return dict(rec, result='bind_not_submitted', slot=slot)
-        after = sc.audit()
+            rebound = True
+        if use_v22 and rebound:
+            post_seq = _read_advancing(runtime).get('sequence')
+            after = sc.audit(min_sequence=post_seq)
+        else:
+            after = sc.audit()
         ok = bool(after['stock'].get(item) and all(v == (1, item) for v in after['slots'].values()))
         return dict(rec, ok=ok, result=('gem_verified_upgrade_pending' if pending else 'gem_verified')
                     if ok else 'gem_readback_mismatch', after=after)

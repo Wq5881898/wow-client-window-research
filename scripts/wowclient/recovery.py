@@ -28,7 +28,7 @@ from client_resurrection import accept_once
 from client_survival_watch import SurvivalWatch
 from client_timed_key import TimedKey
 
-from .combat import NovaTracker, ensure_frost_armor, ensure_ice_barrier, handle_ambush, retreat_with_nova
+from .combat import NovaTracker, ensure_frost_armor, ensure_ice_barrier, handle_ambush, has_active_armor, retreat_with_nova
 from .constants import (
     ELWYNN_XY_RATIO,
     ActionBarConfig,
@@ -531,8 +531,9 @@ def _should_flee_only(state, flee_only=False):
     max_hp = state.get('max_health', 0) or 0
     if max_hp > 0 and state.get('health', 0) < (max_hp * 0.70):
         return True
-    if 'frost_armor' in state and not state.get('frost_armor'):
-        return True
+    if any(k in state for k in ('frost_armor', 'mage_armor', 'armor_active')):
+        if not (state.get('frost_armor') or state.get('mage_armor') or state.get('armor_active')):
+            return True
     return False
 
 
@@ -787,8 +788,9 @@ def certify_quiet_survival(runtime, *, required_s=32.0, max_wait_s=70.0,
         need_mp = bool(power < low_mp_floor)
         known = cur_state.get('known_spells', ())
         need_armor = bool(
-            not cur_state.get('frost_armor')
-            and bar.frost_armor_spell in known
+            bar.effective_armor_key is not None
+            and not has_active_armor(cur_state, bar)
+            and bar.effective_armor_spell in known
             and power >= 60
         )
         need_ai = bool(
@@ -1081,6 +1083,15 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
         return rec
 
     rec['corpse'] = list(corpse)
+
+    # Auto-close any lingering open chat box before running to corpse
+    # (prevents `corpse_approach_gate_closed` stalls after slash-command/manual chat).
+    if state.get('chat_open') and runtime.running:
+        with lease_type(lambda down: runtime.send_key(VK_ESCAPE, down), 0.06):
+            runtime.sleep(0.06)
+        runtime.sleep(0.20)
+        state = runtime.read(allow_ui_open=True)
+        rec['chat_auto_closed'] = not bool(state.get('chat_open'))
 
     def popup_present(s):
         return s.get('corpse_popup_state') in (1, 2)
@@ -1535,6 +1546,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                        stop_if=None, snap_every=0,
                        max_stalls=3, detour_strafe=True, max_step_s=0.85,
                        trim_start=True, rest_after_ambush=True,
+                       allow_water_transit=False,
                        nav3d=None, escape_paths=None,
                        retreat_goal_world=None, retreat_config=None,
                        combat_config=None,
@@ -1648,7 +1660,9 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     rec.update(result='route_combat_unresolved', final=state)
                     return rec
                 reset_ambush_if_peaceful(state)
-                if rest_after_ambush and runtime.running and runtime.clock() < deadline:
+                if (rest_after_ambush
+                        and not (allow_water_transit and is_in_water(state))
+                        and runtime.running and runtime.clock() < deadline):
                     state = rest_until_ready(
                         runtime,
                         min_hp_pct=85,
@@ -1679,13 +1693,17 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                                    and (leg_guard is None or leg_guard(s, goal))),
                 arrival_radius=arrival_radius,
                 heading_tolerance=0.14,
+                continuous_run=True,
+                steer_while_running=True,
+                steer_deadband_rad=0.175,
+                steer_stop_turn_rad=0.95,
                 stop_if=lambda s: bool(s['combat']) or (stop_if is not None and bool(stop_if(s))),
                 max_stalls=max_stalls,
                 detour_strafe=detour_strafe,
                 downstream_goals=route[idx + 1:],
                 nav3d=nav3d,
                 zone_hash=state.get('zone_hash'),
-                max_step_s=max_step_s,
+                max_step_s=max(max_step_s, 2.5),
                 timeout=max(1.0, deadline - runtime.clock()),
                 ghost=False,
                 clock=runtime.clock,

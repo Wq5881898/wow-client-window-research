@@ -187,6 +187,9 @@ class CombatKiteConfig:
     three_add_max_attackers: int = 3
     three_add_min_hp_pct: int = 40
     three_add_min_mana: int = 180
+    three_add_continue_if_healthy: bool = False
+    three_add_continue_min_hp_pct: int = 70
+    three_add_continue_min_mana_pct: int = 35
     kite_run_s: float = 0.55
     kite_fallback_run_s: float = 1.35
     two_mob_burst_extend_s: float = 12.0
@@ -234,6 +237,13 @@ class CombatKiteConfig:
         )
         self.three_add_min_mana = _clamp_int(
             self.three_add_min_mana, 0, 100000, 'three_add_min_mana'
+        )
+        self.three_add_continue_if_healthy = bool(self.three_add_continue_if_healthy)
+        self.three_add_continue_min_hp_pct = _clamp_int(
+            self.three_add_continue_min_hp_pct, 1, 100, 'three_add_continue_min_hp_pct'
+        )
+        self.three_add_continue_min_mana_pct = _clamp_int(
+            self.three_add_continue_min_mana_pct, 0, 100, 'three_add_continue_min_mana_pct'
         )
         self.kite_run_s = _clamp_float(self.kite_run_s, 0.0, 5.0, 'kite_run_s')
         self.kite_fallback_run_s = _clamp_float(self.kite_fallback_run_s, 0.0, 5.0, 'kite_fallback_run_s')

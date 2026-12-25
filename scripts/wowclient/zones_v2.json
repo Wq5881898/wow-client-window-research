@@ -1,0 +1,123 @@
+{
+  "schema_version": 2,
+  "description": "Unified Alliance 1-60 zone registry (single source of truth for map_id, bounds, atlas source, flight master key, and leveling band).",
+  "zones": {
+    "elwynn-forest": {
+      "display_name": "Elwynn Forest",
+      "zone_hash": 48885,
+      "map_id": 0,
+      "level_range": [1, 12],
+      "bounds": [1535.4166, -1935.4166, -7939.5830, -10254.1660],
+      "map_height_yd": 2200.0,
+      "xy_ratio": 0.666,
+      "atlas_source": "elwynn-forest",
+      "flight_master_key": "stormwind",
+      "tier": "legacy_backport_pending",
+      "field_profile": null
+    },
+    "westfall": {
+      "display_name": "Westfall",
+      "zone_hash": 36615,
+      "map_id": 0,
+      "level_range": [10, 20],
+      "bounds": null,
+      "map_height_yd": 2200.0,
+      "xy_ratio": 0.666,
+      "atlas_source": null,
+      "flight_master_key": "sentinel_hill",
+      "tier": "legacy_backport_pending",
+      "field_profile": null
+    },
+    "duskwood": {
+      "display_name": "Duskwood",
+      "zone_hash": 16437,
+      "map_id": 0,
+      "level_range": [20, 30],
+      "bounds": [833.3333, -1866.6666, -9716.6660, -11516.6660],
+      "map_height_yd": 1800.0,
+      "xy_ratio": 0.6667,
+      "atlas_source": "duskwood",
+      "flight_master_key": "darkshire",
+      "tier": "legacy_backport_pending",
+      "field_profile": null
+    },
+    "wetlands": {
+      "display_name": "Wetlands",
+      "zone_hash": 27655,
+      "map_id": 0,
+      "level_range": [22, 31],
+      "bounds": [-389.5833, -4525.0000, -2147.9165, -4904.1665],
+      "map_height_yd": 2756.25,
+      "xy_ratio": 0.6665,
+      "atlas_source": "wetlands",
+      "flight_master_key": "menethil",
+      "tier": "legacy_backport_pending",
+      "field_profile": null
+    },
+    "stranglethorn": {
+      "display_name": "Stranglethorn Vale",
+      "zone_hash": 7960,
+      "map_id": 0,
+      "level_range": [31, 37],
+      "bounds": [2220.8333, -4160.4165, -11168.7500, -15422.9160],
+      "map_height_yd": 4254.1660,
+      "xy_ratio": 0.66666667,
+      "atlas_source": "stranglethorn",
+      "flight_master_key": "rebel_camp",
+      "tier": "legacy_backport_pending",
+      "field_profile": null
+    },
+    "dustwallow": {
+      "display_name": "Dustwallow Marsh",
+      "zone_hash": 2294,
+      "map_id": 1,
+      "level_range": [37, 42],
+      "bounds": [-974.9999, -6225.0000, -2033.3333, -5533.3330],
+      "map_height_yd": 3499.9997,
+      "xy_ratio": 0.66666660,
+      "atlas_source": "dustwallow",
+      "flight_master_key": "theramore",
+      "tier": "modern_field_session",
+      "field_profile": "dustwallow-quagmire"
+    },
+    "tanaris": {
+      "display_name": "Tanaris",
+      "zone_hash": 40151,
+      "map_id": 1,
+      "level_range": [40, 50],
+      "bounds": [-218.7500, -7118.7495, -5875.0000, -10475.0000],
+      "map_height_yd": 4600.0000,
+      "xy_ratio": 0.66666672,
+      "atlas_source": "tanaris",
+      "flight_master_key": "gadgetzan",
+      "tier": "modern_field_session",
+      "field_profile": "tanaris-43-46"
+    },
+    "western-plaguelands": {
+      "display_name": "Western Plaguelands",
+      "zone_hash": 1821,
+      "map_id": 0,
+      "level_range": [50, 58],
+      "bounds": [416.6667, -3883.3333, 3366.6665, 500.0000],
+      "map_height_yd": 2866.6665,
+      "xy_ratio": 0.66666664,
+      "atlas_source": "western-plaguelands",
+      "flight_master_key": "chillwind_camp",
+      "tier": "modern_field_session",
+      "field_profile": "wpl-54-56-new2"
+    },
+    "winterspring": {
+      "display_name": "Winterspring",
+      "zone_hash": 48305,
+      "map_id": 1,
+      "level_range": [58, 60],
+      "bounds": [-316.6667, -7416.6665, 8533.3330, 3799.9998],
+      "map_height_yd": 4733.3332,
+      "xy_ratio": 0.66666667,
+      "atlas_source": "winterspring",
+      "flight_master_key": "everlook",
+      "tier": "modern_field_session",
+      "field_profile": "winterspring-fs-1"
+    }
+  }
+}

@@ -1,0 +1,211 @@
+{
+  "schema": "wowclient-route/v1",
+  "route_id": "wpl_54_56_new2_v1",
+  "library_map": "western-plaguelands",
+  "library_source": "western-plaguelands",
+  "library_name": "西瘟疫54-56",
+  "library_patrol_name": "巡逻路线new2",
+  "library_patrol_id": "f84b9c6221f3b11b5fae94ebda6613e5",
+  "route_library": {
+    "schema": "route-plan/v2",
+    "map": "western-plaguelands",
+    "source": "western-plaguelands",
+    "name": "西瘟疫54-56",
+    "patrol_id": "f84b9c6221f3b11b5fae94ebda6613e5",
+    "patrol_name": "巡逻路线new2",
+    "component_note": "Extracted expanded highland loop (raw vertices 14..28, 30..33, 29; reordered to eliminate out-of-order [29] backtrack; 8.1 yd closing gap 29->14); legacy 0..13 Writhing Haunt cauldron ring excluded.",
+    "loop": true,
+    "revision": "68317d7137f4d8770ea6547906a70e790919f1824b01f255021a06fee6a7d6de"
+  },
+  "map_id": 0,
+  "zone": "Western Plaguelands",
+  "zone_hash": 1821,
+  "subzone": "Northridge / East Gahrron Highlands",
+  "subzone_hash": 0,
+  "loop": true,
+  "baked_waypoint_count": 23,
+  "perimeter_yd": 634.3,
+  "max_slope_deg": 15.4,
+  "world_bbox": [
+    1828.673,
+    1970.437,
+    -2109.836,
+    -1864.793
+  ],
+  "z_range": [
+    71.407,
+    85.298
+  ],
+  "vmap_adjustments": [
+    {
+      "raw_vertex": 32,
+      "from": [
+        1875.456,
+        -2075.858,
+        73.877
+      ],
+      "to": [
+        1877.816,
+        -2074.245,
+        73.877
+      ],
+      "reason": "nudged outside wpl_vmap_77692 canopy"
+    },
+    {
+      "edge": "8->9",
+      "raw_edge": "22->23",
+      "tangent_mid": [
+        1935.948,
+        -1937.913,
+        77.347
+      ],
+      "hits": [
+        "wpl_vmap_77897"
+      ]
+    },
+    {
+      "edge": "10->11",
+      "raw_edge": "24->25",
+      "tangent_mid": [
+        1931.451,
+        -2001.425,
+        83.316
+      ],
+      "hits": [
+        "wpl_vmap_77807",
+        "wpl_vmap_77808"
+      ]
+    },
+    {
+      "edge": "11->12",
+      "raw_edge": "25->26",
+      "tangent_mid": [
+        1918.225,
+        -2008.966,
+        80.417
+      ],
+      "hits": [
+        "wpl_vmap_77807"
+      ]
+    }
+  ],
+  "waypoints_world": [
+    [
+      1832.118,
+      -2004.703,
+      74.584
+    ],
+    [
+      1828.673,
+      -1986.992,
+      77.118
+    ],
+    [
+      1842.129,
+      -1978.379,
+      75.272
+    ],
+    [
+      1854.598,
+      -1963.206,
+      75.211
+    ],
+    [
+      1873.311,
+      -1934.082,
+      82.834
+    ],
+    [
+      1907.157,
+      -1888.065,
+      77.244
+    ],
+    [
+      1937.238,
+      -1864.793,
+      72.074
+    ],
+    [
+      1970.437,
+      -1880.203,
+      73.89
+    ],
+    [
+      1958.137,
+      -1910.228,
+      75.56
+    ],
+    [
+      1935.948,
+      -1937.913,
+      77.347
+    ],
+    [
+      1926.432,
+      -1945.175,
+      79.134
+    ],
+    [
+      1937.705,
+      -1972.838,
+      85.298
+    ],
+    [
+      1931.451,
+      -2001.425,
+      83.316
+    ],
+    [
+      1926.903,
+      -2006.985,
+      81.335
+    ],
+    [
+      1918.225,
+      -2008.966,
+      80.417
+    ],
+    [
+      1906.132,
+      -2002.164,
+      79.499
+    ],
+    [
+      1901.91,
+      -2028.262,
+      77.537
+    ],
+    [
+      1905.352,
+      -2066.966,
+      75.167
+    ],
+    [
+      1911.596,
+      -2099.821,
+      71.407
+    ],
+    [
+      1892.527,
+      -2109.836,
+      72.074
+    ],
+    [
+      1877.816,
+      -2074.245,
+      73.877
+    ],
+    [
+      1848.297,
+      -2050.246,
+      75.159
+    ],
+    [
+      1835.976,
+      -2011.799,
+      75.342
+    ]
+  ],
+  "escape_paths": [],
+  "entry_paths": []
+}

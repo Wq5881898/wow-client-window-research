@@ -14,7 +14,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_total_length_matches_declared_constants(self):
         positions, total = offsets(CURRENT_LAYOUT)
-        self.assertEqual(total, client_live_state.V21_TOTAL)
+        self.assertEqual(total, client_live_state.V22_TOTAL)
         self.assertEqual(client_live_state.V19_TOTAL, 194)
         self.assertEqual(client_live_state.V20_TOTAL, 201)
         self.assertEqual(positions['extra_buff_bits'][0], 192)

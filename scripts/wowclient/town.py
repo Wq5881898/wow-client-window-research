@@ -238,12 +238,21 @@ def _read_advancing(runtime, timeout=2.5):
     return runtime.read(allow_ui_open=True)
 
 
+def is_chat_typing_disabled():
+    """Return True when global zero-chat kill-switch `WOWCLIENT_NO_CHAT_TYPING` is enabled."""
+    import os
+    return os.environ.get('WOWCLIENT_NO_CHAT_TYPING', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active_fn=None):
     """Send a normal chat command (e.g. `/targetexact` or read-only `/run print(...)`).
 
     Verifies `chat_open` transitions to `True` before typing and back to `False` after Enter.
     Uses `chunk_size=10` (~0.32s per chunk) so FrameGuard's freshness window is never exceeded.
+    Respects global kill-switch `WOWCLIENT_NO_CHAT_TYPING=1` (HR-004 zero-chat mode).
     """
+    if is_chat_typing_disabled():
+        return dict(ok=False, reason='chat_typing_disabled', command_prefix=str(text)[:24])
     is_active = active_fn if active_fn is not None else (lambda: runtime.running)
     state = runtime.wait_ready(allow_ui_open=True, running=is_active)
     def cancel_chat(state):
@@ -1072,8 +1081,122 @@ def _trainer_frame_has_red_unavailable(img):
 
 
 IRONFORGE_TRAINER = 'Juli Stormkettle'
-IRONFORGE_TRAINER_GOSSIP = tuple(((101, y), 'GossipTitleButton1') for y in (248, 240, 255, 232, 261))
+IRONFORGE_TRAINER_GOSSIP = (
+    tuple(((101, y), 'GossipTitleButton3') for y in (292, 286, 300, 278, 308))
+    + tuple(((101, y), 'GossipTitleButton1') for y in (248, 240, 255, 232, 261))
+    + tuple(((101, y), 'GossipTitleButton4') for y in (315, 308, 322))
+)
 IRONFORGE_REPAIR_MERCHANT = ('Bingus', ((1025, 580), (1015, 548), (1033, 624)))
+
+# Chillwind Camp (Western Plaguelands) stationary repair+vendor NPC verified against
+# local `acore_world.creature` + `creature_template` (entry=12942, npcflag=4226:
+# VENDOR|REPAIR|QUESTGIVER, gossip_menu_id=0 -> direct MerchantFrame on right-click).
+# Scan points prioritize right-of-character & lower-torso band (y=540..630, safely above
+# telemetry strip y>=650) so the player's own 3D model never blocks hovering Leonard Porter.
+CHILLWIND_CAMP_SCAN_POINTS = (
+    (1060, 580), (1080, 615), (1030, 600), (1110, 580),
+    (1040, 540), (1140, 600), (900, 600), (860, 580),
+    (960, 615), (960, 560), (960, 520), (1020, 520),
+    (900, 520), (1080, 520), (840, 520), (960, 460),
+)
+CHILLWIND_CAMP_REPAIR_MERCHANT = ('Leonard Porter', CHILLWIND_CAMP_SCAN_POINTS)
+CHILLWIND_CAMP_VENDOR_SPEC = {
+    'key': 'chillwind_leonard',
+    'npc_name': 'Leonard Porter',
+    'entry': 12942,
+    'subname': 'Leatherworking Supplies',
+    'npcflag': 4226,
+    'gossip_menu_id': 0,
+    'stationary': True,
+    'zone': 'western-plaguelands',
+    'zone_hash': HASH_ZONE_WESTERN_PLAGUELANDS,
+    'map_id': 0,
+    'world_xyz': (949.885, -1435.65, 62.6731),
+    'stand_world_xyz': (950.226, -1432.871, 62.6731),
+    'npc_xy': (0.43077, 0.84306),
+    'stand_xy': (0.43013, 0.84294),
+    'face_heading': 4.5903,
+    'scan_points': CHILLWIND_CAMP_SCAN_POINTS,
+    'return_anchors_world': (
+        (1035.442, -1585.680, 62.518),  # Sorrow Hill west road exit
+        (1030.0, -1490.0, 64.0),        # Chillwind road midpoint
+        (980.0, -1455.0, 62.5),         # Chillwind Camp north road approach (stays in WPL, avoids Alterac zone flip)
+        (950.226, -1432.871, 62.6731),  # Stand 2.8 yd in front of Leonard Porter
+    ),
+}
+
+
+def plan_wpl_to_chillwind_vendor_route(start_world, *, nav3d=None, max_slope_deg=44.0):
+    """Build a verified low-slope 3D return path from Sorrow Hill / WPL to Leonard Porter.
+
+    Connects `start_world` through the Chillwind Camp road anchors (<= 8.1 deg, 0 VMAP hits)
+    ending 2.8 yd in front of Leonard Porter `(950.226, -1432.871, 62.6731)`.
+    Returns a dict with `ok`, `waypoints_world`, `waypoints_norm`, `max_slope_deg`, and `vendor`.
+    """
+    if not start_world or len(start_world) < 2:
+        raise ValueError('start_world must be a 2/3-tuple (wx, wy[, wz])')
+    sx, sy = float(start_world[0]), float(start_world[1])
+    sz = float(start_world[2]) if len(start_world) >= 3 else 62.5
+    anchors = list(CHILLWIND_CAMP_VENDOR_SPEC['return_anchors_world'])
+    stand = anchors[-1]
+    if math.hypot(sx - stand[0], sy - stand[1]) <= 4.0:
+        stand_norm = world_to_zone_norm(stand[0], stand[1], HASH_ZONE_WESTERN_PLAGUELANDS)
+        return dict(
+            ok=True,
+            waypoints_world=[list(stand)],
+            waypoints_norm=[stand_norm],
+            max_slope_deg=0.0,
+            vendor=dict(CHILLWIND_CAMP_VENDOR_SPEC),
+        )
+    nearest_i = min(range(len(anchors)), key=lambda i: math.hypot(sx - anchors[i][0], sy - anchors[i][1]))
+    # Always step toward Chillwind; if closer to a later anchor, skip earlier ones.
+    # If approaching from the southwest road (wx < 945, wy < -1460), route around the ridge via
+    # (955, -1500) -> (980, -1455) so Detour never attempts the steep direct ridge climb.
+    if sx < 945.0 and sy < -1460.0:
+        targets = [(955.0, -1500.0, 67.7), anchors[-2], anchors[-1]]
+    else:
+        targets = anchors[nearest_i:]
+    if nav3d is None:
+        from .nav3d import DEFAULT_MMAPS_DIR, Detour3DNavigator
+        from audit_wpl_vmap import WPL_VMAP_BOX, nearby_obstacles
+        obs = list(nearby_obstacles(DEFAULT_MMAPS_DIR.with_name('vmaps'), WPL_VMAP_BOX))
+        nav3d = Detour3DNavigator(exclusions=obs, bypass_cache_path=None)
+
+    merged_world = [(sx, sy, sz)]
+    cur = (sx, sy, sz)
+    worst_slope = 0.0
+    for target in targets:
+        if math.hypot(cur[0] - target[0], cur[1] - target[1]) <= 2.5:
+            continue
+        leg = nav3d.plan_path_world(cur, target, map_id=0, max_slope_deg=max_slope_deg)
+        if not (isinstance(leg, dict) and leg.get('ok') and leg.get('slope_ok') and len(leg.get('waypoints_world') or ()) >= 2):
+            return dict(
+                ok=False,
+                reason=(leg.get('reason') if isinstance(leg, dict) else 'nav3d_failed') or 'unsafe_leg',
+                failed_leg=[list(cur), list(target)],
+                waypoints_world=[],
+                waypoints_norm=[],
+                max_slope_deg=float(leg.get('max_slope_deg', 999.0)) if isinstance(leg, dict) else 999.0,
+                vendor=dict(CHILLWIND_CAMP_VENDOR_SPEC),
+            )
+        worst_slope = max(worst_slope, float(leg.get('max_slope_deg') or 0.0))
+        for pt in leg['waypoints_world'][1:]:
+            if math.hypot(merged_world[-1][0] - pt[0], merged_world[-1][1] - pt[1]) > 1.5:
+                merged_world.append((float(pt[0]), float(pt[1]), float(pt[2])))
+        cur = merged_world[-1]
+
+    waypoints_world = [list(p) for p in merged_world[1:]] or [list(stand)]
+    waypoints_norm = [
+        world_to_zone_norm(p[0], p[1], HASH_ZONE_WESTERN_PLAGUELANDS)
+        for p in waypoints_world
+    ]
+    return dict(
+        ok=True,
+        waypoints_world=waypoints_world,
+        waypoints_norm=waypoints_norm,
+        max_slope_deg=round(worst_slope, 2),
+        vendor=dict(CHILLWIND_CAMP_VENDOR_SPEC),
+    )
 
 
 def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
@@ -1376,248 +1499,28 @@ INNKEEPER_PROFILES = {
 }
 
 
-@dataclass(frozen=True)
-class FlightMasterSpec:
-    """Declarative specification for a Flight Master / Taxi node unlock & flight location."""
-    key: str
-    npc_name: str
-    node_name: str
-    taxi_node_id: int
-    zone: str = 'wetlands'
-    world_xyz: tuple = ()
-    npc_xy: tuple = ()
-    stand_xy: tuple = ()
-    face_heading: float = None
-    scan_points: tuple = DEFAULT_FLIGHT_MASTER_SCAN_POINTS
-    approach_route: tuple = ()
-    walk_out: tuple = ()
-    close_candidates: tuple = UIPARENT_TAXI_CLOSE_CANDIDATES
-    escape_target_xy: tuple = (0.1010, 0.5962)
-    map_id: int = 0
-    zone_hash: int = None
-    map_ui_xy: tuple = ()
-
+from .town_registry import (
+    FlightMasterSpec,
+    _FLIGHT_MASTER_ALIASES,
+    build_default_flight_master_profiles,
+    make_registry_helpers,
+)
 
 # Alliance Flight Master profiles verified directly against local `acore_world.creature`
-# and `TaxiNodes.dbc` (WotLK 3.3.5a).
-FLIGHT_MASTER_PROFILES = {
-    'stormwind': FlightMasterSpec(
-        key='stormwind',
-        npc_name='Dungar Longdrink',
-        node_name='Stormwind, Elwynn',
-        taxi_node_id=2,
-        zone='stormwind',
-        world_xyz=(-8835.76, 490.084, 109.699),
-        npc_xy=(0.7095, 0.7251),
-        stand_xy=(0.7100, 0.7248),
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=HASH_ZONE_STORMWIND,
-    ),
-    'sentinel_hill': FlightMasterSpec(
-        key='sentinel_hill',
-        npc_name='Thor',
-        node_name='Sentinel Hill, Westfall',
-        taxi_node_id=4,
-        zone='westfall',
-        world_xyz=(-10628.3, 1037.27, 34.192),
-        npc_xy=(),
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=HASH_ZONE_WESTFALL,
-    ),
-    'lakeshire': FlightMasterSpec(
-        key='lakeshire',
-        npc_name='Ariena Stormfeather',
-        node_name='Lakeshire, Redridge',
-        taxi_node_id=5,
-        zone='redridge',
-        world_xyz=(-9435.21, -2234.88, 69.188),
-        npc_xy=(),
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=None,
-    ),
-    'ironforge': FlightMasterSpec(
-        key='ironforge',
-        npc_name='Gryth Thurden',
-        node_name='Ironforge, Dun Morogh',
-        taxi_node_id=6,
-        zone='ironforge',
-        world_xyz=(-4821.1, -1152.4, 502.3),
-        npc_xy=(0.5550, 0.4774),
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=HASH_ZONE_IRONFORGE,
-    ),
-    'menethil': FlightMasterSpec(
-        key='menethil',
-        npc_name='Shellei Brondir',
-        node_name='Menethil Harbor, Wetlands',
-        taxi_node_id=7,  # TaxiNodes.dbc ID 7 -> taximask word 0 bit 6 (1 << 6 = 64)
-        zone='wetlands',
-        world_xyz=(-3793.2, -782.052, 9.09773),
-        npc_xy=(0.0949, 0.5969),
-        stand_xy=(0.0958, 0.5960),
-        face_heading=2.16,
-        scan_points=DEFAULT_FLIGHT_MASTER_SCAN_POINTS,
-        approach_route=MENETHIL_PLAZA_TO_FLIGHT_MASTER,
-        walk_out=MENETHIL_FLIGHT_MASTER_TO_PLAZA,
-        close_candidates=UIPARENT_TAXI_CLOSE_CANDIDATES,
-        escape_target_xy=(0.1010, 0.5962),
-        map_id=0,
-        zone_hash=HASH_ZONE_WETLANDS,
-    ),
-    'darkshire': FlightMasterSpec(
-        key='darkshire',
-        npc_name='Felicia Maline',
-        node_name='Darkshire, Duskwood',
-        taxi_node_id=12,
-        zone='duskwood',
-        world_xyz=(-10513.8, -1258.79, 41.514),
-        npc_xy=(0.7749, 0.4429),
-        stand_xy=(0.7745, 0.4435),
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=HASH_ZONE_DUSKWOOD,
-    ),
-    'booty_bay': FlightMasterSpec(
-        key='booty_bay',
-        npc_name='Gyll',
-        node_name='Booty Bay, Stranglethorn',
-        taxi_node_id=19,
-        zone='stranglethorn',
-        world_xyz=(-14477.9, 464.101, 36.466),
-        npc_xy=(0.2753, 0.7779),
-        stand_xy=(0.2755, 0.7774),
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=HASH_ZONE_STRANGLETHORN,
-    ),
-    'theramore': FlightMasterSpec(
-        key='theramore',
-        npc_name='Baldruc',
-        node_name='Theramore, Dustwallow Marsh',
-        taxi_node_id=32,  # TaxiNodes.dbc ID 32 -> taximask word 0 bit 31
-        zone='dustwallow',
-        world_xyz=(-3828.88, -4517.51, 10.744),
-        npc_xy=(0.6748, 0.5130),
-        stand_xy=(0.6749, 0.5142),
-        escape_target_xy=(),
-        map_id=1,
-        zone_hash=HASH_ZONE_DUSTWALLOW,
-    ),
-    'gadgetzan': FlightMasterSpec(
-        key='gadgetzan',
-        npc_name='Bera Stonehammer',
-        node_name='Gadgetzan, Tanaris',
-        taxi_node_id=39,  # TaxiNodes.dbc ID 39 -> taximask word 1 bit 6 (1 << 6 = 64)
-        zone='tanaris',
-        world_xyz=(-7224.87, -3738.21, 8.484),
-        npc_xy=(0.5101, 0.2934),
-        stand_xy=(0.5100, 0.2938),
-        escape_target_xy=(),
-        map_id=1,
-        zone_hash=HASH_ZONE_TANARIS,
-    ),
-    'rebel_camp': FlightMasterSpec(
-        key='rebel_camp',
-        npc_name='Nizzle',
-        node_name='Rebel Camp, Stranglethorn Vale',
-        taxi_node_id=195,  # TaxiNodes.dbc ID 195 -> taximask word 6 bit 2 (1 << 2 = 4)
-        zone='stranglethorn',
-        world_xyz=(-11340.5, -219.14, 75.214),
-        npc_xy=(0.3824, 0.0404),
-        stand_xy=(0.3822, 0.0410),
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=HASH_ZONE_STRANGLETHORN,
-    ),
-    'chillwind_camp': FlightMasterSpec(
-        key='chillwind_camp',
-        npc_name='Bibilfaz Featherwhistle',
-        node_name='Chillwind Camp, Western Plaguelands',
-        taxi_node_id=66,  # TaxiNodes.dbc ID 66 (Eastern Kingdoms map=0)
-        zone='western_plaguelands',
-        world_xyz=(931.32, -1430.11, 64.67),
-        npc_xy=(0.4295, 0.8495),
-        stand_xy=(0.4307, 0.8503),
-        face_heading=1.70,
-        escape_target_xy=(),
-        map_id=0,
-        zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS,
-    ),
-}
+# and `TaxiNodes.dbc` (WotLK 3.3.5a), including Winterspring Everlook (Maethrya).
+FLIGHT_MASTER_PROFILES = build_default_flight_master_profiles(
+    default_scan_points=DEFAULT_FLIGHT_MASTER_SCAN_POINTS,
+    menethil_approach_route=MENETHIL_PLAZA_TO_FLIGHT_MASTER,
+    menethil_walk_out=MENETHIL_FLIGHT_MASTER_TO_PLAZA,
+    taxi_close_candidates=UIPARENT_TAXI_CLOSE_CANDIDATES,
+)
 
-_FLIGHT_MASTER_ALIASES = {
-    'wetlands': 'menethil',
-    'menethil_harbor': 'menethil',
-    'stranglethorn': 'rebel_camp',
-    'stv': 'rebel_camp',
-    'dustwallow': 'theramore',
-    'tanaris': 'gadgetzan',
-    'duskwood': 'darkshire',
-    'redridge': 'lakeshire',
-    'westfall': 'sentinel_hill',
-    'western_plaguelands': 'chillwind_camp',
-    'western-plaguelands': 'chillwind_camp',
-    'wpl': 'chillwind_camp',
-    'chillwind': 'chillwind_camp',
-}
-
-
-def register_flight_master_profile(spec):
-    """Register or override a `FlightMasterSpec` in `FLIGHT_MASTER_PROFILES`."""
-    if not isinstance(spec, FlightMasterSpec) or not spec.key:
-        raise ValueError('spec must be a FlightMasterSpec with a non-empty key')
-    FLIGHT_MASTER_PROFILES[spec.key.lower()] = spec
-    return spec
-
-
-def get_flight_master_profile(key):
-    """Lookup a registered `FlightMasterSpec` by case-insensitive key or alias."""
-    norm = str(key or '').strip().lower()
-    norm = _FLIGHT_MASTER_ALIASES.get(norm, norm)
-    if norm not in FLIGHT_MASTER_PROFILES:
-        known = ', '.join(sorted(FLIGHT_MASTER_PROFILES))
-        raise KeyError(f'unknown flight master profile {key!r}; known: {known}')
-    return FLIGHT_MASTER_PROFILES[norm]
-
-
-def list_flight_master_profiles():
-    """Return sorted registered flight master profile keys."""
-    return tuple(sorted(FLIGHT_MASTER_PROFILES))
-
-
-def resolve_flight_master_profile(profile_or_key_or_node_id):
-    """Resolve a `FlightMasterSpec`, profile key/alias, integer `taxi_node_id`, or `node_name`."""
-    if isinstance(profile_or_key_or_node_id, FlightMasterSpec):
-        return profile_or_key_or_node_id
-    if isinstance(profile_or_key_or_node_id, int) and not isinstance(profile_or_key_or_node_id, bool):
-        for spec in FLIGHT_MASTER_PROFILES.values():
-            if int(spec.taxi_node_id) == int(profile_or_key_or_node_id):
-                return spec
-        raise KeyError(f'unknown taxi_node_id {profile_or_key_or_node_id!r}')
-    raw = str(profile_or_key_or_node_id or '').strip()
-    if not raw:
-        raise KeyError('empty flight master profile identifier')
-    low = raw.lower()
-    if low in FLIGHT_MASTER_PROFILES:
-        return FLIGHT_MASTER_PROFILES[low]
-    if low in _FLIGHT_MASTER_ALIASES and _FLIGHT_MASTER_ALIASES[low] in FLIGHT_MASTER_PROFILES:
-        return FLIGHT_MASTER_PROFILES[_FLIGHT_MASTER_ALIASES[low]]
-    if low.isdigit():
-        return resolve_flight_master_profile(int(low))
-    # Exact node_name or npc_name match
-    for spec in FLIGHT_MASTER_PROFILES.values():
-        if spec.node_name.lower() == low or spec.npc_name.lower() == low:
-            return spec
-    # Unique case-insensitive prefix / substring match on node_name
-    matches = [spec for spec in FLIGHT_MASTER_PROFILES.values() if low in spec.node_name.lower()]
-    if len(matches) == 1:
-        return matches[0]
-    known = ', '.join(sorted(FLIGHT_MASTER_PROFILES))
-    raise KeyError(f'unknown flight master profile {profile_or_key_or_node_id!r}; known: {known}')
+(
+    register_flight_master_profile,
+    get_flight_master_profile,
+    list_flight_master_profiles,
+    resolve_flight_master_profile,
+) = make_registry_helpers(FLIGHT_MASTER_PROFILES, _FLIGHT_MASTER_ALIASES)
 
 
 def detect_nearest_flight_master(state, *, max_distance_yd=None):
@@ -2663,19 +2566,28 @@ def bind_hearthstone_at_innkeeper(runtime, *, inn='goldshire', spec=None,
     return rec
 
 
-def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS, max_quality=0, sell_profile=None):
+def is_sellable_junk_item(
+    item,
+    *,
+    protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
+    max_quality=0,
+    max_sell_quality=None,
+    sell_profile=None,
+):
     """Strict whitelist/protection check for vendor junk selling.
 
-    Supports configurable `sell_profile` (`conservative`, `aggressive_leveling`,
-    `aggressive_leveling_full`). When `sell_profile` is omitted, defaults to backward-compatible
-    `max_quality` behavior (Poor `quality == 0` only by default).
-    Always hard-protects:
-      - Rare/Epic/Legendary (quality >= 3)
-      - Quest items (flag or field)
-      - Bound / Soulbound / Conjured items (tooltip flag or field)
-      - Protected item IDs (Hearthstone 6948, Conjured Food/Water, caller overrides)
-      - Equipped items or non-container slots
-      - Locked, readable, empty-stack, or zero-sell-price items
+    Supports:
+      - Default backward-compatible mode (`sell_profile=None, max_sell_quality=None`):
+        sells Poor (`quality == 0`) by default, or unbound non-consumable Common (`quality <= 1`)
+        when `max_quality >= 1` (strictly protecting green+ even if `max_quality >= 2`).
+      - Explicit `max_sell_quality` (0..3): allows selling unequipped bag items up to
+        Grey=0 / White=1 / Green=2 / Blue=3 (including replaced Soulbound Green/Blue gear
+        for `quality in (2, 3)` while keeping Soulbound White items protected), and STILL
+        hard-protects Epic/Legendary (`quality >= 4`), Hearthstone (`6948`), all Mana Gems &
+        conjured water/food (`is_conjured` & `protected_item_ids`), quest items (`is_quest`),
+        consumables/water/food (`is_consumable`), equipped items, locked/readable/zero-price items.
+      - Named `sell_profile` (`conservative`, `aggressive_leveling`, `aggressive_leveling_full`,
+        `sell_everything`).
     """
     if not isinstance(item, dict):
         return False, 'invalid_item_record'
@@ -2688,6 +2600,10 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if item.get('is_equipped') or (flags & ITEM_FLAG_EQUIPPED):
         return False, 'equipped_item'
 
+    quality = item.get('quality')
+    if not isinstance(quality, int) or isinstance(quality, bool) or quality < 0:
+        return False, f'quality_{quality}_protected'
+
     if sell_profile is not None:
         if sell_profile not in SELL_PROFILES:
             raise ValueError(f'unknown sell_profile: {sell_profile!r}')
@@ -2696,14 +2612,20 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
         allow_consumable = bool(prof['allow_consumable'])
         allow_bound = bool(prof.get('allow_bound', False))
         allow_locked = bool(prof.get('allow_locked', False))
+    elif max_sell_quality is not None:
+        allowed_max = min(3, max(0, int(max_sell_quality)))
+        allow_consumable = False
+        # For explicit `max_sell_quality >= 2`, allow unequipped replaced soulbound
+        # green/blue gear (`quality in (2, 3)`) while keeping soulbound white items protected.
+        allow_bound = quality in (2, 3)
+        allow_locked = False
     else:
         allowed_max = 1 if int(max_quality) >= 1 else 0
         allow_consumable = False
         allow_bound = False
         allow_locked = False
 
-    quality = item.get('quality')
-    if not isinstance(quality, int) or isinstance(quality, bool) or quality < 0 or quality > allowed_max:
+    if quality > allowed_max:
         return False, f'quality_{quality}_protected'
 
     item_id = int(item.get('item_id', 0) or 0)
@@ -2713,14 +2635,15 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
     if item.get('is_quest') or (flags & ITEM_FLAG_QUEST):
         return False, 'quest_item'
 
-    if not allow_bound and (item.get('is_bound') or (flags & ITEM_FLAG_BOUND)):
+    if item.get('is_conjured'):
+        return False, 'conjured_item'
+
+    is_bound_item = bool(item.get('is_bound') or (flags & ITEM_FLAG_BOUND))
+    if not allow_bound and is_bound_item:
         return False, 'bound_or_conjured_item'
 
     if not allow_consumable and (item.get('is_consumable') or (flags & ITEM_FLAG_CONSUMABLE)):
         return False, 'consumable_food_water'
-
-    if item.get('is_conjured'):
-        return False, 'conjured_item'
 
     if not allow_locked and (item.get('locked') or (flags & ITEM_FLAG_LOCKED)):
         return False, 'locked_item'
@@ -2740,7 +2663,9 @@ def is_sellable_junk_item(item, *, protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS
         return True, 'eligible_poor_junk'
     if quality == 1:
         return True, 'eligible_common_item'
-    return True, 'eligible_uncommon_boe'
+    if quality == 2:
+        return True, ('eligible_uncommon_bound_gear' if is_bound_item else 'eligible_uncommon_boe')
+    return True, ('eligible_rare_bound_gear' if is_bound_item else 'eligible_rare_item')
 
 
 def _ro_strip_checksum(raw_bytes):
@@ -3476,6 +3401,7 @@ def vendor_sell_junk(
     confirm_timeout_s=1.6,
     protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
     max_quality=0,
+    max_sell_quality=None,
     sell_profile=None,
     scanner=None,
     scanner_mode='builtin_addon',
@@ -3487,8 +3413,10 @@ def vendor_sell_junk(
       1. Opening the verified merchant window (unless `already_open=True`).
       2. Scanning bags 0..4 via read-only Lua (`GetItemInfo`, `GetContainerItemQuestInfo`,
          hidden read-only tooltip Soulbound/Quest/Conjured check) — never guessing by color.
-      3. Enforcing Python-side `is_sellable_junk_item` protection (never sells green+,
-         white/common, quest, food/water/consumables, conjured, bound, or equipped items).
+      3. Enforcing Python-side `is_sellable_junk_item` protection (defaults to grey-only;
+         explicit `max_sell_quality=3` sells unequipped grey/white/green/replaced-blue bag items
+         while hard-protecting Hearthstone 6948, Mana Gems, conjured food/water, quest items,
+         consumables, equipped items, and Epic+).
       4. Opening one junk-bearing bag at a time in `ContainerFrame1` (bottom-right, strictly
          below the 7px telemetry strip), right-clicking each verified `ContainerFrame<F>Item<I>`
          with `mouse_focus_hash` confirmation, and dual-verifying `money` + `bag_items` deltas.
@@ -3499,7 +3427,14 @@ def vendor_sell_junk(
     rec = dict(
         result='init',
         npc_name=npc_name,
-        sell_profile=sell_profile or ('conservative' if int(max_quality) <= 0 else f'max_quality_{int(max_quality)}'),
+        sell_profile=(
+            sell_profile
+            or (
+                f'max_sell_quality_{int(max_sell_quality)}'
+                if max_sell_quality is not None
+                else ('conservative' if int(max_quality) <= 0 else f'max_quality_{int(max_quality)}')
+            )
+        ),
         interact=None,
         merchant_status=None,
         money_before=0,
@@ -3586,6 +3521,7 @@ def vendor_sell_junk(
                     item,
                     protected_item_ids=protected_item_ids,
                     max_quality=max_quality,
+                    max_sell_quality=max_sell_quality,
                     sell_profile=sell_profile,
                 )
                 if ok:
@@ -3685,6 +3621,7 @@ def vendor_sell_junk(
                     item,
                     protected_item_ids=protected_item_ids,
                     max_quality=max_quality,
+                    max_sell_quality=max_sell_quality,
                     sell_profile=sell_profile,
                 )
                 if not ok:

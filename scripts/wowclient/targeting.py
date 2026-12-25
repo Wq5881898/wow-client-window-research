@@ -5,7 +5,7 @@ import time
 from client_frame_guard import FrameGuard
 from client_timed_key import TimedKey
 
-from .combat import ensure_arcane_intellect, ensure_frost_armor, ensure_ice_barrier
+from .combat import ensure_arcane_intellect, ensure_frost_armor, ensure_ice_barrier, has_active_armor
 from .config import (
     DEFAULT_MAX_TARGET_LEVEL_DELTA,
     RestPolicyConfig,
@@ -1107,6 +1107,16 @@ def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=Non
     if max_mp <= 0 or (float(state.get('power', 0)) / float(max_mp)) > pct_gate:
         return False, 'mana_above_threshold', state
 
+    # Skip Evocation when BOTH HP and Mana are below 50% (and food is available)
+    # so we eat & drink simultaneously instead of evoking and still sitting to eat.
+    max_hp = int(state.get('max_health') or 0)
+    hp = int(state.get('health') or 0)
+    if (max_hp > 0
+            and hp * 2 < max_hp
+            and (float(state.get('power', 0)) / float(max_mp)) < 0.50
+            and state.get('has_food', True)):
+        return False, 'both_hp_mana_low_prefer_eat_drink', state
+
     tracker = evocation_tracker
     now = runtime.clock()
     if tracker is not None and not tracker.ready(
@@ -1722,6 +1732,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         if (auto_conjure and not state.get('has_water') and not conjured_water
                                 and bar.conjure_water_key is not None
                                 and state['power'] >= water_min_mp):
+                            state = _maybe_free_bag_slot(state)
+                            if state['dead'] or state['combat']:
+                                return state
                             conjured_water = True
                             state = _conjure_and_wait(bar.conjure_water_key, kind='water')
                             if state['dead'] or state['combat']:
@@ -1749,7 +1762,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                                 turn_to(
                                     target_h, state, read=_read_resilient, send=runtime.send_key,
                                     allowed=lambda s: runtime.running and not s['dead'] and not s['combat'],
-                                    tolerance=0.22, timeout=1.8, clock=runtime.clock, sleep=runtime.sleep,
+                                    tolerance=0.22, timeout=1.8, clock=runtime.clock,
                                 )
                             move_s = 1.8 if swim_escape_attempts == 1 else 2.2
                             with TimedKey(lambda down: runtime.send_key(VK_W, down), move_s) as w_lease:
@@ -1774,6 +1787,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         and state['power'] <= (drink_baseline_mp or 0) + 45
                         and bar.conjure_water_key is not None
                         and state['power'] >= water_min_mp):
+                    state = _maybe_free_bag_slot(state)
+                    if state['dead'] or state['combat']:
+                        return state
                     conjured_water = True
                     state = _conjure_and_wait(bar.conjure_water_key, kind='water')
                     if state['dead'] or state['combat']:
@@ -1834,6 +1850,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         if (auto_conjure and not state.get('has_food') and not conjured_food
                                 and bar.conjure_food_key is not None
                                 and state['power'] >= conjure_min_mana):
+                            state = _maybe_free_bag_slot(state)
+                            if state['dead'] or state['combat']:
+                                return state
                             conjured_food = True
                             state = _conjure_and_wait(bar.conjure_food_key, kind='food')
                             if state['dead'] or state['combat']:
@@ -1861,7 +1880,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                                 turn_to(
                                     target_h, state, read=_read_resilient, send=runtime.send_key,
                                     allowed=lambda s: runtime.running and not s['dead'] and not s['combat'],
-                                    tolerance=0.22, timeout=1.8, clock=runtime.clock, sleep=runtime.sleep,
+                                    tolerance=0.22, timeout=1.8, clock=runtime.clock,
                                 )
                             move_s = 1.8 if swim_escape_attempts == 1 else 2.2
                             with TimedKey(lambda down: runtime.send_key(VK_W, down), move_s) as w_lease:
@@ -1886,6 +1905,9 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         and state['health'] <= (eat_baseline_hp or 0) + 18
                         and bar.conjure_food_key is not None
                         and state['power'] >= conjure_min_mana):
+                    state = _maybe_free_bag_slot(state)
+                    if state['dead'] or state['combat']:
+                        return state
                     conjured_food = True
                     state = _conjure_and_wait(bar.conjure_food_key, kind='food')
                     if state['dead'] or state['combat']:
@@ -2368,7 +2390,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
     # Post-rest follow-up: if low mana blocked buffs or dual conjuring before Step 4,
     # complete them now that mana has recovered.
     if _can_prep(state) and runtime.clock() < deadline:
-        if not state.get('frost_armor'):
+        if not has_active_armor(state, bar):
             armor_post = ensure_frost_armor(
                 state,
                 read=_read,

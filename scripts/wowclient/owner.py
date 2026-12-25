@@ -293,6 +293,14 @@ class ClientRuntime:
         self.server = None
         if port is not None:
             self.server = ControlServer(self.status, self._set_command, port=port)
+        if allow_live_window_ops:
+            try:
+                from .turning import build_runtime_mouse_ops, get_active_turn_controller
+                ops = build_runtime_mouse_ops(self)
+                if ops is not None:
+                    get_active_turn_controller().attach_mouse_ops(ops)
+            except Exception:
+                pass
 
     @classmethod
     def live(cls, *, run_prefix='wowclient', base_dir=None,
@@ -650,6 +658,12 @@ class ClientRuntime:
                 self.input_backend.send_key(vk, False)
             except Exception:
                 pass
+        if getattr(self, '_rmb_held_by_turn', False) and hasattr(self.input_backend, 'mouse_button'):
+            try:
+                self.input_backend.mouse_button('right', False)
+            except Exception:
+                pass
+            self._rmb_held_by_turn = False
 
     def status(self):
         now = self.clock()

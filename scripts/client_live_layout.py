@@ -288,7 +288,19 @@ V21_LAYOUT = V20_LAYOUT[:-2] + [
     ('gossip_taxi_x', 2),
     ('gossip_taxi_y', 2),
 ] + V20_LAYOUT[-2:]
-CURRENT_LAYOUT = V21_LAYOUT
+# Protocol v22: +10 bytes before checksum for zero-chat consumable, mana gem,
+# and action slot carousel telemetry.
+V22_LAYOUT = V21_LAYOUT[:-2] + [
+    ('cons_flags', 1),
+    ('gem_known_mask', 1),
+    ('gem_stock_mask', 1),
+    ('water_food_ranks', 1),
+    ('highest_water_count', 1),
+    ('highest_food_count', 1),
+    ('slot_probe_slot', 1),
+    ('slot_probe_id', 3),
+] + V21_LAYOUT[-2:]
+CURRENT_LAYOUT = V22_LAYOUT
 
 EXPRESSION_NAMES = {
     'UnitExists("mouseover") and 1 or 0': 'mouseover_exists',
@@ -382,6 +394,14 @@ EXPRESSION_NAMES = {
     'tx_gidx': 'gossip_taxi_index',
     'tx_gx': 'gossip_taxi_x',
     'tx_gy': 'gossip_taxi_y',
+    'cs_flags': 'cons_flags',
+    'cs_gem_known': 'gem_known_mask',
+    'cs_gem_stock': 'gem_stock_mask',
+    'cs_wf_ranks': 'water_food_ranks',
+    'cs_w_cnt': 'highest_water_count',
+    'cs_f_cnt': 'highest_food_count',
+    'cs_slot': 'slot_probe_slot',
+    'cs_id': 'slot_probe_id',
 }
 
 GUID_LOOP = re.compile(r'for j = 3, 18, 2 do.*?end', re.S)

@@ -5836,7 +5836,7 @@ class FieldSessionRegressionTests(unittest.TestCase):
         from wowclient.combat import FightResult
         from wowclient.constants import HASH_ZONE_WESTERN_PLAGUELANDS, VK_TAB, VK_W, world_to_zone_norm, zone_xy_ratio
         from wowclient.navigation import heading_to
-        from wowclient.patrol import PatrolConfig, make_box_bounds, run_patrol
+        from wowclient.patrol import PatrolConfig, TargetPolicy, make_box_bounds, run_patrol
         from wowclient.targeting import TargetPolicy
 
         p0 = world_to_zone_norm(1035.0, -1585.0, HASH_ZONE_WESTERN_PLAGUELANDS)
@@ -8802,7 +8802,7 @@ class FieldSessionRegressionTests(unittest.TestCase):
         from wowclient.combat import FightResult
         from wowclient.constants import HASH_ZONE_WESTERN_PLAGUELANDS, VK_TAB, VK_W, world_to_zone_norm, zone_xy_ratio
         from wowclient.navigation import heading_to
-        from wowclient.patrol import PatrolConfig, make_box_bounds, run_patrol
+        from wowclient.patrol import PatrolConfig, TargetPolicy, make_box_bounds, run_patrol
         from wowclient.targeting import TargetPolicy
 
         p0 = world_to_zone_norm(1035.0, -1585.0, HASH_ZONE_WESTERN_PLAGUELANDS)
@@ -11126,8 +11126,9 @@ class FieldSessionRegressionTests(unittest.TestCase):
         from wowclient.field_session import FIELD_PROFILES, load_field_profile
         from wowclient.patrol import _segment_hits_exclusion_boxes
 
-        self.assertEqual(len(FIELD_PROFILES), 7)
+        self.assertGreaterEqual(len(FIELD_PROFILES), 8)
         self.assertIn('wpl-sorrowhill3', FIELD_PROFILES)
+        self.assertIn('wpl-54-56', FIELD_PROFILES)
         for pname in FIELD_PROFILES:
             p = load_field_profile(pname)
             self.assertTrue(p['validation']['ok'], (pname, p['validation']))
@@ -12542,9 +12543,9 @@ class FieldSessionRegressionTests(unittest.TestCase):
         from wowclient.navigation import heading_to
         from wowclient.patrol import PatrolConfig, TargetPolicy, run_patrol
 
-        # Verify wpl-sorrowhill3 config preserves dense/slow-push safety while widening patrol step to 3.0s
+        # Verify wpl-sorrowhill3 config preserves dense/slow-push safety while widening patrol step to 7.5s
         prof = load_field_profile('wpl-sorrowhill3')
-        self.assertAlmostEqual(float(prof['slow_push_step_s']), 3.0)
+        self.assertAlmostEqual(float(prof['slow_push_step_s']), 7.5)
         self.assertAlmostEqual(float(prof['slow_push_approach_step_s']), 1.05)
         self.assertTrue(prof['dense_mob_mode'])
         self.assertTrue(prof['disable_chase'])
@@ -13174,7 +13175,7 @@ class FieldSessionRegressionTests(unittest.TestCase):
         from wowclient.patrol import _segment_hits_exclusion_boxes
 
         prof = load_field_profile('wpl-sorrowhill3')
-        self.assertAlmostEqual(float(prof['slow_push_step_s']), 3.0)
+        self.assertAlmostEqual(float(prof['slow_push_step_s']), 7.5)
         self.assertTrue(prof['dense_mob_mode'])
         self.assertTrue(prof['disable_chase'])
 
@@ -13568,6 +13569,635 @@ class FieldSessionRegressionTests(unittest.TestCase):
         self.assertEqual(patrol_calls_c[0], MAX_SAME_SPOT_UNSAFE_LEGS + 1)
         self.assertIn('unsafe_route_leg_abort', rep_c)
         self.assertEqual(rep_c['unsafe_route_leg_abort']['same_spot_count'], MAX_SAME_SPOT_UNSAFE_LEGS + 1)
+
+    def test_d3_two_and_three_mob_kite_uses_escape_paths_retreat_heading(self):
+        """D3-1: Unified kite_heading_fn aligns BOTH 2-mob and 3-mob kiting with nearest safe
+        escape_paths 3D retreat heading (without <1.05 rad mechanical discard, preserving hard-danger
+        guardrails), and 2->3 mid-burst continues when player HP>=50% and target<=65% HP."""
+        from wowclient.combat import _two_mob_kite_back_heading, engage_single_target
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig, RetreatPolicyConfig
+        from wowclient.constants import HASH_ZONE_WESTERN_PLAGUELANDS, world_to_zone_norm
+        from wowclient.patrol import PatrolConfig, TargetPolicy, make_box_bounds, run_patrol
+
+        zone = HASH_ZONE_WESTERN_PLAGUELANDS
+        pos = world_to_zone_norm(1055.0, -1660.0, zone)
+        combat_facing = 1.20
+        close_escape_h = (combat_facing + 0.35) % math.tau  # < 1.05 rad away from combat_facing
+
+        # Part A: _two_mob_kite_back_heading accepts prefer_heading_fn even when angle < 1.05 rad
+        # as long as ray is clear of hard danger; rejects and falls back when ray hits hard danger.
+        st_h = _frame(
+            map_id=0, zone_hash=zone, level=50,
+            pos_x=pos[0], pos_y=pos[1], facing=combat_facing,
+        )
+        safe_bounds = make_box_bounds((0.0, 1.0, 0.0, 1.0), zone_hash=zone)
+        kh, ksrc, _ = _two_mob_kite_back_heading(
+            st_h, combat_facing, in_bounds=safe_bounds,
+            prefer_heading_fn=lambda _s: close_escape_h,
+        )
+        self.assertEqual(ksrc, 'prefer_retreat_anchor')
+        self.assertAlmostEqual(kh, close_escape_h, places=5)
+
+        danger_bounds = make_box_bounds(
+            (0.0, 1.0, 0.0, 1.0),
+            zone_hash=zone,
+            exclusion_boxes=((pos[0] - 0.05, pos[0] + 0.05, pos[1] - 0.05, pos[1] + 0.05),),
+        )
+        kh_d, ksrc_d, _ = _two_mob_kite_back_heading(
+            st_h, combat_facing, in_bounds=danger_bounds,
+            prefer_heading_fn=lambda _s: close_escape_h,
+        )
+        self.assertNotEqual(ksrc_d, 'prefer_retreat_anchor')
+
+        # Part B: engage_single_target forwards prefer_heading_fn=kite_heading_fn on 2-mob kite
+        # AND continues mid-burst when 3rd mob arrives at player HP>=50% & target HP=60% (<=65%).
+        c_cfg = CombatKiteConfig(
+            max_adds_to_fight=2,
+            enable_two_mob_kite=True,
+            dense_mob_mode=True,
+            three_add_nova_kill_one_then_retreat=True,
+            three_add_max_attackers=3,
+            three_add_min_hp_pct=40,
+            three_add_min_mana=180,
+        )
+        st_2m = _frame(
+            map_id=0, zone_hash=zone, level=50,
+            pos_x=pos[0], pos_y=pos[1], facing=combat_facing,
+            health=1200, max_health=2000, power=2000, max_power=2600, combat=True,
+            target_guid='0xMOB1', target_exists=True, target_attackable=True, target_dead=False,
+            target_class=1, target_level=50, target_health=1200, target_max_health=2000,  # 60% HP
+            target_distance=6.0, spell_range=1, attacker_guid='0xMOB1', attacker_serial=2,
+            xp=50000, xp_max=120900,
+        )
+        mobs_now = [2]
+        pref_seen = []
+
+        def fake_kite_2m(state, _facing, **kw):
+            pfn = kw.get('prefer_heading_fn')
+            pref_seen.append(pfn(state) if pfn is not None else None)
+            mobs_now[0] = 3  # 3rd mob arrives right after 2-mob kite while target is 60% HP & player 60% HP
+            return True, 'kited', dict(state, target_frozen=True, target_distance=20.0), dict(
+                steps=['frost_nova', 'turn_to_cleared_trail', 'blink_cleared_trail'],
+                nova={'succeeded': True},
+                blink={'submitted': True, 'succeeded': True},
+                kite_source='prefer_retreat_anchor',
+                kite_heading=close_escape_h,
+                face_back_heading=combat_facing,
+            )
+
+        st_post_3m = dict(st_2m, health=1100, target_health=1200, target_max_health=2000)  # 55% HP / 60% target HP
+        st_killed = dict(st_post_3m, target_dead=True, target_health=0, xp=50400, combat=True)
+        reads = [0]
+
+        def read_2to3():
+            reads[0] += 1
+            if reads[0] == 1:
+                return st_2m
+            if reads[0] == 2:
+                return st_post_3m
+            return st_killed
+
+        rot = mock.Mock()
+        rot.names.return_value = ('frostbolt',)
+        rot.step.return_value = ('continue', st_killed)
+
+        with mock.patch('wowclient.combat._execute_kite_step', side_effect=fake_kite_2m):
+            res_2to3 = engage_single_target(
+                st_2m, '0xMOB1', read=read_2to3, send=lambda *_: None, running=lambda: True,
+                multiple=lambda *_: mobs_now[0] >= 2, attacker_count=lambda *_: mobs_now[0],
+                rotation=rot, kite_heading_fn=lambda _s: close_escape_h,
+                enable_two_mob_kite=True, combat_config=c_cfg,
+                clock=lambda: 10.0, sleep=lambda _: None, lease_type=FakeLease,
+            )
+        self.assertEqual(len(pref_seen), 1)
+        self.assertAlmostEqual(pref_seen[0], close_escape_h, places=5)
+        self.assertEqual(res_2to3.outcome, 'three_add_primary_killed', res_2to3)
+
+        # Part C: run_patrol passes unified kite_heading_fn (escape_paths 3D -> fallback escape_heading_fn)
+        # to engage_single_target even when three_add_nova_kill_one_then_retreat=False.
+        ep_heading = 2.45
+        fallback_heading = 4.10
+        captured_kh_fn = []
+
+        st_pull = _frame(
+            map_id=0, zone_hash=zone, level=50,
+            pos_x=pos[0], pos_y=pos[1], facing=0.0,
+            health=2000, max_health=2000, power=2600, max_power=2600, combat=False,
+            spell_learned=True,
+            target_guid='0xMOB_P', target_exists=True, target_attackable=True, target_dead=False,
+            target_class=1, target_level=50, target_health=2000, target_max_health=2000,
+            target_distance=20.0, spell_range=1, xp=50000, xp_max=120900,
+        )
+        rt = mock.Mock()
+        rt.running = True
+        rt.running_for_combat = True
+        rt.clock = lambda: 1.0
+        rt.sleep = lambda _dt: None
+        rt.read.return_value = st_pull
+        rt.read_fast.return_value = st_pull
+        rt.wait_ready.return_value = st_pull
+        rt.clear_attackers = lambda: None
+        rt.send_key = lambda *_a, **_kw: None
+        rt.persist = lambda **_kw: None
+        rt.phase = lambda *_a, **_kw: None
+        rt.multiple_attackers = lambda *_a: False
+        rt.attacker_count = lambda *_a: 1
+        rt.active_attackers = lambda *_a: set()
+        rt.recently_killed_guids = set()
+        rt.bag_slot_recovery_events = []
+        rt.observed_max_power = 2600
+        rt.report = {}
+
+        def fake_engage(cur_s, guid, **kw):
+            captured_kh_fn.append(kw.get('kite_heading_fn'))
+            rt.running = False
+            return mock.Mock(
+                after=dict(cur_s, combat=False, target_dead=True, xp=50350),
+                outcome='target_dead_or_gone', xp_gain=350, casts=[], facing_turns=[],
+                skill_stats={}, rotation_skills=(), last_error_reason=0, cast_spell_failed_retries=0,
+            )
+
+        pcfg = PatrolConfig(
+            waypoints=(pos,),
+            bounds_box=(0.0, 1.0, 0.0, 1.0),
+            zone_hash=zone,
+            allowed_subzones=None,
+            time_budget_s=10.0,
+            enable_loot=False,
+            auto_spend_talents=False,
+            target_policy=TargetPolicy(min_level=45, max_level=55, max_health=4200),
+            policy_config=BotPolicyConfig(
+                combat=CombatKiteConfig(enable_two_mob_kite=True, three_add_nova_kill_one_then_retreat=False),
+                retreat=RetreatPolicyConfig(),
+            ),
+        )
+        dummy_escape_paths = (('rail1', ((1040.0, -1670.0, 60.0), (1020.0, -1680.0, 60.0))),)
+
+        with mock.patch('wowclient.patrol.ensure_mage_ready', return_value={'ready': True, 'after': st_pull}), \
+                mock.patch('wowclient.patrol.engage_single_target', side_effect=fake_engage), \
+                mock.patch('wowclient.patrol.ensure_frost_armor', return_value={'after': st_pull}), \
+                mock.patch('wowclient.patrol.ensure_arcane_intellect', return_value={'after': st_pull}), \
+                mock.patch('wowclient.patrol.ensure_ice_barrier', return_value={'after': st_pull}):
+            run_patrol(
+                rt, pcfg,
+                escape_heading_fn=lambda _s: fallback_heading,
+                escape_bounds_fn=safe_bounds,
+                escape_paths=dummy_escape_paths,
+                lease_type=FakeLease,
+            )
+
+        self.assertEqual(len(captured_kh_fn), 1)
+        self.assertIsNotNone(captured_kh_fn[0])
+        with mock.patch(
+            'wowclient.patrol._plan_escape_paths_3d',
+            return_value=(lambda _s: ep_heading, {'used': True, 'reason': 'escape_path'}, None),
+        ):
+            self.assertAlmostEqual(captured_kh_fn[0](st_pull), ep_heading, places=5)
+        with mock.patch(
+            'wowclient.patrol._plan_escape_paths_3d',
+            return_value=(None, {'used': False, 'reason': 'escape_path_entry_too_far'}, None),
+        ):
+            self.assertAlmostEqual(captured_kh_fn[0](st_pull), fallback_heading, places=5)
+
+    def test_d3_three_add_kill_one_continues_on_healthy_hp_mana_option_b(self):
+        """D3-2: After three_add_primary_killed, Option B continues in-place (without duplicate Blink)
+        when three_add_continue_if_healthy=True, 1<=rem<=2, HP>=70%, MP>=35%; otherwise immediately
+        retreats along escape_paths."""
+        from wowclient.combat import engage_single_target
+        from wowclient.config import BotPolicyConfig, CombatKiteConfig, RetreatPolicyConfig
+        from wowclient.constants import HASH_ZONE_WESTERN_PLAGUELANDS, world_to_zone_norm
+        from wowclient.field_session import load_field_profile
+        from wowclient.patrol import PatrolConfig, TargetPolicy, make_box_bounds, run_patrol
+
+        # Verify default off and wpl-sorrowhill3 config enabled (70% HP / 35% MP).
+        self.assertFalse(CombatKiteConfig().three_add_continue_if_healthy)
+        self.assertEqual(CombatKiteConfig().three_add_continue_min_hp_pct, 70)
+        self.assertEqual(CombatKiteConfig().three_add_continue_min_mana_pct, 35)
+        prof3 = load_field_profile('wpl-sorrowhill3')
+        self.assertTrue(prof3.get('three_add_continue_if_healthy'))
+        self.assertEqual(prof3.get('three_add_continue_min_hp_pct'), 70)
+        self.assertEqual(prof3.get('three_add_continue_min_mana_pct'), 35)
+
+        zone = HASH_ZONE_WESTERN_PLAGUELANDS
+        pos = world_to_zone_norm(1055.0, -1660.0, zone)
+        safe_bounds = make_box_bounds((0.0, 1.0, 0.0, 1.0), zone_hash=zone)
+        dummy_escape_paths = (('rail1', ((1040.0, -1670.0, 60.0), (1020.0, -1680.0, 60.0))),)
+
+        def _run_patrol_after_3add(*, hp, max_hp, mp, max_mp, rem_count, opt_b_enabled=True):
+            st_init = _frame(
+                map_id=0, zone_hash=zone, level=50,
+                pos_x=pos[0], pos_y=pos[1], facing=0.0,
+                health=max_hp, max_health=max_hp, power=max_mp, max_power=max_mp, combat=False,
+                spell_learned=True,
+                target_guid='0xMOB1', target_exists=True, target_attackable=True, target_dead=False,
+                target_class=1, target_level=50, target_health=2000, target_max_health=2000,
+                target_distance=20.0, spell_range=1, xp=50000, xp_max=120900,
+            )
+            st_after_3add = dict(
+                st_init, combat=True, health=hp, max_health=max_hp,
+                power=mp, max_power=max_mp, target_dead=True, target_health=0, xp=50350,
+            )
+            st_done = dict(st_after_3add, combat=False, xp=50700)
+            ambush_calls = []
+
+            rt = mock.Mock()
+            rt.running = True
+            rt.running_for_combat = True
+            rt.clock = lambda: 1.0
+            rt.sleep = lambda _dt: None
+            rt.read.return_value = st_init
+            rt.read_fast.return_value = st_init
+            rt.wait_ready.return_value = st_init
+            rt.clear_attackers = lambda: None
+            rt.send_key = lambda *_a, **_kw: None
+            rt.persist = lambda **_kw: None
+            rt.phase = lambda *_a, **_kw: None
+            rt.multiple_attackers = lambda *_a: rem_count >= 2
+            rt.attacker_count = lambda *_a: rem_count
+            rt.active_attackers = lambda *_a: {f'0xREM{i}' for i in range(rem_count)}
+            rt.remove_attacker = lambda *_a: None
+            rt.recently_killed_guids = set()
+            rt.bag_slot_recovery_events = []
+            rt.observed_max_power = max_mp
+            rt.report = {}
+
+            def fake_engage(cur_s, guid, **kw):
+                kw['session_cooldowns']['dense_mob_combat_kite_used'] = True
+                return mock.Mock(
+                    after=st_after_3add, outcome='three_add_primary_killed', xp_gain=350,
+                    casts=[], facing_turns=[], skill_stats={}, rotation_skills=(),
+                    last_error_reason=0, cast_spell_failed_retries=0,
+                )
+
+            def fake_ambush(cur_s, source, **kw):
+                ambush_calls.append(dict(
+                    source=source,
+                    force_retreat=kw.get('force_retreat'),
+                    kite_mode=kw.get('kite_mode'),
+                    dense_kite_used=bool((kw.get('session_cooldowns') or {}).get('dense_mob_combat_kite_used')),
+                    escape_paths=kw.get('escape_paths'),
+                ))
+                rt.running = False
+                return dict(state=st_done, actions=['fight' if not kw.get('force_retreat') else 'retreat'],
+                            decision='counterattack_ok' if not kw.get('force_retreat') else 'forced_safe_retreat')
+
+            pcfg = PatrolConfig(
+                waypoints=(pos,),
+                bounds_box=(0.0, 1.0, 0.0, 1.0),
+                zone_hash=zone,
+                allowed_subzones=None,
+                time_budget_s=10.0,
+                enable_loot=False,
+                auto_spend_talents=False,
+                target_policy=TargetPolicy(min_level=45, max_level=55, max_health=4200),
+                policy_config=BotPolicyConfig(
+                    combat=CombatKiteConfig(
+                        enable_two_mob_kite=True,
+                        dense_mob_mode=True,
+                        three_add_nova_kill_one_then_retreat=True,
+                        three_add_continue_if_healthy=opt_b_enabled,
+                        three_add_continue_min_hp_pct=70,
+                        three_add_continue_min_mana_pct=35,
+                    ),
+                    retreat=RetreatPolicyConfig(),
+                ),
+            )
+            with mock.patch('wowclient.patrol.ensure_mage_ready', return_value={'ready': True, 'after': st_init}), \
+                    mock.patch('wowclient.patrol.engage_single_target', side_effect=fake_engage), \
+                    mock.patch('wowclient.patrol.handle_ambush', side_effect=fake_ambush), \
+                    mock.patch('wowclient.patrol.ensure_frost_armor', return_value={'after': st_init}), \
+                    mock.patch('wowclient.patrol.ensure_arcane_intellect', return_value={'after': st_init}), \
+                    mock.patch('wowclient.patrol.ensure_ice_barrier', return_value={'after': st_init}):
+                summary = run_patrol(
+                    rt, pcfg,
+                    escape_heading_fn=lambda _s: 2.0,
+                    escape_bounds_fn=safe_bounds,
+                    escape_paths=dummy_escape_paths,
+                    lease_type=FakeLease,
+                )
+            return summary, ambush_calls
+
+        # Case A: Healthy (80% HP, 50% MP, 2 adds remaining) -> Option B continues in place, preserving dense_mob_combat_kite_used!
+        sum_ok, calls_ok = _run_patrol_after_3add(hp=1600, max_hp=2000, mp=1300, max_mp=2600, rem_count=2)
+        inc_ok = [i for i in sum_ok['incidents'] if i.get('kind') == 'three_add_kill_one_retreat']
+        self.assertEqual(len(inc_ok), 1, inc_ok)
+        self.assertEqual(inc_ok[0]['three_add_kill_one_decision'], 'continue_remaining_option_b')
+        self.assertEqual(len(calls_ok), 1)
+        self.assertFalse(calls_ok[0]['force_retreat'])
+        self.assertTrue(calls_ok[0]['dense_kite_used'])
+
+        # Case B: Low HP (65% < 70%) -> immediate retreat along escape_paths.
+        sum_hp, calls_hp = _run_patrol_after_3add(hp=1300, max_hp=2000, mp=1500, max_mp=2600, rem_count=2)
+        inc_hp = [i for i in sum_hp['incidents'] if i.get('kind') == 'three_add_kill_one_retreat']
+        self.assertEqual(inc_hp[0]['three_add_kill_one_decision'], 'retreat_after_kill_one')
+        self.assertTrue(calls_hp[0]['force_retreat'])
+        self.assertEqual(calls_hp[0]['escape_paths'], dummy_escape_paths)
+
+        # Case C: Low MP (30% < 35%) -> immediate retreat.
+        sum_mp, calls_mp = _run_patrol_after_3add(hp=1800, max_hp=2000, mp=780, max_mp=2600, rem_count=1)
+        inc_mp = [i for i in sum_mp['incidents'] if i.get('kind') == 'three_add_kill_one_retreat']
+        self.assertEqual(inc_mp[0]['three_add_kill_one_decision'], 'retreat_after_kill_one')
+        self.assertTrue(calls_mp[0]['force_retreat'])
+
+        # Case D: Still >=3 attackers remaining -> immediate retreat.
+        sum_3m, calls_3m = _run_patrol_after_3add(hp=1900, max_hp=2000, mp=2200, max_mp=2600, rem_count=3)
+        inc_3m = [i for i in sum_3m['incidents'] if i.get('kind') == 'three_add_kill_one_retreat']
+        self.assertEqual(inc_3m[0]['three_add_kill_one_decision'], 'retreat_after_kill_one')
+        self.assertTrue(calls_3m[0]['force_retreat'])
+
+        # Case E: engage_single_target Option B stand-burst on remaining 2 adds with dense_mob_combat_kite_used=True
+        # finishes Mob #2 without casting any duplicate kite/Blink.
+        st_rem2 = _frame(
+            map_id=0, zone_hash=zone, level=50,
+            pos_x=pos[0], pos_y=pos[1], facing=0.0,
+            health=1700, max_health=2000, power=1500, max_power=2600, combat=True,
+            target_guid='0xREM0', target_exists=True, target_attackable=True, target_dead=False,
+            target_class=1, target_level=50, target_health=1400, target_max_health=2000,
+            target_distance=6.0, spell_range=1, attacker_guid='0xREM0', attacker_serial=3,
+            xp=50350, xp_max=120900,
+        )
+        st_rem2_dead = dict(st_rem2, target_dead=True, target_health=0, xp=50700, combat=True)
+        rot_b = mock.Mock()
+        rot_b.names.return_value = ('frostbolt',)
+        rot_b.step.return_value = ('continue', st_rem2_dead)
+        c_cfg_b = CombatKiteConfig(
+            enable_two_mob_kite=True, dense_mob_mode=True,
+            three_add_nova_kill_one_then_retreat=True,
+            three_add_continue_if_healthy=True,
+        )
+        with mock.patch('wowclient.combat._execute_kite_step', side_effect=AssertionError('must not duplicate kite/Blink')):
+            res_opt_b = engage_single_target(
+                st_rem2, '0xREM0', read=lambda: st_rem2, send=lambda *_: None, running=lambda: True,
+                multiple=lambda *_: True, attacker_count=lambda *_: 2,
+                rotation=rot_b, enable_two_mob_kite=True, combat_config=c_cfg_b,
+                session_cooldowns={'dense_mob_combat_kite_used': True},
+                clock=lambda: 10.0, sleep=lambda _: None, lease_type=FakeLease,
+            )
+        self.assertEqual(res_opt_b.outcome, 'two_mob_primary_killed', res_opt_b)
+        self.assertEqual(res_opt_b.skill_stats.get('kite_blink_attempts', 0), 0)
+
+    def test_d3_four_plus_adds_retreats_immediately_never_hard_fights(self):
+        """D3-3: >=4 attackers (> effective_burst_max_adds=3) unconditionally aborts hard-fight
+        immediately (both at entry and mid-burst) returning multiple_attackers_3plus so P1: ESCAPE
+        retreats along escape_paths."""
+        from wowclient.combat import engage_single_target
+        from wowclient.config import CombatKiteConfig, RetreatPolicyConfig
+        from wowclient.constants import HASH_ZONE_WESTERN_PLAGUELANDS, world_to_zone_norm
+
+        zone = HASH_ZONE_WESTERN_PLAGUELANDS
+        pos = world_to_zone_norm(1055.0, -1660.0, zone)
+        c_cfg = CombatKiteConfig(
+            max_adds_to_fight=2,
+            enable_two_mob_kite=True,
+            dense_mob_mode=True,
+            three_add_nova_kill_one_then_retreat=True,
+            three_add_max_attackers=3,
+            three_add_continue_if_healthy=True,
+            three_add_continue_min_hp_pct=70,
+            three_add_continue_min_mana_pct=35,
+        )
+        r_cfg = RetreatPolicyConfig(retreat_low_hp_pct=30)
+
+        # Case A: 4 attackers on entry -> immediate multiple_attackers_3plus, 0 kites/casts.
+        st_4m = _frame(
+            map_id=0, zone_hash=zone, level=50,
+            pos_x=pos[0], pos_y=pos[1], facing=0.0,
+            health=2000, max_health=2000, power=2600, max_power=2600, combat=True,
+            target_guid='0xMOB1', target_exists=True, target_attackable=True, target_dead=False,
+            target_class=1, target_level=50, target_health=400, target_max_health=2000,  # 20% HP execute!
+            target_distance=6.0, spell_range=1, attacker_guid='0xMOB1', attacker_serial=2,
+        )
+        with mock.patch('wowclient.combat._execute_kite_step', side_effect=AssertionError('must never kite 4+ mobs')):
+            res_a = engage_single_target(
+                st_4m, '0xMOB1', read=lambda: st_4m, send=lambda *_: None, running=lambda: True,
+                multiple=lambda *_: True, attacker_count=lambda *_: 4,
+                enable_two_mob_kite=True, combat_config=c_cfg, retreat_config=r_cfg,
+                clock=lambda: 10.0, sleep=lambda _: None, lease_type=FakeLease,
+            )
+        self.assertEqual(res_a.outcome, 'multiple_attackers_3plus', res_a)
+        self.assertEqual(res_a.skill_stats.get('three_add_kite_attempts', 0), 0)
+
+        # Case B: Started as 3-add burst (kite succeeded), then 4th mob arrives mid-burst
+        # while player is 100% HP and primary is 20% HP -> STILL aborts immediately!
+        mobs = [3]
+
+        def fake_kite_3m(state, _facing, **kw):
+            # abort_fn MUST return True if 4th mob arrives during kite
+            self.assertTrue(kw['abort_fn'](state) is False)
+            mobs[0] = 4
+            self.assertTrue(kw['abort_fn'](state))
+            mobs[0] = 3
+            return True, 'kited', dict(state, target_frozen=True, target_distance=20.0), dict(
+                steps=['frost_nova', 'blink_cleared_trail'],
+                nova={'succeeded': True},
+                blink={'submitted': True, 'succeeded': True},
+                kite_source='prefer_retreat_anchor',
+                kite_heading=2.0,
+                face_back_heading=0.0,
+            )
+
+        reads = [0]
+
+        def read_3to4():
+            reads[0] += 1
+            if reads[0] >= 2:
+                mobs[0] = 4  # 4th mob arrives right after kite into burst loop!
+            return st_4m
+
+        with mock.patch('wowclient.combat._execute_kite_step', side_effect=fake_kite_3m):
+            res_b = engage_single_target(
+                st_4m, '0xMOB1', read=read_3to4, send=lambda *_: None, running=lambda: True,
+                multiple=lambda *_: True, attacker_count=lambda *_: mobs[0],
+                enable_two_mob_kite=True, combat_config=c_cfg, retreat_config=r_cfg,
+                clock=lambda: 10.0, sleep=lambda _: None, lease_type=FakeLease,
+            )
+        self.assertEqual(res_b.outcome, 'multiple_attackers_3plus', res_b)
+
+    def test_d6_static_vmap_step_out_point_escapes_stump_and_avoids_other_obstacles_and_boxes(self):
+        """D6-1: When start_world falls inside static .vmap exclusion wpl_vmap_78250
+        ([1079.938, -1775.096]), _find_static_vmap_step_out_point picks a safe radial exit
+        avoiding other static exclusions & danger boxes and verifies 3D replanning; run_field_session
+        steps out via patrol, records vmap_step_out_events, and enters normal 3D approach."""
+        from wowclient.constants import (
+            HASH_ZONE_WESTERN_PLAGUELANDS, world_to_zone_norm, zone_norm_to_world, zone_xy_ratio,
+        )
+        from wowclient.field_session import (
+            _find_static_vmap_step_out_point, load_field_profile, run_field_session,
+        )
+        from wowclient.patrol import _segment_hits_exclusion_boxes
+
+        zone = HASH_ZONE_WESTERN_PLAGUELANDS
+        ratio = zone_xy_ratio(zone)
+        start_w = (1079.938, -1775.096)
+        start_n = world_to_zone_norm(*start_w, zone)
+        stump = dict(id='wpl_vmap_78250', map_id=0, wx=1079.726, wy=-1772.993, radius_yd=4.503)
+
+        # Case A: Clean radial exit from wpl_vmap_78250
+        checked = []
+        res_clean = _find_static_vmap_step_out_point(
+            start_w, [stump], 0,
+            zone=zone, boxes=(), hazards=(), ratio=ratio,
+            check_replan_fn=lambda c: (checked.append(c) or True),
+        )
+        self.assertIsNotNone(res_clean)
+        self.assertEqual(res_clean['exclusion_id'], 'wpl_vmap_78250')
+        self.assertEqual(res_clean['offset_deg'], 0)
+        self.assertLessEqual(res_clean['step_yd'], 8.0)
+        cw = res_clean['cand_world']
+        self.assertGreaterEqual(math.hypot(cw[0] - stump['wx'], cw[1] - stump['wy']), stump['radius_yd'] + 0.5)
+        self.assertEqual(len(checked), 1)
+
+        # Case B: Block the 0-deg candidate with another exclusion AND block +30-deg with a box
+        other_obs = dict(id='wpl_vmap_blocker', map_id=0, wx=cw[0], wy=cw[1], radius_yd=1.6)
+        base_angle = math.atan2(start_w[1] - stump['wy'], start_w[0] - stump['wx'])
+        theta_p30 = base_angle + math.radians(30)
+        bx_w = start_w[0] + 4.0 * math.cos(theta_p30)
+        by_w = start_w[1] + 4.0 * math.sin(theta_p30)
+        bp1 = world_to_zone_norm(bx_w - 1.5, by_w - 1.5, zone)
+        bp2 = world_to_zone_norm(bx_w + 1.5, by_w + 1.5, zone)
+        block_box = (min(bp1[0], bp2[0]), max(bp1[0], bp2[0]), min(bp1[1], bp2[1]), max(bp1[1], bp2[1]))
+
+        res_avoid = _find_static_vmap_step_out_point(
+            start_w, [stump, other_obs], 0,
+            zone=zone, boxes=(block_box,), hazards=(), ratio=ratio,
+            check_replan_fn=lambda _c: True,
+        )
+        self.assertIsNotNone(res_avoid)
+        self.assertNotEqual(res_avoid['offset_deg'], 0)
+        cw2 = res_avoid['cand_world']
+        self.assertGreaterEqual(math.hypot(cw2[0] - stump['wx'], cw2[1] - stump['wy']), stump['radius_yd'] + 0.5)
+        self.assertGreaterEqual(math.hypot(cw2[0] - other_obs['wx'], cw2[1] - other_obs['wy']), other_obs['radius_yd'] + 0.5)
+        self.assertFalse(_segment_hits_exclusion_boxes(start_n, res_avoid['cand_norm'], (block_box,)))
+
+        # Case C: End-to-end run_field_session recovery from inside wpl_vmap_78250
+        prof = load_field_profile('wpl-sorrowhill3')
+        cur_pos = [start_n]
+
+        def _make_state(*_a, **_kw):
+            return dict(
+                zone_hash=zone, map_id=0, pos_x=cur_pos[0][0], pos_y=cur_pos[0][1],
+                dead=False, combat=False, health=2000, max_health=2000, power=2000, max_power=2000,
+                level=50,
+            )
+
+        rt = mock.Mock(clock=lambda: 100.0, running=True, report={})
+        rt.wait_ready.side_effect = _make_state
+        nav = mock.Mock()
+        nav.available.return_value = True
+        nav.plan_multihop_rejoin_world = None
+
+        def _fake_plan(a, b, *_a, **_kw):
+            aw = zone_norm_to_world(*a, zone)
+            if math.hypot(aw[0] - stump['wx'], aw[1] - stump['wy']) < stump['radius_yd']:
+                return dict(ok=False, slope_ok=False, reason='unsafe_path', waypoints_norm=[])
+            return dict(ok=True, slope_ok=True, waypoints_norm=[a, b])
+
+        nav.plan_path_norm.side_effect = _fake_plan
+
+        def _fake_patrol(_rt, cfg, **_kw):
+            # Step-out or approach leg moves player to the waypoint; main patrol finishes session.
+            if cfg.max_laps == 1 and len(cfg.waypoints) == 1:
+                cur_pos[0] = cfg.waypoints[0]
+            return dict(result='max_laps_complete', final=_make_state())
+
+        with mock.patch('wowclient.field_session.run_patrol', side_effect=_fake_patrol) as m_patrol, \
+                mock.patch('wowclient.field_session.ensure_safe_finish',
+                           return_value=dict(result='character_selection_confirmed')):
+            rep = run_field_session(rt, prof, budget_s=120, max_laps=1, navigator=nav)
+
+        self.assertEqual(rep['task_result'], 'max_laps_complete', rep)
+        events = rep.get('vmap_step_out_events') or ()
+        self.assertEqual(len(events), 1, rep)
+        self.assertEqual(events[0]['exclusion_id'], 'wpl_vmap_78250')
+        self.assertEqual(events[0]['leg_result'], 'max_laps_complete')
+        self.assertLessEqual(events[0]['step_yd'], 8.0)
+        self.assertGreaterEqual(m_patrol.call_count, 2)
+
+    def test_d6_static_vmap_step_out_returns_none_when_outside_or_boxed_and_bounds_retries(self):
+        """D6-2: Outside all static exclusions -> None without replanning; completely enclosed by
+        boxes/other exclusions -> None; persistent failure inside exclusion is bounded by
+        MAX_APPROACH_VMAP_STEP_OUTS (2) and exits cleanly with approach_path_unavailable."""
+        from wowclient.constants import (
+            HASH_ZONE_WESTERN_PLAGUELANDS, world_to_zone_norm, zone_norm_to_world, zone_xy_ratio,
+        )
+        from wowclient.field_session import (
+            MAX_APPROACH_VMAP_STEP_OUTS, _find_static_vmap_step_out_point, load_field_profile, run_field_session,
+        )
+
+        zone = HASH_ZONE_WESTERN_PLAGUELANDS
+        ratio = zone_xy_ratio(zone)
+        stump = dict(id='wpl_vmap_78250', map_id=0, wx=1079.726, wy=-1772.993, radius_yd=4.503)
+
+        # Case A: Outside static exclusion -> immediate None, check_replan_fn never called
+        replan_calls = []
+        outside_w = (1095.0, -1775.0)
+        self.assertIsNone(_find_static_vmap_step_out_point(
+            outside_w, [stump], 0,
+            zone=zone, boxes=(), hazards=(), ratio=ratio,
+            check_replan_fn=lambda c: (replan_calls.append(c) or True),
+        ))
+        self.assertEqual(replan_calls, [])
+
+        # Case B: Inside static exclusion, but a danger box encloses the whole neighborhood
+        inside_w = (1079.938, -1775.096)
+        p_a = world_to_zone_norm(1060.0, -1795.0, zone)
+        p_b = world_to_zone_norm(1100.0, -1755.0, zone)
+        enclosing_box = (min(p_a[0], p_b[0]), max(p_a[0], p_b[0]), min(p_a[1], p_b[1]), max(p_a[1], p_b[1]))
+        self.assertIsNone(_find_static_vmap_step_out_point(
+            inside_w, [stump], 0,
+            zone=zone, boxes=(enclosing_box,), hazards=(), ratio=ratio,
+            check_replan_fn=lambda c: (replan_calls.append(c) or True),
+        ))
+        self.assertEqual(replan_calls, [])
+
+        # Case C: All surrounding directions blocked by overlapping outer static exclusion circles
+        ring_exclusions = [stump]
+        for deg in range(0, 360, 30):
+            rad = math.radians(deg)
+            ring_exclusions.append(dict(
+                id=f'ring_{deg}', map_id=0,
+                wx=inside_w[0] + 6.0 * math.cos(rad),
+                wy=inside_w[1] + 6.0 * math.sin(rad),
+                radius_yd=4.0,
+            ))
+        self.assertIsNone(_find_static_vmap_step_out_point(
+            inside_w, ring_exclusions, 0,
+            zone=zone, boxes=(), hazards=(), ratio=ratio,
+            check_replan_fn=lambda c: (replan_calls.append(c) or True),
+        ))
+        self.assertEqual(replan_calls, [])
+
+        # Case D: Bounded retry circuit-breaker inside run_field_session when player stays stuck inside stump
+        prof = load_field_profile('wpl-sorrowhill3')
+        inside_n = world_to_zone_norm(*inside_w, zone)
+        stuck_state = dict(
+            zone_hash=zone, map_id=0, pos_x=inside_n[0], pos_y=inside_n[1],
+            dead=False, combat=False, health=2000, max_health=2000, power=2000, max_power=2000,
+            level=50,
+        )
+        rt = mock.Mock(clock=lambda: 100.0, running=True, report={})
+        rt.wait_ready.return_value = stuck_state
+        nav = mock.Mock()
+        nav.available.return_value = True
+        nav.plan_multihop_rejoin_world = None
+
+        def _fake_plan_stuck(a, b, *_a, **_kw):
+            aw = zone_norm_to_world(*a, zone)
+            if math.hypot(aw[0] - stump['wx'], aw[1] - stump['wy']) < stump['radius_yd']:
+                return dict(ok=False, slope_ok=False, reason='unsafe_path', waypoints_norm=[])
+            return dict(ok=True, slope_ok=True, waypoints_norm=[a, b])
+
+        nav.plan_path_norm.side_effect = _fake_plan_stuck
+
+        with mock.patch('wowclient.field_session.run_patrol',
+                        return_value=dict(result='max_laps_complete', final=stuck_state)) as m_patrol, \
+                mock.patch('wowclient.field_session.ensure_safe_finish',
+                           return_value=dict(result='character_selection_confirmed')):
+            rep = run_field_session(rt, prof, budget_s=120, max_laps=1, navigator=nav)
+
+        self.assertEqual(rep['task_result'], 'approach_path_unavailable', rep)
+        self.assertEqual(len(rep.get('vmap_step_out_events') or ()), MAX_APPROACH_VMAP_STEP_OUTS)
+        self.assertEqual(m_patrol.call_count, MAX_APPROACH_VMAP_STEP_OUTS)
 
 
 if __name__ == '__main__':

@@ -167,10 +167,10 @@ class LiveStateTests(unittest.TestCase):
         from client_live_layout import V19_LAYOUT, V20_LAYOUT
         from client_live_state import SPELL_BIT_ORDER, SPELL_BITS
 
-        # Verify bit order matches canonical 3.3.5a Mage spell IDs (including v20 additions).
+        # Verify bit order matches canonical 3.3.5a Mage spell IDs (including v20/v21 additions).
         self.assertEqual(
             SPELL_BIT_ORDER,
-            (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958),
+            (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958, 6117),
         )
         self.assertEqual(set(SPELL_BITS.keys()), set(SPELL_BIT_ORDER))
 
@@ -249,6 +249,46 @@ class LiveStateTests(unittest.TestCase):
         # v19 compatibility: no enemy_nameplates_on key
         self.assertIsNone(state.get('enemy_nameplates_on'))
 
+    def test_v22_consumable_and_slot_carousel_decode_with_v21_compat(self):
+        from client_live_layout import V21_LAYOUT, V22_LAYOUT, offsets as layout_offsets
+        v21_pos, v21_total = layout_offsets(V21_LAYOUT)
+        v22_pos, v22_total = layout_offsets(V22_LAYOUT)
+        self.assertEqual(v21_total, 215)
+        self.assertEqual(v22_total, 225)
+        for field_name, (off, sz) in v21_pos.items():
+            if field_name in ('checksum', 'weighted'):
+                continue
+            self.assertEqual(v22_pos[field_name], (off, sz), f'v21 field shifted: {field_name}')
+
+        payload = build_payload(V22_LAYOUT, {
+            'protocol': 22, 'length': 225, 'sequence': 42, 'game_ms': 61000,
+            'health': 2600, 'max_health': 2600, 'power': 3800, 'spell_range': 2,
+            'spell_learned': 1, 'frost_armor': 1, 'extra_buff_bits': 128 | 64,
+            'fire_blast_in_range': 2 | 8, 'frostbolt_cast_time_20ms': 125,
+            'taxi_flags': 128,
+            'cons_flags': 128 | 1 | (1 << 1),  # capability + cursor_busy + item kind
+            'gem_known_mask': 0b000011,
+            'gem_stock_mask': 0b000010,
+            'water_food_ranks': 7 | (6 << 4),  # Crystal Water (7), Sweet Roll (6)
+            'highest_water_count': 20,
+            'highest_food_count': 18,
+            'slot_probe_slot': 9,
+            'slot_probe_id': 8079,
+        })
+        st = decode(build_strip(payload, pitch=6.5, trailer=True))
+        self.assertEqual(st['protocol'], 22)
+        self.assertTrue(st['consumable_sync_telemetry'])
+        self.assertTrue(st['cursor_busy'])
+        self.assertEqual(st['action_slot_probe_kind'], 1)
+        self.assertEqual(st['gem_known_mask'], 3)
+        self.assertEqual(st['gem_stock_mask'], 2)
+        self.assertEqual(st['highest_water_rank_idx'], 7)
+        self.assertEqual(st['highest_food_rank_idx'], 6)
+        self.assertEqual(st['highest_water_count'], 20)
+        self.assertEqual(st['highest_food_count'], 18)
+        self.assertEqual(st['action_slot_probe_slot'], 9)
+        self.assertEqual(st['action_slot_probe_id'], 8079)
+
     def test_v21_taxi_frame_and_gossip_decode_with_v20_backward_compat(self):
         from client_live_layout import V20_LAYOUT, V21_LAYOUT, offsets as layout_offsets
         from client_live_state import name_hash
@@ -284,6 +324,8 @@ class LiveStateTests(unittest.TestCase):
             st = decode(build_strip(v21_taxi_data, pitch=pitch, trailer=True))
             self.assertEqual(st['protocol'], 21)
             self.assertTrue(st['taxi_telemetry'])
+            self.assertFalse(st['consumable_sync_telemetry'])
+            self.assertEqual(st['action_slot_probe_slot'], 0)
             self.assertTrue(st['taxi_frame_shown'])
             self.assertEqual(st['taxi_slot_kind'], 1)
             self.assertFalse(st['taxi_gossip_shown'])

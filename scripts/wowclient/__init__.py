@@ -46,6 +46,7 @@ from .combat import (
     ensure_arcane_intellect,
     ensure_frost_armor,
     handle_ambush,
+    has_active_armor,
     is_second_mob_in_execute,
     retreat_with_nova,
     should_cast_ice_barrier,
@@ -210,6 +211,11 @@ from .talents import (
     decode_character_talents,
     total_talent_points_for_level,
 )
+from .field_session import (
+    plan_entry_path_transit,
+    plan_reverse_entry_return_route,
+    plan_wpl_54_56_new2_return_to_chillwind,
+)
 from .town import (
     BAG_BAR_BUTTON_NAMES,
     DEFAULT_FLIGHT_MASTER_SCAN_POINTS,
@@ -232,10 +238,13 @@ from .town import (
     decode_town_strip_image,
     detect_nearest_flight_master,
     discover_flight_path,
+    CHILLWIND_CAMP_REPAIR_MERCHANT,
+    CHILLWIND_CAMP_VENDOR_SPEC,
     encode_town_strip_bytes,
     fly_to_taxi_node,
     get_flight_master_profile,
     get_innkeeper_profile,
+    plan_wpl_to_chillwind_vendor_route,
     DEFAULT_BATCH_EQUIP_CHUNK_SIZE,
     DEFAULT_MAILBOX_SCAN_POINTS,
     MAILBOX_INTERACT_MAX_YD,
@@ -419,6 +428,7 @@ __all__ = [
     'get_innkeeper_profile',
     'guard_standby',
     'handle_ambush',
+    'has_active_armor',
     'heading_to',
     'inspect_spellbook',
     'interact_patrolling_friendly_npc',
@@ -429,7 +439,13 @@ __all__ = [
     'is_eligible_target',
     'is_in_water',
     'is_interactive_desktop_ready',
+    'CHILLWIND_CAMP_REPAIR_MERCHANT',
+    'CHILLWIND_CAMP_VENDOR_SPEC',
     'is_sellable_junk_item',
+    'plan_entry_path_transit',
+    'plan_reverse_entry_return_route',
+    'plan_wpl_54_56_new2_return_to_chillwind',
+    'plan_wpl_to_chillwind_vendor_route',
     'is_westfall_river_dry_land',
     'list_innkeeper_profiles',
     'logout_via_menu',
@@ -561,4 +577,55 @@ __all__ = [
     'resolve_route_source',
     'resolve_v2_base_url',
     'save_route',
+    'CampaignConfig',
+    'CampaignDecision',
+    'plan_next_campaign_action',
+    'run_campaign_step',
+    'plan_consumable_slot_sync',
+    'sync_conjured_consumables',
+    'RunContext',
+    'classify_entry_state',
+    'recover_or_enter',
+    'handle_popup_deadlock',
+    'build_town_visit_plan',
+    'run_town_visit',
+    'should_visit_town',
+    'get_indoor_route',
+    'list_indoor_routes',
+    'follow_indoor_route',
+    'get_zone_spec',
+    'list_zones',
+    'next_zone_for_level',
 ]
+
+from .campaign import (
+    CampaignConfig,
+    CampaignDecision,
+    plan_next_campaign_action,
+    run_campaign_step,
+)
+from .consumable_sync import (
+    plan_consumable_slot_sync,
+    sync_conjured_consumables,
+)
+from .narrow_route import (
+    follow_indoor_route,
+    get_indoor_route,
+    list_indoor_routes,
+)
+from .run_context import (
+    RunContext,
+    classify_entry_state,
+    handle_popup_deadlock,
+    recover_or_enter,
+)
+from .town_service import (
+    build_town_visit_plan,
+    run_town_visit,
+    should_visit_town,
+)
+from .zone_registry import (
+    get_zone_spec,
+    list_zones,
+    next_zone_for_level,
+)

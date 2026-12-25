@@ -18,6 +18,7 @@ from client_timed_key import TimedKey
 from .combat import (
     NovaTracker,
     OPPOSITE_THEN_SIDES,
+    _plan_escape_paths_3d,
     cast_spell_guarded,
     decide_second_mob_action,
     engage_single_target,
@@ -25,6 +26,7 @@ from .combat import (
     ensure_frost_armor,
     ensure_ice_barrier,
     handle_ambush,
+    has_active_armor,
     retreat_with_nova,
     should_cast_ice_barrier,
     try_emergency_mana_gem,
@@ -1078,7 +1080,7 @@ class PatrolConfig:
     arrival_radius: float = 0.00180
     cruise_heading_tolerance: float = 0.22
     steer_while_running: bool = True
-    steer_deadband_rad: float = 0.28
+    steer_deadband_rad: float = 0.175
     steer_stop_turn_rad: float = 0.78
     steer_cooldown_s: float = 0.25
     max_w_lease_s: float = 8.5
@@ -1166,7 +1168,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
                escape_bounds_fn=eastvale_safe_escape_bounds, cleared_trail=None,
                dynamic_hazards=None, shared_cast_timer=None,
                nova_tracker=None, blink_tracker=None,
-               retreat_goal_world=None, escape_paths=None, lease_type=TimedKey):
+               retreat_goal_world=None, escape_paths=None,
+               atlas_reporter=None, lease_type=TimedKey):
     """Run a bounded closed-loop patrol: rest -> move + moving Tab/macro -> fight -> loot -> repeat."""
     cfg = config or PatrolConfig()
     policy_cfg = cfg.policy_config or BotPolicyConfig()
@@ -1228,12 +1231,41 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         max_eat_items=policy_cfg.rest.max_eat_items,
     )
     started = runtime.clock()
+
+    class _LiveIncidentList(list):
+        """List subclass that also appends every incident live to `incidents.jsonl`."""
+        def __init__(self, target_dir):
+            super().__init__()
+            self._target_dir = target_dir
+
+        def append(self, item):
+            super().append(item)
+            if self._target_dir is None:
+                return
+            try:
+                import json as _json
+                with (self._target_dir / 'incidents.jsonl').open('a', encoding='utf-8') as fh:
+                    fh.write(_json.dumps(item, ensure_ascii=False, default=str) + '\n')
+            except Exception:
+                pass
+
+    _inc_dir = None
+    _io_obj = getattr(runtime, 'io', None)
+    if _io_obj is not None:
+        _raw_dir = getattr(_io_obj, 'run_dir', None) or getattr(_io_obj, 'directory', None)
+        if _raw_dir:
+            try:
+                from pathlib import Path as _Path
+                _inc_dir = _Path(_raw_dir)
+            except Exception:
+                _inc_dir = None
+
     summary = dict(
         result='running',
         policy_config=policy_cfg.to_dict(),
         gains=[],
         fight_log=[],
-        incidents=[],
+        incidents=_LiveIncidentList(_inc_dir),
         fights=0,
         ambush_fights=0,
         laps=0,
@@ -1374,6 +1406,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
         summary['max_gap_between_kills_s'] = round(max(gaps), 2) if gaps else None
         if end_state is not None:
             summary['final'] = end_state
+        if atlas_reporter is not None and hasattr(atlas_reporter, 'stats'):
+            summary['atlas_hazards'] = atlas_reporter.stats()
         return summary
 
     try:
@@ -1394,6 +1428,7 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             blink_tracker=blink_tracker,
             retreat_goal_world=retreat_goal_world,
             escape_paths=escape_paths,
+            atlas_reporter=atlas_reporter,
             lease_type=lease_type,
         )
     except BaseException as exc:
@@ -1422,6 +1457,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                      shared_cast_timer=None, nova_tracker=None,
                      blink_tracker=None, retreat_goal_world=None,
                      escape_paths=None,
+                     atlas_reporter=None,
                      lease_type=TimedKey):
     policy_cfg = policy_cfg or cfg.policy_config or BotPolicyConfig()
     eff_rest_cfg = eff_rest_cfg or policy_cfg.rest
@@ -1496,6 +1532,84 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         escape_bounds_fn = in_field
     cleared_trail = cleared_trail if cleared_trail is not None else ClearedTrail()
     blacklist = {}
+
+    def kite_heading_fn(cur_s):
+        """Unified 2/3-mob kite heading aligned with nearest safe 3D `escape_paths` rail."""
+        if escape_paths:
+            try:
+                ep_fn, ep_info, _ep_tracker = _plan_escape_paths_3d(
+                    cur_s,
+                    nav3d=cfg.nav3d,
+                    escape_paths=escape_paths,
+                    base_heading_fn=escape_heading_fn,
+                    in_bounds=escape_bounds_fn,
+                    retreat_config=policy_cfg.retreat,
+                )
+                if ep_fn is not None and (ep_info or {}).get('used'):
+                    ep_h = ep_fn(cur_s)
+                    if ep_h is not None:
+                        return ep_h
+            except Exception:
+                pass
+        return escape_heading_fn(cur_s) if escape_heading_fn is not None else None
+
+    def _eval_three_add_after_kill_one(cur_s, killed_guid, xp_val, *, source_tag):
+        """Decide Stage D3 Option B continuation vs immediate escape_paths retreat after 3-add kill-1."""
+        if killed_guid and killed_guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
+            runtime.remove_attacker(killed_guid)
+        rem_count = (
+            runtime.attacker_count(cur_s, None)
+            if hasattr(runtime, 'attacker_count')
+            else 2
+        )
+        rem_guids = (
+            sorted(runtime.active_attackers(cur_s, None))
+            if hasattr(runtime, 'active_attackers')
+            else []
+        )
+        max_hp = int(cur_s.get('max_health') or 0)
+        hp = int(cur_s.get('health') or 0)
+        eff_max_mp = int(effective_max_power(runtime, cur_s) or cur_s.get('max_power') or 0)
+        mp = int(cur_s.get('power') or 0)
+        hp_pct = round(hp * 100.0 / max_hp, 1) if max_hp > 0 else 0.0
+        mana_pct = round(mp * 100.0 / eff_max_mp, 1) if eff_max_mp > 0 else None
+        hp_ok = bool(
+            max_hp > 0
+            and hp * 100 >= int(policy_cfg.combat.three_add_continue_min_hp_pct) * max_hp
+        )
+        mp_ok = bool(
+            int(policy_cfg.combat.three_add_continue_min_mana_pct) <= 0
+            or (
+                eff_max_mp > 0
+                and mp * 100 >= int(policy_cfg.combat.three_add_continue_min_mana_pct) * eff_max_mp
+            )
+        )
+        rem_ok = bool(rem_count is not None and 1 <= int(rem_count) <= 2)
+        continue_opt_b = bool(
+            policy_cfg.combat.three_add_continue_if_healthy
+            and rem_ok
+            and hp_ok
+            and mp_ok
+        )
+        decision = 'continue_remaining_option_b' if continue_opt_b else 'retreat_after_kill_one'
+        summary['incidents'].append(dict(
+            kind='three_add_kill_one_retreat',
+            decision=decision,
+            three_add_kill_one_decision=decision,
+            source=source_tag,
+            killed_guid=killed_guid,
+            xp=xp_val,
+            hp=hp,
+            max_health=max_hp,
+            hp_pct=hp_pct,
+            power=mp,
+            max_power=eff_max_mp,
+            mana_pct=mana_pct,
+            remaining_attackers=rem_count,
+            remaining_attacker_guids=rem_guids,
+            at_elapsed_s=round(runtime.clock() - started, 2),
+        ))
+        return continue_opt_b, int(rem_count if rem_count is not None else 2)
 
     total_deadline = started + cfg.time_budget_s
     quiet_since = started
@@ -1611,9 +1725,27 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     route_leg_stall_key = None
     route_leg_stalls = 0
     turn_retries = 0
+    smooth_cruise_active = False
     weave_side = 1
     out_of_combat_since = started
     consecutive_capture_recoveries = 0
+
+    def _maybe_report_atlas_add(st_at_add, *, trigger, combat_key=None):
+        if atlas_reporter is None or not hasattr(atlas_reporter, 'report_add'):
+            return None
+        try:
+            ev_id = atlas_reporter.report_add(
+                st_at_add,
+                trigger=trigger,
+                combat_key=combat_key,
+                zone_hash=cfg.zone_hash,
+                cleared_trail=cleared_trail,
+            )
+            if hasattr(atlas_reporter, 'stats'):
+                summary['atlas_hazards'] = atlas_reporter.stats()
+            return ev_id
+        except Exception:
+            return None
 
     def _is_transient_telemetry_error(exc):
         if isinstance(exc, ValueError):
@@ -2625,7 +2757,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 runtime.sleep(0.08)
             return 'loot_error_recovered', runtime.wait_ready()
 
-    def handle_combat(cur_state, source, *, force_retreat=False, kite_mode=False):
+    def handle_combat(cur_state, source, *, force_retreat=False, kite_mode=False, _kill_chain_depth=0):
         nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx, last_cautious_activity_mono, consecutive_hazard_retreats, hazard_corridor_blocked_reason, post_retreat_reattach_pending, last_retreat_origin_pos
         began = runtime.clock()
         before_xp = cur_state.get('xp', 0)
@@ -2666,6 +2798,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             nav3d=cfg.nav3d,
             retreat_goal_world=retreat_goal_world,
             escape_paths=escape_paths,
+            budget_s=(22.0 if source in ('patrol_second_add_kite', 'patrol_ambush_second_add_kite') else None),
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,
@@ -2726,6 +2859,11 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             blink_zero_disp_rotations=list(ret_info.get('blink_zero_disp_rotations') or []),
             xp=xp_gain,
             hp_after=after.get('health'),
+            target_hp_before=cur_state.get('target_health'),
+            target_hp_after=after.get('target_health'),
+            target_max_hp=after.get('target_max_health') or cur_state.get('target_max_health'),
+            casts_count=len(getattr(ambush_fight, 'casts', None) or ()) if ambush_fight is not None else 0,
+            frostbolt_started=int((getattr(ambush_fight, 'skill_stats', None) or {}).get('frostbolt_started', 0) or 0) if ambush_fight is not None else 0,
             blink_count=ret_info.get('blink_count', 0),
             blink_events=blink_events,
             escape_skills=ret_info.get('escape_skills', []),
@@ -2752,15 +2890,72 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 entry['loot'], after = safe_loot_after_kill(guid, after)
         ambush_primary_killed = bool(xp_gain > 0 or after.get('target_dead'))
         ambush_outcome = getattr(ambush_fight, 'outcome', None) if ambush_fight is not None else None
+        ambush_sk = (getattr(ambush_fight, 'skill_stats', None) or {}) if ambush_fight is not None else {}
+        ambush_casts = (getattr(ambush_fight, 'casts', None) or ()) if ambush_fight is not None else ()
+        ambush_is_add = bool(
+            ambush_outcome in (
+                'multiple_attackers_3plus',
+                'multiple_attackers',
+                'three_add_primary_killed',
+                'three_add_abort_low_hp',
+                'two_mob_primary_killed',
+            )
+            or str(out.get('decision') or '') in ('multiple_attackers', 'multiple_attackers_3plus')
+            or int(ambush_sk.get('two_mob_kite_attempts', 0) or 0) > 0
+            or int(ambush_sk.get('three_add_kite_attempts', 0) or 0) > 0
+            or any(c.get('spell') in ('two_mob_kite', 'three_add_kite') for c in ambush_casts if isinstance(c, dict))
+            or source in (
+                'patrol_3plus_add_retreat',
+                'patrol_3add_after_kill_one_retreat',
+                'patrol_after_primary_retreat',
+                'patrol_ambush_3add_after_kill_one_retreat',
+                'patrol_ambush_after_primary_retreat',
+            )
+        )
+        if ambush_is_add:
+            _maybe_report_atlas_add(
+                cur_state,
+                trigger=f'ambush:{source}:{ambush_outcome or out.get("decision")}',
+            )
         if ambush_primary_killed:
             killed_guid = (
                 (getattr(ambush_fight, 'guid', None) if ambush_fight is not None else None)
                 or cur_state.get('target_guid')
                 or cur_state.get('attacker_guid')
             )
-            if killed_guid and killed_guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
+            killed_confirmed = bool(
+                getattr(ambush_fight, 'xp_gain', 0) > 0
+                or after.get('target_dead')
+            )
+            if killed_confirmed and killed_guid and killed_guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
                 runtime.remove_attacker(killed_guid)
         if (not kite_mode
+                and not force_retreat
+                and after['combat']
+                and not after['dead']
+                and runtime.running
+                and ambush_fight is not None
+                and ambush_outcome == 'three_add_primary_killed'):
+            killed_guid = (
+                getattr(ambush_fight, 'guid', None)
+                or cur_state.get('target_guid')
+                or cur_state.get('attacker_guid')
+            )
+            continue_opt_b, rem_count = _eval_three_add_after_kill_one(
+                after, killed_guid, xp_gain, source_tag=source,
+            )
+            if continue_opt_b:
+                ambush.fight_used = False
+                ambush.retreat_used = False
+                return handle_combat(
+                    after,
+                    'patrol_ambush_3add_continue_remaining',
+                    kite_mode=(rem_count <= 1),
+                    force_retreat=False,
+                )
+            ambush.retreat_used = False
+            return handle_combat(after, 'patrol_ambush_3add_after_kill_one_retreat', force_retreat=True)
+        if (_kill_chain_depth < 4
                 and not force_retreat
                 and after['combat']
                 and not after['dead']
@@ -2774,17 +2969,25 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 or cur_state.get('target_guid')
                 or cur_state.get('attacker_guid')
             )
-            if killed_guid and killed_guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
-                runtime.remove_attacker(killed_guid)
-            rem_count = (
-                runtime.attacker_count(after, None)
-                if hasattr(runtime, 'attacker_count')
-                else 1
+            killed_confirmed = bool(
+                getattr(ambush_fight, 'xp_gain', 0) > 0
+                or after.get('target_dead')
             )
+            if killed_confirmed and killed_guid and killed_guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
+                runtime.remove_attacker(killed_guid)
             rem_guids = (
-                sorted(runtime.active_attackers(after, None))
+                [g for g in sorted(runtime.active_attackers(after, None)) if g != killed_guid]
                 if hasattr(runtime, 'active_attackers')
                 else []
+            )
+            rem_count = (
+                len(rem_guids)
+                if rem_guids
+                else (
+                    runtime.attacker_count(after, killed_guid if killed_confirmed else None)
+                    if hasattr(runtime, 'attacker_count')
+                    else 1
+                )
             )
             if after.get('combat') and not after.get('dead') and runtime.running:
                 gem2 = try_emergency_mana_gem(
@@ -2837,7 +3040,13 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 ))
                 ambush.fight_used = False
                 ambush.retreat_used = False
-                return handle_combat(after, 'patrol_ambush_second_add_kite', kite_mode=True, force_retreat=False)
+                return handle_combat(
+                    after,
+                    'patrol_ambush_second_add_kite',
+                    kite_mode=True,
+                    force_retreat=False,
+                    _kill_chain_depth=_kill_chain_depth + 1,
+                )
             summary['incidents'].append(dict(
                 kind='two_mob_second_decision',
                 decision='safe_retreat_after_primary',
@@ -3028,7 +3237,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             blink_tracker=blink_tracker,
             cleared_trail=cleared_trail,
             in_bounds=escape_bounds_fn,
-            kite_heading_fn=escape_heading_fn if policy_cfg.combat.three_add_nova_kill_one_then_retreat else None,
+            kite_heading_fn=kite_heading_fn if (escape_paths or escape_heading_fn is not None) else None,
             enable_two_mob_kite=policy_cfg.combat.enable_two_mob_kite,
             combat_config=policy_cfg.combat,
             retreat_config=policy_cfg.retreat,
@@ -3095,6 +3304,27 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             if isinstance(getattr(runtime, 'report', None), dict):
                 runtime.report['cast_timer'] = summary['cast_timer']
         summary['fight_log'].append(fight_rec)
+        fight_kited_add = bool(
+            int(skill_stats.get('two_mob_kite_attempts', 0) or 0) > 0
+            or int(skill_stats.get('three_add_kite_attempts', 0) or 0) > 0
+            or any(c.get('spell') in ('two_mob_kite', 'three_add_kite') for c in (res.casts or ()) if isinstance(c, dict))
+        )
+        fight_is_add = bool(
+            fight_kited_add
+            or res.outcome in (
+                'multiple_attackers_3plus',
+                'multiple_attackers',
+                'three_add_primary_killed',
+                'three_add_abort_low_hp',
+                'two_mob_primary_killed',
+            )
+        )
+        if fight_is_add:
+            _maybe_report_atlas_add(
+                cur_state if fight_kited_add else after,
+                trigger=f'fight:{res.outcome}',
+                combat_key=f'fight:{guid}:{int(began)}',
+            )
         if res.xp_gain > 0:
             consecutive_hazard_retreats = 0
             now = runtime.clock()
@@ -3135,36 +3365,37 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     ))
                 after = handle_combat(after, 'patrol_3plus_add_retreat', force_retreat=True)
             elif res.outcome == 'three_add_primary_killed':
-                if guid and guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
-                    runtime.remove_attacker(guid)
-                summary['incidents'].append(dict(
-                    kind='three_add_kill_one_retreat',
-                    decision='retreat_after_kill_one',
-                    killed_guid=guid,
-                    xp=res.xp_gain,
-                    hp=after.get('health'),
-                    max_health=after.get('max_health'),
-                    power=after.get('power'),
-                    remaining_attackers=(
-                        runtime.attacker_count(after, None)
-                        if hasattr(runtime, 'attacker_count')
-                        else None
-                    ),
-                    at_elapsed_s=round(runtime.clock() - started, 2),
-                ))
-                after = handle_combat(after, 'patrol_3add_after_kill_one_retreat', force_retreat=True)
-            elif primary_killed or res.outcome in ('two_mob_primary_killed', 'multi_harvest_kill'):
-                if guid and guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
-                    runtime.remove_attacker(guid)
-                rem_count = (
-                    runtime.attacker_count(after, None)
-                    if hasattr(runtime, 'attacker_count')
-                    else 1
+                continue_opt_b, rem_count = _eval_three_add_after_kill_one(
+                    after, guid, res.xp_gain, source_tag='patrol_engage',
                 )
+                if continue_opt_b:
+                    ambush.fight_used = False
+                    ambush.retreat_used = False
+                    after = handle_combat(
+                        after,
+                        'patrol_3add_continue_remaining',
+                        kite_mode=(rem_count <= 1),
+                        force_retreat=False,
+                    )
+                else:
+                    after = handle_combat(after, 'patrol_3add_after_kill_one_retreat', force_retreat=True)
+            elif primary_killed or res.outcome in ('two_mob_primary_killed', 'multi_harvest_kill'):
+                killed_confirmed = bool(res.xp_gain > 0 or after.get('target_dead'))
+                if killed_confirmed and guid and guid != ZERO_GUID and hasattr(runtime, 'remove_attacker'):
+                    runtime.remove_attacker(guid)
                 rem_guids = (
-                    sorted(runtime.active_attackers(after, None))
+                    [g for g in sorted(runtime.active_attackers(after, None)) if g != guid]
                     if hasattr(runtime, 'active_attackers')
                     else []
+                )
+                rem_count = (
+                    len(rem_guids)
+                    if rem_guids
+                    else (
+                        runtime.attacker_count(after, guid if killed_confirmed else None)
+                        if hasattr(runtime, 'attacker_count')
+                        else 1
+                    )
                 )
                 if after.get('combat') and not after.get('dead') and runtime.running:
                     gem2 = try_emergency_mana_gem(
@@ -3252,6 +3483,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             summary['result'] = 'player_dead'
             return finalize_metrics(state)
         if state['combat']:
+            smooth_cruise_active = False
             if (out_of_combat_since is not None
                     and (runtime.clock() - out_of_combat_since) >= 1.5):
                 ambush.fight_used = False
@@ -3289,9 +3521,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             summary['result'] = 'bags_full'
             return finalize_metrics(state)
 
-        # Refresh Frost Armor if buff expired or after ~24 minutes on long runs (buff lasts 30m).
+        # Refresh configured Mage armor if buff expired/mismatched or after ~24 minutes on long runs (buff lasts 30m).
         if (cfg.armor_refresh_s > 0
-                and (not state.get('frost_armor') or (runtime.clock() - last_armor_mono) >= cfg.armor_refresh_s)
+                and (not has_active_armor(state, cfg.action_bar) or (runtime.clock() - last_armor_mono) >= cfg.armor_refresh_s)
                 and state.get('power', 0) >= 150):
             ref = ensure_frost_armor(
                 state,
@@ -3366,6 +3598,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         if bag_rec_ev:
             summary['bag_slot_recovery'] = list(bag_rec_ev)
         if (runtime.clock() - rest_started_mono) >= 0.5:
+            smooth_cruise_active = False
             last_cautious_activity_mono = runtime.clock()
         if not state['dead'] and not state['combat']:
             reset_ambush_if_peaceful(state)
@@ -3517,11 +3750,20 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             summary['incidents'].append(dict(kind='unsafe_route_leg', start=list(cur_xy_now), goal=list(dest)))
             return finalize_metrics(state)
         runtime.phase('patrol_leg')
-        eff_deadband = max(float(cfg.steer_deadband_rad), float(cfg.cruise_heading_tolerance))
+        eff_deadband = (
+            float(cfg.cruise_heading_tolerance)
+            if float(cfg.cruise_heading_tolerance) >= 1.0
+            else (
+                float(cfg.steer_deadband_rad)
+                if float(cfg.steer_deadband_rad) > 0.0
+                else float(cfg.cruise_heading_tolerance)
+            )
+        )
         eff_stop_turn = max(eff_deadband, float(cfg.steer_stop_turn_rad))
         pre_turn_tol = eff_stop_turn if cfg.steer_while_running else cfg.cruise_heading_tolerance
         goal_heading = heading_to(cur_xy_now, dest, patrol_xy_ratio)
         if abs(angle_error(goal_heading, state['facing'])) > pre_turn_tol:
+            smooth_cruise_active = False
             try:
                 confirmed, _ = turn_to(
                     goal_heading,
@@ -3567,11 +3809,18 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 return finalize_metrics(state)
         turn_retries = 0
 
-        if cfg.slow_push_clear:
+        smooth_cruise_step = bool(
+            cfg.steer_while_running
+            and cfg.slow_push_clear
+            and float(cfg.slow_push_step_s) >= 5.0
+        )
+        if cfg.slow_push_clear and not (smooth_cruise_step and smooth_cruise_active):
             state, pre_hit = run_slow_push_pre_step_scan(state, dest)
             if state['combat'] or state['dead'] or not runtime.running:
+                smooth_cruise_active = False
                 continue
             if pre_hit is not None:
+                smooth_cruise_active = False
                 state = do_engage_and_loot(state)
                 if check_level_milestone(state):
                     summary['result'] = 'target_level_reached'
@@ -3761,44 +4010,78 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         break
                     if (abs_steer_err > eff_deadband
                             and (now - last_steer_mono) >= cfg.steer_cooldown_s):
-                        steer_vk = VK_LEFT if steer_err > 0 else VK_RIGHT
-                        pulse_s = min(0.090, max(0.040, (abs_steer_err / 3.24) * 0.55))
+                        from .turning import get_active_turn_controller
+                        steered = get_active_turn_controller().steer_while_running(steer_err, sleep=runtime.sleep, state=t)
                         abort_run = False
-                        with lease_type(lambda down, _vk=steer_vk: runtime.send_key(_vk, down), pulse_s) as steer_lease:
-                            while not steer_lease.expired.wait(0.02):
-                                try:
-                                    st_p = runtime.read()
-                                    consecutive_capture_recoveries = 0
-                                except (ValueError, RuntimeError) as exc:
-                                    if _is_transient_telemetry_error(exc) and cfg.max_transient_recoveries > 0:
-                                        leg_capture_err = exc
-                                        abort_run = True
-                                        break
-                                    raise
+                        if steered is not None:
+                            try:
+                                st_p = runtime.read()
+                                consecutive_capture_recoveries = 0
+                                st_tok = (st_p['sequence'], st_p['game_ms'])
+                                if FrameGuard.advances(token, st_tok):
+                                    token = st_tok
+                                    cleared_trail.record(st_p, in_bounds=escape_bounds_fn)
                                 if (not runtime.running
                                         or st_p['dead']
                                         or st_p['combat']
                                         or not in_field(st_p)
                                         or runtime.clock() >= deadline()):
                                     abort_run = True
-                                    break
-                                st_tok = (st_p['sequence'], st_p['game_ms'])
-                                if FrameGuard.advances(token, st_tok):
-                                    token = st_tok
-                                    cleared_trail.record(st_p, in_bounds=escape_bounds_fn)
-                                if is_eligible_target(st_p, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
+                                elif is_eligible_target(st_p, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
                                     eligible_guids.add(st_p['target_guid'])
                                     found_candidate = st_p
                                     abort_run = True
-                                    break
-                                if world_dist(xy(st_p), dest, patrol_xy_ratio) <= cfg.arrival_radius:
+                                elif world_dist(xy(st_p), dest, patrol_xy_ratio) <= cfg.arrival_radius:
                                     abort_run = True
-                                    break
                                 t = st_p
-                        last_steer_mono = runtime.clock()
-                        summary['steer_pulses'] = summary.get('steer_pulses', 0) + 1
-                        if abort_run:
-                            break
+                            except (ValueError, RuntimeError) as exc:
+                                if _is_transient_telemetry_error(exc) and cfg.max_transient_recoveries > 0:
+                                    leg_capture_err = exc
+                                    abort_run = True
+                                else:
+                                    raise
+                            last_steer_mono = runtime.clock()
+                            summary['steer_pulses'] = summary.get('steer_pulses', 0) + 1
+                            if abort_run:
+                                break
+                        else:
+                            steer_vk = VK_LEFT if steer_err > 0 else VK_RIGHT
+                            pulse_s = min(0.090, max(0.040, (abs_steer_err / 3.24) * 0.55))
+                            with lease_type(lambda down, _vk=steer_vk: runtime.send_key(_vk, down), pulse_s) as steer_lease:
+                                while not steer_lease.expired.wait(0.02):
+                                    try:
+                                        st_p = runtime.read()
+                                        consecutive_capture_recoveries = 0
+                                    except (ValueError, RuntimeError) as exc:
+                                        if _is_transient_telemetry_error(exc) and cfg.max_transient_recoveries > 0:
+                                            leg_capture_err = exc
+                                            abort_run = True
+                                            break
+                                        raise
+                                    if (not runtime.running
+                                            or st_p['dead']
+                                            or st_p['combat']
+                                            or not in_field(st_p)
+                                            or runtime.clock() >= deadline()):
+                                        abort_run = True
+                                        break
+                                    st_tok = (st_p['sequence'], st_p['game_ms'])
+                                    if FrameGuard.advances(token, st_tok):
+                                        token = st_tok
+                                        cleared_trail.record(st_p, in_bounds=escape_bounds_fn)
+                                    if is_eligible_target(st_p, cfg.target_policy, blacklist=blacklist, now=runtime.clock()):
+                                        eligible_guids.add(st_p['target_guid'])
+                                        found_candidate = st_p
+                                        abort_run = True
+                                        break
+                                    if world_dist(xy(st_p), dest, patrol_xy_ratio) <= cfg.arrival_radius:
+                                        abort_run = True
+                                        break
+                                    t = st_p
+                            last_steer_mono = runtime.clock()
+                            summary['steer_pulses'] = summary.get('steer_pulses', 0) + 1
+                            if abort_run:
+                                break
 
                 if cfg.enable_weave and t['speed'] > 0 and not lease.expired.is_set():
                     if weave_pending_return is not None and now >= weave_pending_return[1]:
@@ -3851,14 +4134,26 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     last_scan_token = cur_token
 
         if leg_capture_err is not None:
+            smooth_cruise_active = False
             state = _recover_transient_telemetry(leg_capture_err, 'patrol_leg_move')
         else:
             # Wait briefly to settle speed == 0 before casting/detouring; skip coast-down
-            # on pure waypoint arrival when `skip_arrival_settle=True` to cut corner stop drag.
+            # on pure waypoint arrival when `skip_arrival_settle=True` or smooth cruise step.
             state = read_patrol_resilient('patrol_settle')
+            smooth_clean_leg = bool(
+                smooth_cruise_step
+                and found_candidate is None
+                and not stalled
+                and not cautious_scan_due
+                and nameplate_candidate is None
+                and not steer_stop_turn_needed
+                and not state['combat']
+                and not state['dead']
+            )
+            smooth_cruise_active = smooth_clean_leg
             need_settle = (
-                not cfg.skip_arrival_settle
-                or cfg.slow_push_clear
+                (not cfg.skip_arrival_settle and not smooth_clean_leg)
+                or (cfg.slow_push_clear and not smooth_clean_leg)
                 or found_candidate is not None
                 or stalled
                 or cautious_scan_due
@@ -4010,6 +4305,16 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 same_spot_stalls = 1
                 last_stall_pos = cur_xy
             consecutive_stalls += 1
+            def _stall_world_xy(pt):
+                cur_z = state.get('zone_hash') or cfg.zone_hash
+                if not pt or len(pt) < 2 or not cur_z:
+                    return None
+                try:
+                    wx, wy = zone_norm_to_world(float(pt[0]), float(pt[1]), cur_z)
+                    return [round(wx, 3), round(wy, 3)]
+                except (KeyError, TypeError, ValueError):
+                    return None
+
             if cfg.route_leg_allowed is not None:
                 leg_key = (corner_idx, bool(walking_detour), round(dest[0], 5), round(dest[1], 5))
                 if leg_key == route_leg_stall_key:
@@ -4045,6 +4350,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         float(unstuck.get('moved') or 0.0),
                         world_dist(cur_xy, after_xy, patrol_xy_ratio),
                     )
+                    stall_pos_norm = unstuck.get('origin', list(cur_xy))
+                    after_pos_norm = unstuck.get('after_pos', list(after_xy))
                     summary['incidents'].append(dict(
                         kind='stall_detour',
                         route_leg_guarded=True,
@@ -4060,20 +4367,38 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         attempts=unstuck.get('attempts'),
                         corner=corner_idx,
                         detour=walking_detour,
-                        pos=unstuck.get('origin', list(cur_xy)),
-                        after_pos=unstuck.get('after_pos', list(after_xy)),
+                        pos=stall_pos_norm,
+                        world_pos=_stall_world_xy(stall_pos_norm),
+                        after_pos=after_pos_norm,
+                        after_world_pos=_stall_world_xy(after_pos_norm),
                         at_elapsed_s=round(runtime.clock() - started, 2),
                     ))
                     if state['combat'] or state['dead'] or not runtime.running or unstuck.get('stage') == 'aborted_gate':
                         continue
-                    if unstuck.get('ok') and detour_moved >= 0.00020:
+                    # When 3D Detour is available and the jump attempt failed to clear a tall obstacle
+                    # (e.g. graveyard iron fence) with negligible forward progress toward `dest`,
+                    # escalate immediately to 3D Detour replan instead of rubbing the fence a 2nd time.
+                    jump_mv = unstuck.get('jump_moved')
+                    fwd_progress = world_dist(cur_xy, dest, patrol_xy_ratio) - world_dist(after_xy, dest, patrol_xy_ratio)
+                    tall_fence_blocked = bool(
+                        cfg.nav3d is not None
+                        and jump_mv is not None
+                        and float(jump_mv) < 0.00020
+                        and unstuck.get('stage') != 'jump_clear'
+                        and fwd_progress < 0.00025
+                    )
+                    if unstuck.get('ok') and detour_moved >= 0.00020 and not tall_fence_blocked:
                         consecutive_stalls = 0
                         continue
                 summary['result'] = 'route_stalled_replan_required'
+                stalled_start_norm = list(xy(state))
+                stalled_goal_norm = list(dest)
                 summary['incidents'].append(dict(
                     kind='route_stalled',
-                    start=list(xy(state)),
-                    goal=list(dest),
+                    start=stalled_start_norm,
+                    world_pos=_stall_world_xy(stalled_start_norm),
+                    goal=stalled_goal_norm,
+                    goal_world_pos=_stall_world_xy(stalled_goal_norm),
                     route_leg_stalls=route_leg_stalls,
                     same_spot_stalls=same_spot_stalls,
                     at_elapsed_s=round(runtime.clock() - started, 2),
@@ -4100,6 +4425,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     lease_type=lease_type,
                 )
                 state = unstuck['state']
+                stall_pos_norm = unstuck['origin']
+                after_pos_norm = unstuck['after_pos']
                 summary['incidents'].append(dict(
                     kind='stall_detour',
                     consecutive=consecutive_stalls,
@@ -4113,8 +4440,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     attempts=unstuck.get('attempts'),
                     corner=corner_idx,
                     detour=walking_detour,
-                    pos=unstuck['origin'],
-                    after_pos=unstuck['after_pos'],
+                    pos=stall_pos_norm,
+                    world_pos=_stall_world_xy(stall_pos_norm),
+                    after_pos=after_pos_norm,
+                    after_world_pos=_stall_world_xy(after_pos_norm),
                     at_elapsed_s=round(runtime.clock() - started, 2),
                 ))
                 if same_spot_stalls >= 3:
@@ -4133,12 +4462,14 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     else:
                         corner_idx = (corner_idx + 1) % len(corners)
                 continue
+            exhausted_pos_norm = list(xy(state))
             summary['incidents'].append(dict(
                 kind='stall_detour',
                 consecutive=consecutive_stalls,
                 method='exhausted',
                 corner=corner_idx,
-                pos=list(xy(state)),
+                pos=exhausted_pos_norm,
+                world_pos=_stall_world_xy(exhausted_pos_norm),
                 at_elapsed_s=round(runtime.clock() - started, 2),
             ))
             summary['result'] = 'patrol_no_progress'

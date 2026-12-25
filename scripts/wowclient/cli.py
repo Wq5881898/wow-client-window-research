@@ -61,7 +61,13 @@ from .constants import (
     VK_OEM_PLUS,
     WETLANDS_WALK_Y_RATE,
     WETLANDS_XY_RATIO,
+    HASH_ZONE_ALTERAC_MOUNTAINS,
+    HASH_ZONE_WESTERN_PLAGUELANDS,
     parse_key_spec,
+    world_to_zone_norm,
+    yards_to_norm_radius,
+    zone_norm_to_world,
+    zone_xy_ratio,
 )
 from .rotation import parse_skill_names
 from .navigation import (
@@ -164,6 +170,7 @@ from .recovery import (
     release_spirit_servo,
     walk_route_guarded,
 )
+from .field_session import plan_wpl_54_56_new2_return_to_chillwind
 from .spellbook import bind_spells_to_bar, inspect_spellbook
 from .talents import (
     FROST_LEVELING_TALENT_TREE,
@@ -171,8 +178,11 @@ from .talents import (
     apply_talents,
 )
 from .town import (
+    CHILLWIND_CAMP_REPAIR_MERCHANT,
+    CHILLWIND_CAMP_VENDOR_SPEC,
     KURRAN_SCAN_POINTS,
     QUARTERMASTER_LEWIS_SCAN_POINTS,
+    SELL_PROFILES,
     THARYNN_SCAN_POINTS,
     WILLIAM_MACGREGOR_SCAN_POINTS,
     bind_hearthstone_at_innkeeper,
@@ -180,6 +190,7 @@ from .town import (
     get_innkeeper_profile,
     list_flight_master_profiles,
     list_innkeeper_profiles,
+    plan_wpl_to_chillwind_vendor_route,
     repair_and_audit_at_merchant,
     train_at_mage_trainer,
     IRONFORGE_TRAINER, IRONFORGE_REPAIR_MERCHANT,
@@ -943,6 +954,7 @@ def cmd_fly(args):
     ) as rt:
         rec = fly_to_taxi_node(rt, from_node=args.from_node, dest_name=args.dest_name,
                                wait_for_arrival=args.wait_for_arrival,
+                               walk_to_origin=bool(getattr(args, 'walk_to_origin', False)),
                                allow_chat_probe=bool(getattr(args, 'allow_chat_probe', False)))
         rt.report['fly'] = rec
         _emit(rec, args.out)
@@ -1016,18 +1028,35 @@ def cmd_sell_junk(args):
         'tharynn': ('Tharynn Bouden', None, THARYNN_SCAN_POINTS, 'elwynn'),
         'custom': (args.npc or 'Kurran Steele', None, WILLIAM_MACGREGOR_SCAN_POINTS, 'westfall'),
         'bingus': (IRONFORGE_REPAIR_MERCHANT[0], None, IRONFORGE_REPAIR_MERCHANT[1], 'ironforge'),
+        'chillwind': (
+            CHILLWIND_CAMP_REPAIR_MERCHANT[0],
+            CHILLWIND_CAMP_VENDOR_SPEC['face_heading'],
+            CHILLWIND_CAMP_REPAIR_MERCHANT[1],
+            'western-plaguelands',
+        ),
+        'leonard': (
+            CHILLWIND_CAMP_REPAIR_MERCHANT[0],
+            CHILLWIND_CAMP_VENDOR_SPEC['face_heading'],
+            CHILLWIND_CAMP_REPAIR_MERCHANT[1],
+            'western-plaguelands',
+        ),
     }
     npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
     if args.npc:
         npc_name = args.npc
     face_heading = args.face_heading if args.face_heading is not None else default_heading
     zone_mode = args.zone or default_zone
-    bounds_fn = westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds
-    heading_fn = (
-        westfall_plains_escape_heading
-        if zone_mode == 'westfall'
-        else (lambda s: heading_to(xy(s), (0.430, 0.650)))
-    )
+    if zone_mode == 'westfall':
+        bounds_fn = westfall_open_bounds
+        heading_fn = westfall_plains_escape_heading
+    elif zone_mode == 'western-plaguelands':
+        wpl_ratio = zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS)
+        chillwind_anchor = CHILLWIND_CAMP_VENDOR_SPEC['stand_xy']
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS
+        heading_fn = lambda s: heading_to(xy(s), chillwind_anchor, wpl_ratio)
+    else:
+        bounds_fn = elwynn_open_road_bounds
+        heading_fn = lambda s: heading_to(xy(s), (0.430, 0.650))
 
     with ClientRuntime.live(
         run_prefix='sell_junk',
@@ -1041,6 +1070,88 @@ def cmd_sell_junk(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
+            walk_rec = None
+            if getattr(args, 'walk_to_vendor', False) and not args.already_open and args.merchant in ('chillwind', 'leonard'):
+                cur_st = rt.wait_ready()
+                alterac_walk_rec = None
+                if cur_st.get('zone_hash') == HASH_ZONE_ALTERAC_MOUNTAINS:
+                    alt_anchors = (
+                        (595.5, -1305.9),
+                        (618.7, -1344.0),
+                        (640.0, -1429.3),
+                        (682.7, -1450.7),
+                        (758.1, -1466.4),
+                        (810.7, -1479.1),
+                        (855.1, -1493.8),
+                        (955.0, -1500.0),
+                    )
+                    cur_alt_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_ALTERAC_MOUNTAINS)
+                    start_i = min(
+                        range(len(alt_anchors)),
+                        key=lambda i: (alt_anchors[i][0] - cur_alt_w[0]) ** 2 + (alt_anchors[i][1] - cur_alt_w[1]) ** 2,
+                    )
+                    alt_wps = [
+                        world_to_zone_norm(wx, wy, HASH_ZONE_ALTERAC_MOUNTAINS)
+                        for wx, wy in alt_anchors[start_i:]
+                    ]
+                    alt_ratio = zone_xy_ratio(HASH_ZONE_ALTERAC_MOUNTAINS)
+                    alt_north = world_to_zone_norm(955.0, -1500.0, HASH_ZONE_ALTERAC_MOUNTAINS)
+                    alterac_walk_rec = walk_route_guarded(
+                        rt,
+                        alt_wps,
+                        cast_armor=True,
+                        arrival_radius=yards_to_norm_radius(5.0, HASH_ZONE_ALTERAC_MOUNTAINS),
+                        timeout=max(60.0, args.budget * 0.45),
+                        exit_heading_fn=lambda s: heading_to(xy(s), alt_north, alt_ratio),
+                        in_bounds=lambda s: s.get('zone_hash') in (HASH_ZONE_ALTERAC_MOUNTAINS, HASH_ZONE_WESTERN_PLAGUELANDS),
+                        stop_if=lambda s: s.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS,
+                        xy_ratio=alt_ratio,
+                    )
+                    cur_st = alterac_walk_rec.get('final') or rt.wait_ready()
+                if cur_st.get('zone_hash') != HASH_ZONE_WESTERN_PLAGUELANDS:
+                    rec = dict(result='wrong_zone_for_chillwind_walk', alterac_walk=alterac_walk_rec, final=cur_st)
+                    rt.report['sell_junk'] = rec
+                    _emit(rec, args.out)
+                    return 1
+                cur_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_WESTERN_PLAGUELANDS)
+                use_reverse_entry = bool(getattr(args, 'return_via_entry', False)) or (cur_w[0] >= 1450.0)
+                if use_reverse_entry:
+                    plan = plan_wpl_54_56_new2_return_to_chillwind(cur_w)
+                else:
+                    plan = plan_wpl_to_chillwind_vendor_route(cur_w)
+                if not plan.get('ok'):
+                    rec = dict(result='walk_to_vendor_plan_failed', plan=plan, alterac_walk=alterac_walk_rec, final=cur_st)
+                    rt.report['sell_junk'] = rec
+                    _emit(rec, args.out)
+                    return 1
+                walk_rec = walk_route_guarded(
+                    rt,
+                    plan['waypoints_norm'],
+                    cast_armor=True,
+                    arrival_radius=yards_to_norm_radius(3.0, HASH_ZONE_WESTERN_PLAGUELANDS),
+                    timeout=max(120.0 if use_reverse_entry else 60.0, args.budget * 0.75),
+                    exit_heading_fn=heading_fn,
+                    in_bounds=bounds_fn,
+                    allow_water_transit=bool(plan.get('allow_water_transit', False)),
+                    xy_ratio=zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS),
+                )
+                if alterac_walk_rec is not None:
+                    walk_rec['alterac_recovery_walk'] = alterac_walk_rec
+                if walk_rec.get('result') != 'completed':
+                    rec = dict(result='walk_to_vendor_' + str(walk_rec.get('result')), walk=walk_rec, final=walk_rec.get('final'))
+                    rt.report['sell_junk'] = rec
+                    _emit(rec, args.out)
+                    return 1
+            if args.face_heading is None and args.merchant in ('chillwind', 'leonard') and not args.already_open:
+                st_face = rt.wait_ready()
+                if st_face.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS:
+                    # Slight +0.20 rad CCW offset places Leonard Porter cleanly to the right of
+                    # the player's own 3D model so mouse hover is never occluded by the character.
+                    face_heading = (heading_to(
+                        xy(st_face),
+                        CHILLWIND_CAMP_VENDOR_SPEC['npc_xy'],
+                        zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS),
+                    ) + 0.20) % (2.0 * 3.141592653589793)
             rec = vendor_sell_junk(
                 rt,
                 npc_name=npc_name,
@@ -1052,8 +1163,12 @@ def cmd_sell_junk(args):
                 max_sales=args.max_sales,
                 budget_s=args.budget,
                 max_quality=1 if args.include_common else 0,
+                max_sell_quality=getattr(args, 'max_sell_quality', None),
+                sell_profile=getattr(args, 'sell_profile', None),
                 scanner_mode=getattr(args, 'scanner_mode', 'builtin_addon'),
             )
+            if walk_rec is not None:
+                rec['walk_to_vendor'] = walk_rec
             rt.report['sell_junk'] = rec
         finally:
             fin = _run_safe_finish(
@@ -1664,6 +1779,9 @@ def cmd_field_session(args):
             receipt.update(withheld_route=profile['withheld_route'], withheld_validation=profile['withheld_validation'])
         _emit(receipt, args.out)
         return 0
+    if getattr(args, 'turn_mode', None):
+        from .turning import get_active_turn_controller
+        get_active_turn_controller().set_mode(args.turn_mode)
     if not (0 < args.budget < float('inf')) or args.max_laps < 0:
         _emit(dict(task_result='invalid_run_limits', safety=None, safe_terminal=False), args.out)
         return 2
@@ -1690,6 +1808,7 @@ def cmd_field_session(args):
             recovery_only=args.recovery_only,
             start_at_origin=getattr(args, 'start_at_origin', False),
             three_add_nova_kill_one_then_retreat=three_add_override,
+            armor_mode=getattr(args, 'armor', None),
         )
         if entry is not None:
             report['entry'] = entry
@@ -1925,6 +2044,8 @@ def build_parser():
     p_fly.add_argument('--dest-name', required=True, help='Exact destination label from the taxi map')
     p_fly.add_argument('--wait-for-arrival', action='store_true',
                        help='Wait for a zone change and sustained stop')
+    p_fly.add_argument('--walk-to-origin', action='store_true',
+                       help='Walk 3D guarded path to the origin flight master before opening TaxiFrame')
     p_fly.add_argument('--allow-chat-probe', action='store_true',
                        help='Allow fallback to legacy chat_run _TaxiControlProbe if v21/map_ui_xy unavailable')
     p_fly.set_defaults(func=cmd_fly)
@@ -1944,15 +2065,19 @@ def build_parser():
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus'), default='kurran')
+    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard'), default='kurran')
     p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
     p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
-    p_sell.add_argument('--zone', choices=('elwynn', 'westfall'), default='', help='Zone context for safe finish')
+    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands'), default='', help='Zone context for safe finish')
+    p_sell.add_argument('--walk-to-vendor', action='store_true', help='Walk 3D guarded route from WPL field to Chillwind Camp merchant before selling')
+    p_sell.add_argument('--return-via-entry', action='store_true', help='Force reverse-entry return route (patrol -> entry end -> reversed entry with water transit -> Chillwind Camp)')
     p_sell.add_argument('--already-open', action='store_true', help='Skip NPC interact if MerchantFrame is already open')
     p_sell.add_argument('--no-repair', action='store_true', help='Skip MerchantRepairAllButton click after selling')
     p_sell.add_argument('--keep-open', action='store_true', help='Do not close MerchantFrame after selling')
     p_sell.add_argument('--max-sales', type=int, default=64, help='Upper bound on sold junk slots per run')
     p_sell.add_argument('--include-common', action='store_true', help='Also sell unbound non-quest non-consumable white (quality==1) items; green+ and Hearthstone stay protected')
+    p_sell.add_argument('--max-sell-quality', type=int, choices=(0, 1, 2, 3), default=None, help='Explicit max quality to sell (0=grey, 1=white, 2=green, 3=unequipped replaced blue); Hearthstone/conjured/quest/consumables/equipped/epic+ always hard-protected')
+    p_sell.add_argument('--sell-profile', choices=tuple(SELL_PROFILES.keys()), default=None, help='Named bag-clearing policy profile (overrides --max-sell-quality)')
     p_sell.add_argument('--scanner-mode', choices=('builtin_addon', 'chat_run', 'auto'), default='builtin_addon', help='Read-only merchant/bag scanner mode (default: zero-chat builtin_addon; explicit chat_run/auto required for legacy /run)')
     p_sell.add_argument('--budget', type=float, default=300.0, help='Total time budget in seconds')
     p_sell.set_defaults(func=cmd_sell_junk)
@@ -2062,6 +2187,8 @@ def build_parser():
     p_field.add_argument('--no-three-add-kill-one', action='store_true', help='Disable 3-add kill-1 strategy (immediate retreat on 3+ adds)')
     p_field.add_argument('--recovery-only', action='store_true', help='Recover and safely finish without starting patrol')
     p_field.add_argument('--validate-only', action='store_true', help='Validate route files offline without opening a runtime')
+    p_field.add_argument('--turn-mode', choices=('keyboard', 'mouse_rmb', 'hybrid'), default=None, help='Pluggable turning backend mode')
+    p_field.add_argument('--armor', choices=('frost_armor', 'mage_armor'), default=None, help='Override Mage armor buff mode (frost_armor or mage_armor)')
     p_field.set_defaults(func=cmd_field_session)
 
     p_auto = sub.add_parser('auto', help='Autonomous leveling state machine (classify -> recover -> town -> grind)')
@@ -2100,7 +2227,109 @@ def build_parser():
     p_auto.add_argument('--chase-rng0', action='store_true', help='Enable bounded in-field close-in on eligible rng=0 targets during normal patrol legs')
     p_auto.add_argument('--cautious-scan', action='store_true', help='Pause periodically during non-combat patrol_leg to sweep left/right (~55 deg) with Tab sampling')
     p_auto.set_defaults(func=cmd_auto)
+
+    # Stage R3-R4 declarative planning / inspection subcommands (read-only, zero game input)
+    p_zones = sub.add_parser('zones', help='List declarative 1-60 Alliance zones (zones_v2.json)')
+    p_zones.set_defaults(func=cmd_zones)
+
+    p_indoor = sub.add_parser('indoor-routes', help='List unified indoor/narrow-ramp routes (indoor_routes_v1.json)')
+    p_indoor.set_defaults(func=cmd_indoor_routes)
+
+    p_town_plan = sub.add_parser('town-plan', help='Build a declarative town service visit plan')
+    p_town_plan.add_argument('--hub', required=True, help='Town hub key from town_registry.py')
+    p_town_plan.add_argument('--sell', action='store_true')
+    p_town_plan.add_argument('--repair', action='store_true')
+    p_town_plan.add_argument('--train', action='store_true')
+    p_town_plan.add_argument('--mailbox', action='store_true')
+    p_town_plan.add_argument('--no-flight-unlock', action='store_true')
+    p_town_plan.set_defaults(func=cmd_town_plan)
+
+    p_camp = sub.add_parser('campaign-plan', help='Compute the next 1-60 Campaign decision (read-only)')
+    p_camp.add_argument('--level', type=int, required=True)
+    p_camp.add_argument('--zone', default=None, help='Current zone key or integer zone_hash')
+    p_camp.add_argument('--bag-items', type=int, default=0)
+    p_camp.add_argument('--durability', type=float, default=100.0)
+    p_camp.add_argument('--target-level', type=int, default=60)
+    p_camp.add_argument('--last-trained-level', type=int, default=None)
+    p_camp.add_argument('--from-hub', default=None, help='Current flight master hub key')
+    p_camp.set_defaults(func=cmd_campaign_plan)
     return parser
+
+
+def cmd_zones(args):
+    from .zone_registry import list_zones
+    out = [
+        dict(
+            key=z.key,
+            display_name=z.display_name,
+            zone_hash=z.zone_hash,
+            map_id=z.map_id,
+            level_range=[z.level_min, z.level_max],
+            flight_master_key=z.flight_master_key,
+            tier=z.tier,
+            field_profile=z.field_profile,
+        )
+        for z in list_zones()
+    ]
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_indoor_routes(args):
+    from .narrow_route import get_indoor_route, list_indoor_routes
+    out = []
+    for key in list_indoor_routes():
+        spec = get_indoor_route(key)
+        out.append(dict(
+            key=spec.key,
+            map_id=spec.map_id,
+            zone_hash=spec.zone_hash,
+            waypoints=len(spec.waypoints_world),
+            portal_edges=len(spec.portal_edges),
+            z_gates=len(spec.z_gates),
+            default_arrival_radius_yd=spec.default_arrival_radius_yd,
+            default_detour_strafe=spec.default_detour_strafe,
+        ))
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_town_plan(args):
+    from .town_service import build_town_visit_plan
+    plan = build_town_visit_plan(
+        args.hub,
+        needs_unlock_flight=not args.no_flight_unlock,
+        needs_sell=bool(args.sell),
+        needs_repair=bool(args.repair),
+        needs_train=bool(args.train),
+        needs_mailbox=bool(args.mailbox),
+    )
+    print(json.dumps(plan, ensure_ascii=False, indent=2, default=list))
+    return 0
+
+
+def cmd_campaign_plan(args):
+    from dataclasses import asdict
+    from .campaign import CampaignConfig, plan_next_campaign_action
+    from .zone_registry import get_zone_spec
+    zone_hash = None
+    if args.zone is not None:
+        raw_z = str(args.zone).strip()
+        zone_hash = int(raw_z) if raw_z.isdigit() else get_zone_spec(raw_z).zone_hash
+    snap = dict(
+        level=args.level,
+        zone_hash=zone_hash,
+        bag_items=args.bag_items,
+        min_durability_pct=args.durability,
+    )
+    dec = plan_next_campaign_action(
+        snap,
+        CampaignConfig(target_level=args.target_level),
+        last_trained_level=args.last_trained_level,
+        current_flight_hub_key=args.from_hub,
+    )
+    print(json.dumps(asdict(dec), ensure_ascii=False, indent=2, default=list))
+    return 0
 
 
 def main(argv=None):

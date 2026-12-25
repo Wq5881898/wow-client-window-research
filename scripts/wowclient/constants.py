@@ -228,6 +228,9 @@ SPELL_CONE_OF_COLD = 120
 SPELL_FROST_NOVA = 122
 SPELL_FIREBALL = 133      # Family ID reported by probe for Fireball casts.
 SPELL_FROST_ARMOR = 168
+SPELL_ICE_ARMOR = 7302
+SPELL_MAGE_ARMOR = 6117   # Family ID (Rank 1=6117, Rank 2=22782, etc.)
+VALID_ARMOR_MODES = ('frost_armor', 'mage_armor')
 SPELL_FIRE_WARD = 543
 SPELL_CONJURE_MANA_GEM = 759
 SPELL_ARCANE_EXPLOSION = 1449
@@ -267,6 +270,8 @@ HASH_ZONE_STRANGLETHORN = 7960
 HASH_ZONE_DUSTWALLOW = 2294
 HASH_ZONE_TANARIS = 40151
 HASH_ZONE_WESTERN_PLAGUELANDS = 1821
+HASH_ZONE_ALTERAC_MOUNTAINS = 43775
+HASH_ZONE_WINTERSPRING = 48305
 HASH_SUBZONE_GADGETZAN = 64026
 HASH_SUBZONE_CHILLWIND_CAMP = 13220
 HASH_SUBZONE_SORROW_HILL = 10970
@@ -342,6 +347,16 @@ TANARIS_XY_RATIO = TANARIS_MAP_HEIGHT_YD / 6899.9995
 # locTop=3366.6665, locBottom=500.0000 (height 2866.6665 yd).
 WPL_MAP_HEIGHT_YD = 2866.6665
 WPL_XY_RATIO = WPL_MAP_HEIGHT_YD / 4299.9999
+# Alterac Mountains WorldMapArea.dbc (id=15, area=36, map=0):
+# locLeft=783.3333, locRight=-2016.6666 (width 2799.9999 yd),
+# locTop=1500.0000, locBottom=-366.6667 (height 1866.6667 yd).
+ALTERAC_MAP_HEIGHT_YD = 1866.6667
+ALTERAC_XY_RATIO = ALTERAC_MAP_HEIGHT_YD / 2799.9999
+# Winterspring WorldMapArea.dbc (area=618, map=1):
+# locLeft=-316.6667, locRight=-7416.6665 (width 7099.9998 yd),
+# locTop=8533.3330, locBottom=3799.9998 (height 4733.3332 yd).
+WINTERSPRING_MAP_HEIGHT_YD = 4733.3332
+WINTERSPRING_XY_RATIO = WINTERSPRING_MAP_HEIGHT_YD / 7099.9998
 
 # DBC-verified WorldMapArea.dbc bounds: zone_hash -> (locLeft, locRight, locTop, locBottom)
 ZONE_WORLD_MAP_BOUNDS = {
@@ -353,6 +368,8 @@ ZONE_WORLD_MAP_BOUNDS = {
     HASH_ZONE_DUSTWALLOW: (-974.9999, -6225.0000, -2033.3333, -5533.3330),
     HASH_ZONE_TANARIS: (-218.7500, -7118.7495, -5875.0000, -10475.0000),
     HASH_ZONE_WESTERN_PLAGUELANDS: (416.6667, -3883.3333, 3366.6665, 500.0000),
+    HASH_ZONE_ALTERAC_MOUNTAINS: (783.3333, -2016.6666, 1500.0000, -366.6667),
+    HASH_ZONE_WINTERSPRING: (-316.6667, -7416.6665, 8533.3330, 3799.9998),
 }
 
 ZONE_MAP_ID = {
@@ -364,8 +381,10 @@ ZONE_MAP_ID = {
     HASH_ZONE_IRONFORGE: 0,
     HASH_ZONE_STRANGLETHORN: 0,
     HASH_ZONE_WESTERN_PLAGUELANDS: 0,
+    HASH_ZONE_ALTERAC_MOUNTAINS: 0,
     HASH_ZONE_DUSTWALLOW: 1,
     HASH_ZONE_TANARIS: 1,
+    HASH_ZONE_WINTERSPRING: 1,
 }
 
 
@@ -408,6 +427,10 @@ def zone_xy_ratio(zone_hash):
         return TANARIS_XY_RATIO
     if zone_hash == HASH_ZONE_WESTERN_PLAGUELANDS:
         return WPL_XY_RATIO
+    if zone_hash == HASH_ZONE_ALTERAC_MOUNTAINS:
+        return ALTERAC_XY_RATIO
+    if zone_hash == HASH_ZONE_WINTERSPRING:
+        return WINTERSPRING_XY_RATIO
     return ELWYNN_XY_RATIO
 
 
@@ -427,6 +450,10 @@ def zone_yd_scale(zone_hash):
         return TANARIS_MAP_HEIGHT_YD
     if zone_hash == HASH_ZONE_WESTERN_PLAGUELANDS:
         return WPL_MAP_HEIGHT_YD
+    if zone_hash == HASH_ZONE_ALTERAC_MOUNTAINS:
+        return ALTERAC_MAP_HEIGHT_YD
+    if zone_hash == HASH_ZONE_WINTERSPRING:
+        return WINTERSPRING_MAP_HEIGHT_YD
     return 2200.0
 
 
@@ -468,6 +495,9 @@ class ActionBarConfig:
     fireball_spell: int = SPELL_FIREBALL
     frost_armor_key: Any = VK_F2
     frost_armor_spell: int = SPELL_FROST_ARMOR
+    mage_armor_key: Any = None
+    mage_armor_spell: int = SPELL_MAGE_ARMOR
+    armor_mode: str = 'frost_armor'
     frostbolt_key: Any = VK_3
     frostbolt_spell: int = SPELL_FROSTBOLT
     arcane_intellect_key: Any = VK_F3
@@ -549,6 +579,22 @@ class ActionBarConfig:
     combat_skills: tuple = None
     escape_skills: tuple = ('frost_nova', 'blink')
 
+    def __post_init__(self):
+        if self.armor_mode not in VALID_ARMOR_MODES:
+            raise ValueError(f'unsupported armor_mode: {self.armor_mode!r} (expected one of {VALID_ARMOR_MODES})')
+
+    @property
+    def effective_armor_spell(self):
+        if self.armor_mode == 'mage_armor':
+            return self.mage_armor_spell
+        return self.frost_armor_spell
+
+    @property
+    def effective_armor_key(self):
+        if self.armor_mode == 'mage_armor':
+            return self.mage_armor_key if self.mage_armor_key is not None else self.frost_armor_key
+        return self.frost_armor_key
+
 
 DEFAULT_ACTION_BAR_PROFILE_PATH = Path(__file__).resolve().with_name('action_bar_profile.json')
 
@@ -583,6 +629,8 @@ def load_live_action_bar_config(profile_path=None, **overrides):
             'ice_barrier_min_mana',
             'ice_barrier_ooc_min_mana_pct',
             'ice_barrier_low_hp_pct',
+            'frost_armor_spell',
+            'mage_armor_spell',
         ):
             if int_field in data:
                 kwargs[int_field] = int(data[int_field])
@@ -595,6 +643,8 @@ def load_live_action_bar_config(profile_path=None, **overrides):
                 kwargs[float_field] = float(data[float_field])
         if 'spell_timing_profile' in data:
             kwargs['spell_timing_profile'] = str(data['spell_timing_profile'])
+        if 'armor_mode' in data:
+            kwargs['armor_mode'] = str(data['armor_mode'])
         for field_name, key_spec in (data.get('keys') or {}).items():
             kwargs[field_name] = parse_key_spec(key_spec)
     kwargs.update(overrides)

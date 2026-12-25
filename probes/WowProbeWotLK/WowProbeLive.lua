@@ -11,10 +11,10 @@ local text = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
 text:SetPoint("TOPLEFT", 0, -18)
 text:SetJustifyH("LEFT")
 
-local CELL = 6
-local PROTOCOL = 21
+local CELL = 5
+local PROTOCOL = 22
 local QUEUE = 4
-local DATA_BYTES = 215
+local DATA_BYTES = 225
 local CELLS = 3 + DATA_BYTES + 1
 local cells = {}
 for i = 1, CELLS do
@@ -48,6 +48,8 @@ local function spell_id(name)
   local s
   s = GetSpellInfo(133);  if s and name == s then return 133 end   -- Fireball
   s = GetSpellInfo(168);  if s and name == s then return 168 end   -- Frost Armor
+  s = GetSpellInfo(7302); if s and name == s then return 168 end   -- Ice Armor (family 168)
+  s = GetSpellInfo(6117); if s and name == s then return 6117 end  -- Mage Armor (all ranks, e.g. 6117/22782)
   s = GetSpellInfo(116);  if s and name == s then return 116 end   -- Frostbolt
   s = GetSpellInfo(122);  if s and name == s then return 122 end   -- Frost Nova
   s = GetSpellInfo(2136); if s and name == s then return 2136 end  -- Fire Blast
@@ -66,7 +68,17 @@ local function spell_id(name)
   return 0
 end
 
--- Check Frost Armor (any rank, e.g. Rank 1=168, Rank 2=7300) or Ice Armor (7302).
+-- Check Mage Armor (any rank, e.g. Rank 1=6117, Rank 2=22782).
+-- IMPORTANT: capture only the first return value of GetSpellInfo so rank strings
+-- are never forwarded as the rank filter argument to UnitBuff().
+local function has_mage_armor()
+  local ma = GetSpellInfo(6117)
+  if ma and UnitBuff("player", ma) then return 1 end
+  return 0
+end
+
+-- Check Frost Armor (any rank, e.g. Rank 1=168, Rank 2=7300), Ice Armor (7302),
+-- or Mage Armor (6117 / 22782).
 -- IMPORTANT: capture only the first return value of GetSpellInfo so "Rank 1" is
 -- never forwarded as the rank filter argument to UnitBuff().
 local function has_frost_armor()
@@ -74,6 +86,7 @@ local function has_frost_armor()
   if fa and UnitBuff("player", fa) then return 1 end
   local ia = GetSpellInfo(7302)
   if ia and UnitBuff("player", ia) then return 1 end
+  if has_mage_armor() == 1 then return 1 end
   return 0
 end
 
@@ -261,10 +274,12 @@ local function has_enemy_nameplates_on()
   return 0
 end
 
--- Packed 1-byte v20 field (zero byte increment, keeps DATA_BYTES=201):
+-- Packed 1-byte v20 field (zero byte increment, keeps DATA_BYTES=215):
 --   bits 0..1 (mask 3): Fire Blast 20yd range (0=OOR, 1=in_range, 2=unknown/no_target)
 --   bit 2 (4):          enemy_nameplates_on (GetCVar("nameplateShowEnemies") == "1")
 --   bit 3 (8):          nameplate_cvar_telemetry capability bit (always 1)
+--   bit 4 (16):         mage_armor active (6117 / 22782 / all ranks)
+--   bit 5 (32):         mage_armor_telemetry capability bit (always 1)
 local function fire_blast_in_range()
   local base = 2
   if UnitExists("target") then
@@ -278,7 +293,7 @@ local function fire_blast_in_range()
       end
     end
   end
-  return base + has_enemy_nameplates_on() * 4 + 8
+  return base + has_enemy_nameplates_on() * 4 + 8 + has_mage_armor() * 16 + 32
 end
 
 local function frostbolt_cast_time_20ms()
@@ -508,6 +523,7 @@ local KNOWN_SPELLS = {
   [11426] = 11, -- Ice Barrier
   [759]   = 12, -- Conjure Mana Gem
   [11958] = 13, -- Cold Snap
+  [6117]  = 14, -- Mage Armor
 }
 
 local function corpse_popup(focus)
@@ -684,6 +700,100 @@ local function taxi_state()
   --   bit 7 (128):  taxi_telemetry capability bit (always 1 on Protocol v21)
   local flags = 128 + taxi_shown + slot_kind * 2 + gossip_shown * 8
   return flags, node_count, slot_index, slot_hash, slot_x, slot_y, gossip_index, gossip_x, gossip_y
+end
+
+-- Protocol v22: read-only conjured consumable, mana gem, and action slot carousel.
+local GEM_RANKS = {
+  {42985, 33312}, {27101, 22044}, {10054, 8008},
+  {10053, 8007},  {3552, 5513},   {759, 5514},
+}
+local WATER_RANKS = {
+  {5504, 5350}, {5505, 2288}, {5506, 2136}, {6127, 3772},
+  {10138, 8077}, {10139, 8078}, {10140, 8079}, {37420, 30703}, {27090, 22018},
+}
+local FOOD_RANKS = {
+  {587, 5349}, {597, 1113}, {990, 1114}, {6129, 1487},
+  {10144, 8075}, {10145, 8076}, {28612, 22895}, {33717, 22019},
+}
+local PROBE_SLOTS = {6, 9, 10, 67, 68}
+local slot_carousel_pos = 1
+local slot_carousel_tick = 0
+
+local function resolve_action_slot(slot)
+  if not GetActionInfo then return 0, 0 end
+  local ok, atype, aid, _, aspell = pcall(GetActionInfo, slot)
+  if not ok or not atype then return 0, 0 end
+  if atype == "item" then
+    return 1, tonumber(aid) or 0
+  elseif atype == "spell" then
+    local sid
+    if GetSpellLink and aid then
+      local ok_l, link = pcall(GetSpellLink, aid, BOOKTYPE_SPELL)
+      if ok_l and type(link) == "string" then
+        sid = tonumber(string.match(link, "spell:(%d+)"))
+      end
+    end
+    return 2, sid or tonumber(aspell) or tonumber(aid) or 0
+  else
+    return 3, tonumber(aid) or 0
+  end
+end
+
+local function consumable_state()
+  local cursor_busy = 0
+  if GetCursorInfo then
+    local ok_c, ctype = pcall(GetCursorInfo)
+    if ok_c and ctype ~= nil then cursor_busy = 1 end
+  end
+
+  local gem_known, gem_stock = 0, 0
+  for i = 1, #GEM_RANKS do
+    local bitv = 2 ^ (i - 1)
+    if IsSpellKnown then
+      local ok_k, known = pcall(IsSpellKnown, GEM_RANKS[i][1])
+      if ok_k and known then gem_known = gem_known + bitv end
+    end
+    if GetItemCount and (GetItemCount(GEM_RANKS[i][2]) or 0) > 0 then
+      gem_stock = gem_stock + bitv
+    end
+  end
+
+  local w_idx, w_cnt = 0, 0
+  for i = #WATER_RANKS, 1, -1 do
+    if IsSpellKnown then
+      local ok_k, known = pcall(IsSpellKnown, WATER_RANKS[i][1])
+      if ok_k and known then
+        w_idx = i
+        w_cnt = clamp_u8(GetItemCount and GetItemCount(WATER_RANKS[i][2]) or 0)
+        break
+      end
+    end
+  end
+
+  local f_idx, f_cnt = 0, 0
+  for i = #FOOD_RANKS, 1, -1 do
+    if IsSpellKnown then
+      local ok_k, known = pcall(IsSpellKnown, FOOD_RANKS[i][1])
+      if ok_k and known then
+        f_idx = i
+        f_cnt = clamp_u8(GetItemCount and GetItemCount(FOOD_RANKS[i][2]) or 0)
+        break
+      end
+    end
+  end
+
+  slot_carousel_tick = slot_carousel_tick + 1
+  if slot_carousel_tick >= 2 then
+    slot_carousel_tick = 0
+    slot_carousel_pos = (slot_carousel_pos % #PROBE_SLOTS) + 1
+  end
+  local slot = PROBE_SLOTS[slot_carousel_pos]
+  local kind, aid = resolve_action_slot(slot)
+  if aid < 0 then aid = 0 elseif aid > 16777215 then aid = 16777215 end
+
+  local flags = 128 + cursor_busy + kind * 2
+  local wf_ranks = w_idx + f_idx * 16
+  return flags, gem_known, gem_stock, wf_ranks, w_cnt, f_cnt, slot, aid
 end
 
 local function update()
@@ -874,6 +984,16 @@ local function update()
   number(tx_gidx, 1)
   number(tx_gx, 2)
   number(tx_gy, 2)
+  -- Protocol v22 (+10 bytes): read-only consumable, mana gem, and action slot carousel.
+  local cs_flags, cs_gem_known, cs_gem_stock, cs_wf_ranks, cs_w_cnt, cs_f_cnt, cs_slot, cs_id = consumable_state()
+  number(cs_flags, 1)
+  number(cs_gem_known, 1)
+  number(cs_gem_stock, 1)
+  number(cs_wf_ranks, 1)
+  number(cs_w_cnt, 1)
+  number(cs_f_cnt, 1)
+  number(cs_slot, 1)
+  number(cs_id, 3)
   local checksum = 0
   local weighted = 0
   for j = 1, #bytes do

@@ -174,6 +174,7 @@ class CombatContext:
     last_target_hp: int = 0
     turns_used: int = 0
     not_ready_retries: int = 0
+    precast_gate_retries: int = 0
     in_progress_fast_retries: int = 0
     oor_cast_retries: int = 0
     spell_failed_retries: int = 0
@@ -659,13 +660,26 @@ class PrimaryCastSkill(CombatSkillModule):
                 retry_s = ctx.cast_timer.on_in_progress_collision() if ctx.cast_timer is not None else 0.025
                 sleep(retry_s)
                 return 'continue', read()
-            if (result == f'error_{REASON_NOT_READY}' and ctx.not_ready_retries < 2
+            if (result == f'error_{REASON_NOT_READY}' and ctx.not_ready_retries < 4
                     and running() and not after['dead']
                     and not below_retreat_health(after)
                     and not multiple(after, ctx.guid)
                     and after['target_guid'] == ctx.guid and not after['target_dead']
                     and clock() < (ctx.finish_deadline or ctx.deadline)):
                 ctx.not_ready_retries += 1
+                gcd_ms = int(after.get('gcd_remaining_ms') or 0)
+                wait_s = min(0.55, max(0.25, (gcd_ms / 1000.0) + 0.05)) if gcd_ms > 0 else 0.40
+                sleep(wait_s)
+                return 'continue', read()
+            if (result == 'precast_gate' and ctx.precast_gate_retries < 3
+                    and running() and not after['dead']
+                    and after.get('combat')
+                    and not after.get('chat_open') and not after.get('game_menu')
+                    and not below_retreat_health(after)
+                    and not multiple(after, ctx.guid)
+                    and after['target_guid'] == ctx.guid and not after['target_dead']
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.precast_gate_retries += 1
                 sleep(0.25)
                 return 'continue', read()
             step_oor = executors.get('step_forward_out_of_range')
@@ -773,6 +787,7 @@ class PrimaryCastSkill(CombatSkillModule):
             return f'break:cast_{result}', after
 
         ctx.not_ready_retries = 0
+        ctx.precast_gate_retries = 0
         ctx.in_progress_fast_retries = 0
         ctx.spell_failed_retries = 0
         ctx.error_0_retries = 0

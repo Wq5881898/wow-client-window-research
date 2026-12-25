@@ -10793,10 +10793,10 @@ class Phase012IcyVeinsBar2EvocationKeyChordTests(unittest.TestCase):
         st2 = _base_state(bytes(buf), V19_OFFSETS)
         self.assertFalse(st2['icy_veins'])
 
-        # The v19 decoder remains compatible; current Lua emits v21 and retains the original bits.
+        # The v19 decoder remains compatible; current Lua emits v22 and retains the original bits.
         lua_text = (Path(__file__).resolve().parent.parent / 'probes' / 'WowProbeWotLK' / 'WowProbeLive.lua').read_text(encoding='utf-8')
-        self.assertIn('local PROTOCOL = 21', lua_text)
-        self.assertIn('local DATA_BYTES = 215', lua_text)
+        self.assertIn('local PROTOCOL = 22', lua_text)
+        self.assertIn('local DATA_BYTES = 225', lua_text)
         self.assertIn('[1953]  = 8', lua_text)
         self.assertIn('[12472] = 9', lua_text)
         self.assertIn('[12051] = 10', lua_text)
@@ -13313,12 +13313,12 @@ class CombatSafetyAndTwoMobKiteTests(unittest.TestCase):
 
         # Verify strict tactical order: Frost Nova -> Turn West (cleared trail) -> Run W -> Blink -> Turn East -> Kill!
         names = [a[0] for a in action_order]
-        self.assertEqual(names[:5], ['frost_nova', 'turn', 'run_w', 'blink', 'turn'], action_order)
+        self.assertEqual(names[:6], ['frost_nova', 'turn', 'run_w', 'blink', 'run_w', 'turn'], action_order)
         # First turn faces West (~pi/2 = 1.57) along cleared_trail; second turn faces back East (~4.71)!
         self.assertAlmostEqual(action_order[1][1], round(math.pi / 2, 2), delta=0.15)
         self.assertAlmostEqual(action_order[2][1], round(math.pi / 2, 2), delta=0.15)
         self.assertAlmostEqual(action_order[3][1], round(math.pi / 2, 2), delta=0.15)
-        self.assertAlmostEqual(action_order[4][1], round(1.5 * math.pi, 2), delta=0.15)
+        self.assertAlmostEqual(action_order[5][1], round(1.5 * math.pi, 2), delta=0.15)
         # Player moved West along cleared_trail (0.300 - (0.005 + 0.015) * 0.6667 = 0.2867)!
         self.assertLess(sim['pos_x'], 0.288)
 
@@ -17270,7 +17270,11 @@ class TaxiFlightTests(unittest.TestCase):
                 self.assertTrue(navigation.ironforge_street_leg_avoids_nw_grate(state, dest))
             self.assertFalse(navigation.ironforge_street_leg_avoids_nw_grate(
                 dict(map_id=0, zone_hash=61712, pos_x=.22, pos_y=.40), (.26,.40)))
-        self.assertEqual({button for _, button in town.IRONFORGE_TRAINER_GOSSIP}, {'GossipTitleButton1'})
+        self.assertEqual(
+            {button for _, button in town.IRONFORGE_TRAINER_GOSSIP},
+            {'GossipTitleButton1', 'GossipTitleButton3', 'GossipTitleButton4'},
+        )
+        self.assertEqual(town.IRONFORGE_TRAINER_GOSSIP[0][1], 'GossipTitleButton3')
 
     def test_taxi_map_background_is_not_a_destination_even_at_target_coords(self):
         from itertools import count

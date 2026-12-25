@@ -319,7 +319,10 @@ class Detour3DNavigator:
             return None
         return [tuple(round(float(v), 2) for v in wp) for wp in data['waypoints']]
 
-    DEFAULT_Z_HINTS = (35.0, 20.0, 10.0, 45.0, 65.0)
+    DEFAULT_Z_HINTS = (
+        35.0, 20.0, 10.0, 45.0, 65.0, 120.0, 250.0, 450.0,
+        550.0, 600.0, 625.0, 650.0, 675.0, 700.0, 725.0, 750.0, 800.0,
+    )
     THOROUGH_Z_HINTS = (35.0, 20.0, 10.0, 45.0, 65.0, 80.0, 5.0, 60.0, 0.0, 100.0)
 
     def estimate_ground_z(self, wx, wy, *, map_id=0, z_hints=DEFAULT_Z_HINTS, thorough=False):

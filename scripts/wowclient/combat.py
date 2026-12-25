@@ -19,12 +19,14 @@ Key fixes consolidated here (replacing `eastvale_nova_owner_1120.py` + `eastvale
 from dataclasses import dataclass, field
 import inspect
 import math
+import random
 import threading
 import time
 
 from client_ambush_response import AmbushResponse, acquire_attacker, actionable_attacker
 from client_attacker_guard import ZERO, attacker_binding, below_retreat_health, may_finish
-from client_facing_cast import cast_feedback, cast_with_facing, turn_and_confirm
+from client_facing_cast import cast_feedback, cast_with_facing
+from .turning import turn_and_confirm_pluggable as turn_and_confirm
 from client_forward_escape import ForwardEscape, angle_error
 from client_frame_guard import FrameGuard
 from client_timed_key import TimedKey
@@ -59,6 +61,7 @@ from .constants import (
     SPELL_BLINK,
     SPELL_ICE_BARRIER,
     SPELL_ICY_VEINS,
+    SPELL_MAGE_ARMOR,
     SPELL_MANA_SHIELD,
     VK_A,
     VK_D,
@@ -290,14 +293,32 @@ def cast_instant_hotkey(key, spell_id, *, read, send, allowed,
     return dict(submitted=True, succeeded=False, reason='unconfirmed', before=before, after=after, events=[])
 
 
+def has_active_armor(state, action_bar=None):
+    """True when the configured Mage armor buff (Frost/Ice Armor or Mage Armor) is active."""
+    if not state:
+        return False
+    bar = action_bar or ActionBarConfig()
+    want_mage = (bar.effective_armor_spell == SPELL_MAGE_ARMOR)
+    if state.get('mage_armor_telemetry'):
+        if want_mage:
+            return bool(state.get('mage_armor'))
+        return bool(state.get('frost_armor')) and not bool(state.get('mage_armor'))
+    if want_mage and 'mage_armor' in state:
+        return bool(state.get('mage_armor'))
+    return bool(state.get('frost_armor') or state.get('armor_active'))
+
+
 def ensure_frost_armor(state, *, read, send, allowed, action_bar=None,
                        min_mana=60, clock=time.monotonic,
                        sleep=time.sleep, lease_type=TimedKey):
-    """Ensure Frost Armor (`3`, spell 168) is cast when missing, learned, and out of combat."""
+    """Ensure the configured Mage armor (Frost/Ice Armor or Mage Armor) is active out of combat."""
     bar = action_bar or ActionBarConfig()
-    if state.get('frost_armor'):
+    armor_key = bar.effective_armor_key
+    armor_spell = bar.effective_armor_spell
+    if has_active_armor(state, bar):
         return dict(submitted=False, succeeded=True, reason='already_active', before=state, after=state)
-    if (bar.frost_armor_spell not in state.get('known_spells', ())
+    if (armor_key is None
+            or armor_spell not in state.get('known_spells', ())
             or state.get('power', 0) < min_mana
             or state.get('dead')
             or state.get('combat')
@@ -306,8 +327,8 @@ def ensure_frost_armor(state, *, read, send, allowed, action_bar=None,
             or state.get('game_menu')):
         return dict(submitted=False, succeeded=False, reason='not_ready', before=state, after=state)
     return cast_instant_hotkey(
-        bar.frost_armor_key,
-        bar.frost_armor_spell,
+        armor_key,
+        armor_spell,
         read=read,
         send=send,
         allowed=allowed,
@@ -345,146 +366,11 @@ def ensure_arcane_intellect(state, *, read, send, allowed, action_bar=None,
     )
 
 
-def should_cast_ice_barrier(state, *, max_power=0, in_combat=False,
-                            melee_hit=False, multi_add=False,
-                            action_bar=None, min_cast_mana=25):
-    """On-demand Ice Barrier policy: avoid 30s OOC mana drain while preserving zero-death safety.
-
-    Triggers ONLY when:
-      - Out of combat / pre-pull: high mana start (`mp_pct >= ice_barrier_ooc_min_mana_pct`, default 80%)
-        OR low HP (`hp_pct < ice_barrier_low_hp_pct`, default 80%).
-      - In combat: 2+ mob ADD (`multi_add`), low HP (`hp_pct < 80%`), or melee hit / cast pushback (`melee_hit`).
-    """
-    bar = action_bar or ActionBarConfig()
-    if (bar.ice_barrier_key is None
-            or state.get('ice_barrier')
-            or state.get('dead')
-            or state.get('casting')
-            or state.get('chat_open')
-            or state.get('game_menu')):
-        return False
-    known = state.get('known_spells', ())
-    if known and bar.ice_barrier_spell not in known:
-        return False
-    eff_min_mp = int(bar.ice_barrier_min_mana) + int(min_cast_mana)
-    power = int(state.get('power') or 0)
-    if power < eff_min_mp:
-        return False
-    max_hp = int(state.get('max_health') or 0)
-    hp = int(state.get('health') or 0)
-    low_hp_pct = int(getattr(bar, 'ice_barrier_low_hp_pct', 80))
-    low_hp = bool(max_hp > 0 and hp * 100 < low_hp_pct * max_hp)
-    if in_combat:
-        return bool(multi_add or low_hp or melee_hit)
-    eff_max_mp = int(max_power or state.get('max_power') or 0)
-    ooc_min_mp_pct = int(getattr(bar, 'ice_barrier_ooc_min_mana_pct', 80))
-    high_mp = bool(eff_max_mp > 0 and power * 100 >= ooc_min_mp_pct * eff_max_mp)
-    return bool(high_mp or low_hp)
-
-
-def should_use_mana_gem(state, *, max_power=0, is_multi_add=False,
-                        min_cast_mana=25, action_bar=None,
-                        allow_dead_target=False):
-    """Determine whether to pop the 0-GCD Mana Gem in combat (HR-009).
-
-    Default policy (`mana_gem_emergency_only=True`):
-      - NEVER consume in routine healthy single-mob combat (avoids net -400 MP conjure tax).
-      - Trigger immediately (0-GCD) ONLY in true survival / low-mana emergencies while alive,
-        in combat, and an enemy remains alive:
-          1. 2+ mob ADD combat (`is_multi_add=True`) with mana `< mana_gem_add_mp_pct%`
-             (default 28%) OR `< min(mana_gem_add_mp_abs, 35% max MP)` (default 650 MP).
-          2. Any combat OOM crisis: mana `< mana_gem_oom_mp_pct%` (default 18%), OR
-             insufficient mana to keep casting / Frost Nova (`power < max(min_cast_mana, 55)`),
-             OR unshielded at `< 65%` HP with insufficient mana for Ice Barrier
-             (`power < ice_barrier_min_mana` while `< 25%` max MP).
-    Returns `(should_use: bool, reason: str)`.
-    """
-    bar = action_bar or ActionBarConfig()
-    if (not getattr(bar, 'mana_gem_enabled', False)
-            or bar.mana_gem_key is None
-            or not state.get('combat')
-            or state.get('dead')
-            or (not allow_dead_target and state.get('target_dead'))
-            or state.get('casting')):
-        return False, 'ineligible'
-    if state.get('extra_buff_telemetry') and not state.get('has_mana_gem'):
-        return False, 'no_gem'
-    mp = int(state.get('power') or 0)
-    eff_max = max(int(max_power or 0), int(state.get('max_power') or 0))
-    emergency_only = bool(getattr(bar, 'mana_gem_emergency_only', True))
-    if not emergency_only:
-        min_def = int(getattr(bar, 'mana_gem_min_deficit', 450))
-        if (eff_max > 0
-                and mp * 100 < int(bar.mana_gem_mp_pct) * eff_max
-                and (eff_max - mp) >= min_def):
-            return True, 'routine_deficit'
-        return False, 'above_threshold'
-
-    if is_multi_add:
-        add_pct = int(getattr(bar, 'mana_gem_add_mp_pct', 28))
-        add_abs = int(getattr(bar, 'mana_gem_add_mp_abs', 650))
-        eff_add_abs = min(add_abs, int(eff_max * 0.35)) if eff_max > 0 else add_abs
-        if (eff_max > 0 and mp * 100 < add_pct * eff_max) or mp < eff_add_abs:
-            return True, 'emergency_multi_add'
-
-    oom_pct = int(getattr(bar, 'mana_gem_oom_mp_pct', 18))
-    if eff_max > 0 and mp * 100 < oom_pct * eff_max:
-        return True, 'emergency_oom_pct'
-
-    crit_cast_floor = max(int(min_cast_mana or 25), 55)
-    if mp < crit_cast_floor:
-        return True, 'emergency_cant_cast'
-
-    hp = int(state.get('health') or 0)
-    max_hp = int(state.get('max_health') or 0)
-    if (not state.get('ice_barrier')
-            and bar.ice_barrier_key is not None
-            and max_hp > 0
-            and hp * 100 < 65 * max_hp
-            and mp < int(getattr(bar, 'ice_barrier_min_mana', 305))
-            and (eff_max == 0 or mp * 100 < 25 * eff_max)):
-        return True, 'emergency_no_barrier_mana'
-
-    return False, 'healthy_combat'
-
-
-def try_emergency_mana_gem(state, *, max_power=0, is_multi_add=False,
-                           min_cast_mana=25, action_bar=None, cooldowns=None,
-                           read=None, send=None, allow_dead_target=False,
-                           clock=time.monotonic, sleep=time.sleep,
-                           lease_type=TimedKey):
-    """Pop 0-GCD Mana Gem when `should_use_mana_gem` approves and cooldown is ready."""
-    bar = action_bar or ActionBarConfig()
-    ok, reason = should_use_mana_gem(
-        state,
-        max_power=max_power,
-        is_multi_add=is_multi_add,
-        min_cast_mana=min_cast_mana,
-        action_bar=bar,
-        allow_dead_target=allow_dead_target,
-    )
-    if not ok or read is None or send is None:
-        return dict(submitted=False, succeeded=False, reason=reason, mp_delta=0, before=state, after=state)
-    cd_map = cooldowns if isinstance(cooldowns, dict) else {}
-    gem_ready_at = float(cd_map.get('mana_gem_ready_at', -1e9))
-    if clock() < gem_ready_at:
-        return dict(submitted=False, succeeded=False, reason='cooldown', mp_delta=0, before=state, after=state)
-    before_gem_mp = int(state.get('power', 0) or 0)
-    with lease_type(lambda down: send(bar.mana_gem_key, down), 0.06):
-        pass
-    sleep(0.10)
-    after = read()
-    after_gem_mp = int(after.get('power', 0) or 0)
-    succeeded = after_gem_mp > before_gem_mp
-    cd_map['mana_gem_ready_at'] = clock() + (float(bar.mana_gem_cooldown_s) if succeeded else 15.0)
-    return dict(
-        submitted=True,
-        succeeded=succeeded,
-        reason=reason,
-        mp_delta=after_gem_mp - before_gem_mp,
-        before=state,
-        after=after,
-    )
+from .combat_shields import (
+    should_cast_ice_barrier,
+    should_use_mana_gem,
+    try_emergency_mana_gem,
+)
 
 
 def ensure_ice_barrier(state, *, read, send, allowed, action_bar=None,
@@ -1098,24 +984,14 @@ def _has_multiple_live_attackers(state, guid, multiple, attacker_count=None, *, 
 
 def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_bounds=None,
                                prefer_heading_fn=None):
-    """Select the safe opposite/cleared-trail heading for 2/3-mob Nova + turn + Blink kiting."""
+    """Select the safe retreat/cleared-trail heading for 2/3-mob Nova + turn + Blink kiting."""
     xy_ratio = zone_xy_ratio(state.get('zone_hash'))
     if prefer_heading_fn is not None:
         pref_h = prefer_heading_fn(state)
         if pref_h is not None:
             pref_h = float(pref_h) % math.tau
-            if abs(angle_error(pref_h, float(combat_facing) % math.tau)) >= 1.05:
-                safe = True
-                if in_bounds is not None:
-                    px, py = xy(state)
-                    vx, vy = forward_vector(pref_h, xy_ratio)
-                    for d in (0.005, 0.011, 0.018):
-                        probe = dict(state, pos_x=px + vx * d, pos_y=py + vy * d)
-                        if _is_hard_danger(probe, in_bounds):
-                            safe = False
-                            break
-                if safe:
-                    return pref_h, 'prefer_retreat_anchor', None
+            if not _ray_hits_hard_danger(state, pref_h, in_bounds, xy_ratio=xy_ratio):
+                return pref_h, 'prefer_retreat_anchor', None
     if cleared_trail is not None and hasattr(cleared_trail, 'backtrack_candidate'):
         cand = cleared_trail.backtrack_candidate(
             state,
@@ -1263,7 +1139,7 @@ def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None
     if blink_ready:
         kite_mp_costs.append(bar.blink_min_mana + c_cfg.min_cast_mana)
     kite_direct_ok = bool(
-        not c_cfg.dense_mob_mode and kite_mp_costs
+        (not c_cfg.dense_mob_mode or int(remaining_attackers) <= 1) and kite_mp_costs
         and hp * 100 >= c_cfg.second_mob_kite_skill_min_hp_pct * max_hp
         and power >= max(c_cfg.second_mob_engage_min_mana, min(kite_mp_costs))
     )
@@ -1284,7 +1160,9 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
                        prefer_heading_fn=None,
                        action_bar=None, kite_run_s=0.55,
                        fallback_run_s=1.35, use_blink=True,
-                       require_nova=True,
+                       require_nova=True, primary_guid=None,
+                       randomize_kite_run=False,
+                       post_blink_run_range_s=None,
                        abort_fn=None, clock=time.monotonic,
                        sleep=time.sleep, lease_type=TimedKey):
     """Execute strict (Frost Nova ->) turn to cleared trail -> run (+ Blink) -> turn back kite step.
@@ -1305,6 +1183,8 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
         kite_anchor=None,
         blink=None,
         face_back_heading=None,
+        primary_guid=primary_guid,
+        target_switched=False,
     )
 
     if not running() or state.get('dead') or not state.get('combat'):
@@ -1419,8 +1299,13 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
         return True
 
     # Step 2b: Run a few steps along the cleared safe trail to open initial melee separation.
-    if kite_run_s > 0.05 and _kite_path_safe(state, kite_h, dists=(0.005,)):
-        with lease_type(lambda down: send(VK_W, down), kite_run_s) as lease:
+    eff_kite_run_s = (
+        random.uniform(0.50, 0.80)
+        if randomize_kite_run and kite_run_s > 0.05
+        else kite_run_s
+    )
+    if eff_kite_run_s > 0.05 and _kite_path_safe(state, kite_h, dists=(0.005,)):
+        with lease_type(lambda down: send(VK_W, down), eff_kite_run_s) as lease:
             while not lease.expired.wait(0.04):
                 state = read()
                 if not running() or state['dead'] or not state['combat']:
@@ -1452,22 +1337,67 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
                 require_known=False,
                 min_level=bar.blink_min_level,
             )):
-        b_res = try_hotkey_blink(
-            state,
-            read=read,
-            send=send,
-            allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
-            tracker=blink_tracker,
-            action_bar=bar,
-            clock=clock,
-            sleep=sleep,
-            lease_type=lease_type,
-        )
-        state = b_res['after']
+        # Retry Blink across a brief GCD window (e.g. Frost Nova 1.5s GCD collision)
+        # so healthy 2-mob fights actually Blink to safety instead of face-tanking.
+        b_res = None
+        blink_gcd_deadline = clock() + 1.35
+        for _blink_try in range(3):
+            b_res = try_hotkey_blink(
+                state,
+                read=read,
+                send=send,
+                allowed=lambda s: running() and not s['dead'] and not s['chat_open'] and not s['game_menu'],
+                tracker=blink_tracker,
+                action_bar=bar,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            state = b_res['after']
+            if b_res.get('succeeded') or not running() or state.get('dead') or not state.get('combat'):
+                break
+            if abort_fn is not None and abort_fn(state):
+                break
+            b_reason = str(b_res.get('reason') or '')
+            b_err = int(state.get('last_error_reason') or 0)
+            if (b_err == REASON_NOT_READY or 'not_ready' in b_reason or 'failed' in b_reason or 'cooldown' in b_reason) and clock() < blink_gcd_deadline:
+                if hasattr(blink_tracker, 'retry_after_mono'):
+                    blink_tracker.retry_after_mono = -1e9
+                sleep(0.25)
+                state = read()
+                if not running() or state.get('dead') or not state.get('combat'):
+                    break
+                if abort_fn is not None and abort_fn(state):
+                    break
+                if abs(angle_error(kite_h, state.get('facing', 0.0) % math.tau)) > 0.26:
+                    break
+                if not _kite_path_safe(state, kite_h, dists=(0.005, 0.011)):
+                    break
+                continue
+            break
         rec['blink'] = b_res
-        if b_res.get('succeeded'):
+        if b_res and b_res.get('succeeded'):
             blinked = True
             rec['steps'].append('blink_cleared_trail')
+            # Optional bounded post-Blink step (e.g. 0.40-0.60s random) before turning 180 back,
+            # keeping distance inside Frostbolt's 36yd range.
+            if (post_blink_run_range_s is not None
+                    and running() and not state.get('dead') and state.get('combat')
+                    and (abort_fn is None or not abort_fn(state))
+                    and _kite_path_safe(state, kite_h, dists=(0.005,))):
+                pb_lo, pb_hi = post_blink_run_range_s
+                pb_s = random.uniform(float(pb_lo), float(pb_hi))
+                with lease_type(lambda down: send(VK_W, down), pb_s) as pb_lease:
+                    while not pb_lease.expired.wait(0.04):
+                        state = read()
+                        if not running() or state['dead'] or not state['combat']:
+                            break
+                        if abort_fn is not None and abort_fn(state):
+                            break
+                        if not _kite_path_safe(state, kite_h, dists=(0.005,)):
+                            break
+                rec['steps'].append('post_blink_run')
+                state = read()
 
     # If Blink was on CD or unavailable, extend the safe run slightly while Frost Nova holds the mobs.
     if (not blinked
@@ -1522,6 +1452,9 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
         return False, 'turn_to_target_unconfirmed', read(), rec
     state = confirmed_back
     rec['steps'].append('turn_to_target')
+    if primary_guid and state.get('target_guid') != primary_guid and not state.get('target_dead'):
+        rec['target_switched'] = True
+        rec['post_kite_target_guid'] = state.get('target_guid')
     if not require_nova and not blinked:
         return False, 'blink_failed', state, rec
     return True, ('blink_kited' if not require_nova else 'kited'), state, rec
@@ -1660,6 +1593,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     two_mob_close_steps = 0
     oor_total_close_steps = 0
     second_mob_execute_committed = False
+    execute_kite_used = False
     outcome = 'completed'
     defense_result = None
 
@@ -1730,8 +1664,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     def _primary_down(t):
         return bool(
             t.get('target_dead')
-            or t.get('target_guid') != guid
             or _xp_gained_now(t)
+            or (not t.get('combat') and t.get('target_guid') != guid)
         )
 
     need_loop_read = True
@@ -1759,8 +1693,9 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             _tm_dist = float(state.get('target_distance', 0.0) or 0.0)
             _tm_hp = int(state.get('health', 0) or 0)
             _tm_max_hp = int(state.get('max_health', 0) or 0)
-            _tm_hp_not_dropped = _tm_hp >= initial_player_hp
-            _tm_hp_not_wounded = (_tm_max_hp <= 0) or (_tm_hp * 100 >= _tm_max_hp * 85)
+            _tm_hp_drop = max(0, initial_player_hp - _tm_hp)
+            _tm_heavy_drop_thresh = max(120, int(_tm_max_hp * 0.08))
+            _tm_no_heavy_hp_drop = _tm_hp_drop < _tm_heavy_drop_thresh
             _tm_barrier_intact = (not seen_ice_barrier) or bool(state.get('ice_barrier'))
             _tm_att_ser = int(state.get('attacker_serial', 0) or 0)
             _tm_att_fresh = (
@@ -1769,12 +1704,30 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 and (state.get('game_ms', 0) - state.get('attacker_at', 0)) % (1 << 32) <= 2200
             )
             _tm_unhit = (
-                _tm_hp_not_dropped
-                and _tm_hp_not_wounded
+                _tm_no_heavy_hp_drop
                 and _tm_barrier_intact
                 and not _tm_att_fresh
             )
-            _tm_still_ranged = (_tm_dist > 12.0) and _tm_unhit
+            _tm_fb_rng = state.get('fire_blast_in_range')
+            _tm_fb_far = (
+                isinstance(_tm_fb_rng, int)
+                and not isinstance(_tm_fb_rng, bool)
+                and _tm_fb_rng == 0
+                and not _tm_att_fresh
+                and _tm_barrier_intact
+            )
+            _tm_primary_hit = bool(
+                _tm_att_fresh and state.get('attacker_guid') == guid
+            )
+            _tm_two_bolts = bool(
+                int(ctx.skill_counts.get('frostbolt_started', 0) or 0) >= 2
+            )
+            _tm_wait_for_primary = bool(
+                _tm_fb_far
+                and not _tm_primary_hit
+                and not _tm_two_bolts
+            )
+            _tm_still_ranged = ((_tm_dist > 12.0) and _tm_unhit) or _tm_wait_for_primary
             # > max_adds_to_fight (default 3+ mobs):
             # - Default (three_add_nova_kill_one_then_retreat=False): NEVER hard-fight -> immediate safe retreat!
             # - When three_add_nova_kill_one_then_retreat=True and total_mobs <= three_add_max_attackers (default 3):
@@ -1802,8 +1755,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                                state, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell))):
                     t_hp = int(state.get('target_health') or 0)
                     t_max = int(state.get('target_max_health') or 0)
-                    if (_three_add_hp_safe_to_start(state)
-                            and t_max > 0 and t_hp * 100 <= 50 * t_max):
+                    p_hp = int(state.get('health') or 0)
+                    p_max = int(state.get('max_health') or 0)
+                    hp_50_ok = bool(p_max > 0 and p_hp * 100 >= 50 * p_max)
+                    if (total_mobs == 3
+                            and hp_50_ok
+                            and _three_add_hp_safe_to_start(state)
+                            and t_max > 0 and t_hp * 100 <= 65 * t_max):
                         three_add_kill_one_active = True
                     else:
                         outcome = defense_result = 'multiple_attackers_3plus'
@@ -1901,6 +1859,21 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 pass
             elif (enable_two_mob_kite
                   and c_cfg.enable_two_mob_kite
+                  and c_cfg.three_add_continue_if_healthy
+                  and ctx.two_mob_kite_used
+                  and total_mobs is not None
+                  and 2 <= total_mobs <= max_adds
+                  and not _below_retreat(state)
+                  and state.get('power', 0) >= min_cast_mp
+                  and int(state.get('target_class') or 0) in (1, 5)
+                  and state.get('target_name_hash') not in _HIGH_THREAT_NAME_HASHES
+                  and (int(state.get('level') or 0) <= 0
+                       or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + c_cfg.effective_ambush_level_delta())):
+                # Option B post-kill continuation: kite/blink cap already spent (`dense_mob_combat_kite_used`),
+                # stand-burst the remaining <=2 adds in place without casting a duplicate kite Blink.
+                two_mob_burst_active = True
+            elif (enable_two_mob_kite
+                  and c_cfg.enable_two_mob_kite
                   and c_cfg.kite_nova_enabled
                   and total_mobs is not None
                   and 2 <= total_mobs <= max_adds
@@ -1950,11 +1923,15 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     blink_tracker=combat_blink_tracker,
                     cleared_trail=cleared_trail,
                     in_bounds=in_bounds,
+                    prefer_heading_fn=kite_heading_fn,
                     action_bar=bar,
                     kite_run_s=c_cfg.kite_run_s,
                     fallback_run_s=c_cfg.kite_fallback_run_s,
                     use_blink=c_cfg.kite_blink_enabled,
                     require_nova=True,
+                    primary_guid=guid,
+                    randomize_kite_run=True,
+                    post_blink_run_range_s=(0.40, 0.60),
                     abort_fn=_abort_two_mob,
                     clock=clock,
                     sleep=sleep,
@@ -2321,15 +2298,73 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         or (saw_combat and not state['combat'])
                         or (not two_mob_burst_active and multiple(state, guid))):
                     continue
+            # Healthy single-mob in-combat OOR wait (e.g. second mob still frozen for up to 8s
+            # after our own Frost Nova + Blink under disable_chase=True): wait up to 12.0s in place
+            # (breaking instantly on spell_range==1, out_of_combat, add, or low HP) instead of
+            # fleeing 130-240 yd at 95% HP!
+            if ((c_cfg.dense_mob_mode or kite_mode)
+                    and state['combat']
+                    and not state['dead']
+                    and running()
+                    and not _effective_below_retreat(state)
+                    and (two_mob_burst_active or not multiple(state, guid))
+                    and state['target_guid'] == guid
+                    and not state['target_dead']
+                    and state.get('target_attackable', True)):
+                oor_wait_until = min(ctx.finish_deadline or ctx.deadline, clock() + 12.0)
+                while running() and clock() < oor_wait_until:
+                    sleep(0.10)
+                    state = read()
+                    if state['combat']:
+                        saw_combat = True
+                    if (state['dead'] or not running()
+                            or not state['combat']
+                            or _primary_down(state)
+                            or _effective_below_retreat(state)
+                            or (not two_mob_burst_active and multiple(state, guid))
+                            or state['spell_range'] == 1):
+                        break
+                if state['spell_range'] == 1:
+                    ctx.skill_counts['out_of_range_recoveries'] += 1
+                    continue
+                if not state['combat'] and not state['dead']:
+                    outcome = 'out_of_combat'
+                    break
+                if _effective_below_retreat(state):
+                    outcome = defense_result = 'low_health_or_budget'
+                    break
+                if (state['dead'] or not running()
+                        or _primary_down(state)
+                        or (not two_mob_burst_active and multiple(state, guid))):
+                    continue
             outcome = defense_result = 'out_of_range'
             break
-        if not two_mob_burst_active and state['combat'] and attacker_binding(state) not in (guid, None):
+        _healthy_two_mob_fight = bool(
+            enable_two_mob_kite
+            and not _effective_below_retreat(state)
+            and (_live_attacker_count(state, guid) or 0) <= max_adds
+        )
+        if (not two_mob_burst_active
+                and not _healthy_two_mob_fight
+                and state['combat']
+                and attacker_binding(state) not in (guid, None)):
             outcome = defense_result = 'attacker_changed'
             break
         if state['target_guid'] != guid or state['target_dead']:
-            if two_mob_burst_active:
+            if two_mob_burst_active and _primary_down(state):
                 outcome = _mark_primary_killed_outcome(state)
                 break
+            if (state['combat']
+                    and not state['target_dead']
+                    and state.get('target_guid', ZERO) != ZERO
+                    and state.get('target_attackable')
+                    and (two_mob_burst_active or _healthy_two_mob_fight)):
+                # Target switched to another living attackable mob (e.g. Mob B while Mob A is still alive):
+                # re-bind `guid` instead of falsely declaring Mob A dead or retreating!
+                guid = state['target_guid']
+                ctx.guid = guid
+                ctx.last_target_hp = int(state.get('target_health') or 0)
+                continue
             if state['combat']:
                 sleep(0.20)
                 state = read()
@@ -2512,6 +2547,108 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 )
             )
             if not can_finish_execute:
+                if (low_hp_boundary
+                        and not execute_kite_used
+                        and not two_mob_burst_active
+                        and not multiple(state, guid)):
+                    from .execute_kite import run_execute_kite, should_trigger_execute_kite
+                    _ib_avail = bool(
+                        bar.ice_barrier_key is not None
+                        and not state.get('ice_barrier')
+                        and state.get('power', 0) >= int(getattr(bar, 'ice_barrier_min_mana', 305))
+                    )
+                    _ms_avail = bool(
+                        getattr(bar, 'mana_shield_key', None) is not None
+                        and not state.get('mana_shield')
+                        and state.get('power', 0) >= 180
+                    )
+                    _ek_dec = should_trigger_execute_kite(
+                        state,
+                        guid,
+                        multiple=multiple(state, guid),
+                        observed_hit=ctx.observed_hit,
+                        already_used=execute_kite_used,
+                        ice_barrier_available=_ib_avail,
+                        mana_shield_available=_ms_avail,
+                    )
+                    if _ek_dec.should_kite:
+                        execute_kite_used = True
+                        def _ek_nova(s):
+                            if not combat_nova_tracker.ready(s, clock(), min_mana=bar.nova_min_mana, spell_id=bar.frost_nova_spell):
+                                return False, s
+                            nr = try_hotkey_nova(
+                                s, read=read, send=send,
+                                allowed=lambda t: running() and not t['dead'] and not t['chat_open'] and not t['game_menu'],
+                                tracker=combat_nova_tracker, action_bar=bar,
+                                clock=clock, sleep=sleep, lease_type=lease_type,
+                            )
+                            return bool(nr.get('succeeded')), nr.get('after', s)
+                        def _ek_blink(s):
+                            ok_b, _r_b, s_b, _rec_b = _execute_kite_step(
+                                s, s.get('facing', 0.0),
+                                read=read, send=send, running=running,
+                                nova_tracker=combat_nova_tracker, blink_tracker=combat_blink_tracker,
+                                cleared_trail=cleared_trail, in_bounds=in_bounds,
+                                prefer_heading_fn=kite_heading_fn, action_bar=bar,
+                                kite_run_s=0.45, fallback_run_s=0.85,
+                                use_blink=c_cfg.kite_blink_enabled, require_nova=False,
+                                primary_guid=guid, post_blink_run_range_s=(0.25, 0.45),
+                                abort_fn=lambda t: multiple(t, guid),
+                                clock=clock, sleep=sleep, lease_type=lease_type,
+                            )
+                            return bool(ok_b), s_b
+                        def _ek_ib(s):
+                            if not _ib_avail:
+                                return False, s
+                            r_ib = ensure_ice_barrier(
+                                s, read=read, send=send,
+                                allowed=lambda t: running() and not t['dead'] and not t['chat_open'] and not t['game_menu'],
+                                action_bar=bar, allow_in_combat=True,
+                                clock=clock, sleep=sleep, lease_type=lease_type,
+                            )
+                            return bool(r_ib.get('succeeded')), r_ib.get('after', s)
+                        def _ek_fb(s):
+                            if s.get('spell_range') != 1:
+                                return False, s
+                            res_f, s_f = cast_spell_guarded(
+                                bar.frostbolt_key, bar.frostbolt_spell, guid,
+                                read=read, send=send,
+                                can_cast=lambda t: running() and not t['dead'] and not multiple(t, guid) and t.get('target_guid') == guid,
+                                initial_state=s,
+                                clock=clock, sleep=sleep, lease_type=lease_type,
+                            )
+                            if res_f == 'started':
+                                cast_wait_end = clock() + 2.9
+                                while running() and clock() < cast_wait_end:
+                                    sleep(0.05)
+                                    s_f = read()
+                                    if (s_f.get('dead')
+                                            or not s_f.get('combat')
+                                            or s_f.get('target_dead')
+                                            or s_f.get('target_guid') != guid
+                                            or multiple(s_f, guid)
+                                            or not s_f.get('casting')):
+                                        break
+                            return res_f in ('started', 'succeeded'), s_f
+                        def _ek_fblast(s):
+                            if bar.fire_blast_key is None or s.get('fire_blast_in_range') == 0:
+                                return False, s
+                            r_fb, s_fb = try_hotkey_fire_blast(
+                                s, guid, read=read, send=send,
+                                can_cast=lambda t: running() and not t['dead'] and t.get('target_guid') == guid,
+                                action_bar=bar, clock=clock, sleep=sleep, lease_type=lease_type,
+                            )
+                            return r_fb == 'succeeded', s_fb
+                        ek_out, state, ek_rec = run_execute_kite(
+                            state, guid, read=read, running=running, multiple=multiple,
+                            cast_nova=_ek_nova, kite_blink=_ek_blink,
+                            cast_ice_barrier=_ek_ib, cast_frostbolt=_ek_fb, cast_fire_blast=_ek_fblast,
+                            clock=clock,
+                        )
+                        ctx.casts.append(dict(spell='execute_kite', result=ek_out, **ek_rec))
+                        if ek_out == 'killed':
+                            outcome = 'target_dead_or_gone'
+                            break
                 outcome = defense_result = 'low_health_or_budget'
                 break
 
@@ -2744,11 +2881,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     blink_tracker=combat_blink_tracker,
                     cleared_trail=cleared_trail,
                     in_bounds=in_bounds,
+                    prefer_heading_fn=kite_heading_fn,
                     action_bar=bar,
                     kite_run_s=(c_cfg.kite_run_s if nova_can_kite else 0.0),
                     fallback_run_s=(c_cfg.kite_fallback_run_s if nova_can_kite else 0.0),
                     use_blink=c_cfg.kite_blink_enabled,
                     require_nova=nova_can_kite,
+                    primary_guid=guid,
                     abort_fn=lambda s: _effective_below_retreat(s) or multiple(s, guid),
                     clock=clock,
                     sleep=sleep,
@@ -3076,16 +3215,30 @@ def _melee_threat_for_nova(cur_state, start_hp, *, melee_dist=10.0, target_guid=
 
     If valid `target_distance` (`0 < dist < 500`) is reported, NEVER fire Nova when
     `dist > melee_dist` (prevents empty Nova at 20-30 yd on ranged spit/poison/bleed ticks).
+    When `target_distance` is unknown/sentinel (`<= 0` or `>= 500`, e.g. 6552.6 in 3.3.5a),
+    require either a fresh direct combat-log attack (`attacker_guid != ZERO`,
+    `attacker_serial > 0`, age `<= 2500ms`, respecting `target_guid`) or a heavy HP drop
+    (`start_hp - health >= max(150, int(max_health * 0.10))`) so small poison/disease DoT
+    ticks never trigger an empty Frost Nova.
     """
     dist = float(cur_state.get('target_distance', 0) or 0)
     if 0.0 < dist < 500.0:
         return dist <= melee_dist
-    if cur_state.get('health', 0) < start_hp:
-        atk_guid = cur_state.get('attacker_guid')
-        # Guard against leftover bleed/DoT ticks from a previous dead mob firing Nova at 30yd range.
-        if target_guid and atk_guid and atk_guid != '0x0000000000000000' and atk_guid != target_guid:
-            return False
+    atk_guid = cur_state.get('attacker_guid')
+    # Guard against leftover bleed/DoT ticks from a previous dead mob firing Nova at 30yd range.
+    if target_guid and atk_guid and atk_guid != ZERO and atk_guid != target_guid:
+        return False
+    atk_ser = int(cur_state.get('attacker_serial', 0) or 0)
+    if (atk_guid and atk_guid != ZERO
+            and atk_ser > 0
+            and (int(cur_state.get('game_ms', 0) or 0) - int(cur_state.get('attacker_at', 0) or 0)) % (1 << 32) <= 2500):
         return True
+    cur_hp = int(cur_state.get('health', 0) or 0)
+    base_hp = int(start_hp or 0)
+    if cur_hp < base_hp:
+        max_hp = int(cur_state.get('max_health', 0) or 0)
+        heavy_drop_thresh = max(150, int(max_hp * 0.10))
+        return (base_hp - cur_hp) >= heavy_drop_thresh
     return False
 
 
@@ -5402,6 +5555,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   recently_killed_guids=None,
                   nav3d=None, retreat_goal_world=None,
                   escape_paths=None,
+                  budget_s=None,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
 
@@ -5429,33 +5583,80 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
     fast_binding = [None]
 
     def acquire(s):
-        acquired = acquire_wilderness_attacker(
-            s,
-            read=read,
-            send=send,
-            running=running,
-            multiple=multiple,
-            hover_guid=hover_guid,
-            select_hovered=select_hovered,
-            budget=3.6,
-            rear_turn=True,
-            retreat_low_hp_pct=eff_acq_hp_pct,
-            attacker_count=attacker_count,
-            enable_two_mob_kite=enable_two_mob_kite,
-            combat_config=c_cfg,
-            max_hp_cap=max_hp_cap,
-            max_level_delta=max_level_delta,
-            target_max_hp=target_max_hp,
-            recently_killed_guids=recently_killed_guids,
-            clock=clock,
-            sleep=sleep,
-            lease_type=lease_type,
-        )
-        _, guid, reason = acquired
+        def _run_acq(cur_s, budget_s=3.6):
+            return acquire_wilderness_attacker(
+                cur_s,
+                read=read,
+                send=send,
+                running=running,
+                multiple=multiple,
+                hover_guid=hover_guid,
+                select_hovered=select_hovered,
+                budget=budget_s,
+                rear_turn=True,
+                retreat_low_hp_pct=eff_acq_hp_pct,
+                attacker_count=attacker_count,
+                enable_two_mob_kite=enable_two_mob_kite,
+                combat_config=c_cfg,
+                max_hp_cap=max_hp_cap,
+                max_level_delta=max_level_delta,
+                target_max_hp=target_max_hp,
+                recently_killed_guids=recently_killed_guids,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+        acquired = _run_acq(s, 3.6)
+        s_post, guid, reason = acquired
+        # If healthy and still in combat after `binding_timeout` (e.g. mob briefly out of range),
+        # wait up to 3.5s for the mob to close in and retry binding once instead of fleeing at full HP.
+        if (reason == 'binding_timeout'
+                and running()
+                and s_post.get('combat')
+                and not s_post.get('dead')
+                and not is_below_retreat_health(s_post, eff_acq_hp_pct)):
+            wait_end = clock() + 3.5
+            prev_ser = int(s_post.get('attacker_serial') or 0)
+            while running() and clock() < wait_end:
+                sleep(0.15)
+                s_post = read()
+                if (s_post.get('dead')
+                        or not s_post.get('combat')
+                        or is_below_retreat_health(s_post, eff_acq_hp_pct)):
+                    break
+                cur_ser = int(s_post.get('attacker_serial') or 0)
+                if cur_ser > prev_ser and s_post.get('attacker_guid') not in (None, '', ZERO_GUID):
+                    break
+                if s_post.get('target_exists') and not s_post.get('target_dead') and s_post.get('spell_range') == 1:
+                    break
+            if running() and s_post.get('combat') and not s_post.get('dead') and not is_below_retreat_health(s_post, eff_acq_hp_pct):
+                acquired = _run_acq(s_post, 2.8)
+                _, guid, reason = acquired
         fast_binding[0] = guid if (guid and str(reason or '').startswith('attacker_bound')) else None
         return acquired
 
     last_fight = [None]
+
+    def _ambush_kite_heading_fn(cur_s):
+        if escape_paths:
+            try:
+                ep_fn, ep_info, _ep_tracker = _plan_escape_paths_3d(
+                    cur_s,
+                    nav3d=nav3d,
+                    escape_paths=escape_paths,
+                    base_heading_fn=heading_fn,
+                    in_bounds=in_bounds,
+                    retreat_config=r_cfg,
+                )
+                if ep_fn is not None and (ep_info or {}).get('used'):
+                    ep_h = ep_fn(cur_s)
+                    if ep_h is not None:
+                        return ep_h
+            except Exception:
+                pass
+        return heading_fn(cur_s) if heading_fn is not None else None
+
+    eff_kite_heading_fn = _ambush_kite_heading_fn if (escape_paths or heading_fn is not None) else None
 
     def fight_fn(s, guid):
         res = engage_single_target(
@@ -5475,13 +5676,14 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             attacker_count=attacker_count,
             cleared_trail=cleared_trail,
             in_bounds=in_bounds,
-            kite_heading_fn=heading_fn if c_cfg.three_add_nova_kill_one_then_retreat else None,
+            kite_heading_fn=eff_kite_heading_fn,
             enable_two_mob_kite=enable_two_mob_kite,
             kite_mode=kite_mode,
             combat_config=c_cfg,
             retreat_config=r_cfg,
             session_cooldowns=session_cooldowns,
             recently_killed_guids=recently_killed_guids,
+            **({'budget_s': float(budget_s)} if budget_s is not None else {}),
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,
@@ -5554,9 +5756,14 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
         ),
         defer_retreat=lambda _s: bool(
             enable_two_mob_kite
-            and not kite_mode
             and last_fight[0] is not None
-            and getattr(last_fight[0], 'outcome', None) in ('two_mob_primary_killed', 'multi_harvest_kill')
+            and (
+                getattr(last_fight[0], 'outcome', None) in ('two_mob_primary_killed', 'multi_harvest_kill')
+                or (
+                    c_cfg.three_add_continue_if_healthy
+                    and getattr(last_fight[0], 'outcome', None) == 'three_add_primary_killed'
+                )
+            )
         ),
     )
     out['origin'] = origin
