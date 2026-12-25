@@ -112,7 +112,7 @@ DEFAULT_TRAINER_TRAIN_BTN_CANDIDATES = (
 )
 UIPARENT_TRAINER_CLOSE = (340, 127)
 
-# Safe world scan grids (all y <= 600 so cursor stays strictly above telemetry strip raw_y 286..318).
+# Safe world scan grids (all y <= 600; telemetry strips now sit at TOP center raw_y 806..843).
 # At (.4140,.6572) facing 1.10 (NW), Kurran Steele stands near screen center (960, 520).
 KURRAN_SCAN_POINTS = (
     (960, 520), (1020, 520), (900, 520), (960, 460),
@@ -871,14 +871,17 @@ def repair_and_audit_at_merchant(runtime, *, npc_name='Kurran Steele',
     before_state = inter['state']
     rec['money_before'] = before_state.get('money', 0)
 
-    # Read-only merchant & repair cost check.
-    q_cost = send_chat_command(
-        runtime,
-        '/run print("MCHK",MerchantFrame:IsShown(),UnitName("npc"),CanMerchantRepair(),GetRepairAllCost(),GetMoney())',
-        wait_after_s=0.35,
-    )
-    rec['audit_queries'].append(dict(kind='merchant_check', ok=q_cost['ok']))
-    runtime.io.capture(runtime.telemetry.capture, 'merchant_check.png')
+    # Read-only merchant & repair cost check (skipped under zero-chat mode).
+    if not is_chat_typing_disabled():
+        q_cost = send_chat_command(
+            runtime,
+            '/run print("MCHK",MerchantFrame:IsShown(),UnitName("npc"),CanMerchantRepair(),GetRepairAllCost(),GetMoney())',
+            wait_after_s=0.35,
+        )
+        rec['audit_queries'].append(dict(kind='merchant_check', ok=q_cost['ok']))
+        runtime.io.capture(runtime.telemetry.capture, 'merchant_check.png')
+    else:
+        rec['audit_queries'].append(dict(kind='merchant_check', skipped='zero_chat'))
 
     # Click verified MerchantRepairAllButton (top-edge target (149, 491) -> screen y=629, raw_y=320.7,
     # keeping cursor gauntlet cleanly above the y=664..672 telemetry strip).
@@ -901,31 +904,34 @@ def repair_and_audit_at_merchant(runtime, *, npc_name='Kurran Steele',
     rec['repair_cost_delta'] = rec['money_before'] - rec['money_after_repair']
     runtime.io.capture(runtime.telemetry.capture, 'merchant_repaired.png')
 
-    # Read-only durability + Action Bar 1..8 rank + bag contents audit (all <=215 chars).
-    q_dur = send_chat_command(
-        runtime,
-        '/run local t={};for s=1,19 do local c,m=GetInventoryItemDurability(s);if m then t[#t+1]=s..":"..c.."/"..m end end;print("DUR",table.concat(t," "))',
-        wait_after_s=0.35,
-    )
-    rec['audit_queries'].append(dict(kind='durability', ok=q_dur['ok']))
-    runtime.io.capture(runtime.telemetry.capture, 'audit_durability.png')
-
-    q_bar = send_chat_command(
-        runtime,
-        '/run local b={};for s=1,8 do local t,i=GetActionInfo(s);local n,r="","";if t=="spell" then n,r=GetSpellName(i,"spell") end;b[s]=s..":"..(n or "").."("..(r or "")..")" end;print("BAR",table.concat(b,"|"))',
-        wait_after_s=0.35,
-    )
-    rec['audit_queries'].append(dict(kind='action_bar_1_8', ok=q_bar['ok']))
-    runtime.io.capture(runtime.telemetry.capture, 'audit_action_bar.png')
-
-    for bag_idx in range(5):
-        q_bag = send_chat_command(
+    # Read-only durability + Action Bar 1..8 rank + bag contents audit (skipped under zero-chat mode).
+    if not is_chat_typing_disabled():
+        q_dur = send_chat_command(
             runtime,
-            f'/run local t={{}};for s=1,16 do local l=GetContainerItemLink({bag_idx},s);if l then local _,_,q=GetItemInfo(l);t[#t+1]=s.."q"..(q or 0).."#"..(l:match("item:(%d+)") or 0) end end;print("B{bag_idx}",table.concat(t," "))',
+            '/run local t={};for s=1,19 do local c,m=GetInventoryItemDurability(s);if m then t[#t+1]=s..":"..c.."/"..m end end;print("DUR",table.concat(t," "))',
             wait_after_s=0.35,
         )
-        rec['audit_queries'].append(dict(kind=f'bag_{bag_idx}', ok=q_bag['ok']))
-        runtime.io.capture(runtime.telemetry.capture, f'audit_bag_{bag_idx}.png')
+        rec['audit_queries'].append(dict(kind='durability', ok=q_dur['ok']))
+        runtime.io.capture(runtime.telemetry.capture, 'audit_durability.png')
+
+        q_bar = send_chat_command(
+            runtime,
+            '/run local b={};for s=1,8 do local t,i=GetActionInfo(s);local n,r="","";if t=="spell" then n,r=GetSpellName(i,"spell") end;b[s]=s..":"..(n or "").."("..(r or "")..")" end;print("BAR",table.concat(b,"|"))',
+            wait_after_s=0.35,
+        )
+        rec['audit_queries'].append(dict(kind='action_bar_1_8', ok=q_bar['ok']))
+        runtime.io.capture(runtime.telemetry.capture, 'audit_action_bar.png')
+
+        for bag_idx in range(5):
+            q_bag = send_chat_command(
+                runtime,
+                f'/run local t={{}};for s=1,16 do local l=GetContainerItemLink({bag_idx},s);if l then local _,_,q=GetItemInfo(l);t[#t+1]=s.."q"..(q or 0).."#"..(l:match("item:(%d+)") or 0) end end;print("B{bag_idx}",table.concat(t," "))',
+                wait_after_s=0.35,
+            )
+            rec['audit_queries'].append(dict(kind=f'bag_{bag_idx}', ok=q_bag['ok']))
+            runtime.io.capture(runtime.telemetry.capture, f'audit_bag_{bag_idx}.png')
+    else:
+        rec['audit_queries'].append(dict(kind='post_repair_audit', skipped='zero_chat'))
 
     if close_after:
         rec['close'] = click_named_button(runtime, UIPARENT_MERCHANT_CLOSE, 'MerchantFrameCloseButton', budget=4.5)
@@ -1285,14 +1291,17 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
         rec['final'] = _read_advancing(runtime)
         return rec
 
-    # Read-only print of all currently available spells at the trainer (<=220 chars).
-    q_avail = send_chat_command(
-        runtime,
-        '/run local t={};for i=1,GetNumTrainerServices() do local n,r,s=GetTrainerServiceInfo(i);if s=="available" then t[#t+1]=i..":"..n.."("..(r or "")..")" end end;print("AVAIL",#t,table.concat(t,"|"))',
-        wait_after_s=0.35,
-    )
-    rec['queries'].append(dict(kind='avail_before', ok=q_avail['ok']))
-    runtime.io.capture(runtime.telemetry.capture, 'trainer_avail_before.png')
+    # Read-only print of all currently available spells at the trainer (skipped under zero-chat mode).
+    if not is_chat_typing_disabled():
+        q_avail = send_chat_command(
+            runtime,
+            '/run local t={};for i=1,GetNumTrainerServices() do local n,r,s=GetTrainerServiceInfo(i);if s=="available" then t[#t+1]=i..":"..n.."("..(r or "")..")" end end;print("AVAIL",#t,table.concat(t,"|"))',
+            wait_after_s=0.35,
+        )
+        rec['queries'].append(dict(kind='avail_before', ok=q_avail['ok']))
+        runtime.io.capture(runtime.telemetry.capture, 'trainer_avail_before.png')
+    else:
+        rec['queries'].append(dict(kind='avail_before', skipped='zero_chat'))
 
     # Hide unavailable (red) trainer services via the standard Filter dropdown so all
     # available spells across every school (Arcane / Fire / Frost) rise under Skill1..N.
@@ -1328,22 +1337,25 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
     rec['spells_trained'] = spells_trained
     rec['school_switches'] = school_switches
 
-    # Read-only verification of remaining available spells and Action Bar 1..8 (<=255 chars each).
-    q_after = send_chat_command(
-        runtime,
-        '/run local a={};for i=1,GetNumTrainerServices() do local n,r,s=GetTrainerServiceInfo(i);if s=="available" then a[#a+1]=n.."("..(r or "")..")" end end;print("REM",#a,table.concat(a,","))',
-        wait_after_s=0.35,
-    )
-    rec['queries'].append(dict(kind='avail_after', ok=q_after['ok']))
-    runtime.io.capture(runtime.telemetry.capture, 'trainer_avail_after.png')
+    # Read-only verification of remaining available spells and Action Bar 1..8 (skipped under zero-chat mode).
+    if not is_chat_typing_disabled():
+        q_after = send_chat_command(
+            runtime,
+            '/run local a={};for i=1,GetNumTrainerServices() do local n,r,s=GetTrainerServiceInfo(i);if s=="available" then a[#a+1]=n.."("..(r or "")..")" end end;print("REM",#a,table.concat(a,","))',
+            wait_after_s=0.35,
+        )
+        rec['queries'].append(dict(kind='avail_after', ok=q_after['ok']))
+        runtime.io.capture(runtime.telemetry.capture, 'trainer_avail_after.png')
 
-    q_bar = send_chat_command(
-        runtime,
-        '/run local b={};for s=1,8 do local t,i=GetActionInfo(s);local n,r="","";if t=="spell" then n,r=GetSpellName(i,"spell") end;b[s]=s..":"..(n or "").."("..(r or "")..")" end;print("BAR",table.concat(b,"|"))',
-        wait_after_s=0.35,
-    )
-    rec['queries'].append(dict(kind='action_bar_1_8', ok=q_bar['ok']))
-    runtime.io.capture(runtime.telemetry.capture, 'trainer_action_bar.png')
+        q_bar = send_chat_command(
+            runtime,
+            '/run local b={};for s=1,8 do local t,i=GetActionInfo(s);local n,r="","";if t=="spell" then n,r=GetSpellName(i,"spell") end;b[s]=s..":"..(n or "").."("..(r or "")..")" end;print("BAR",table.concat(b,"|"))',
+            wait_after_s=0.35,
+        )
+        rec['queries'].append(dict(kind='action_bar_1_8', ok=q_bar['ok']))
+        runtime.io.capture(runtime.telemetry.capture, 'trainer_action_bar.png')
+    else:
+        rec['queries'].append(dict(kind='post_train_audit', skipped='zero_chat'))
 
     if close_after:
         rec['close'] = click_named_button(runtime, UIPARENT_TRAINER_CLOSE, 'ClassTrainerFrameCloseButton', budget=4.5)

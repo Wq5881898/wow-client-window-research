@@ -132,9 +132,9 @@ def reset_cursor_to_viewport(*, read, move_rel, active, max_pulses=10,
     return is_cursor_in_bounds(state), state, trace
 
 
-# Raw UI Y band where the rendered cursor gauntlet occludes the 7px telemetry strip
-# (strip sits at screen y=664..672 -> raw_y=290..296; cursor extends ~30px downward -> raw_y 286..318).
-TELEMETRY_STRIP_AVOID_Y = (286.0, 318.0)
+# Raw UI Y band where the cursor gauntlet can occlude the top telemetry strips
+# (WowProbeTown sits at TOP -8, WowProbeLive sits at TOP -24 -> raw_y ~814..843 on 1080p ui_height=843).
+TELEMETRY_STRIP_AVOID_Y = (806.0, 843.0)
 
 
 def _cursor_on_avoid_strip(state, ty, avoid_y_band):

@@ -15806,7 +15806,7 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
     def test_aim_ui_point_skips_early_focus_inside_avoid_y_band_and_escalates_zero_motion(self):
         from wowclient.cursor import aim_ui_point
 
-        pos = [206.0, 294.0]  # Starts inside TELEMETRY_STRIP_AVOID_Y (286..318)
+        pos = [206.0, 294.0]  # Starts inside avoid_y_band (286..318)
         seq = [1]
         now = [0.0]
         moves = []
@@ -15836,6 +15836,7 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
             move_rel=move_rel,
             active=lambda: True,
             focus_check=lambda s: s.get('mouse_focus_hash') == 26794,
+            avoid_y_band=(286.0, 318.0),
             tolerance=3.5,
             max_steps=16,
             budget=5.0,

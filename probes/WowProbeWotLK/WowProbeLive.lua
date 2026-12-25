@@ -1,21 +1,23 @@
 -- Read-only live telemetry. No targeting, casting, movement or interaction.
--- The panel sits at the bottom right: the top left corner is used by the
--- target frame, by unit nameplates and by the resurrection NPC menu.
-local frame = CreateFrame("Frame", "WowProbeLiveFrame", UIParent)
-frame:SetFrameStrata("TOOLTIP")
-frame:EnableMouse(false)
-frame:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", 20, 260)
-frame:SetWidth(600)
-frame:SetHeight(65)
-local text = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-text:SetPoint("TOPLEFT", 0, -18)
-text:SetJustifyH("LEFT")
-
+-- Positioned at TOP center directly beneath WowProbeTown (TOP, 0, -8) so the
+-- chat frame and central 3D viewport stay unobstructed.
 local CELL = 5
 local PROTOCOL = 22
 local QUEUE = 4
 local DATA_BYTES = 225
 local CELLS = 3 + DATA_BYTES + 1
+
+local frame = CreateFrame("Frame", "WowProbeLiveFrame", UIParent)
+frame:SetFrameStrata("TOOLTIP")
+frame:EnableMouse(false)
+frame:SetPoint("TOP", UIParent, "TOP", 0, -24)
+frame:SetWidth(CELLS * CELL)
+frame:SetHeight(CELL)
+local text = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+text:SetPoint("TOPLEFT", 0, -18)
+text:SetJustifyH("LEFT")
+text:Hide()
+
 local cells = {}
 for i = 1, CELLS do
   local cell = frame:CreateTexture(nil, "OVERLAY")
