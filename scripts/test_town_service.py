@@ -199,6 +199,35 @@ class TestTownServiceRunner(unittest.TestCase):
         self.assertEqual(mail_step['mail_subject_filter'], '20')
         self.assertTrue(mail_step['loot_all_matching'])
 
+    def test_high_roi_train_milestones_skip_low_value_even_levels(self):
+        pol = TownServiceTriggerPolicy()
+        self.assertFalse(pol.train_even_levels)
+        # Lv8 & Lv12 should NOT interrupt grinding on their own.
+        d8 = should_visit_town({'bag_items': 20, 'level': 8}, pol, last_trained_level=6, last_mail_level=None)
+        self.assertFalse(d8['visit_needed'])
+        self.assertFalse(d8['needs_train'])
+        d12 = should_visit_town({'bag_items': 20, 'level': 12}, pol, last_trained_level=10, last_mail_level=10)
+        self.assertFalse(d12['visit_needed'])
+        # Core milestones Lv4, Lv6, Lv10, Lv20, Lv40, Lv58 DO trigger training.
+        for lvl in (4, 6, 10, 14, 20, 26, 30, 36, 40, 46, 50, 56, 58):
+            d = should_visit_town(
+                {'bag_items': 20, 'level': lvl},
+                pol,
+                last_trained_level=lvl - 2 if lvl > 4 else None,
+                last_mail_level=lvl,
+            )
+            self.assertTrue(d['needs_train'], f'expected core train milestone at lv{lvl}')
+        # Piggyback training on zone transition or bag-full sell trip!
+        piggy = should_visit_town(
+            {'bag_items': 20, 'level': 12},
+            pol,
+            last_trained_level=10,
+            last_mail_level=10,
+            zone_transition=True,
+        )
+        self.assertTrue(piggy['needs_train'])
+        self.assertEqual(piggy['reasons'], ('piggyback_train:12',))
+
 
 if __name__ == '__main__':
     unittest.main()

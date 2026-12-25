@@ -15,13 +15,21 @@ from .town_registry import (
 )
 
 
+DEFAULT_MAGE_TRAIN_MILESTONES: tuple[int, ...] = (4, 6, 10, 14, 20, 26, 30, 36, 40, 46, 50, 56, 58)
+
+
 @dataclass(frozen=True)
 class TownServiceTriggerPolicy:
-    """Thresholds deciding when to interrupt grinding for a town service visit."""
+    """Thresholds deciding when to interrupt grinding for a town service visit.
+
+    Defaults to high-ROI Frost Mage skill milestones (instead of every 2 levels),
+    aligned with 10/20/30/40/50 mail-gear pickups and zone transitions.
+    """
     bag_sell_threshold: int = 75
     max_bag_slots: int = 80
     durability_repair_pct: float = 30.0
-    train_even_levels: bool = True
+    train_even_levels: bool = False
+    train_milestones: tuple[int, ...] = DEFAULT_MAGE_TRAIN_MILESTONES
     mail_gear_milestones: tuple[int, ...] = (10, 20, 30, 40, 50)
 
 
@@ -31,6 +39,7 @@ def should_visit_town(
     *,
     last_trained_level: int | None = None,
     last_mail_level: int | None = None,
+    zone_transition: bool = False,
 ) -> dict:
     """Evaluate whether the character should return to a hub for service."""
     pol = policy or TownServiceTriggerPolicy()
@@ -43,12 +52,27 @@ def should_visit_town(
         min_durability is not None
         and float(min_durability) < float(pol.durability_repair_pct)
     )
-    needs_train = (
-        bool(pol.train_even_levels)
-        and level >= 2
-        and level % 2 == 0
-        and (last_trained_level is None or level > int(last_trained_level))
-    )
+
+    if bool(pol.train_even_levels):
+        needs_train = (
+            level >= 2
+            and level % 2 == 0
+            and (last_trained_level is None or level > int(last_trained_level))
+        )
+        train_reason = f'even_level_train:{level}'
+    else:
+        t_milestones = tuple(sorted({int(m) for m in (pol.train_milestones or ()) if int(m) > 0}))
+        t_reached = [m for m in t_milestones if m <= level]
+        if t_reached:
+            latest_t = t_reached[-1]
+            if last_trained_level is None:
+                needs_train = level in t_milestones
+            else:
+                needs_train = latest_t > int(last_trained_level)
+            train_reason = f'core_skill_milestone:{latest_t}'
+        else:
+            needs_train = False
+            train_reason = ''
 
     mail_milestone_level = None
     if pol.mail_gear_milestones and level > 0:
@@ -63,13 +87,20 @@ def should_visit_town(
                 mail_milestone_level = latest
     needs_mailbox = mail_milestone_level is not None
 
+    # Piggyback training whenever we already visit town (mail/sell/repair/zone change)
+    # and the character has unlearned levels since last training.
+    if not needs_train and (needs_sell or needs_repair or needs_mailbox or zone_transition):
+        if level >= 2 and (last_trained_level is None or level > int(last_trained_level)) and (level % 2 == 0 or (last_trained_level is not None and level - int(last_trained_level) >= 2)):
+            needs_train = True
+            train_reason = f'piggyback_train:{level}'
+
     reasons = []
     if needs_sell:
         reasons.append(f'bags_high:{bag_items}/{pol.max_bag_slots}')
     if needs_repair:
         reasons.append(f'durability_low:{float(min_durability):.1f}%')
     if needs_train:
-        reasons.append(f'even_level_train:{level}')
+        reasons.append(train_reason)
     if needs_mailbox:
         reasons.append(f'mail_gear_milestone:{mail_milestone_level}')
 
