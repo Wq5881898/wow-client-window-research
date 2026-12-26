@@ -32,7 +32,7 @@ from .targeting import TargetPolicy
 
 
 ROUTES = Path(__file__).with_name('routes')
-FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
+FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
                   'wpl-sorrowhill2', 'wpl-sorrowhill3', 'wpl-sorrowhill-road', 'wpl-54-56',
                   'wpl-54-56-new2', 'winterspring-fs-1', 'winterspring-fs-58')
 MAX_SLOPE = 44.0
@@ -1960,7 +1960,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                         recovery_count < max_recoveries
                         and runtime.running
                         and runtime.clock() < deadline
-                        and revived.get('result') in ('died_after_ambush', 'died_on_live_exit', 'corpse_approach_timeout')
+                        and revived.get('result') in ('died_after_ambush', 'died_on_live_exit', 'corpse_approach_timeout', 'alive_not_confirmed', 'certification_timeout')
                     ):
                         continue
                     return 'recovery_failed'

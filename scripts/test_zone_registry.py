@@ -117,6 +117,35 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertAlmostEqual(prof['escape'][0], 0.5648, delta=0.002)
         self.assertAlmostEqual(prof['escape'][1], 0.5057, delta=0.002)
 
+    def test_westfall_15_19_field_profile_validation(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+
+        self.assertIn('westfall-15-19', FIELD_PROFILES)
+        prof = load_field_profile('westfall-15-19')
+        self.assertEqual(prof['zone_hash'], HASH_ZONE_WESTFALL)
+        self.assertEqual(prof['route'], 'westfall_15_19_v1.json')
+        self.assertEqual(prof['exclusions'], [])
+        self.assertEqual(prof['target_levels'], [13, 19])
+        self.assertEqual(prof['target_hp'], 950)
+        self.assertEqual(prof['pull_delta'], 2)
+        self.assertEqual(prof['ambush_delta'], 2)
+        self.assertEqual(prof['rest_hp_pct'], 70)
+        self.assertEqual(prof['rest_mana_pct'], 35)
+        self.assertEqual(prof['rest_min_mana'], 80)
+        self.assertEqual(prof['max_slope_deg'], 50.0)
+        self.assertEqual(prof['max_recoveries'], 5)
+        self.assertEqual(prof['action_bar_overrides'], load_field_profile('westfall-10-15')['action_bar_overrides'])
+        self.assertTrue(prof['validation']['ok'], prof['validation'])
+        self.assertEqual(prof['validation']['bad_edge_count'], 0)
+        self.assertEqual(prof['validation']['exclusion_hits'], 0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 44.0)
+        self.assertGreaterEqual(len(prof['world']), 14)
+        self.assertLessEqual(len(prof['world']), 18)
+        self.assertIsNotNone(prof['escape'])
+        self.assertAlmostEqual(prof['escape'][0], 0.5662, delta=0.002)
+        self.assertAlmostEqual(prof['escape'][1], 0.5443, delta=0.002)
+
 
 if __name__ == '__main__':
     unittest.main()

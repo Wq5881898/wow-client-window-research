@@ -1,0 +1,57 @@
+{
+  "name": "西部荒野南_15至19级_3D巡逻",
+  "route_library_map": "westfall",
+  "route_library_name": "西部荒野南_15至19级_3D巡逻",
+  "map_id": 0,
+  "zone": "westfall",
+  "loop": true,
+  "source": "acore_world Westfall South Lv14-18 mob census + offline 3D-Detour (.mmap) & .vmap validated",
+  "waypoints_world": [
+    [-10715.0, 1034.0, 33.63],
+    [-10700.0, 965.0, 42.66],
+    [-10635.0, 920.0, 40.6],
+    [-10575.0, 925.0, 40.91],
+    [-10582.0, 850.0, 45.54],
+    [-10655.0, 810.0, 49.15],
+    [-10690.0, 905.0, 37.08],
+    [-10755.0, 965.0, 45.7],
+    [-10825.0, 965.0, 35.16],
+    [-10895.0, 955.0, 37.94],
+    [-10945.0, 875.0, 35.44],
+    [-10975.0, 805.0, 36.12],
+    [-11010.0, 855.0, 36.28],
+    [-11005.0, 945.0, 36.68],
+    [-11000.0, 1025.0, 39.17],
+    [-10955.0, 1060.0, 38.51],
+    [-10865.0, 1045.0, 34.82],
+    [-10785.0, 1045.0, 36.09]
+  ],
+  "approach_anchors_world": [
+    [-10628.3, 1037.27, 34.192],
+    [-10670.0, 1035.0, 33.27],
+    [-10715.0, 1034.0, 33.63]
+  ],
+  "safe_escape_anchor": {
+    "world_xyz": [-10670.0, 1035.0, 33.27],
+    "label": "Sentinel Hill south safe road"
+  },
+  "hazard_clearances_yd": {
+    "Foe Reaper 4000": 81.4,
+    "Vultros": 73.5,
+    "Riverpaw Mystic": 85.4,
+    "Riverpaw Overseer": 206.4,
+    "Dust Devil": 234.4,
+    "Defias Pillager": 337.8,
+    "Any Defias": 53.4,
+    "Any Murloc or Old Murk-Eye": 828.5
+  },
+  "nearby_mobs_acore_world": [
+    {"name": "Fleshripper", "levels": [13, 14], "count_45yd": 1},
+    {"name": "Goretusk", "levels": [14, 15], "count_45yd": 2},
+    {"name": "Riverpaw Brute", "levels": [15, 16], "count_45yd": 1},
+    {"name": "Great Goretusk", "levels": [16, 17], "count_45yd": 11},
+    {"name": "Riverpaw Bandit", "levels": [16, 17], "count_45yd": 10},
+    {"name": "Greater Fleshripper", "levels": [16, 17], "count_45yd": 9},
+    {"name": "Riverpaw Taskmaster", "levels": [17, 18], "count_45yd": 4}
+  ]
+}
