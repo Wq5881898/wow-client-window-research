@@ -180,6 +180,8 @@ def build_town_visit_plan(
             lvl_i = int(mail_milestone_level)
             mail_step['mail_milestone_level'] = lvl_i
             mail_step['mail_subject_filter'] = str(lvl_i)
+            # Lv10 opens ONLY Bags + Level 10 gear; Lv20/30/40/50 open ONLY their own tier.
+            mail_step['mail_subject_filters'] = ('Bags', '10') if lvl_i == 10 else (str(lvl_i),)
             mail_step['loot_all_matching'] = True
         steps.append(mail_step)
 

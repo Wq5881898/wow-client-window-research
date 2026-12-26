@@ -197,7 +197,19 @@ class TestTownServiceRunner(unittest.TestCase):
         self.assertEqual(mail_step['mailbox_key'], 'stormwind_mage_quarter')
         self.assertEqual(mail_step['mail_milestone_level'], 20)
         self.assertEqual(mail_step['mail_subject_filter'], '20')
+        self.assertEqual(mail_step['mail_subject_filters'], ('20',))
         self.assertTrue(mail_step['loot_all_matching'])
+
+        # Lv10 opens ONLY Bags + Level 10 armor/weapons mails (never 20/30/40/50!).
+        plan10 = build_town_visit_plan(
+            'stormwind',
+            needs_train=True,
+            needs_mailbox=True,
+            mail_milestone_level=10,
+        )
+        m10 = next(s for s in plan10['steps'] if s['step'] == 'mailbox_loot_equip')
+        self.assertEqual(m10['mail_subject_filters'], ('Bags', '10'))
+        self.assertEqual(m10['mail_subject_filter'], '10')
 
     def test_high_roi_train_milestones_skip_low_value_even_levels(self):
         pol = TownServiceTriggerPolicy()
