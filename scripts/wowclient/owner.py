@@ -475,13 +475,14 @@ class ClientRuntime:
     def wait_ready(self, *, count=2, timeout=3.5, allow_ui_open=False, running=None):
         """Prime FrameGuard on a fresh runtime (or return immediately if already fresh).
 
-        If a prior UI interaction left the WoW cursor parked on the 7px telemetry strip
-        (`capture interrupted`), nudges the cursor upward off the strip once so reading recovers.
+        If a prior UI interaction left the WoW cursor parked on the TOP telemetry strips
+        (`capture interrupted`), nudges the cursor downward off the strips once so reading
+        recovers. NEVER blindly taps VK_ESCAPE here — that opens the Options menu mid-combat
+        when no dialog is open!
         """
         if self.telemetry.is_fresh():
             return self.read(allow_ui_open=allow_ui_open)
         nudged = [False]
-        esc_taps = [0]
 
         def read_with_strip_recovery():
             try:
@@ -490,15 +491,8 @@ class ClientRuntime:
                 if str(exc) == 'capture interrupted' and self.telemetry.display_check()['ready']:
                     if not nudged[0]:
                         nudged[0] = True
-                        self.input_backend.move_mouse_rel(0, -60)
+                        self.input_backend.move_mouse_rel(0, 220)
                         self.sleep(0.08)
-                        return self.read(allow_ui_open=allow_ui_open)
-                    if esc_taps[0] < 2:
-                        esc_taps[0] += 1
-                        self.input_backend.send_key(VK_ESCAPE, True)
-                        self.sleep(0.06)
-                        self.input_backend.send_key(VK_ESCAPE, False)
-                        self.sleep(0.25)
                         return self.read(allow_ui_open=allow_ui_open)
                 raise
 
