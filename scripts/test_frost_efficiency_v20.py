@@ -526,6 +526,61 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         self.assertNotIn((VK_7, True), sent)
         self.assertIn((VK_A, True), sent)
 
+    def test_cast_timer_startup_anchor_and_jitter_do_not_false_trigger_pushback(self):
+        from wowclient.cast_timer import CastTimer
+
+        clk = _Clock(80.0)
+        ct = CastTimer('mage_frost_lv40', clock=clk)
+        # start_cast before server cast_remaining_ms arrives (casting=False on frame 0)
+        ct.start_cast('frostbolt', {'casting': False, 'cast_remaining_ms': 0, 'frostbolt_cast_ms': 1800}, now=80.0)
+        # 120ms later, first live_rem arrives as 1780ms (+100ms vs naive start_cast estimate): must anchor, NOT pushback!
+        ct.update_from_frame({'casting': True, 'cast_remaining_ms': 1780}, now=80.12)
+        self.assertEqual(ct.pushback_ms_this_cast, 0.0)
+        self.assertEqual(ct.pushback_events, 0)
+        # Minor 80ms frame/network jitter later must NOT trigger pushback either
+        ct.update_from_frame({'casting': True, 'cast_remaining_ms': 1660}, now=80.32)
+        self.assertEqual(ct.pushback_ms_this_cast, 0.0)
+        self.assertEqual(ct.pushback_events, 0)
+        # Real +500ms melee pushback MUST trigger
+        ct.update_from_frame({'casting': True, 'cast_remaining_ms': 1960}, now=80.52)
+        self.assertGreaterEqual(ct.pushback_ms_this_cast, 450.0)
+        self.assertEqual(ct.pushback_events, 1)
+
+    def test_melee_pushback_nova_never_fires_empty_at_range_or_without_hit(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.config import CombatKiteConfig
+        from wowclient.constants import ActionBarConfig, VK_3, VK_7
+
+        clk = _Clock(400.0)
+        guid = '0xF13000112A000001'
+        sent = []
+        bar = ActionBarConfig(
+            prefer_frostbolt=True, frostbolt_key=VK_3, frost_nova_key=VK_7,
+            icy_veins_key=None, fire_blast_key=None, ice_barrier_key=None, mana_gem_key=None,
+        )
+        # Ranged mob at 22yd (even if damage arrived from a ranged spell): MUST NOT cast empty Frost Nova!
+        start = _state(health=2000, attacker_serial=0, ice_barrier=False, target_distance=22.0)
+        calls = [0]
+
+        def fake_read():
+            calls[0] += 1
+            if calls[0] <= 3:
+                return _state(
+                    sequence=calls[0] + 1, health=1850, attacker_serial=1, attacker_guid=guid,
+                    target_health=1500, target_max_health=1800, ice_barrier=False,
+                    target_distance=22.0, target_frozen=False,
+                )
+            return _state(sequence=99, combat=False, target_dead=True, target_health=0)
+
+        res = engage_single_target(
+            start, guid, read=fake_read, send=lambda k, d: sent.append((k, d)),
+            running=lambda: True, multiple=lambda _s, _g: False, action_bar=bar,
+            combat_config=CombatKiteConfig(melee_pushback_nova_sidestep_enabled=True),
+            clock=clk, sleep=clk.sleep, lease_type=_FakeLease,
+        )
+        self.assertEqual(res.skill_stats.get('pushback_nova_attempts', 0), 0)
+        self.assertNotIn((VK_7, True), sent)
+
 
 class TestTalentBuildProfileAndRestDefaults(unittest.TestCase):
     def test_dps_optimal_frost_talent_profile_order_and_71pt_validation(self):

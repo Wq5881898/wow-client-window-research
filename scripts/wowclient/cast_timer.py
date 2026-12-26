@@ -148,6 +148,7 @@ class CastTimer:
         self.cast_started_mono = 0.0
         self.expected_duration_ms = 0.0
         self.expected_end_mono = 0.0
+        self._anchored_live_rem = False
         self.pushback_ms_this_cast = 0.0
         self.reanchors_this_cast = 0
         self.pre_decided = False
@@ -208,8 +209,10 @@ class CastTimer:
         live_rem = int(state.get('cast_remaining_ms') or 0)
         if state.get('casting') and 0 < live_rem <= 6500:
             self.expected_end_mono = t_now + live_rem / 1000.0
+            self._anchored_live_rem = True
         else:
             self.expected_end_mono = t_now + dur_ms / 1000.0
+            self._anchored_live_rem = False
 
         # Online AIMD calibration from WoW event timestamps (events[].at)
         self._calibrate_from_start_events(state, spec.spell_id)
@@ -281,16 +284,23 @@ class CastTimer:
         live_rem = int(state.get('cast_remaining_ms') or 0)
         if live_rem > 0:
             obs_end = t_now + live_rem / 1000.0
+            if not self._anchored_live_rem:
+                # First live cast_remaining_ms after start_cast() absorbs server RTT / cast-start
+                # delay; anchor cleanly without misclassifying startup latency as melee pushback.
+                self.expected_end_mono = obs_end
+                self._anchored_live_rem = True
+                self.reanchors_this_cast += 1
+                return float(live_rem)
             delta_ms = (obs_end - self.expected_end_mono) * 1000.0
-            if delta_ms > 45.0:
-                # Positive jump in remaining cast time -> melee/spell pushback!
+            if delta_ms >= 250.0:
+                # Real WoW 3.3.5a spell pushback is 500ms/hit; >=250ms filters out frame/RTT jitter.
                 self.pushback_ms_this_cast += delta_ms
                 self.total_pushback_ms += delta_ms
                 self.pushback_events += 1
                 self.expected_end_mono = obs_end
                 self.reanchors_this_cast += 1
             elif abs(delta_ms) > 30.0:
-                # Haste change or startup latency absorption
+                # Haste change or minor capture/network jitter absorption
                 self.expected_end_mono = obs_end
                 self.reanchors_this_cast += 1
             return float(live_rem)

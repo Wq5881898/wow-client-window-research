@@ -2737,12 +2737,20 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         # Shattered Barrier/Frostbite) and strafe ~5-6yd sideways for pushback-free Shatter nuking.
         _pb_t_hp = int(state.get('target_health') or 0)
         _pb_t_max = int(state.get('target_max_health') or 0)
-        _pb_melee_hit = (
-            (int(state.get('health', 0) or 0) < initial_player_hp
-             and state.get('attacker_guid') == guid
-             and int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial)
-            or (ctx.cast_timer is not None and ctx.cast_timer.pushback_ms_this_cast > 0)
+        _pb_dist = float(state.get('target_distance', 0) or 0)
+        _pb_dist_known = 0.0 < _pb_dist < 500.0
+        _pb_in_nova_radius = (not _pb_dist_known) or (_pb_dist <= 10.0)
+        _pb_direct_hit = (
+            int(state.get('health', 0) or 0) < initial_player_hp
+            and state.get('attacker_guid') == guid
+            and int(state.get('attacker_serial', 0) or 0) != initial_attacker_serial
         )
+        _pb_real_pushback = (
+            _pb_dist_known and _pb_dist <= 10.0
+            and ctx.cast_timer is not None
+            and ctx.cast_timer.pushback_ms_this_cast >= 250.0
+        )
+        _pb_melee_hit = _pb_in_nova_radius and (_pb_direct_hit or _pb_real_pushback)
         if (c_cfg.melee_pushback_nova_sidestep_enabled
                 and not melee_pushback_sidestep_used
                 and not (c_cfg.dense_mob_mode and ctx.two_mob_kite_used)
