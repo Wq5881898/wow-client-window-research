@@ -118,13 +118,14 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertAlmostEqual(prof['escape'][1], 0.5057, delta=0.002)
 
     def test_westfall_15_19_field_profile_validation(self):
+        import json
         from wowclient.constants import HASH_ZONE_WESTFALL
-        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+        from wowclient.field_session import FIELD_PROFILES, ROUTES, load_field_profile
 
         self.assertIn('westfall-15-19', FIELD_PROFILES)
         prof = load_field_profile('westfall-15-19')
         self.assertEqual(prof['zone_hash'], HASH_ZONE_WESTFALL)
-        self.assertEqual(prof['route'], 'westfall_15_19_v1.json')
+        self.assertEqual(prof['route'], 'westfall_15_19_v2.json')
         self.assertEqual(prof['exclusions'], [])
         self.assertEqual(prof['target_levels'], [13, 19])
         self.assertEqual(prof['target_hp'], 950)
@@ -140,11 +141,52 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
         self.assertLessEqual(prof['validation']['max_slope_deg'], 44.0)
-        self.assertGreaterEqual(len(prof['world']), 14)
-        self.assertLessEqual(len(prof['world']), 18)
+        self.assertGreaterEqual(len(prof['world']), 12)
+        self.assertLessEqual(len(prof['world']), 14)
+        # Zero fleeing Riverpaw Gnolls in v2 pure-melee beast loop (20 beasts total).
+        route_doc = json.loads((ROUTES / 'westfall_15_19_v2.json').read_text(encoding='utf-8'))
+        mobs = route_doc['nearby_mobs_acore_world']
+        self.assertFalse(any('riverpaw' in m['name'].lower() or 'gnoll' in m['name'].lower() for m in mobs))
+        self.assertEqual(sum(int(m['count_45yd']) for m in mobs), 20)
         self.assertIsNotNone(prof['escape'])
         self.assertAlmostEqual(prof['escape'][0], 0.5662, delta=0.002)
         self.assertAlmostEqual(prof['escape'][1], 0.5443, delta=0.002)
+
+    def test_duskwood_18_21_field_profile_validation(self):
+        import json
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.field_session import FIELD_PROFILES, ROUTES, load_field_profile
+
+        self.assertIn('duskwood-18-21', FIELD_PROFILES)
+        spec = get_zone_spec('duskwood')
+        self.assertEqual(spec.tier, 'modern_field_session')
+        self.assertEqual(spec.field_profile, 'duskwood-18-21')
+
+        prof = load_field_profile('duskwood-18-21')
+        self.assertEqual(prof['zone_hash'], HASH_ZONE_DUSKWOOD)
+        self.assertEqual(prof['route'], 'duskwood_18_21_v1.json')
+        self.assertEqual(prof['exclusions'], [])
+        self.assertEqual(prof['target_levels'], [17, 22])
+        self.assertEqual(prof['pull_delta'], 2)
+        self.assertEqual(prof['ambush_delta'], 2)
+        self.assertEqual(prof['max_recoveries'], 5)
+        self.assertEqual(prof['max_slope_deg'], 44.0)
+        self.assertEqual(prof['action_bar_overrides'], load_field_profile('westfall-15-19')['action_bar_overrides'])
+        self.assertTrue(prof['validation']['ok'], prof['validation'])
+        self.assertEqual(prof['validation']['bad_edge_count'], 0)
+        self.assertEqual(prof['validation']['exclusion_hits'], 0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 44.0)
+        self.assertEqual(len(prof['world']), 15)
+        self.assertIsNotNone(prof['escape'])
+        self.assertAlmostEqual(prof['escape'][0], 0.0790, delta=0.002)
+        self.assertAlmostEqual(prof['escape'][1], 0.3435, delta=0.002)
+
+        route_doc = json.loads((ROUTES / 'duskwood_18_21_v1.json').read_text(encoding='utf-8'))
+        mobs = route_doc['nearby_mobs_acore_world']
+        self.assertEqual(sum(int(m['count_45yd']) for m in mobs), 53)
+        hazards = route_doc['hazard_clearances_yd']
+        self.assertGreaterEqual(hazards['Skeletal Healer'], 70.0)
+        self.assertGreaterEqual(hazards['Plague Spreader'], 70.0)
 
 
 if __name__ == '__main__':

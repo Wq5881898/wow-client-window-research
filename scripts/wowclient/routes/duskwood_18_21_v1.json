@@ -1,0 +1,53 @@
+{
+  "name": "暮色森林北_18至21级_3D巡逻",
+  "route_library_map": "duskwood",
+  "route_library_name": "暮色森林北_18至21级_3D巡逻",
+  "map_id": 0,
+  "zone": "duskwood",
+  "loop": true,
+  "source": "DUSKWOOD_NORTH_LOOP (acore_world Lv18-21 pure-melee wolf/spider belt, 53 mobs / 3.11 per 100yd, 0% dead gap) + offline 3D-Detour (.mmap) validated",
+  "waypoints_world": [
+    [-10303.47, 503.93, 38.17],
+    [-10249.47, 487.73, 32.0],
+    [-10205.0, 379.73, 42.08],
+    [-10231.47, 271.73, 33.75],
+    [-10217.07, 169.13, 29.27],
+    [-10209.87, 61.13, 31.0],
+    [-10220.67, -63.07, 32.91],
+    [-10177.47, -160.27, 30.96],
+    [-10119.87, -246.67, 31.78],
+    [-10091.07, -171.07, 27.9],
+    [-10155.87, -52.27, 28.41],
+    [-10188.27, 125.93, 28.18],
+    [-10184.67, 325.73, 32.27],
+    [-10210.77, 487.73, 25.49],
+    [-10249.47, 525.53, 28.65]
+  ],
+  "approach_anchors_world": [
+    [-10335.0, 620.0, 28.37],
+    [-10325.0, 590.0, 34.38],
+    [-10303.47, 503.93, 38.17]
+  ],
+  "safe_escape_anchor": {
+    "world_xyz": [-10335.0, 620.0, 28.37],
+    "label": "Sven's Camp west bank safe clearing"
+  },
+  "hazard_clearances_yd": {
+    "Abercrombie": 72.1,
+    "Skeletal Healer": 75.5,
+    "Skeletal Warder": 76.3,
+    "Flesh Eater": 76.3,
+    "Bone Chewer": 83.7,
+    "Black Widow Hatchling": 86.1,
+    "Skeletal Raider": 87.5,
+    "Plague Spreader": 92.3,
+    "Morbent Fel": 105.4,
+    "Mor'Ladim": 149.0
+  },
+  "nearby_mobs_acore_world": [
+    {"name": "Pygmy Venom Web Spider", "levels": [18, 19], "count_45yd": 6},
+    {"name": "Venom Web Spider", "levels": [19, 20], "count_45yd": 4},
+    {"name": "Starving Dire Wolf", "levels": [19, 20], "count_45yd": 22},
+    {"name": "Rabid Dire Wolf", "levels": [20, 21], "count_45yd": 21}
+  ]
+}

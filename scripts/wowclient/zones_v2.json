@@ -32,14 +32,14 @@
       "display_name": "Duskwood",
       "zone_hash": 16437,
       "map_id": 0,
-      "level_range": [20, 30],
+      "level_range": [18, 30],
       "bounds": [833.3333, -1866.6666, -9716.6660, -11516.6660],
       "map_height_yd": 1800.0,
       "xy_ratio": 0.6667,
       "atlas_source": "duskwood",
       "flight_master_key": "darkshire",
-      "tier": "legacy_backport_pending",
-      "field_profile": null
+      "tier": "modern_field_session",
+      "field_profile": "duskwood-18-21"
     },
     "wetlands": {
       "display_name": "Wetlands",
