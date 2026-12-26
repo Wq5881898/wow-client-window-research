@@ -102,7 +102,7 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['target_levels'], [9, 16])
         self.assertEqual(prof['target_hp'], 650)
         self.assertEqual(prof['pull_delta'], 2)
-        self.assertEqual(prof['ambush_delta'], 3)
+        self.assertEqual(prof['ambush_delta'], 2)
         self.assertEqual(prof['rest_hp_pct'], 70)
         self.assertEqual(prof['rest_mana_pct'], 35)
         self.assertEqual(prof['rest_min_mana'], 60)

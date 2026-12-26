@@ -1609,6 +1609,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         force_bypass_approach = False
         last_unsafe_leg_pos = None
         same_spot_unsafe_legs = 0
+        recovery_count = 0
+        max_recoveries = max(1, int(profile.get('max_recoveries', 1)))
         approach_hazard_waits = 0
         approach_vmap_step_outs = 0
 
@@ -1786,9 +1788,11 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 last_unsafe_leg_pos = None
                 same_spot_unsafe_legs = 0
             if state.get('dead'):
-                if report['recovery'] is not None:
+                if recovery_count >= max_recoveries:
                     return 'recovery_limit'
+                recovery_count += 1
                 report['recovery'] = {}
+                report.setdefault('recoveries', []).append(report['recovery'])
                 if not state.get('corpse_exists'):
                     released = release_spirit_servo(runtime)
                     report['recovery']['release'] = released
@@ -1952,6 +1956,13 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                     blink_tracker=shared['blink_tracker'])
                 report['recovery']['revive'] = revived
                 if revived.get('result') != 'revived_safe':
+                    if (
+                        recovery_count < max_recoveries
+                        and runtime.running
+                        and runtime.clock() < deadline
+                        and revived.get('result') in ('died_after_ambush', 'died_on_live_exit', 'corpse_approach_timeout')
+                    ):
+                        continue
                     return 'recovery_failed'
                 resume_route_idx = None
                 force_bypass_approach = False
