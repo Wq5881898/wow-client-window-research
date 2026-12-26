@@ -1,0 +1,64 @@
+{
+  "name": "西部荒野_10至15级_3D巡逻",
+  "route_library_map": "westfall",
+  "route_library_name": "西部荒野_10至15级_3D巡逻",
+  "map_id": 0,
+  "zone": "westfall",
+  "loop": true,
+  "source": "acore_world Lv10-15 mob census + offline 3D-Detour (.mmap) validated",
+  "waypoints_world": [
+    [-10435.0, 995.0, 37.66],
+    [-10490.0, 945.0, 39.52],
+    [-10475.0, 888.0, 41.12],
+    [-10405.0, 880.0, 42.38],
+    [-10330.0, 880.0, 41.02],
+    [-10245.0, 875.0, 38.65],
+    [-10155.0, 882.0, 35.63],
+    [-10070.0, 885.0, 35.42],
+    [-10055.0, 960.0, 37.37],
+    [-10055.0, 1055.0, 36.98],
+    [-10115.0, 1135.0, 36.77],
+    [-10185.0, 1185.0, 37.26],
+    [-10265.0, 1180.0, 35.44],
+    [-10285.0, 1105.0, 41.21],
+    [-10265.0, 1030.0, 39.06],
+    [-10355.0, 990.0, 33.74]
+  ],
+  "approach_anchors_world": [
+    [-10628.3, 1037.27, 34.192],
+    [-10580.0, 1040.0, 34.57],
+    [-10435.0, 995.0, 37.66]
+  ],
+  "safe_escape_anchor": {
+    "world_xyz": [-10580.0, 1040.0, 34.57],
+    "label": "Sentinel Hill safe road"
+  },
+  "transit_from_goldshire_via_thor": {
+    "anchors_world": [
+      [-9460.0, 60.0, 56.9],
+      [-9600.0, 450.0, 45.0],
+      [-9700.0, 700.0, 37.0],
+      [-9810.0, 850.0, 32.0],
+      [-9980.0, 950.0, 35.0],
+      [-10200.0, 1010.0, 38.0],
+      [-10450.0, 1045.0, 45.0],
+      [-10580.0, 1040.0, 34.57],
+      [-10628.3, 1037.27, 34.192],
+      [-10435.0, 995.0, 37.66]
+    ],
+    "goldshire_to_thor_length_yd": 2298.4,
+    "goldshire_to_thor_max_slope_deg": 15.6,
+    "thor_to_wp0_length_yd": 201.4,
+    "thor_to_wp0_max_slope_deg": 15.2
+  },
+  "nearby_mobs_acore_world": [
+    {"name": "Coyote", "levels": [10, 11], "count_45yd": 9},
+    {"name": "Young Fleshripper", "levels": [10, 11], "count_45yd": 8},
+    {"name": "Coyote Packleader", "levels": [11, 12], "count_45yd": 4},
+    {"name": "Harvest Golem", "levels": [11, 12], "count_45yd": 4},
+    {"name": "Young Goretusk", "levels": [12, 13], "count_45yd": 6},
+    {"name": "Fleshripper", "levels": [13, 14], "count_45yd": 3},
+    {"name": "Goretusk", "levels": [14, 15], "count_45yd": 4},
+    {"name": "Harvest Watcher", "levels": [14, 15], "count_45yd": 5}
+  ]
+}

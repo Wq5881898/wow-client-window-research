@@ -49,6 +49,74 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(next_zone_for_level(45).key, 'tanaris')
         self.assertEqual(next_zone_for_level(39).key, 'dustwallow')
 
+    def test_westfall_world_map_bounds_and_norm_conversions(self):
+        from wowclient.constants import (
+            HASH_ZONE_WESTFALL,
+            WESTFALL_MAP_HEIGHT_YD,
+            WESTFALL_XY_RATIO,
+            world_to_zone_norm,
+            zone_map_id,
+            zone_norm_to_world,
+            zone_yd_scale,
+        )
+        from wowclient.town import FLIGHT_MASTER_PROFILES
+
+        self.assertIn(HASH_ZONE_WESTFALL, ZONE_WORLD_MAP_BOUNDS)
+        self.assertEqual(ZONE_WORLD_MAP_BOUNDS[HASH_ZONE_WESTFALL], (3016.6665, -483.3333, -9400.0000, -11733.3330))
+        self.assertEqual(zone_map_id(HASH_ZONE_WESTFALL), 0)
+        self.assertAlmostEqual(zone_xy_ratio(HASH_ZONE_WESTFALL), WESTFALL_XY_RATIO, places=6)
+        self.assertAlmostEqual(zone_yd_scale(HASH_ZONE_WESTFALL), WESTFALL_MAP_HEIGHT_YD, places=4)
+
+        # Cross-verify against acore_world verified Sentinel Hill & Westfall NPCs (< 0.002 tolerance)
+        thor_x, thor_y, _ = FLIGHT_MASTER_PROFILES['sentinel_hill'].world_xyz
+        thor_nx, thor_ny = world_to_zone_norm(thor_x, thor_y, HASH_ZONE_WESTFALL)
+        self.assertAlmostEqual(thor_nx, 0.5655, delta=0.0015)
+        self.assertAlmostEqual(thor_ny, 0.5264, delta=0.0015)
+
+        # William MacGregor (acore_world: -10658.5, 996.851) vs town.py stand (0.5770, 0.5365)
+        mac_nx, mac_ny = world_to_zone_norm(-10658.5, 996.851, HASH_ZONE_WESTFALL)
+        self.assertAlmostEqual(mac_nx, 0.5771, delta=0.0015)
+        self.assertAlmostEqual(mac_ny, 0.5394, delta=0.0015)
+
+        # Innkeeper Heather (-10653.4, 1166.52) sits inside Sentinel Hill Inn box (0.520..0.582, 0.512..0.546)
+        inn_nx, inn_ny = world_to_zone_norm(-10653.4, 1166.52, HASH_ZONE_WESTFALL)
+        self.assertAlmostEqual(inn_nx, 0.5286, delta=0.0015)
+        self.assertAlmostEqual(inn_ny, 0.5372, delta=0.0015)
+
+        # Exact round-trip fidelity
+        for wx, wy in ((thor_x, thor_y), (-10658.5, 996.851), (-10435.0, 995.0), (-10128.7, 1055.21)):
+            nx, ny = world_to_zone_norm(wx, wy, HASH_ZONE_WESTFALL)
+            rwx, rwy = zone_norm_to_world(nx, ny, HASH_ZONE_WESTFALL)
+            self.assertAlmostEqual(rwx, wx, places=4)
+            self.assertAlmostEqual(rwy, wy, places=4)
+
+    def test_westfall_10_15_field_profile_validation(self):
+        from wowclient.constants import HASH_ZONE_WESTFALL
+        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+
+        self.assertIn('westfall-10-15', FIELD_PROFILES)
+        prof = load_field_profile('westfall-10-15')
+        self.assertEqual(prof['zone_hash'], HASH_ZONE_WESTFALL)
+        self.assertEqual(prof['route'], 'westfall_10_15_v1.json')
+        self.assertEqual(prof['exclusions'], [])
+        self.assertEqual(prof['target_levels'], [9, 16])
+        self.assertEqual(prof['target_hp'], 650)
+        self.assertEqual(prof['pull_delta'], 2)
+        self.assertEqual(prof['ambush_delta'], 3)
+        self.assertEqual(prof['rest_hp_pct'], 70)
+        self.assertEqual(prof['rest_mana_pct'], 35)
+        self.assertEqual(prof['rest_min_mana'], 60)
+        self.assertEqual(prof['max_slope_deg'], 50.0)
+        self.assertTrue(prof['validation']['ok'], prof['validation'])
+        self.assertEqual(prof['validation']['bad_edge_count'], 0)
+        self.assertEqual(prof['validation']['exclusion_hits'], 0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 44.0)
+        self.assertGreaterEqual(len(prof['world']), 12)
+        self.assertLessEqual(len(prof['world']), 18)
+        self.assertIsNotNone(prof['escape'])
+        self.assertAlmostEqual(prof['escape'][0], 0.5648, delta=0.002)
+        self.assertAlmostEqual(prof['escape'][1], 0.5057, delta=0.002)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -316,6 +316,11 @@ ELWYNN_XY_RATIO = 0.666
 DEFAULT_TURN_RATE = 3.24  # rad/s empirical pulse divisor used in client_facing_cast.py
 DEFAULT_WALK_Y_RATE = 0.00308  # normalized map-y units per second (live speed 7)
 DEFAULT_GHOST_Y_RATE = 0.00462  # normalized map-y units per second (ghost speed 10.5)
+# Westfall WorldMapArea.dbc (id=39, area=40, map=0):
+# locLeft=3016.6665, locRight=-483.3333 (width 3499.9998 yd),
+# locTop=-9400.0000, locBottom=-11733.3330 (height 2333.3330 yd).
+WESTFALL_MAP_HEIGHT_YD = 2333.3330
+WESTFALL_XY_RATIO = WESTFALL_MAP_HEIGHT_YD / 3499.9998
 DUSKWOOD_XY_RATIO = 0.6667
 DUSKWOOD_WALK_Y_RATE = 0.00389  # 7.0 yd/s / 1800.0 yd (Duskwood WorldMapArea height)
 DUSKWOOD_GHOST_Y_RATE = 0.00583
@@ -361,6 +366,7 @@ WINTERSPRING_XY_RATIO = WINTERSPRING_MAP_HEIGHT_YD / 7099.9998
 # DBC-verified WorldMapArea.dbc bounds: zone_hash -> (locLeft, locRight, locTop, locBottom)
 ZONE_WORLD_MAP_BOUNDS = {
     HASH_ZONE_ELWYNN_FOREST: (1535.4166, -1935.4166, -7939.5830, -10254.1660),
+    HASH_ZONE_WESTFALL: (3016.6665, -483.3333, -9400.0000, -11733.3330),
     HASH_ZONE_DUSKWOOD: (833.3333, -1866.6666, -9716.6660, -11516.6660),
     HASH_ZONE_STORMWIND: (1722.9166, -14.5833, -7995.8330, -9154.1660),
     HASH_ZONE_WETLANDS: (-389.5833, -4525.0000, -2147.9165, -4904.1665),
@@ -413,6 +419,8 @@ def zone_map_id(zone_hash):
 
 def zone_xy_ratio(zone_hash):
     """Return normalized map X/Y aspect ratio for the given zone hash."""
+    if zone_hash == HASH_ZONE_WESTFALL:
+        return WESTFALL_XY_RATIO
     if zone_hash == HASH_ZONE_DUSKWOOD:
         return DUSKWOOD_XY_RATIO
     if zone_hash == HASH_ZONE_WETLANDS:
@@ -436,6 +444,8 @@ def zone_xy_ratio(zone_hash):
 
 def zone_yd_scale(zone_hash):
     """Return WorldMapArea north-south height in yards for the given zone hash."""
+    if zone_hash == HASH_ZONE_WESTFALL:
+        return WESTFALL_MAP_HEIGHT_YD
     if zone_hash == HASH_ZONE_DUSKWOOD:
         return 1800.0
     if zone_hash == HASH_ZONE_WETLANDS:

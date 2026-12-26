@@ -20,13 +20,13 @@
       "zone_hash": 36615,
       "map_id": 0,
       "level_range": [10, 20],
-      "bounds": null,
-      "map_height_yd": 2200.0,
-      "xy_ratio": 0.666,
-      "atlas_source": null,
+      "bounds": [3016.6665, -483.3333, -9400.0, -11733.333],
+      "map_height_yd": 2333.333,
+      "xy_ratio": 0.66666661,
+      "atlas_source": "westfall",
       "flight_master_key": "sentinel_hill",
-      "tier": "legacy_backport_pending",
-      "field_profile": null
+      "tier": "modern_field_session",
+      "field_profile": "westfall-10-15"
     },
     "duskwood": {
       "display_name": "Duskwood",

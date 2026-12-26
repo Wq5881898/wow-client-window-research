@@ -47,6 +47,29 @@
         "mana_gem_enabled": false
       }
     },
+    "westfall-10-15": {
+      "route": "westfall_10_15_v1.json",
+      "zone": "westfall",
+      "max_slope_deg": 50.0,
+      "escape_world_xy": [-10580.0, 1040.0],
+      "escape_continue_world_xy": [-10580.0, 1040.0],
+      "prefer_explicit_escape_anchor": false,
+      "danger_exclusion_boxes_world": [],
+      "disable_chase": false,
+      "dense_mob_mode": false,
+      "target_levels": [9, 16],
+      "target_hp": 650,
+      "pull_delta": 2,
+      "ambush_delta": 3,
+      "ambush_hp": 720,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 70,
+      "rest_mana_pct": 35,
+      "rest_min_mana": 60,
+      "fight_budget_s": 28,
+      "point_retreat": false,
+      "sync_mana_gem": false
+    },
     "wpl-sorrowhill-road": {
       "inherits": "wpl-sorrowhill2",
       "route": "wpl_sorrowhill_road_v2.json",
