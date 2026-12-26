@@ -107,7 +107,7 @@
       "dense_mob_mode": false,
       "target_levels": [13, 19],
       "target_hp": 950,
-      "pull_delta": 2,
+      "pull_delta": 1,
       "ambush_delta": 2,
       "ambush_hp": 1050,
       "loot_budget_s": 1.6,

@@ -5471,7 +5471,19 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                 return state, None, 'ui_busy'
             if not state.get('spell_learned'):
                 return state, None, 'spell_unavailable'
-            if is_below_retreat_health(state, retreat_low_hp_pct) or state['power'] < 35:
+            _t_hp_now = int(state.get('target_health') or 0)
+            _t_max_now = int(state.get('target_max_health') or 0)
+            _p_hp_now = int(state.get('health') or 0)
+            _ambush_execute_ok = (
+                state.get('power', 0) >= 35
+                and state.get('spell_range') == 1
+                and _t_hp_now > 0
+                and _t_max_now > 0
+                and _p_hp_now > _t_hp_now
+                and _t_hp_now <= max(50, int(_t_max_now * 0.15))
+                and attacker_binding(state) is not None
+            )
+            if (is_below_retreat_health(state, retreat_low_hp_pct) and not _ambush_execute_ok) or state['power'] < 35:
                 return state, None, 'health_or_mana'
 
             killed_set = (

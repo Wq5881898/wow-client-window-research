@@ -650,6 +650,31 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
             self.assertIn((VK_RETURN, True), sent)
             self.assertTrue(any(a.get('kind') == 'ui_open_stuck' for a in rt2.report['alerts']))
 
+    def test_acquire_wilderness_attacker_finishes_1hit_execute_instead_of_fleeing(self):
+        from wowclient.combat import acquire_wilderness_attacker
+
+        clk = _Clock(600.0)
+        guid = '0xF130000223002B85'
+        # Player at 56/262 HP (<30% retreat line), mob at 25/386 HP (<15% & player_hp > target_hp):
+        # MUST bind and finish instead of returning 'health_or_mana' and fleeing!
+        st = _state(
+            sequence=10, game_ms=50000, health=56, max_health=262, power=120,
+            combat=True, target_guid=guid, target_health=25, target_max_health=386,
+            target_level=16, level=15, spell_range=1, spell_learned=True,
+            attacker_guid=guid, attacker_serial=5, attacker_at=49500,
+        )
+        _after, bound, reason = acquire_wilderness_attacker(
+            st,
+            read=lambda: st,
+            send=lambda _k, _d: None,
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            clock=clk,
+            sleep=clk.sleep,
+        )
+        self.assertEqual(bound, guid)
+        self.assertNotEqual(reason, 'health_or_mana')
+
 
 class TestTalentBuildProfileAndRestDefaults(unittest.TestCase):
     def test_dps_optimal_frost_talent_profile_order_and_71pt_validation(self):
