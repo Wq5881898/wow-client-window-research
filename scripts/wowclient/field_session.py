@@ -2381,6 +2381,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                         force_bypass_approach = False
                         continue
                     if leg['result'] in ('player_dead', 'combat_pause', 'unsafe_route_leg',
+                                         'outside_patrol_bounds', 'out_of_bounds',
                                          'observation_retry'):
                         continue
                     if leg['result'] == 'hazard_corridor_blocked':
