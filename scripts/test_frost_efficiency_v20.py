@@ -581,6 +581,75 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         self.assertEqual(res.skill_stats.get('pushback_nova_attempts', 0), 0)
         self.assertNotIn((VK_7, True), sent)
 
+    def test_owner_runtime_auto_dismisses_chat_open_and_alerts_if_stuck(self):
+        import tempfile
+        from wowclient.constants import VK_ESCAPE, VK_RETURN
+        from wowclient.owner import ClientRuntime
+
+        clk = _Clock(500.0)
+        sent = []
+
+        class _FakeBackend:
+            def send_key(self, vk, down):
+                sent.append((vk, down))
+            def release_all_keys(self):
+                pass
+            def modifier_held(self):
+                return False
+
+        # Case 1: chat_open closes on VK_ESCAPE -> recovers without raising RuntimeError('focus')
+        frames = iter([
+            _state(sequence=1, chat_open=True),
+            _state(sequence=2, chat_open=False),
+        ])
+
+        class _FakeTel:
+            def read(self, **_kw):
+                return next(frames)
+            def display_check(self):
+                return {'ready': True}
+            def is_fresh(self):
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = ClientRuntime(
+                run_name='test_chat_dismiss', run_dir=td,
+                telemetry=_FakeTel(), input_backend=_FakeBackend(),
+                clock=clk, sleep=clk.sleep, auto_dismiss_ui=True,
+            )
+            st = rt.read()
+            self.assertFalse(st['chat_open'])
+            self.assertIn((VK_ESCAPE, True), sent)
+            self.assertTrue(any(a.get('kind') == 'ui_auto_dismissed' for a in rt.report['alerts']))
+
+        # Case 2: chat_open stays stuck even after ESC + Enter -> records ui_open_stuck alert & raises
+        sent.clear()
+        stuck_frames = iter([
+            _state(sequence=1, chat_open=True),
+            _state(sequence=2, chat_open=True),
+            _state(sequence=3, chat_open=True),
+        ])
+
+        class _StuckTel:
+            def read(self, **_kw):
+                return next(stuck_frames)
+            def display_check(self):
+                return {'ready': True}
+            def is_fresh(self):
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            rt2 = ClientRuntime(
+                run_name='test_chat_stuck', run_dir=td,
+                telemetry=_StuckTel(), input_backend=_FakeBackend(),
+                clock=clk, sleep=clk.sleep, auto_dismiss_ui=True,
+            )
+            with self.assertRaises(RuntimeError):
+                rt2.read()
+            self.assertIn((VK_ESCAPE, True), sent)
+            self.assertIn((VK_RETURN, True), sent)
+            self.assertTrue(any(a.get('kind') == 'ui_open_stuck' for a in rt2.report['alerts']))
+
 
 class TestTalentBuildProfileAndRestDefaults(unittest.TestCase):
     def test_dps_optimal_frost_talent_profile_order_and_71pt_validation(self):

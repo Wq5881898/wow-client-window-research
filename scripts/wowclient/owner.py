@@ -29,6 +29,7 @@ from .constants import (
     VK_CONTROL,
     VK_ESCAPE,
     VK_MENU,
+    VK_RETURN,
     VK_SHIFT,
     ZERO_GUID,
     is_forbidden_chord,
@@ -251,7 +252,8 @@ class ClientRuntime:
     def __init__(self, *, run_name, run_dir, telemetry, input_backend,
                  mutex=None, status_dir=None, port=None,
                  clock=time.monotonic, sleep=time.sleep,
-                 allow_live_window_ops=False, hwnd=0):
+                 allow_live_window_ops=False, hwnd=0,
+                 auto_dismiss_ui=False):
         self.run_name = run_name
         self.io = OwnerIO(run_dir)
         self.status_io = OwnerIO(status_dir) if status_dir else None
@@ -278,6 +280,9 @@ class ClientRuntime:
         self.observed_max_power = 0
         self.deaths = 0
         self.was_dead = None
+        self.auto_dismiss_ui = bool(auto_dismiss_ui)
+        self._last_ui_dismiss_mono = -1e9
+        self._in_ui_dismiss = False
         self.last_gain = None
         self.alerts = []
         self.errors = []
@@ -365,6 +370,7 @@ class ClientRuntime:
                 port=port,
                 allow_live_window_ops=True,
                 hwnd=hwnd,
+                auto_dismiss_ui=True,
             )
             io_holder.append(runtime.io)
             return runtime
@@ -465,6 +471,38 @@ class ClientRuntime:
         self.was_dead = bool(state.get('dead'))
 
         if not (allow_ui_open or self.handed_off) and (state.get('chat_open') or state.get('game_menu')):
+            # HR-011: auto-dismiss accidental chat_open / game_menu (ESC -> Enter fallback)
+            # instead of immediately killing the leveling session; emit explicit alert if stuck.
+            if self.auto_dismiss_ui and not self._in_ui_dismiss and (self.clock() - self._last_ui_dismiss_mono) >= 1.0:
+                self._in_ui_dismiss = True
+                self._last_ui_dismiss_mono = self.clock()
+                try:
+                    dismiss_keys = (VK_ESCAPE, VK_RETURN) if state.get('chat_open') else (VK_ESCAPE,)
+                    recovered = False
+                    for vk in dismiss_keys:
+                        self.send_key(vk, True)
+                        self.sleep(0.05)
+                        self.send_key(vk, False)
+                        self.sleep(0.15)
+                        state = self.read(allow_ui_open=True, retry_decode_s=retry_decode_s, use_roi=use_roi)
+                        if not state.get('chat_open') and not state.get('game_menu'):
+                            recovered = True
+                            break
+                    if recovered:
+                        self.report.setdefault('alerts', []).append(
+                            dict(kind='ui_auto_dismissed', at=round(self.clock() - self.started, 2))
+                        )
+                        return state
+                    self.report.setdefault('alerts', []).append(
+                        dict(
+                            kind='ui_open_stuck',
+                            chat_open=bool(state.get('chat_open')),
+                            game_menu=bool(state.get('game_menu')),
+                            at=round(self.clock() - self.started, 2),
+                        )
+                    )
+                finally:
+                    self._in_ui_dismiss = False
             raise RuntimeError('focus')
         return state
 
