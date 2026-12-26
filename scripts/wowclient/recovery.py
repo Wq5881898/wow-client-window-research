@@ -1112,12 +1112,52 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
     # Step 1: walk to corpse ONLY if the resurrection popup is not already visible.
     if not popup_present(state):
         runtime.phase('ghost_to_corpse')
+        eff_zone_hash = expected_zone_hash if expected_zone_hash is not None else state.get('zone_hash')
         route = []
-        if waypoints:
-            route.extend(trim_waypoints_from_position(waypoints, xy(state), xy_ratio=ghost_xy_ratio)
-                         if direct_corpse_approach else waypoints)
-        if direct_corpse_approach:
-            route.append(corpse)
+        used_nav3d_ghost_plan = False
+        if nav3d is not None and (direct_corpse_approach or not waypoints) and eff_zone_hash is not None:
+            try:
+                from .constants import world_to_zone_norm, zone_norm_to_world
+                gx, gy = zone_norm_to_world(state['pos_x'], state['pos_y'], eff_zone_hash)
+                cx_w, cy_w = zone_norm_to_world(corpse[0], corpse[1], eff_zone_hash)
+                gz = float(nav3d.estimate_ground_z(gx, gy) or 0.0)
+                cz = float(nav3d.estimate_ground_z(cx_w, cy_w) or 0.0)
+                gplan = nav3d.plan_path_world(
+                    (gx, gy, gz),
+                    (cx_w, cy_w, cz),
+                    map_id=int(state.get('map_id', 0) or 0),
+                    max_slope_deg=50.0,
+                    epsilon_yd=2.0,
+                )
+                gpts = gplan.get('waypoints_world') if isinstance(gplan, dict) else None
+                if isinstance(gplan, dict) and gplan.get('ok') and gpts and len(gpts) >= 2:
+                    route = [world_to_zone_norm(p[0], p[1], eff_zone_hash) for p in gpts[1:]]
+                    if not route or route[-1] != corpse:
+                        route.append(corpse)
+                    used_nav3d_ghost_plan = True
+                    rec['ghost_nav3d_plan'] = {
+                        'ok': True,
+                        'pts': len(gpts),
+                        'max_slope_deg': gplan.get('max_slope_deg'),
+                        'length_yd': gplan.get('length_yd'),
+                    }
+            except Exception:
+                pass
+            # Refresh fresh telemetry frame after 3D Detour planning before sending movement keys.
+            try:
+                state = (
+                    runtime.wait_ready(timeout=10.0)
+                    if hasattr(runtime, 'wait_ready')
+                    else runtime.read(allow_ui_open=True)
+                )
+            except Exception:
+                pass
+        if not used_nav3d_ghost_plan:
+            if waypoints:
+                route.extend(trim_waypoints_from_position(waypoints, xy(state), xy_ratio=ghost_xy_ratio)
+                             if direct_corpse_approach else waypoints)
+            if direct_corpse_approach:
+                route.append(corpse)
         ok, walk_reason, state, leg_records = follow_waypoints(
             route,
             state,
@@ -1127,6 +1167,8 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             stop_if=popup_present,
             arrival_radius=0.00045,
             detour_strafe=ghost_detour_strafe,
+            nav3d=nav3d,
+            zone_hash=eff_zone_hash,
             ghost=True,
             xy_ratio=ghost_xy_ratio,
             total_timeout=ghost_timeout,
@@ -1485,10 +1527,14 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                     allowed=lambda s: runtime.running and not s['dead'] and not s['chat_open'] and not s['game_menu'],
                     arrival_radius=0.00095,
                     heading_tolerance=0.14,
+                    continuous_run=True,
+                    steer_while_running=True,
+                    steer_deadband_rad=0.175,
+                    steer_stop_turn_rad=0.95,
                     stop_if=lambda s: bool(s['combat']),
                     detour_strafe=live_exit_segment_allowed is None,
                     xy_ratio=ghost_xy_ratio,
-                    max_step_s=0.65,
+                    max_step_s=2.5,
                     timeout=max(1.0, exit_deadline - runtime.clock()),
                     ghost=False,
                     clock=runtime.clock,

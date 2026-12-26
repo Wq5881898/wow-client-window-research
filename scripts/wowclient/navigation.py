@@ -303,8 +303,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
         )
         if stalled_step:
             stalls += 1
-            # Live 3D Detour NavMesh stall re-planning (replaces blind 2D wall-feeling when nav3d is enabled).
-            if nav3d is not None and not ghost and stalls <= max_stalls:
+            # Live 3D Detour NavMesh stall re-planning (replaces blind 2D wall-feeling when nav3d is enabled, incl. ghost corpse runs).
+            if nav3d is not None and stalls <= max_stalls:
                 eff_zone = zone_hash if zone_hash is not None else state.get('zone_hash')
                 replan = nav3d.replan_unstuck_norm(xy(state), goal, eff_zone)
                 for _refresh_i in range(8):
@@ -617,6 +617,10 @@ def walk_corridor_segment(entry, exit_pt, state, *, read, send, allowed,
 def follow_waypoints(waypoints, state, *, read, send, allowed,
                      stop_if=None, arrival_radius=0.00050,
                      detour_strafe=True, in_bounds=None, exclusion_boxes=(),
+                     continuous_run=True, steer_while_running=True,
+                     steer_deadband_rad=0.175, steer_stop_turn_rad=0.95,
+                     steer_cooldown_s=0.25, max_step_s=2.5,
+                     nav3d=None, zone_hash=None,
                      ghost=False, total_timeout=120.0, per_leg_timeout=35.0,
                      xy_ratio=ELWYNN_XY_RATIO,
                      clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
@@ -638,6 +642,14 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
             arrival_radius=arrival_radius,
             stop_if=stop_if,
             detour_strafe=detour_strafe,
+            continuous_run=continuous_run,
+            steer_while_running=steer_while_running,
+            steer_deadband_rad=steer_deadband_rad,
+            steer_stop_turn_rad=steer_stop_turn_rad,
+            steer_cooldown_s=steer_cooldown_s,
+            max_step_s=max_step_s,
+            nav3d=nav3d,
+            zone_hash=zone_hash,
             in_bounds=in_bounds,
             exclusion_boxes=exclusion_boxes,
             timeout=min(per_leg_timeout, remaining),

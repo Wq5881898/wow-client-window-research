@@ -17,6 +17,18 @@ from .town_registry import (
 
 DEFAULT_MAGE_TRAIN_MILESTONES: tuple[int, ...] = (4, 6, 10, 14, 20, 26, 30, 36, 40, 46, 50, 56, 58)
 
+# HR-021 atomic town pit-stop order: always clear junk / repair BEFORE looting mailbox
+# bags & gear so 16/16 starter backpacks never deadlock at the mailbox.
+TOWN_VISIT_STEP_ORDER: tuple[str, ...] = (
+    'unlock_flight',
+    'vendor_sell_repair',
+    'bind_hearthstone',
+    'train_mage',
+    'mailbox_loot_equip',
+    'sync_consumables',
+    'sync_mana_gem',
+)
+
 
 @dataclass(frozen=True)
 class TownServiceTriggerPolicy:
@@ -121,13 +133,21 @@ def build_town_visit_plan(
     needs_unlock_flight: bool = True,
     needs_sell: bool = False,
     needs_repair: bool = False,
+    needs_bind_hearthstone: bool = False,
+    inn_key: str | None = None,
     needs_train: bool = False,
     needs_mailbox: bool = False,
     mail_milestone_level: int | None = None,
     needs_sync_consumables: bool = True,
     needs_sync_mana_gem: bool = True,
 ) -> dict:
-    """Build an ordered town service checklist driven purely by `town_registry.py`."""
+    """Build an ordered town service checklist driven purely by `town_registry.py`.
+
+    Step order strictly follows HR-021:
+      `unlock_flight -> vendor_sell_repair -> bind_hearthstone (if requested) ->
+      train_mage -> mailbox_loot_equip -> sync_consumables -> sync_mana_gem`
+    so full 16/16 starter backpacks always clear junk BEFORE looting mailbox bags/gear.
+    """
     hub = get_town_hub(hub_key)
     steps: list[dict] = []
 
@@ -154,6 +174,14 @@ def build_town_visit_plan(
             npc_name=vspec.npc_name,
             do_repair=bool(needs_repair and vspec.can_repair),
             scanner_mode='builtin_addon',  # HR-004: zero-chat vendor scanning
+            halt_on_failure=False,
+        ))
+
+    if needs_bind_hearthstone:
+        steps.append(dict(
+            step='bind_hearthstone',
+            inn_key=str(inn_key or hub.key),
+            hub_key=hub.key,
             halt_on_failure=False,
         ))
 

@@ -12,6 +12,7 @@ from wowclient.consumable_sync import (
     sync_conjured_consumables,
 )
 from wowclient.town_service import (
+    TOWN_VISIT_STEP_ORDER,
     TownServiceTriggerPolicy,
     build_town_visit_plan,
     run_town_visit,
@@ -239,6 +240,271 @@ class TestTownServiceRunner(unittest.TestCase):
         )
         self.assertTrue(piggy['needs_train'])
         self.assertEqual(piggy['reasons'], ('piggyback_train:12',))
+
+    def test_atomic_pit_stop_order_vendor_before_bind_train_and_mailbox(self):
+        from unittest import mock
+        from wowclient.town_registry import TownHubSpec
+        import wowclient.town_service as ts_mod
+
+        # Gadgetzan has flight_master + vendor + mailbox: vendor MUST precede bind & mailbox.
+        g_plan = build_town_visit_plan(
+            'gadgetzan',
+            needs_unlock_flight=True,
+            needs_sell=True,
+            needs_repair=True,
+            needs_bind_hearthstone=True,
+            needs_mailbox=True,
+            mail_milestone_level=10,
+        )
+        g_names = [s['step'] for s in g_plan['steps']]
+        self.assertEqual(
+            g_names,
+            [
+                'unlock_flight',
+                'vendor_sell_repair',
+                'bind_hearthstone',
+                'mailbox_loot_equip',
+                'sync_consumables',
+                'sync_mana_gem',
+            ],
+        )
+        self.assertLess(g_names.index('vendor_sell_repair'), g_names.index('mailbox_loot_equip'))
+        bind_step = next(s for s in g_plan['steps'] if s['step'] == 'bind_hearthstone')
+        self.assertEqual(bind_step['inn_key'], 'gadgetzan')
+
+        # Full-service hub verifies exact 7-step HR-021 atomic pit-stop order.
+        full_hub = TownHubSpec(
+            key='test_full_hub',
+            display_name='Full Test Hub',
+            zone='elwynn-forest',
+            zone_hash=1,
+            map_id=0,
+            flight_master_key='stormwind',
+            vendor_keys=('kurran',),
+            trainer_keys=('zaldimar',),
+            mailbox_key='stormwind_mage_quarter',
+        )
+        with mock.patch.object(ts_mod, 'get_town_hub', return_value=full_hub):
+            full_plan = build_town_visit_plan(
+                'test_full_hub',
+                needs_unlock_flight=True,
+                needs_sell=True,
+                needs_repair=True,
+                needs_bind_hearthstone=True,
+                inn_key='goldshire',
+                needs_train=True,
+                needs_mailbox=True,
+                mail_milestone_level=10,
+                needs_sync_consumables=True,
+                needs_sync_mana_gem=True,
+            )
+            no_bind_plan = build_town_visit_plan(
+                'test_full_hub',
+                needs_unlock_flight=True,
+                needs_sell=True,
+                needs_bind_hearthstone=False,
+                needs_train=True,
+                needs_mailbox=True,
+            )
+        self.assertEqual(tuple(s['step'] for s in full_plan['steps']), TOWN_VISIT_STEP_ORDER)
+        self.assertEqual(
+            next(s for s in full_plan['steps'] if s['step'] == 'bind_hearthstone')['inn_key'],
+            'goldshire',
+        )
+        self.assertNotIn('bind_hearthstone', [s['step'] for s in no_bind_plan['steps']])
+
+
+class TestCollapsedTrainerCategoryHandling(unittest.TestCase):
+    def _make_fake_rt(self, sim):
+        from types import SimpleNamespace
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+                self.latest = {'seq': 1, 'money': sim['money'], 'dead': False, 'combat': False}
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                sim['seq'] += 1
+                return float(sim['seq']) * 0.1
+
+            def sleep(self, _dt):
+                pass
+
+            def read(self, allow_ui_open=True):
+                sim['seq'] += 1
+                self.latest = {'seq': sim['seq'], 'money': sim['money'], 'dead': False, 'combat': False}
+                return self.latest
+
+        return _FakeRT()
+
+    def test_single_collapsed_frost_header_expands_via_collapse_all_and_trains_frostbolt(self):
+        from unittest import mock
+        import wowclient.town as town_mod
+
+        # Only `+ Frost` (collapsed) is visible at Skill1 -> Skill2 is hidden until expanded.
+        sim = {
+            'money': 500,
+            'seq': 1,
+            'frost_expanded': False,
+            'frost_spells': [100],  # Frostbolt R1
+            'selected_spell': False,
+            'clicks': [],
+        }
+
+        def fake_click(runtime, _xy, button_name, **_kw):
+            sim['clicks'].append(button_name)
+            st = runtime.read()
+            if button_name == 'ClassTrainerCollapseAllButton':
+                sim['frost_expanded'] = not sim['frost_expanded']
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            if button_name == 'ClassTrainerSkill2':
+                if not sim['frost_expanded'] or not sim['frost_spells']:
+                    sim['selected_spell'] = False
+                    return dict(ok=False, reason='focus_mismatch_at_target', button_name=button_name, state=st)
+                sim['selected_spell'] = True
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            if button_name == 'ClassTrainerTrainButton':
+                if sim['selected_spell'] and sim['frost_spells']:
+                    sim['money'] -= sim['frost_spells'].pop(0)
+                    sim['selected_spell'] = False
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+
+        rt = self._make_fake_rt(sim)
+        with mock.patch.object(town_mod, 'interact_with_target_npc', return_value=dict(ok=True, reason='interacted', state=rt.read())), \
+             mock.patch.object(town_mod, '_open_trainer_gossip', return_value=(dict(ok=True, reason='clicked'), [])), \
+             mock.patch.object(town_mod, '_trainer_frame_has_red_unavailable', return_value=False), \
+             mock.patch.object(town_mod, 'is_chat_typing_disabled', return_value=True), \
+             mock.patch.object(town_mod, 'click_named_button', side_effect=fake_click):
+            rec = town_mod.train_at_mage_trainer(rt, max_trains=5, train_interval_s=1.25)
+
+        self.assertEqual(rec['result'], 'trained')
+        self.assertEqual(rec['spells_trained'], 1)
+        self.assertEqual(rec['total_spent'], 100)
+        self.assertGreaterEqual(rec['headers_expanded'], 1)
+        self.assertIn('ClassTrainerCollapseAllButton', sim['clicks'])
+
+    def test_single_collapsed_header_falls_back_to_skill1_when_collapse_all_unavailable(self):
+        from unittest import mock
+        import wowclient.town as town_mod
+
+        sim = {
+            'money': 500,
+            'seq': 1,
+            'frost_expanded': False,
+            'frost_spells': [100],
+            'selected_spell': False,
+            'clicks': [],
+        }
+
+        def fake_click(runtime, _xy, button_name, **_kw):
+            sim['clicks'].append(button_name)
+            st = runtime.read()
+            if button_name == 'ClassTrainerCollapseAllButton':
+                return dict(ok=False, reason='timeout', button_name=button_name, state=st)
+            if button_name == 'ClassTrainerSkill1':
+                sim['frost_expanded'] = not sim['frost_expanded']
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            if button_name == 'ClassTrainerSkill2':
+                if not sim['frost_expanded'] or not sim['frost_spells']:
+                    sim['selected_spell'] = False
+                    return dict(ok=False, reason='focus_mismatch_at_target', button_name=button_name, state=st)
+                sim['selected_spell'] = True
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            if button_name == 'ClassTrainerTrainButton':
+                if sim['selected_spell'] and sim['frost_spells']:
+                    sim['money'] -= sim['frost_spells'].pop(0)
+                    sim['selected_spell'] = False
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            return dict(ok=False, reason='unexpected', button_name=button_name, state=st)
+
+        rt = self._make_fake_rt(sim)
+        with mock.patch.object(town_mod, 'click_named_button', side_effect=fake_click):
+            trained, count, _switches = town_mod._train_available_spells_by_school(
+                rt, max_trains=5, train_interval_s=1.25
+            )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(sim['money'], 400)
+        self.assertIn('ClassTrainerSkill1', sim['clicks'])
+        self.assertTrue(any(t.get('action') == 'expand_collapsed_headers' and t.get('expand_button') == 'ClassTrainerSkill1' for t in trained))
+
+    def test_multiple_collapsed_headers_expand_without_oscillation_and_train_all_schools(self):
+        from unittest import mock
+        import wowclient.town as town_mod
+
+        # Faithful WoW 3.3.5a ClassTrainerFrame model:
+        # Both `+ Fire` (Fireball 100c) and `+ Frost` (Frostbolt 120c) start collapsed.
+        # Clicking a collapsed header toggles it open; CollapseAll expands if ALL collapsed,
+        # else collapses all.
+        sim = {
+            'money': 1000,
+            'seq': 1,
+            'schools': [
+                {'name': 'Fire', 'expanded': False, 'spells': [100]},
+                {'name': 'Frost', 'expanded': False, 'spells': [120]},
+            ],
+            'selected_school_idx': None,
+            'clicks': [],
+        }
+
+        def visible_rows():
+            rows = []
+            for idx, sc in enumerate(sim['schools']):
+                if not sc['spells']:
+                    continue
+                rows.append(('header', idx))
+                if sc['expanded']:
+                    for s_i in range(len(sc['spells'])):
+                        rows.append(('spell', idx, s_i))
+            return rows
+
+        def fake_click(runtime, _xy, button_name, **_kw):
+            sim['clicks'].append(button_name)
+            st = runtime.read()
+            if button_name == 'ClassTrainerCollapseAllButton':
+                active = [sc for sc in sim['schools'] if sc['spells']]
+                all_collapsed = all(not sc['expanded'] for sc in active)
+                for sc in active:
+                    sc['expanded'] = all_collapsed
+                sim['selected_school_idx'] = None
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            if button_name == 'ClassTrainerSkill2':
+                rows = visible_rows()
+                if len(rows) < 2:
+                    sim['selected_school_idx'] = None
+                    return dict(ok=False, reason='focus_mismatch_at_target', button_name=button_name, state=st)
+                row2 = rows[1]
+                if row2[0] == 'header':
+                    sc = sim['schools'][row2[1]]
+                    sc['expanded'] = not sc['expanded']
+                    sim['selected_school_idx'] = None
+                else:
+                    sim['selected_school_idx'] = row2[1]
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            if button_name == 'ClassTrainerTrainButton':
+                idx = sim['selected_school_idx']
+                if idx is not None and sim['schools'][idx]['spells']:
+                    sim['money'] -= sim['schools'][idx]['spells'].pop(0)
+                    if not sim['schools'][idx]['spells']:
+                        sim['selected_school_idx'] = None
+                return dict(ok=True, reason='clicked', button_name=button_name, state=st)
+            return dict(ok=False, reason='unexpected', button_name=button_name, state=st)
+
+        rt = self._make_fake_rt(sim)
+        with mock.patch.object(town_mod, 'click_named_button', side_effect=fake_click):
+            _trained, count, _switches = town_mod._train_available_spells_by_school(
+                rt, max_trains=5, train_interval_s=1.25
+            )
+
+        self.assertEqual(count, 2)
+        self.assertEqual(sim['money'], 780)
+        self.assertTrue(all(not sc['spells'] for sc in sim['schools']))
 
 
 if __name__ == '__main__':

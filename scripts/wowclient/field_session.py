@@ -8,10 +8,10 @@ from pathlib import Path
 from .atlas_hazards import AtlasHazardReporter
 from .cast_timer import CastTimer
 from .combat import BlinkTracker, NovaTracker, _normalize_escape_paths_world
-from .config import BotPolicyConfig, CombatKiteConfig, RetreatPolicyConfig
+from .config import BotPolicyConfig, CombatKiteConfig, RestPolicyConfig, RetreatPolicyConfig
 from .constants import (
-    HASH_ZONE_DUSTWALLOW, HASH_ZONE_TANARIS, HASH_ZONE_WESTERN_PLAGUELANDS, HASH_ZONE_WINTERSPRING,
-    load_live_action_bar_config,
+    HASH_ZONE_DUSTWALLOW, HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_TANARIS, HASH_ZONE_WESTERN_PLAGUELANDS, HASH_ZONE_WINTERSPRING,
+    load_live_action_bar_config, parse_key_spec,
     world_to_zone_norm, yards_to_norm_radius, zone_map_id, zone_norm_to_world, zone_xy_ratio,
 )
 from .nav3d import (
@@ -32,7 +32,7 @@ from .targeting import TargetPolicy
 
 
 ROUTES = Path(__file__).with_name('routes')
-FIELD_PROFILES = ('dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
+FIELD_PROFILES = ('elwynn-fs', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
                   'wpl-sorrowhill2', 'wpl-sorrowhill3', 'wpl-sorrowhill-road', 'wpl-54-56',
                   'wpl-54-56-new2', 'winterspring-fs-1', 'winterspring-fs-58')
 MAX_SLOPE = 44.0
@@ -170,11 +170,13 @@ def load_field_profile(name):
     profile = manifest['profiles'][name]
     if 'inherits' in profile:
         profile = dict(manifest['profiles'][profile['inherits']], **profile)
+    elwynn = profile['zone'] == 'elwynn'
     tanaris = profile['zone'] == 'tanaris'
     wpl = profile['zone'] == 'western-plaguelands'
     ws = profile['zone'] == 'winterspring'
     zone = (
-        HASH_ZONE_WINTERSPRING if ws
+        HASH_ZONE_ELWYNN_FOREST if elwynn
+        else HASH_ZONE_WINTERSPRING if ws
         else HASH_ZONE_WESTERN_PLAGUELANDS if wpl
         else HASH_ZONE_TANARIS if tanaris
         else HASH_ZONE_DUSTWALLOW
@@ -190,6 +192,8 @@ def load_field_profile(name):
             vmap_box,
             **({'z_range': vmap_z_range} if vmap_z_range is not None else {}),
         ))
+    elif elwynn:
+        exclusions = []
     else:
         exclusions = _json(table)['exclusions']
     boxes = list(load_strategic_exclusion_boxes(ROUTES / table, zone)) if tanaris else []
@@ -200,7 +204,7 @@ def load_field_profile(name):
             p_b = world_to_zone_norm(x1, y1, zone)
             boxes.append((min(p_a[0], p_b[0]), max(p_a[0], p_b[0]), min(p_a[1], p_b[1]), max(p_a[1], p_b[1])))
     boxes = tuple(boxes)
-    if not exclusions or (tanaris and not boxes) or route['map_id'] != zone_map_id(zone):
+    if (not elwynn and not exclusions) or (tanaris and not boxes) or route['map_id'] != zone_map_id(zone):
         raise ValueError('route map or exclusion data unavailable')
     skip_points = {int(i) for i in (profile.get('skip_points') or ())}
     world = []
@@ -210,7 +214,8 @@ def load_field_profile(name):
         world.append(profile.get('replace_points', {}).get(str(i), p))
         if str(i) in profile.get('insert_after', {}):
             world.append(profile['insert_after'][str(i)])
-    validation = validate_execution_path(world + world[:1], route['map_id'], exclusions, MAX_SLOPE)
+    eff_max_slope = float(profile.get('max_slope_deg', MAX_SLOPE))
+    validation = validate_execution_path(world + world[:1], route['map_id'], exclusions, eff_max_slope)
     norm = [world_to_zone_norm(*p[:2], zone) for p in world]
     if not validation['ok'] or any(_segment_hits_exclusion_boxes(a, b, boxes)
                                    for a, b in zip(norm, norm[1:] + norm[:1])):
@@ -901,7 +906,15 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
     )
     nav = navigator if navigator is not None else Detour3DNavigator(
         exclusions=profile['exclusions'], bypass_cache_path=None)
-    bar = load_live_action_bar_config(**({'armor_mode': str(armor_mode)} if armor_mode is not None else {}))
+    bar_overrides = {}
+    for k, v in (profile.get('action_bar_overrides') or {}).items():
+        if k.endswith('_key'):
+            bar_overrides[k] = parse_key_spec(v, default=None)
+        else:
+            bar_overrides[k] = v
+    if armor_mode is not None:
+        bar_overrides['armor_mode'] = str(armor_mode)
+    bar = load_live_action_bar_config(**bar_overrides)
     trail = PointRetreatTrail() if profile.get('point_retreat') else ClearedTrail()
     hazards = []
     stall_exclusions = []
@@ -1130,7 +1143,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         prune_dynamic_hazards(hazards, now)
         stall_ex = _active_stall_exclusions(now)
         extra_ex = ([] if ghost else dynamic_hazards_to_nav3d_exclusions(hazards, zone)) + stall_ex
-        result = nav.plan_path_norm(start, target, zone, max_slope_deg=MAX_SLOPE,
+        eff_slope = float(profile.get('max_slope_deg', MAX_SLOPE))
+        result = nav.plan_path_norm(start, target, zone, max_slope_deg=eff_slope,
                                     epsilon_yd=0.55 if anchors else 2.0,
                                     allow_lateral_bypass=bypass or ghost or not anchors or bool(stall_ex),
                                     extra_exclusions=extra_ex)
@@ -1498,11 +1512,26 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 profile.get('retreat_reattach_dist_yd', 30.0 if profile.get('road_join') else 0.0)
             ),
             mana_gem_sync=profile.get('sync_mana_gem', False),
-            policy_config=BotPolicyConfig(combat=combat_kite_cfg, retreat=retreat_cfg),
+            policy_config=BotPolicyConfig(
+                rest=(
+                    RestPolicyConfig(
+                        min_hp_pct=profile.get('rest_hp_pct', 75),
+                        min_mana=profile.get('rest_min_mana', 220),
+                        min_mana_pct=profile.get('rest_mana_pct', 48),
+                        mp_trigger_pct=profile.get('rest_mana_pct', 48),
+                    )
+                    if 'rest_min_mana' in profile
+                    else RestPolicyConfig()
+                ),
+                combat=combat_kite_cfg,
+                retreat=retreat_cfg,
+            ),
             target_policy=TargetPolicy(
                 min_level=profile['target_levels'][0], max_level=profile['target_levels'][1],
                 max_health=profile['target_hp'], require_ordinary=True, allow_rare=True,
-                min_player_hp_pct=profile.get('rest_hp_pct', 75), min_player_mana_pct=profile.get('rest_mana_pct', 48),
+                min_player_hp_pct=profile.get('rest_hp_pct', 75),
+                min_player_mana=profile.get('rest_min_mana', TargetPolicy.min_player_mana),
+                min_player_mana_pct=profile.get('rest_mana_pct', 48),
                 rest_sync_mode='decoupled',
                 max_target_level_delta=profile['pull_delta']),
         )

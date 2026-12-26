@@ -671,10 +671,123 @@ class BuiltinEquipProbe(_BaseBuiltinProbe):
         return items
 
 
+def uiparent_to_screen_xy(
+    ui_xy: tuple[float, float] | list[float] | None,
+    *,
+    ui_width: float,
+    ui_height: float,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+) -> tuple[int, int]:
+    """Convert `WowProbeTown.lua` UIParent bottom-left coords to Win32 top-left screen pixels.
+
+    `WowProbeTown.lua` emits widget centers (`btn_xy`, `prev_xy`, `next_xy`,
+    `close_xy`, `open_close_xy`, `raw_xy`, `popup_xy`) via
+    `widget:GetCenter() * widget:GetEffectiveScale()`, which spans
+    `(0..ui_width, 0..ui_height)` with bottom-left origin (e.g. `1500x843`).
+    Win32 `SetCursorPos` expects raw screen pixels with top-left origin
+    `(0..screen_width-1, 0..screen_height-1)` (e.g. `1920x1080`).
+
+    Invalid/hidden `(0, 0)` coordinates pass through unchanged as `(0, 0)`.
+    """
+    ui_w = float(ui_width)
+    ui_h = float(ui_height)
+    scr_w = int(screen_width)
+    scr_h = int(screen_height)
+    if ui_w <= 0.0 or ui_h <= 0.0:
+        raise ValueError(f"ui_width and ui_height must be positive, got ({ui_w}, {ui_h})")
+    if scr_w <= 0 or scr_h <= 0:
+        raise ValueError(f"screen_width and screen_height must be positive, got ({scr_w}, {scr_h})")
+    if not ui_xy or len(ui_xy) < 2:
+        return (0, 0)
+    ux = float(ui_xy[0])
+    uy = float(ui_xy[1])
+    if ux <= 0.0 and uy <= 0.0:
+        return (0, 0)
+    sx = int(round(ux * float(scr_w) / ui_w))
+    sy = int(round((ui_h - uy) * float(scr_h) / ui_h))
+    sx = max(0, min(scr_w - 1, sx))
+    sy = max(0, min(scr_h - 1, sy))
+    return (sx, sy)
+
+
+def _extract_ui_dimensions(
+    source: Any,
+    fallback_width: float | None = None,
+    fallback_height: float | None = None,
+) -> tuple[float, float]:
+    """Extract positive `(ui_width, ui_height)` from a dict or 2-tuple, with optional fallback."""
+    ui_w: float | None = None
+    ui_h: float | None = None
+    if isinstance(source, dict):
+        raw_w = source.get("ui_width")
+        raw_h = source.get("ui_height")
+        if raw_w is not None and raw_h is not None:
+            ui_w, ui_h = float(raw_w), float(raw_h)
+    elif isinstance(source, (tuple, list)) and len(source) >= 2:
+        if source[0] is not None and source[1] is not None:
+            ui_w, ui_h = float(source[0]), float(source[1])
+    if (ui_w is None or ui_w <= 0.0) and fallback_width is not None:
+        ui_w = float(fallback_width)
+    if (ui_h is None or ui_h <= 0.0) and fallback_height is not None:
+        ui_h = float(fallback_height)
+    if ui_w is None or ui_h is None or ui_w <= 0.0 or ui_h <= 0.0:
+        raise ValueError(
+            f"positive (ui_width, ui_height) required for UIParent->screen conversion, got ({ui_w}, {ui_h})"
+        )
+    return (ui_w, ui_h)
+
+
+def make_screen_click_adapter(
+    click_screen_fn: Callable[..., Any],
+    *,
+    ui_width: float | None = None,
+    ui_height: float | None = None,
+    ui_size_fn: Callable[[], tuple[float, float] | dict[str, Any] | None] | None = None,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+) -> Callable[..., Any]:
+    """Wrap a Win32 screen-pixel click callback so it accepts `WowProbeTown.lua` UIParent coords.
+
+    Supports both static `(ui_width, ui_height)` (e.g. `1500, 843`) and a live
+    `ui_size_fn()` returning either `(ui_width, ui_height)` or a telemetry dict
+    containing `'ui_width'` and `'ui_height'`. Preserves all positional/keyword
+    arguments after the leading `(x, y)` coordinate so the same adapter works for
+    `click_raw_fn(xy, widget)`, `right_click_raw_fn(xy, item_id)`, and
+    `confirm_popup_fn(xy)`.
+    """
+    if not callable(click_screen_fn):
+        raise TypeError("click_screen_fn must be callable")
+    scr_w = int(screen_width)
+    scr_h = int(screen_height)
+    if scr_w <= 0 or scr_h <= 0:
+        raise ValueError(f"screen_width and screen_height must be positive, got ({scr_w}, {scr_h})")
+    if ui_size_fn is not None and not callable(ui_size_fn):
+        raise TypeError("ui_size_fn must be callable when provided")
+    if ui_size_fn is None:
+        _extract_ui_dimensions(None, ui_width, ui_height)
+
+    def _adapted(ui_xy: tuple[float, float] | list[float], *args: Any, **kwargs: Any) -> Any:
+        dims = ui_size_fn() if ui_size_fn is not None else None
+        cur_w, cur_h = _extract_ui_dimensions(dims, ui_width, ui_height)
+        screen_xy = uiparent_to_screen_xy(
+            ui_xy,
+            ui_width=cur_w,
+            ui_height=cur_h,
+            screen_width=scr_w,
+            screen_height=scr_h,
+        )
+        return click_screen_fn(screen_xy, *args, **kwargs)
+
+    return _adapted
+
+
 __all__ = [
     "TRAINER_VISIBLE_ROWS",
     "TRAINER_SCROLL_UP_ROW",
     "TRAINER_SCROLL_DOWN_ROW",
+    "uiparent_to_screen_xy",
+    "make_screen_click_adapter",
     "BuiltinTrainerProbe",
     "BuiltinMailboxProbe",
     "BuiltinEquipProbe",

@@ -95,7 +95,20 @@ DEFAULT_TRAINER_CLICK_INTERVAL_S = 1.35
 UIPARENT_TRAINER_FILTER_ARROW = (332, 179)
 UIPARENT_TRAINER_FILTER_UNAVAIL = (260, 230)
 UIPARENT_TRAINER_FILTER_UNAVAIL_ALT = (260, 218)
+UIPARENT_TRAINER_COLLAPSE_ALL = (82, 191)
+DEFAULT_TRAINER_COLLAPSE_ALL_CANDIDATES = (
+    UIPARENT_TRAINER_COLLAPSE_ALL,
+    (95, 191),
+    (74, 191),
+    (82, 186),
+    (82, 196),
+)
 UIPARENT_TRAINER_SKILL_1 = (132, 211)
+DEFAULT_TRAINER_SKILL_1_CANDIDATES = (
+    UIPARENT_TRAINER_SKILL_1,
+    (132, 207),
+    (132, 215),
+)
 UIPARENT_TRAINER_SKILL_2 = (132, 228)
 UIPARENT_TRAINER_SKILL_3 = (132, 244)
 DEFAULT_TRAINER_SKILL_2_CANDIDATES = (
@@ -361,15 +374,153 @@ def click_named_button(runtime, target_xy, button_name, *, button='left',
     )
 
 
+def _interact_with_target_npc_zero_chat(runtime, npc_name, *, expected_hash,
+                                        face_heading=None,
+                                        scan_points=KURRAN_SCAN_POINTS,
+                                        budget=10.0, lease_type=TimedKey):
+    """Zero-chat NPC interaction: optional turn, hover scan, left-click verify hash, right-click."""
+    state = _read_advancing(runtime)
+    if state.get('dead') or state.get('combat') or state.get('game_menu'):
+        return dict(
+            ok=False,
+            reason='unsafe_state',
+            mode='zero_chat',
+            npc_name=npc_name,
+            expected_hash=expected_hash,
+            target_guid=ZERO_GUID,
+            attempts=[],
+            state=state,
+        )
+
+    if face_heading is not None:
+        turn_to(
+            face_heading,
+            state,
+            read=lambda: _read_advancing(runtime),
+            send=runtime.send_key,
+            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+            tolerance=0.14,
+            timeout=2.5,
+            clock=runtime.clock,
+            lease_type=lease_type,
+        )
+        state = runtime.read(allow_ui_open=True)
+
+    runtime.phase('town_interact_npc')
+    runtime.io.capture(runtime.telemetry.capture, 'interact_before.png')
+    deadline = runtime.clock() + budget
+    attempts = []
+    rejected_guids = set()
+
+    def hovered_candidate(s):
+        if not s or s.get('dead') or s.get('combat'):
+            return False
+        if s.get('cursor_name_hash') == expected_hash:
+            return True
+        m_guid = s.get('mouseover_guid', ZERO_GUID)
+        return bool(
+            s.get('mouseover_exists')
+            and m_guid
+            and m_guid != ZERO_GUID
+            and m_guid not in rejected_guids
+        )
+
+    for sx, sy in scan_points:
+        rem = deadline - runtime.clock()
+        if not runtime.running or rem <= 0.35:
+            break
+        aim_res = aim_ui_point(
+            screen_to_raw_ui(sx, sy),
+            read=lambda: _read_advancing(runtime),
+            move_rel=runtime.move_mouse_rel,
+            active=_active_ui(runtime),
+            focus_check=hovered_candidate,
+            tolerance=14.0,
+            max_steps=30,
+            budget=min(2.6, rem),
+            strip_nudge=_strip_nudge(runtime),
+            clock=runtime.clock,
+            sleep=runtime.sleep,
+        )
+        hover_st = aim_res.state
+        hovered = bool(aim_res.ok or hovered_candidate(hover_st))
+        attempt = dict(
+            point=[sx, sy],
+            ok=aim_res.ok,
+            reason=aim_res.reason,
+            steps=aim_res.steps,
+            mouseover_guid=hover_st.get('mouseover_guid') if hover_st else None,
+        )
+        attempts.append(attempt)
+        if not hovered:
+            continue
+
+        m_guid = hover_st.get('mouseover_guid', ZERO_GUID) if hover_st else ZERO_GUID
+        runtime.click_mouse('left', hold_s=0.05)
+        runtime.sleep(0.20)
+        sel_state = _read_advancing(runtime)
+        sel_guid = sel_state.get('target_guid', ZERO_GUID)
+        obs_hash = sel_state.get('target_name_hash')
+        matched = bool(
+            not sel_state.get('dead')
+            and not sel_state.get('combat')
+            and sel_state.get('target_exists')
+            and sel_guid
+            and sel_guid != ZERO_GUID
+            and obs_hash == expected_hash
+        )
+        attempt['selected_guid'] = sel_guid
+        attempt['observed_hash'] = obs_hash
+        attempt['matched'] = matched
+        if matched:
+            runtime.click_mouse('right', hold_s=0.05)
+            runtime.sleep(0.45)
+            after = _read_advancing(runtime)
+            return dict(
+                ok=True,
+                reason='interacted',
+                mode='zero_chat',
+                npc_name=npc_name,
+                expected_hash=expected_hash,
+                target_guid=sel_guid,
+                point=[sx, sy],
+                attempts=attempts,
+                state=after,
+            )
+        if m_guid and m_guid != ZERO_GUID and sel_guid == m_guid:
+            rejected_guids.add(m_guid)
+
+    return dict(
+        ok=False,
+        reason='npc_hover_not_found',
+        mode='zero_chat',
+        npc_name=npc_name,
+        expected_hash=expected_hash,
+        target_guid=ZERO_GUID,
+        attempts=attempts,
+        state=runtime.latest,
+    )
+
+
 def interact_with_target_npc(runtime, npc_name, *, face_heading=None,
                              scan_points=KURRAN_SCAN_POINTS,
                              budget=10.0, lease_type=TimedKey):
-    """Target `npc_name` via `/targetexact`, hover until `mouseover_guid` matches, and right-click."""
+    """Target `npc_name` and right-click to interact (uses zero-chat hover-verify when chat typing is disabled)."""
     runtime.phase('town_target_npc')
     expected_hash = name_hash(npc_name)
+    if is_chat_typing_disabled():
+        return _interact_with_target_npc_zero_chat(
+            runtime,
+            npc_name,
+            expected_hash=expected_hash,
+            face_heading=face_heading,
+            scan_points=scan_points,
+            budget=budget,
+            lease_type=lease_type,
+        )
     chat_res = send_chat_command(runtime, f'/targetexact {npc_name}', wait_after_s=0.30)
     if not chat_res['ok']:
-        return dict(ok=False, reason='target_chat_' + chat_res['reason'], state=chat_res['state'])
+        return dict(ok=False, reason='target_chat_' + chat_res['reason'], state=chat_res.get('state', runtime.latest))
 
     state = chat_res['state']
     if (not state.get('target_exists')
@@ -965,8 +1116,56 @@ def _open_trainer_gossip(runtime, *, gossip_candidates=None, budget=4.5):
     return gossip_res, gossip_attempts
 
 
+def _expand_trainer_headers_once(runtime, *, clicks=1, try_skill1_fallback=False):
+    """Expand collapsed trainer school headers via `ClassTrainerCollapseAllButton` (or `Skill1` fallback).
+
+    When `clicks=2`, clicks `ClassTrainerCollapseAllButton` twice in succession
+    (collapse all -> expand all) so partially collapsed school trees (e.g. `+ Fire`
+    collapsed while `- Frost` is expanded) deterministically end fully expanded.
+    """
+    n_clicks = max(1, int(clicks))
+    completed = 0
+    last_res = None
+    for _ in range(n_clicks):
+        hit = None
+        for c_xy in DEFAULT_TRAINER_COLLAPSE_ALL_CANDIDATES:
+            cand = click_named_button(runtime, c_xy, 'ClassTrainerCollapseAllButton', budget=2.5)
+            last_res = cand
+            if cand['ok']:
+                hit = cand
+                break
+        if hit is None:
+            break
+        completed += 1
+        runtime.sleep(0.25)
+
+    if completed > 0:
+        return dict(
+            ok=True,
+            button_name='ClassTrainerCollapseAllButton',
+            clicks=completed,
+            res=last_res,
+        )
+
+    if try_skill1_fallback:
+        for s1_xy in DEFAULT_TRAINER_SKILL_1_CANDIDATES:
+            cand = click_named_button(runtime, s1_xy, 'ClassTrainerSkill1', budget=2.5)
+            last_res = cand
+            if cand['ok']:
+                runtime.sleep(0.25)
+                return dict(
+                    ok=True,
+                    button_name='ClassTrainerSkill1',
+                    clicks=1,
+                    res=cand,
+                )
+
+    return dict(ok=False, button_name=None, clicks=0, res=last_res)
+
+
 def _train_available_spells_by_school(runtime, *, max_trains=10,
-                                      train_interval_s=DEFAULT_TRAINER_CLICK_INTERVAL_S):
+                                      train_interval_s=DEFAULT_TRAINER_CLICK_INTERVAL_S,
+                                      expand_collapsed_headers=True):
     """Train all available spells after filtering, skipping header `ClassTrainerSkill1`.
 
     Algorithm:
@@ -975,8 +1174,13 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
          decreases (`spent > 0`), without re-clicking the left skill list.
       3. Only when `spent == 0` (current school exhausted) click `ClassTrainerSkill2`
          once to advance into the next school and resume clicking `Train`.
-      4. Stop as soon as a fresh `ClassTrainerSkill2` selection yields `spent == 0`
-         (or `ClassTrainerSkill2` is no longer focusable, or `max_trains` is reached).
+      4. Before concluding no trainable spells remain (either `ClassTrainerSkill2`
+         not focusable or fresh `Skill2` + `Train` yielding `spent == 0`), expand
+         collapsed school headers (e.g. `+ Frost` hiding `Frostbolt R1`) via
+         `ClassTrainerCollapseAllButton` (with bounded `Skill1` fallback only when
+         `Skill2` is hidden) and retry.
+      5. Stop cleanly once no trainable spells remain after header expansion or
+         when `max_trains` is reached.
     """
     interval_s = max(1.2, min(1.5, float(train_interval_s)))
     trained = []
@@ -985,6 +1189,10 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
     max_school_switches = max(1, int(max_trains)) + 4
     need_select = True
     step = 0
+    expand_attempts_since_train = 0
+    max_expand_attempts_since_train = 2
+    total_expands = 0
+    max_total_expands = 4
 
     while runtime.running and spells_trained < max_trains:
         sel = None
@@ -999,6 +1207,31 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
                     break
             school_switches += 1
             if not sel or not sel['ok']:
+                if (
+                    expand_collapsed_headers
+                    and expand_attempts_since_train < max_expand_attempts_since_train
+                    and total_expands < max_total_expands
+                ):
+                    exp = _expand_trainer_headers_once(
+                        runtime, clicks=1, try_skill1_fallback=True
+                    )
+                    expand_attempts_since_train += 1
+                    if exp['ok']:
+                        total_expands += 1
+                        step += 1
+                        cur_money = _read_advancing(runtime).get('money', 0)
+                        trained.append(dict(
+                            step=step,
+                            action='expand_collapsed_headers',
+                            trigger='skill2_not_focused',
+                            expand_button=exp['button_name'],
+                            expand_clicks=exp['clicks'],
+                            money_before=cur_money,
+                            money_after=cur_money,
+                            spent=0,
+                        ))
+                        need_select = True
+                        continue
                 step += 1
                 cur_money = _read_advancing(runtime).get('money', 0)
                 trained.append(dict(
@@ -1055,11 +1288,41 @@ def _train_available_spells_by_school(runtime, *, max_trains=10,
             break
         if spent > 0:
             spells_trained += 1
+            expand_attempts_since_train = 0
             runtime.io.capture(runtime.telemetry.capture, f'trainer_after_step_{spells_trained}.png')
             continue
 
-        # spent <= 0: if we just selected Skill2, all schools are empty -> done.
+        # spent <= 0: if we just selected Skill2, expand collapsed school headers
+        # before concluding all schools are empty.
         if just_selected:
+            if (
+                expand_collapsed_headers
+                and expand_attempts_since_train < max_expand_attempts_since_train
+                and total_expands < max_total_expands
+            ):
+                # 1st attempt clicks `All` once (expands `+ All`); 2nd attempt clicks
+                # `All` twice (collapse all -> expand all) to recover partially toggled headers.
+                exp = _expand_trainer_headers_once(
+                    runtime,
+                    clicks=1 if expand_attempts_since_train == 0 else 2,
+                    try_skill1_fallback=False,
+                )
+                expand_attempts_since_train += 1
+                if exp['ok']:
+                    total_expands += 1
+                    step += 1
+                    trained.append(dict(
+                        step=step,
+                        action='expand_collapsed_headers',
+                        trigger='no_purchase_after_select',
+                        expand_button=exp['button_name'],
+                        expand_clicks=exp['clicks'],
+                        money_before=after_money,
+                        money_after=after_money,
+                        spent=0,
+                    ))
+                    need_select = True
+                    continue
             break
         # Otherwise current school is exhausted -> select Skill2 once to switch school.
         need_select = True
@@ -1212,6 +1475,7 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
                           train_interval_s=DEFAULT_TRAINER_CLICK_INTERVAL_S,
                           gossip_candidates=None,
                           spell_name=None, spell_rank=None,
+                          expand_collapsed_headers=True,
                           patrolling=False,
                           patrol_wait_budget_s=55.0,
                           patrol_poll_interval_s=0.35,
@@ -1326,16 +1590,21 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
             runtime.io.capture(runtime.telemetry.capture, 'trainer_filtered.png')
         rec['filter'] = dict(open=filt_open, hide_unavailable=filt_unavail)
 
-    # Train all available spells school-by-school without ever clicking header Skill1.
+    # Train all available spells school-by-school without ever clicking header Skill1
+    # (expanding collapsed school headers via `All` before concluding empty).
     runtime.phase('town_train_spells')
     trained, spells_trained, school_switches = _train_available_spells_by_school(
         runtime,
         max_trains=max_trains,
         train_interval_s=train_interval_s,
+        expand_collapsed_headers=expand_collapsed_headers,
     )
     rec['trained'] = trained
     rec['spells_trained'] = spells_trained
     rec['school_switches'] = school_switches
+    rec['headers_expanded'] = sum(
+        1 for t in trained if t.get('action') == 'expand_collapsed_headers'
+    )
 
     # Read-only verification of remaining available spells and Action Bar 1..8 (skipped under zero-chat mode).
     if not is_chat_typing_disabled():

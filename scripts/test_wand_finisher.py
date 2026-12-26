@@ -398,10 +398,12 @@ class TestWandFinisherConfigParsing(unittest.TestCase):
 
 class TestWandFinisherLiveConfigAndCombatHook(unittest.TestCase):
     def test_load_live_wand_finisher_config_reads_profile(self):
-        from wowclient.constants import load_live_wand_finisher_config, parse_key_spec, KeyChord
+        import json
+        from wowclient.constants import DEFAULT_ACTION_BAR_PROFILE_PATH, load_live_wand_finisher_config, parse_key_spec, KeyChord
 
+        profile_enabled = bool(json.loads(DEFAULT_ACTION_BAR_PROFILE_PATH.read_text(encoding='utf-8')).get('wand_finisher', {}).get('enabled', False))
         cfg = load_live_wand_finisher_config()
-        self.assertTrue(cfg.enabled)
+        self.assertEqual(cfg.enabled, profile_enabled)
         self.assertEqual(cfg.wand_key, 'Shift+1')
         self.assertAlmostEqual(cfg.target_hp_pct_max, 5.0)
         parsed = parse_key_spec(cfg.wand_key)

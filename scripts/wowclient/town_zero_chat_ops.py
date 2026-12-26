@@ -10,8 +10,26 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Callable, Iterable
 
-from .town_probes_client import BuiltinEquipProbe, BuiltinMailboxProbe
+from .town_probes_client import (
+    BuiltinEquipProbe,
+    BuiltinMailboxProbe,
+    make_screen_click_adapter,
+    uiparent_to_screen_xy,
+)
 from .town_probes_codec import CURSOR_TYPE_ITEM, PAPERDOLL_SLOT_WIDGETS
+
+
+def _should_convert_uiparent(
+    convert_uiparent_to_screen: bool | None,
+    ui_width: float | None,
+    ui_height: float | None,
+    ui_size_fn: Callable[[], tuple[float, float] | dict[str, Any] | None] | None = None,
+) -> bool:
+    if convert_uiparent_to_screen is False:
+        return False
+    if convert_uiparent_to_screen is True:
+        return True
+    return ui_width is not None or ui_height is not None or ui_size_fn is not None
 
 
 def _click_succeeded(result: Any) -> bool:
@@ -80,6 +98,11 @@ def loot_mailbox_attachments_builtin(
     page_settle_s: float = 0.35,
     open_mail_poll_attempts: int = 6,
     open_mail_poll_interval_s: float = 0.15,
+    convert_uiparent_to_screen: bool | None = None,
+    ui_width: float | None = None,
+    ui_height: float | None = None,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
 ) -> dict[str, Any]:
     """Zero-chat mailbox attachment looting backed by `BuiltinMailboxProbe`.
 
@@ -88,9 +111,11 @@ def loot_mailbox_attachments_builtin(
             `read_status()`, `read_visible_rows(status)`, and
             `read_open_mail_attachments()`.
         click_raw_fn: `click_raw_fn(raw_xy, widget_name)` for left-clicking
-            mail UI widgets using raw pixel coordinates.
+            mail UI widgets using raw pixel coordinates (or Win32 screen pixels
+            when `convert_uiparent_to_screen=True` or `ui_width`/`ui_height` are given).
         read_state_fn: `read_state_fn() -> dict` returning player telemetry
-            (notably `bag_items`, and optionally `dead`/`combat`/`game_menu`).
+            (notably `bag_items`, and optionally `dead`/`combat`/`game_menu`,
+            `ui_width`, `ui_height`).
         subject_filter: Optional substring or iterable of substrings to match
             against `row['subject']`.
         close_mail_after: When True, closes `MailFrame` via `InboxCloseButton`
@@ -101,12 +126,44 @@ def loot_mailbox_attachments_builtin(
         sleep_fn: Optional callable(seconds) invoked between clicks/polls;
             no-op when None.
         expected_item_count: Optional early-stop target for looted items.
+        convert_uiparent_to_screen: When True (or when `ui_width`/`ui_height`
+            are supplied and this is None), wraps `click_raw_fn` with
+            `make_screen_click_adapter` to convert `WowProbeTown.lua`
+            bottom-left UIParent coords into top-left Win32 screen pixels.
+            Defaults to None (pass-through when no UI dimensions are provided).
+        ui_width: Optional UIParent width (e.g. `1500`); falls back to
+            `state['ui_width']` when `convert_uiparent_to_screen=True`.
+        ui_height: Optional UIParent height (e.g. `843`); falls back to
+            `state['ui_height']` when `convert_uiparent_to_screen=True`.
+        screen_width: Target Win32 screen width in pixels (default `1920`).
+        screen_height: Target Win32 screen height in pixels (default `1080`).
 
     Returns:
         `dict(ok, reason, bags_before, bags_after, items_looted, passes, mode='builtin_addon')`.
     """
     state, bags_before = _read_bag_items(read_state_fn, fallback=0)
     bags_after = bags_before
+
+    if _should_convert_uiparent(convert_uiparent_to_screen, ui_width, ui_height):
+        use_live_state = ui_width is None or ui_height is None
+        if use_live_state and convert_uiparent_to_screen is None:
+            # Explicit partial dimension without convert_uiparent_to_screen=True -> validate strictly.
+            click_raw_fn = make_screen_click_adapter(
+                click_raw_fn,
+                ui_width=ui_width,
+                ui_height=ui_height,
+                screen_width=screen_width,
+                screen_height=screen_height,
+            )
+        else:
+            click_raw_fn = make_screen_click_adapter(
+                click_raw_fn,
+                ui_width=ui_width,
+                ui_height=ui_height,
+                ui_size_fn=(lambda: state) if use_live_state else None,
+                screen_width=screen_width,
+                screen_height=screen_height,
+            )
 
     if state.get("dead") or state.get("combat") or state.get("game_menu"):
         return {
@@ -390,6 +447,12 @@ def batch_equip_items_builtin(
     sleep_fn: Callable[[float], Any] | None = None,
     settle_s: float = 0.25,
     lock_retry_attempts: int = 3,
+    convert_uiparent_to_screen: bool | None = None,
+    ui_width: float | None = None,
+    ui_height: float | None = None,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+    ui_size_fn: Callable[[], tuple[float, float] | dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Zero-chat batch gear equip flow backed by `BuiltinEquipProbe`.
 
@@ -403,6 +466,10 @@ def batch_equip_items_builtin(
     - Opens at most one bag at a time via `toggle_bag_fn(bag_idx)` and always
       closes any bag it opened before moving to the next bag or returning.
     - Re-reads `read_paperdoll()` at the end to verify every equipped item.
+    - When `convert_uiparent_to_screen=True` or `ui_width`/`ui_height`/`ui_size_fn`
+      are provided, wraps `click_raw_fn`, `right_click_raw_fn`, and optional
+      `confirm_popup_fn` via `make_screen_click_adapter` so `WowProbeTown.lua`
+      bottom-left UIParent coords are converted into Win32 top-left screen pixels.
 
     Returns:
         `dict(ok, reason, equipped, skipped, missing, unverified, mode='builtin_addon')`.
@@ -418,6 +485,35 @@ def batch_equip_items_builtin(
             "unverified": [],
             "mode": "builtin_addon",
         }
+
+    if _should_convert_uiparent(
+        convert_uiparent_to_screen, ui_width, ui_height, ui_size_fn=ui_size_fn
+    ):
+        click_raw_fn = make_screen_click_adapter(
+            click_raw_fn,
+            ui_width=ui_width,
+            ui_height=ui_height,
+            ui_size_fn=ui_size_fn,
+            screen_width=screen_width,
+            screen_height=screen_height,
+        )
+        right_click_raw_fn = make_screen_click_adapter(
+            right_click_raw_fn,
+            ui_width=ui_width,
+            ui_height=ui_height,
+            ui_size_fn=ui_size_fn,
+            screen_width=screen_width,
+            screen_height=screen_height,
+        )
+        if confirm_popup_fn is not None:
+            confirm_popup_fn = make_screen_click_adapter(
+                confirm_popup_fn,
+                ui_width=ui_width,
+                ui_height=ui_height,
+                ui_size_fn=ui_size_fn,
+                screen_width=screen_width,
+                screen_height=screen_height,
+            )
 
     opened_char = False
     escaped_once = False
@@ -751,6 +847,8 @@ def batch_equip_items_builtin(
 
 
 __all__ = [
+    "uiparent_to_screen_xy",
+    "make_screen_click_adapter",
     "loot_mailbox_attachments_builtin",
     "batch_equip_items_builtin",
 ]

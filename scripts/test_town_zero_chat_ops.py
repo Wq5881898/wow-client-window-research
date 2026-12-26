@@ -1,14 +1,22 @@
+import os
 import struct
 import sys
 import unittest
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from wowclient.town_probes_client import BuiltinEquipProbe, BuiltinMailboxProbe
+from wowclient.town_probes_client import (
+    BuiltinEquipProbe,
+    BuiltinMailboxProbe,
+    make_screen_click_adapter as client_make_screen_click_adapter,
+    uiparent_to_screen_xy as client_uiparent_to_screen_xy,
+)
 from wowclient.town_probes_codec import (
     CURSOR_TYPE_ITEM,
     CURSOR_TYPE_NONE,
@@ -23,6 +31,8 @@ from wowclient.town_probes_codec import (
 from wowclient.town_zero_chat_ops import (
     batch_equip_items_builtin,
     loot_mailbox_attachments_builtin,
+    make_screen_click_adapter,
+    uiparent_to_screen_xy,
 )
 
 
@@ -1438,6 +1448,454 @@ class TestBatchEquipItemsBuiltin(unittest.TestCase):
         )
         self.assertEqual(world.char_toggles, 0)
         self.assertEqual(world.bag_toggle_history, [])
+
+
+class UIParentToScreenConversionTests(unittest.TestCase):
+    def test_uiparent_to_screen_xy_bottom_left_to_top_left_and_edges(self):
+        self.assertIs(uiparent_to_screen_xy, client_uiparent_to_screen_xy)
+        self.assertIs(make_screen_click_adapter, client_make_screen_click_adapter)
+
+        # Center of 1500x843 UIParent -> center of 1920x1080 screen
+        self.assertEqual(
+            uiparent_to_screen_xy((750, 421.5), ui_width=1500, ui_height=843),
+            (960, 540),
+        )
+        # Typical mailbox button in upper-left UIParent (high Y in bottom-left -> low Y in top-left)
+        self.assertEqual(
+            uiparent_to_screen_xy((150, 620), ui_width=1500, ui_height=843),
+            (192, 286),
+        )
+        # Top-left corner (0, 843) -> (0, 0); bottom-right corner clamps inside screen
+        self.assertEqual(
+            uiparent_to_screen_xy((0, 843), ui_width=1500, ui_height=843),
+            (0, 0),
+        )
+        self.assertEqual(
+            uiparent_to_screen_xy((1500, 0), ui_width=1500, ui_height=843),
+            (1919, 1079),
+        )
+        # Invalid / hidden (0, 0) and None pass through as (0, 0)
+        self.assertEqual(
+            uiparent_to_screen_xy((0, 0), ui_width=1500, ui_height=843),
+            (0, 0),
+        )
+        self.assertEqual(
+            uiparent_to_screen_xy(None, ui_width=1500, ui_height=843),
+            (0, 0),
+        )
+        with self.assertRaises(ValueError):
+            uiparent_to_screen_xy((100, 100), ui_width=0, ui_height=843)
+        with self.assertRaises(ValueError):
+            uiparent_to_screen_xy((100, 100), ui_width=1500, ui_height=843, screen_width=0)
+
+    def test_make_screen_click_adapter_static_and_dynamic_ui_size(self):
+        recorded = []
+
+        def raw_screen_click(xy, label, *, extra=None):
+            recorded.append((xy, label, extra))
+            return {"ok": True, "xy": xy}
+
+        static_cb = make_screen_click_adapter(
+            raw_screen_click, ui_width=1500, ui_height=843
+        )
+        res = static_cb((150, 620), "MailItem1Button", extra="ok")
+        self.assertTrue(res["ok"])
+        self.assertEqual(recorded[-1], ((192, 286), "MailItem1Button", "ok"))
+
+        live_state = {"ui_width": 1500, "ui_height": 843}
+        dyn_cb = make_screen_click_adapter(
+            raw_screen_click, ui_size_fn=lambda: live_state
+        )
+        dyn_cb((750, 421.5), "Midpoint")
+        self.assertEqual(recorded[-1], ((960, 540), "Midpoint", None))
+
+        live_state["ui_width"] = 1920
+        live_state["ui_height"] = 1080
+        dyn_cb((400, 300), "Scale1")
+        self.assertEqual(recorded[-1], ((400, 780), "Scale1", None))
+
+    def test_loot_mailbox_attachments_builtin_converts_uiparent_coords_when_enabled(self):
+        # UIParent coords in 1500x843 bottom-left space
+        ui_btn = (150, 620)
+        ui_att = (480, 540)
+        ui_open_close = (600, 720)
+        ui_close = (300, 720)
+
+        expected_btn = uiparent_to_screen_xy(ui_btn, ui_width=1500, ui_height=843)
+        expected_att = uiparent_to_screen_xy(ui_att, ui_width=1500, ui_height=843)
+        expected_open_close = uiparent_to_screen_xy(ui_open_close, ui_width=1500, ui_height=843)
+        expected_close = uiparent_to_screen_xy(ui_close, ui_width=1500, ui_height=843)
+
+        class _StaticProbe:
+            def __init__(self):
+                self._status_calls = 0
+
+            def read_status(self):
+                self._status_calls += 1
+                if self._status_calls == 1:
+                    return {
+                        "mail_open": True,
+                        "open_mail_shown": False,
+                        "page_num": 1,
+                        "open_mail_id": 0,
+                        "visible_rows": 1,
+                        "next_xy": (0, 0),
+                        "close_xy": ui_close,
+                        "open_close_xy": ui_open_close,
+                    }
+                return {
+                    "mail_open": True,
+                    "open_mail_shown": True,
+                    "page_num": 1,
+                    "open_mail_id": 1,
+                    "visible_rows": 1,
+                    "next_xy": (0, 0),
+                    "close_xy": ui_close,
+                    "open_close_xy": ui_open_close,
+                }
+
+            def read_visible_rows(self, _status):
+                return [
+                    {
+                        "mail_idx": 1,
+                        "row_idx": 1,
+                        "has_item": 1,
+                        "cod": 0,
+                        "btn_xy": ui_btn,
+                        "subject": "Bags",
+                    }
+                ]
+
+            def read_open_mail_attachments(self):
+                return {
+                    "open_mail_id": 1,
+                    "cod": 0,
+                    "attachments": [{"attach_slot": 1, "raw_xy": ui_att}],
+                }
+
+        # 1) Explicit ui_width / ui_height converts all mail widget clicks to 1920x1080 screen px.
+        clicks_explicit = []
+        bags = [10]
+
+        def click_explicit(xy, label):
+            clicks_explicit.append((xy, label))
+            if label == "OpenMailAttachmentButton1":
+                bags[0] += 1
+            return True
+
+        res = loot_mailbox_attachments_builtin(
+            _StaticProbe(),
+            click_raw_fn=click_explicit,
+            read_state_fn=lambda: {"bag_items": bags[0]},
+            subject_filter="Bags",
+            ui_width=1500,
+            ui_height=843,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            clicks_explicit,
+            [
+                (expected_btn, "MailItem1Button"),
+                (expected_att, "OpenMailAttachmentButton1"),
+                (expected_open_close, "OpenMailCloseButton"),
+                (expected_close, "InboxCloseButton"),
+            ],
+        )
+
+        # 2) convert_uiparent_to_screen=True reads ui_width/ui_height from read_state_fn().
+        clicks_live = []
+        bags_live = [10]
+
+        def click_live(xy, label):
+            clicks_live.append((xy, label))
+            if label == "OpenMailAttachmentButton1":
+                bags_live[0] += 1
+            return True
+
+        res_live = loot_mailbox_attachments_builtin(
+            _StaticProbe(),
+            click_raw_fn=click_live,
+            read_state_fn=lambda: {
+                "bag_items": bags_live[0],
+                "ui_width": 1500,
+                "ui_height": 843,
+            },
+            subject_filter="Bags",
+            convert_uiparent_to_screen=True,
+        )
+        self.assertTrue(res_live["ok"])
+        self.assertEqual(clicks_live, clicks_explicit)
+
+    def test_batch_equip_items_builtin_converts_uiparent_coords_when_enabled(self):
+        ui_bag_auto = (1200, 220)
+        ui_bag_slot = (1260, 220)
+        ui_ring_slot = (280, 380)
+        ui_popup = (750, 620)
+
+        exp_bag_auto = uiparent_to_screen_xy(ui_bag_auto, ui_width=1500, ui_height=843)
+        exp_bag_slot = uiparent_to_screen_xy(ui_bag_slot, ui_width=1500, ui_height=843)
+        exp_ring_slot = uiparent_to_screen_xy(ui_ring_slot, ui_width=1500, ui_height=843)
+        exp_popup = uiparent_to_screen_xy(ui_popup, ui_width=1500, ui_height=843)
+
+        worn = {5: 0, 11: 0}
+        cursor = {"type": CURSOR_TYPE_NONE, "item_id": 0}
+        popup = {"shown": False}
+        left_clicks = []
+        right_clicks = []
+        popup_clicks = []
+
+        class _EquipProbe:
+            def read_status(self):
+                return {
+                    "char_shown": True,
+                    "merchant_shown": False,
+                    "mail_shown": False,
+                    "popup_shown": popup["shown"],
+                    "popup_xy": ui_popup if popup["shown"] else (0, 0),
+                    "cursor_type": cursor["type"],
+                    "cursor_item_id": cursor["item_id"],
+                    "open_bags_mask": 1,
+                }
+
+            def read_paperdoll(self):
+                return {
+                    5: {"slot_id": 5, "worn_item_id": worn[5], "raw_xy": (140, 420), "widget_name": "CharacterChestSlot"},
+                    11: {"slot_id": 11, "worn_item_id": worn[11], "raw_xy": ui_ring_slot, "widget_name": "CharacterFinger0Slot"},
+                }
+
+            def read_equippable_bag_items(self):
+                return [
+                    {"bag": 0, "slot": 1, "frame_idx": 1, "item_idx": 1, "raw_xy": ui_bag_auto, "item_id": 2001, "locked": False},
+                    {"bag": 0, "slot": 2, "frame_idx": 1, "item_idx": 2, "raw_xy": ui_bag_slot, "item_id": 2002, "locked": False},
+                ]
+
+        def on_right(xy, item_id):
+            right_clicks.append((xy, item_id))
+            if item_id == 2001:
+                worn[5] = 2001
+                popup["shown"] = True
+            return True
+
+        def on_left(xy, widget):
+            left_clicks.append((xy, widget))
+            if widget == "ContainerFrame1Item2":
+                cursor["type"] = CURSOR_TYPE_ITEM
+                cursor["item_id"] = 2002
+            elif widget == "CharacterFinger0Slot":
+                worn[11] = 2002
+                cursor["type"] = CURSOR_TYPE_NONE
+                cursor["item_id"] = 0
+            return True
+
+        def on_popup(xy):
+            popup_clicks.append(xy)
+            popup["shown"] = False
+            return True
+
+        res = batch_equip_items_builtin(
+            _EquipProbe(),
+            [(2001, None), (2002, 11)],
+            click_raw_fn=on_left,
+            right_click_raw_fn=on_right,
+            confirm_popup_fn=on_popup,
+            toggle_char_fn=lambda: None,
+            toggle_bag_fn=lambda _b: None,
+            ui_width=1500,
+            ui_height=843,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(right_clicks, [(exp_bag_auto, 2001)])
+        self.assertEqual(popup_clicks, [exp_popup])
+        self.assertEqual(
+            left_clicks,
+            [
+                (exp_bag_slot, "ContainerFrame1Item2"),
+                (exp_ring_slot, "CharacterFinger0Slot"),
+            ],
+        )
+
+
+class ZeroChatInteractWithTargetNpcTests(unittest.TestCase):
+    def test_zero_chat_hover_left_click_verify_hash_and_right_click(self):
+        from client_live_state import name_hash
+        import wowclient.town as town_mod
+        from wowclient.constants import ZERO_GUID
+        from wowclient.cursor import CursorResult
+
+        target_name = "Kurran Steele"
+        expected_hash = name_hash(target_name)
+        wrong_guid = 0xF130000001111111
+        target_guid = 0xF130000002222222
+        wrong_hash = name_hash("Random Guard")
+
+        clicks = []
+        turn_calls = []
+        current = {
+            "seq": 1,
+            "dead": False,
+            "combat": False,
+            "chat_open": False,
+            "game_menu": False,
+            "facing": 0.5,
+            "mouseover_exists": False,
+            "mouseover_guid": ZERO_GUID,
+            "target_exists": False,
+            "target_guid": ZERO_GUID,
+            "target_name_hash": 0,
+            "cursor_name_hash": 0,
+        }
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.t = 0.0
+                self.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+                self.latest = dict(current)
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                self.t += 0.05
+                return self.t
+
+            def sleep(self, dt):
+                self.t += dt
+
+            def read(self, allow_ui_open=True):
+                current["seq"] += 1
+                self.latest = dict(current)
+                return self.latest
+
+            def send_key(self, *_a, **_k):
+                pass
+
+            def move_mouse_rel(self, *_a, **_k):
+                pass
+
+            def click_mouse(self, button, hold_s=0.05):
+                clicks.append(button)
+                if button == "left":
+                    mg = current["mouseover_guid"]
+                    current["target_exists"] = mg != ZERO_GUID
+                    current["target_guid"] = mg
+                    current["target_name_hash"] = expected_hash if mg == target_guid else wrong_hash
+
+        # Point 1 hovers wrong NPC; Point 2 hovers Kurran Steele.
+        scan_hits = [wrong_guid, target_guid]
+
+        def fake_aim_ui_point(target_raw_xy, *, focus_check, **_kw):
+            guid = scan_hits.pop(0)
+            current["mouseover_exists"] = True
+            current["mouseover_guid"] = guid
+            st = dict(current)
+            ok = bool(focus_check(st))
+            return CursorResult(ok=ok, reason="focused" if ok else "miss", state=st, steps=1)
+
+        rt = _FakeRT()
+        with mock.patch.dict(os.environ, {"WOWCLIENT_NO_CHAT_TYPING": "1"}), \
+             mock.patch.object(town_mod, "send_chat_command") as mock_chat, \
+             mock.patch.object(town_mod, "turn_to", side_effect=lambda h, *_a, **_k: turn_calls.append(h)), \
+             mock.patch.object(town_mod, "aim_ui_point", side_effect=fake_aim_ui_point):
+            res = town_mod.interact_with_target_npc(
+                rt,
+                target_name,
+                face_heading=1.10,
+                scan_points=((960, 520), (1020, 520)),
+                budget=8.0,
+            )
+
+        mock_chat.assert_not_called()
+        self.assertEqual(turn_calls, [1.10])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["reason"], "interacted")
+        self.assertEqual(res["mode"], "zero_chat")
+        self.assertEqual(res["target_guid"], target_guid)
+        self.assertEqual(res["point"], [1020, 520])
+        # Point 1 left-clicked wrong NPC (rejected), Point 2 left-clicked & verified -> right-clicked!
+        self.assertEqual(clicks, ["left", "left", "right"])
+        self.assertFalse(res["attempts"][0]["matched"])
+        self.assertTrue(res["attempts"][1]["matched"])
+
+    def test_zero_chat_returns_npc_hover_not_found_when_no_hash_matches(self):
+        from client_live_state import name_hash
+        import wowclient.town as town_mod
+        from wowclient.constants import ZERO_GUID
+        from wowclient.cursor import CursorResult
+
+        wrong_guid = 0xF130000003333333
+        wrong_hash = name_hash("Wrong NPC")
+        clicks = []
+        current = {
+            "seq": 1,
+            "dead": False,
+            "combat": False,
+            "chat_open": False,
+            "game_menu": False,
+            "mouseover_exists": True,
+            "mouseover_guid": wrong_guid,
+            "target_exists": False,
+            "target_guid": ZERO_GUID,
+            "target_name_hash": 0,
+            "cursor_name_hash": 0,
+        }
+
+        class _FakeRT:
+            def __init__(self):
+                self.running = True
+                self.t = 0.0
+                self.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+                self.latest = dict(current)
+
+            def phase(self, _name):
+                pass
+
+            def clock(self):
+                self.t += 0.05
+                return self.t
+
+            def sleep(self, dt):
+                self.t += dt
+
+            def read(self, allow_ui_open=True):
+                current["seq"] += 1
+                self.latest = dict(current)
+                return self.latest
+
+            def move_mouse_rel(self, *_a, **_k):
+                pass
+
+            def click_mouse(self, button, hold_s=0.05):
+                clicks.append(button)
+                if button == "left":
+                    current["target_exists"] = True
+                    current["target_guid"] = wrong_guid
+                    current["target_name_hash"] = wrong_hash
+
+        def fake_aim_ui_point(_target_raw_xy, *, focus_check, **_kw):
+            st = dict(current)
+            ok = bool(focus_check(st))
+            return CursorResult(ok=ok, reason="focused" if ok else "rejected", state=st, steps=1)
+
+        rt = _FakeRT()
+        with mock.patch.dict(os.environ, {"WOWCLIENT_NO_CHAT_TYPING": "1"}), \
+             mock.patch.object(town_mod, "send_chat_command") as mock_chat, \
+             mock.patch.object(town_mod, "aim_ui_point", side_effect=fake_aim_ui_point):
+            res = town_mod.interact_with_target_npc(
+                rt,
+                "Kurran Steele",
+                scan_points=((960, 520), (1020, 520)),
+                budget=5.0,
+            )
+
+        mock_chat.assert_not_called()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "npc_hover_not_found")
+        self.assertEqual(res["mode"], "zero_chat")
+        # Second scan point skips already-rejected wrong_guid, and right-click is never sent.
+        self.assertEqual(clicks, ["left"])
 
 
 if __name__ == "__main__":
