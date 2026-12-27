@@ -675,6 +675,99 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         self.assertEqual(bound, guid)
         self.assertNotEqual(reason, 'health_or_mana')
 
+    def test_rotation_turns_immediately_on_error_5_facing_for_fleeing_mob(self):
+        from wowclient.constants import REASON_FACING
+        from wowclient.rotation import CombatContext, PrimaryCastSkill, SkillSpec
+
+        clk = _Clock(700.0)
+        guid = '0xF1300001C6009999'
+        st = _state(
+            sequence=20, game_ms=60000, health=320, max_health=362, power=400,
+            combat=True, target_guid=guid, target_health=80, target_max_health=380,
+            spell_range=1, spell_learned=True,
+        )
+        ctx = CombatContext(guid=guid, start_hp=362, deadline=730.0)
+        turns = []
+        cast_calls = [0]
+
+        def fake_primary_cast(_s, _sp, _ctx):
+            cast_calls[0] += 1
+            return f'error_{REASON_FACING}', [{'result': f'error_{REASON_FACING}'}], [], st
+
+        def fake_adjust_facing(cur_s, deg, _ctx):
+            turns.append(deg)
+            return cur_s, {'deg': deg}
+
+        mod = PrimaryCastSkill(SkillSpec(name='frostbolt', kind='cast', key=0x37, spell_id=116, min_mana=25))
+        act, _after = mod.execute(
+            st, ctx,
+            executors=dict(
+                primary_cast=fake_primary_cast,
+                adjust_facing=fake_adjust_facing,
+                read=lambda: st,
+                running=lambda: True,
+                multiple=lambda _s, _g: False,
+                below_retreat_health=lambda _s: False,
+                clock=clk,
+                sleep=clk.sleep,
+            ),
+        )
+        self.assertEqual(act, 'continue')
+        self.assertEqual(turns, [180])
+        self.assertEqual(ctx.skill_counts.get('cast_facing_retries'), 1)
+
+    def test_retreat_3d_prefers_cleared_trail_over_remote_anchor_when_not_explicit(self):
+        from wowclient.combat import _retreat_with_nova_impl
+        from wowclient.config import RetreatPolicyConfig
+        from wowclient.constants import HASH_ZONE_WESTFALL, zone_norm_to_world
+        from wowclient.navigation import ClearedTrail
+
+        clk = _Clock(800.0)
+        trail = ClearedTrail()
+        # Cleared patrol trail sits SOUTH-EAST of player; remote anchor sits NORTH (into mob house).
+        trail.record(_state(zone_hash=HASH_ZONE_WESTFALL, pos_x=0.560, pos_y=0.620, combat=False))
+        trail.record(_state(zone_hash=HASH_ZONE_WESTFALL, pos_x=0.555, pos_y=0.600, combat=False))
+        st = _state(
+            sequence=1, game_ms=10000, zone_hash=HASH_ZONE_WESTFALL,
+            pos_x=0.550, pos_y=0.580, facing=0.0, health=60, max_health=362,
+            combat=True, dead=False,
+        )
+        planned_goals = []
+
+        class _FakeNav3D:
+            def plan_path_world(self, start_xyz, goal_xyz, **_kw):
+                planned_goals.append(goal_xyz)
+                return {'ok': True, 'waypoints_world': [start_xyz, goal_xyz], 'max_slope_deg': 5.0}
+            def estimate_ground_z(self, _x, _y, **_kw):
+                return 35.0
+
+        remote_north = (-10670.0, 1035.0)
+        # End right after _plan_retreat_3d_path refresh read so test runs in <1ms
+        reads = [0]
+        def fake_read():
+            reads[0] += 1
+            return _state(**{**st, 'sequence': reads[0] + 1, 'combat': False})
+
+        rec = _retreat_with_nova_impl(
+            st,
+            read=fake_read,
+            send=lambda _k, _d: None,
+            running=lambda: reads[0] < 1,
+            cleared_trail=trail,
+            nav3d=_FakeNav3D(),
+            retreat_goal_world=remote_north,
+            retreat_config=RetreatPolicyConfig(prefer_explicit_escape_anchor=False, prefer_cleared_trail=True),
+            clock=clk,
+            sleep=clk.sleep,
+            lease_type=_FakeLease,
+        )
+        self.assertEqual(rec.get('retreat_goal_source'), 'cleared_trail_3d')
+        self.assertTrue(planned_goals)
+        exp_wx, exp_wy = zone_norm_to_world(0.555, 0.600, HASH_ZONE_WESTFALL)
+        self.assertAlmostEqual(planned_goals[0][0], exp_wx, delta=5.0)
+        self.assertAlmostEqual(planned_goals[0][1], exp_wy, delta=5.0)
+        self.assertGreater(abs(planned_goals[0][0] - remote_north[0]), 100.0)
+
 
 class TestTalentBuildProfileAndRestDefaults(unittest.TestCase):
     def test_dps_optimal_frost_talent_profile_order_and_71pt_validation(self):

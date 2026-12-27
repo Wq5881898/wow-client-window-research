@@ -20,6 +20,7 @@ from client_forward_escape import angle_error
 
 from .constants import (
     ActionBarConfig,
+    REASON_FACING,
     REASON_IN_PROGRESS,
     REASON_NOT_READY,
     REASON_RANGE,
@@ -178,6 +179,7 @@ class CombatContext:
     in_progress_fast_retries: int = 0
     oor_cast_retries: int = 0
     spell_failed_retries: int = 0
+    facing_retries: int = 0
     error_0_retries: int = 0
     last_error_reason: int = 0
     multi_harvest_used: bool = False
@@ -224,6 +226,7 @@ class CombatContext:
         pushback_sidestep_succeeded=0,
         in_progress_fast_retries=0,
         cast_spell_failed_retries=0,
+        cast_facing_retries=0,
         cast_error_0_retries=0,
         out_of_range_recoveries=0,
         out_of_range_close_steps=0,
@@ -704,6 +707,30 @@ class PrimaryCastSkill(CombatSkillModule):
                         and not below_retreat_health(after)):
                     ctx.skill_counts['out_of_range_recoveries'] += 1
                 return 'continue', after
+            adjust_facing_fn = executors.get('adjust_facing')
+            if (result == f'error_{REASON_FACING}'
+                    and adjust_facing_fn is not None
+                    and ctx.facing_retries < 4
+                    and running()
+                    and not after['dead']
+                    and not after.get('chat_open')
+                    and not after.get('game_menu')
+                    and not below_retreat_health(after)
+                    and not multiple(after, ctx.guid)
+                    and after['target_guid'] == ctx.guid
+                    and not after['target_dead']
+                    and after.get('target_attackable', True)
+                    and after.get('power', 0) >= sp.min_mana
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.facing_retries += 1
+                ctx.skill_counts['cast_facing_retries'] = ctx.skill_counts.get('cast_facing_retries', 0) + 1
+                deg = 180 if ctx.facing_retries == 1 else 90
+                turned, turn_rec = adjust_facing_fn(after, deg, ctx)
+                if turn_rec is not None:
+                    ctx.facing_turns.append(turn_rec)
+                if turned is not None:
+                    after = turned
+                return 'continue', after
             if result == 'spell_failed':
                 max_hp = int(after.get('max_health') or 0)
                 hp_safe = (
@@ -790,6 +817,7 @@ class PrimaryCastSkill(CombatSkillModule):
         ctx.precast_gate_retries = 0
         ctx.in_progress_fast_retries = 0
         ctx.spell_failed_retries = 0
+        ctx.facing_retries = 0
         ctx.error_0_retries = 0
         count_key = 'frostbolt_started' if sp.name == 'frostbolt' else 'fireball_started'
         if count_key in ctx.skill_counts:

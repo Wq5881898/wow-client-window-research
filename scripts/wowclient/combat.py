@@ -4708,10 +4708,33 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
 
     plan = ForwardEscape(state['facing'], clock(), budget=max_run_s)
     before_facing = float(state.get('facing', 0.0) or 0.0) % math.tau
+    eff_retreat_goal_world = retreat_goal_world
+    if (not r_cfg.prefer_explicit_escape_anchor
+            and not escape_paths
+            and cleared_trail is not None
+            and hasattr(cleared_trail, 'backtrack_candidate')
+            and r_cfg.prefer_cleared_trail):
+        _ct_cand = cleared_trail.backtrack_candidate(
+            state,
+            in_bounds=in_bounds,
+            min_dist=r_cfg.trail_min_dist,
+            max_dist=r_cfg.trail_max_dist,
+            avoid_facing=before_facing if r_cfg.avoid_forward_facing else None,
+            min_away_rad=r_cfg.min_away_rad,
+        )
+        if _ct_cand is not None and _ct_cand.get('anchor') is not None:
+            _az = state.get('zone_hash')
+            _ax, _ay = _ct_cand['anchor']
+            try:
+                _wx, _wy = zone_norm_to_world(_ax, _ay, _az)
+                eff_retreat_goal_world = (_wx, _wy)
+                rec['retreat_goal_source'] = 'cleared_trail_3d'
+            except Exception:
+                pass
     nav3d_heading_fn, nav3d_info, nav3d_tracker = _plan_retreat_3d_path(
         state,
         nav3d=nav3d,
-        retreat_goal_world=retreat_goal_world,
+        retreat_goal_world=eff_retreat_goal_world,
         base_heading_fn=heading_fn,
         in_bounds=in_bounds,
         timeout_s=retreat_nav_timeout_s,
