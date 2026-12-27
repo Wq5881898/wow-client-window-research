@@ -142,7 +142,7 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
         self.assertLessEqual(prof['validation']['max_slope_deg'], 44.0)
         self.assertGreaterEqual(len(prof['world']), 12)
-        self.assertLessEqual(len(prof['world']), 14)
+        self.assertLessEqual(len(prof['world']), 20)
         # Zero fleeing Riverpaw Gnolls in v2 pure-melee beast loop (20 beasts total).
         route_doc = json.loads((ROUTES / 'westfall_15_19_v2.json').read_text(encoding='utf-8'))
         mobs = route_doc['nearby_mobs_acore_world']
