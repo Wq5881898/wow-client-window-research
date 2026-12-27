@@ -2305,12 +2305,12 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         or (saw_combat and not state['combat'])
                         or (not two_mob_burst_active and multiple(state, guid))):
                     continue
-            # Healthy single-mob in-combat OOR wait (e.g. second mob still frozen for up to 8s
-            # after our own Frost Nova + Blink under disable_chase=True): wait up to 12.0s in place
-            # (breaking instantly on spell_range==1, out_of_combat, add, or low HP) instead of
-            # fleeing 130-240 yd at 95% HP!
-            if ((c_cfg.dense_mob_mode or kite_mode)
-                    and state['combat']
+            # Healthy single-mob in-combat OOR wait: whether frozen after Frost Nova + Blink
+            # (`dense_mob_mode`/`kite_mode`, up to 12s) or a melee mob closing in from 31-38 yd
+            # (`disable_chase=True`, up to 4.5s), wait in place (breaking instantly on spell_range==1,
+            # out_of_combat, add, or low HP) instead of aborting `out_of_range` and Blink-retreating
+            # at 70-95% HP!
+            if (state['combat']
                     and not state['dead']
                     and running()
                     and not _effective_below_retreat(state)
@@ -2318,7 +2318,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     and state['target_guid'] == guid
                     and not state['target_dead']
                     and state.get('target_attackable', True)):
-                oor_wait_until = min(ctx.finish_deadline or ctx.deadline, clock() + 12.0)
+                oor_wait_s = 12.0 if (c_cfg.dense_mob_mode or kite_mode) else 4.5
+                oor_wait_until = min(ctx.finish_deadline or ctx.deadline, clock() + oor_wait_s)
                 while running() and clock() < oor_wait_until:
                     sleep(0.10)
                     state = read()

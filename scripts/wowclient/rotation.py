@@ -687,9 +687,7 @@ class PrimaryCastSkill(CombatSkillModule):
                 return 'continue', read()
             step_oor = executors.get('step_forward_out_of_range')
             if (result == f'error_{REASON_RANGE}'
-                    and step_oor is not None
                     and ctx.oor_cast_retries < 2
-                    and ctx.skill_counts.get('out_of_range_close_steps', 0) < 2
                     and running() and not after['dead']
                     and not after.get('chat_open') and not after.get('game_menu')
                     and not below_retreat_health(after)
@@ -699,14 +697,19 @@ class PrimaryCastSkill(CombatSkillModule):
                     and after.get('target_attackable', True)
                     and clock() < (ctx.finish_deadline or ctx.deadline)):
                 ctx.oor_cast_retries += 1
-                stepped = step_oor(after, ctx)
-                if stepped is None:
-                    return f'break:cast_{result}', after
-                after = stepped
-                if (after.get('spell_range') == 1 and not after['dead']
-                        and not below_retreat_health(after)):
-                    ctx.skill_counts['out_of_range_recoveries'] += 1
-                return 'continue', after
+                if (step_oor is not None
+                        and ctx.skill_counts.get('out_of_range_close_steps', 0) < 2):
+                    stepped = step_oor(after, ctx)
+                    if stepped is not None:
+                        after = stepped
+                        if (after.get('spell_range') == 1 and not after['dead']
+                                and not below_retreat_health(after)):
+                            ctx.skill_counts['out_of_range_recoveries'] += 1
+                        return 'continue', after
+                if after.get('combat'):
+                    sleep(0.35)
+                    return 'continue', read()
+                return f'break:cast_{result}', after
             adjust_facing_fn = executors.get('adjust_facing')
             if (result == f'error_{REASON_FACING}'
                     and adjust_facing_fn is not None
