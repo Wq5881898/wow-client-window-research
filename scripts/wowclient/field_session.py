@@ -1465,6 +1465,10 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         if (not pts and appended_corpse_goal and len(unique) >= 2
                 and world_dist(unique[-2], goal, ratio) <= yards_to_norm_radius(33, zone)):
             pts, why = plan_anchored_path(start, unique[:-1], lambda a, b: planned_leg(a, b, ghost=True))
+        if not pts and corpse:
+            direct_c, direct_why = planned_leg(start, goal, ghost=True)
+            if direct_c:
+                return direct_c, direct_why
         if not pts:
             return _multihop_rejoin_fallback(
                 start, goal, corpse=corpse, require_origin=require_origin, fallback_why=why,
