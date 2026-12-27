@@ -1468,6 +1468,28 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         if (not pts and appended_corpse_goal and len(unique) >= 2
                 and world_dist(unique[-2], goal, ratio) <= yards_to_norm_radius(33, zone)):
             pts, why = plan_anchored_path(start, unique[:-1], lambda a, b: planned_leg(a, b, ghost=True))
+        if not pts and appended_corpse_goal and len(unique) >= 2:
+            # Corpse may sit on a rock/tree-root navmesh hole; WoW triggers the resurrect popup
+            # within ~35 yd, so try landing 22-28 yd short of `goal` toward `unique[-2]`.
+            prev_w = zone_norm_to_world(*unique[-2], zone)
+            goal_w = zone_norm_to_world(*goal, zone)
+            seg_d = math.hypot(goal_w[0] - prev_w[0], goal_w[1] - prev_w[1])
+            if seg_d > 24.0:
+                ux = (prev_w[0] - goal_w[0]) / seg_d
+                uy = (prev_w[1] - goal_w[1]) / seg_d
+                for standoff_yd in (22.0, 28.0):
+                    if standoff_yd >= seg_d - 2.0:
+                        continue
+                    standoff_pt = world_to_zone_norm(
+                        goal_w[0] + ux * standoff_yd,
+                        goal_w[1] + uy * standoff_yd,
+                        zone,
+                    )
+                    pts, why = plan_anchored_path(
+                        start, tuple(unique[:-1]) + (standoff_pt,), lambda a, b: planned_leg(a, b, ghost=True)
+                    )
+                    if pts:
+                        break
         if not pts and corpse:
             direct_c, direct_why = planned_leg(start, goal, ghost=True)
             if direct_c:
