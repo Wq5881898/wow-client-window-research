@@ -15,7 +15,7 @@ from typing import Callable
 
 from .campaign import CampaignConfig, CampaignDecision, plan_next_campaign_action
 from .run_context import RunContext, handle_popup_deadlock, recover_or_enter
-from .town_service import run_town_visit
+from .town_service import FlightUnlockTracker, run_town_visit
 from .travel.flight_graph import execute_flight_plan
 
 
@@ -29,7 +29,7 @@ def run_campaign_loop(
     grind_fn: Callable[[CampaignDecision, RunContext], dict | bool] | None = None,
     travel_fn: Callable[[CampaignDecision, RunContext], dict | bool] | None = None,
     flight_handlers: dict | None = None,
-    unlocked_flights: set[str] | None = None,
+    unlocked_flights: FlightUnlockTracker | set[str] | None = None,
     current_flight_hub_fn: Callable[[], str | None] | None = None,
     max_steps: int = 20,
     budget_s: float | None = None,
@@ -41,7 +41,13 @@ def run_campaign_loop(
     e_handlers = entry_handlers or {}
     t_handlers = town_handlers or {}
     f_handlers = flight_handlers or {}
-    unlocked = set(unlocked_flights) if unlocked_flights is not None else set()
+    track_flights = unlocked_flights is not None
+    if isinstance(unlocked_flights, FlightUnlockTracker):
+        unlocked_tracker: FlightUnlockTracker | set[str] | None = unlocked_flights
+    elif unlocked_flights is not None:
+        unlocked_tracker = set(unlocked_flights)
+    else:
+        unlocked_tracker = None
     start_t = clock()
     history: list[dict] = []
 
@@ -103,7 +109,7 @@ def run_campaign_loop(
             config,
             last_trained_level=context.last_trained_level,
             last_mail_level=context.last_mail_level,
-            unlocked_flights=unlocked or None,
+            unlocked_flights=(unlocked_tracker if track_flights else None),
             current_flight_hub_key=cur_hub,
         )
         history.append(dict(step=step_idx, action=dec.action, reason=dec.reason, hub=dec.target_hub_key))
@@ -128,7 +134,11 @@ def run_campaign_loop(
 
         # 3. Execute chosen action.
         if dec.action == 'town_service':
-            res = run_town_visit(dec.town_plan or {}, t_handlers)
+            res = run_town_visit(
+                dec.town_plan or {},
+                t_handlers,
+                unlocked_flights=unlocked_tracker,
+            )
             history[-1]['result'] = res
             if not res.get('ok'):
                 return dict(
@@ -155,7 +165,10 @@ def run_campaign_loop(
                     None,
                 )
                 if fm_step and fm_step.get('flight_master_key'):
-                    unlocked.add(fm_step['flight_master_key'])
+                    if isinstance(unlocked_tracker, FlightUnlockTracker):
+                        unlocked_tracker.mark_unlocked(fm_step['flight_master_key'])
+                    elif isinstance(unlocked_tracker, set):
+                        unlocked_tracker.add(fm_step['flight_master_key'])
             continue
 
         if dec.action == 'travel_to_zone':

@@ -7,8 +7,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from wowclient.campaign import CampaignConfig
 from wowclient.campaign_runner import run_campaign_loop
-from wowclient.constants import HASH_ZONE_WINTERSPRING
+from wowclient.constants import HASH_ZONE_WETLANDS, HASH_ZONE_WINTERSPRING
 from wowclient.run_context import RunContext
+from wowclient.town_service import FlightUnlockTracker
 
 
 class TestCampaignRunner(unittest.TestCase):
@@ -91,6 +92,43 @@ class TestCampaignRunner(unittest.TestCase):
         self.assertTrue(res['ok'])
         self.assertEqual(res['reason'], 'target_level_reached:60')
         self.assertEqual(len(esc_calls), 2)
+
+    def test_hr026_campaign_loop_unlocks_new_zone_flight_master_first_before_grinding(self):
+        state = dict(
+            level=25,
+            zone_hash=HASH_ZONE_WETLANDS,
+            bag_items=20,
+            min_durability_pct=95.0,
+            dead=False,
+            combat=False,
+            chat_open=False,
+            game_menu=False,
+        )
+        tracker = FlightUnlockTracker(['stormwind', 'ironforge'])
+        events = []
+
+        def unlock_handler(step):
+            events.append(('unlock_flight', step['flight_master_key']))
+            return {'ok': True}
+
+        def grind_handler(dec, _ctx):
+            events.append(('grind', dec.target_zone.key))
+            state['level'] = 26
+            return {'ok': True}
+
+        res = run_campaign_loop(
+            lambda: dict(state),
+            cfg=CampaignConfig(target_level=26),
+            ctx=RunContext(last_trained_level=24, last_mail_level=20),
+            town_handlers={'unlock_flight': unlock_handler},
+            grind_fn=grind_handler,
+            unlocked_flights=tracker,
+            max_steps=6,
+        )
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['reason'], 'target_level_reached:26')
+        self.assertEqual(events, [('unlock_flight', 'menethil'), ('grind', 'wetlands')])
+        self.assertTrue(tracker.is_unlocked('menethil'))
 
 
 if __name__ == '__main__':
