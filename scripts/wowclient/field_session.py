@@ -1422,7 +1422,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 return direct, why
         if not corpse and len(route) >= 4 and world_dist(goal, route[0], ratio) <= yards_to_norm_radius(4, zone):
             nearest_idx = min(range(len(route)), key=lambda i: world_dist(start, route[i], ratio))
-            if nearest_idx != 0 and world_dist(start, route[nearest_idx], ratio) <= yards_to_norm_radius(28, zone):
+            if nearest_idx != 0 and world_dist(start, route[nearest_idx], ratio) <= yards_to_norm_radius(120, zone):
                 arc = (
                     route[nearest_idx + 1:] + (route[0],)
                     if nearest_idx >= len(route) // 2
