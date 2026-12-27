@@ -156,6 +156,7 @@ class TestZoneRegistry(unittest.TestCase):
         import json
         from wowclient.constants import HASH_ZONE_DUSKWOOD
         from wowclient.field_session import FIELD_PROFILES, ROUTES, load_field_profile
+        from wowclient.nav3d import DEFAULT_MMAPS_DIR, Detour3DNavigator
 
         self.assertIn('duskwood-18-21', FIELD_PROFILES)
         spec = get_zone_spec('duskwood')
@@ -171,11 +172,16 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['ambush_delta'], 2)
         self.assertEqual(prof['max_recoveries'], 5)
         self.assertEqual(prof['max_slope_deg'], 44.0)
-        self.assertEqual(prof['action_bar_overrides'], load_field_profile('westfall-15-19')['action_bar_overrides'])
+        # Lv20 action bar overrides (Blink='-', Evocation='f1'); westfall-15-19 stays untouched.
+        wf15 = load_field_profile('westfall-15-19')['action_bar_overrides']
+        self.assertEqual(wf15['blink_key'], 'none')
+        self.assertEqual(wf15['evocation_key'], 'none')
+        expected_lv20 = dict(wf15, blink_key='-', evocation_key='f1')
+        self.assertEqual(prof['action_bar_overrides'], expected_lv20)
         self.assertTrue(prof['validation']['ok'], prof['validation'])
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
-        self.assertLessEqual(prof['validation']['max_slope_deg'], 44.0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 30.0)
         self.assertEqual(len(prof['world']), 15)
         self.assertIsNotNone(prof['escape'])
         self.assertAlmostEqual(prof['escape'][0], 0.0790, delta=0.002)
@@ -187,6 +193,87 @@ class TestZoneRegistry(unittest.TestCase):
         hazards = route_doc['hazard_clearances_yd']
         self.assertGreaterEqual(hazards['Skeletal Healer'], 70.0)
         self.assertGreaterEqual(hazards['Plague Spreader'], 70.0)
+        self.assertGreaterEqual(hazards['Stitches'], 75.0)
+        self.assertGreaterEqual(hazards["Mor'Ladim"], 75.0)
+        self.assertGreaterEqual(hazards['Morbent Fel'], 75.0)
+
+        # Validate transit_from_goldshire metadata & every 3D Detour segment (max_slope <= 44 deg, bad=0)
+        transit = route_doc['transit_from_goldshire']
+        anchors = transit['anchors_world']
+        self.assertGreaterEqual(len(anchors), 10)
+        self.assertEqual(anchors[0][:2], [-9460.0, 60.0])
+        self.assertEqual(anchors[-1][:2], route_doc['waypoints_world'][0][:2])
+        self.assertAlmostEqual(transit['past_river_x'], 0.100, places=4)
+        self.assertEqual(transit['bad_edge_count'], 0)
+        self.assertEqual(transit['vmap_collision_count'], 0)
+        nav = Detour3DNavigator(mmaps_dir=DEFAULT_MMAPS_DIR, exclusions=[], max_slope_deg=44.0)
+        if nav.available():
+            for idx in range(len(anchors) - 1):
+                seg = nav.plan_path_world(
+                    anchors[idx], anchors[idx + 1],
+                    map_id=0, max_slope_deg=44.0, allow_lateral_bypass=False,
+                )
+                self.assertTrue(seg['ok'], f'transit seg {idx} failed: {seg}')
+                self.assertTrue(seg['slope_ok'], f'transit seg {idx} slope fail: {seg}')
+                self.assertEqual(seg['bad_edge_count'], 0, f'transit seg {idx} bad edges: {seg}')
+
+    def test_duskwood_21_25_field_profile_validation(self):
+        import json
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.field_session import FIELD_PROFILES, ROUTES, load_field_profile
+        from wowclient.nav3d import DEFAULT_MMAPS_DIR, Detour3DNavigator
+
+        self.assertIn('duskwood-21-25', FIELD_PROFILES)
+        prof = load_field_profile('duskwood-21-25')
+        self.assertEqual(prof['zone_hash'], HASH_ZONE_DUSKWOOD)
+        self.assertEqual(prof['route'], 'duskwood_21_25_v1.json')
+        self.assertEqual(prof['exclusions'], [])
+        self.assertEqual(prof['target_levels'], [19, 25])
+        self.assertEqual(prof['pull_delta'], 2)
+        self.assertEqual(prof['ambush_delta'], 2)
+        self.assertEqual(prof['max_recoveries'], 5)
+        self.assertEqual(prof['max_slope_deg'], 44.0)
+        self.assertEqual(
+            prof['action_bar_overrides'],
+            load_field_profile('duskwood-18-21')['action_bar_overrides'],
+        )
+        self.assertEqual(prof['action_bar_overrides']['blink_key'], '-')
+        self.assertEqual(prof['action_bar_overrides']['evocation_key'], 'f1')
+        self.assertTrue(prof['validation']['ok'], prof['validation'])
+        self.assertEqual(prof['validation']['bad_edge_count'], 0)
+        self.assertEqual(prof['validation']['exclusion_hits'], 0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 30.0)
+        self.assertGreaterEqual(prof['validation']['length_yd'], 900.0)
+        self.assertLessEqual(prof['validation']['length_yd'], 1600.0)
+        self.assertEqual(len(prof['world']), 16)
+        self.assertIsNotNone(prof['escape'])
+        self.assertAlmostEqual(prof['escape'][0], 0.1586, delta=0.002)
+        self.assertAlmostEqual(prof['escape'][1], 0.5407, delta=0.002)
+
+        route_doc = json.loads((ROUTES / 'duskwood_21_25_v1.json').read_text(encoding='utf-8'))
+        mobs = route_doc['nearby_mobs_acore_world']
+        self.assertGreaterEqual(sum(int(m['count_45yd']) for m in mobs), 25)
+        for bad_kw in ('healer', 'mage', 'weaver', 'plague', 'defias', 'robber', 'stitches', "mor'ladim"):
+            self.assertFalse(any(bad_kw in m['name'].lower() for m in mobs), bad_kw)
+        hazards = route_doc['hazard_clearances_yd']
+        self.assertGreaterEqual(hazards['Stitches'], 75.0)
+        self.assertGreaterEqual(hazards["Mor'Ladim"], 75.0)
+        self.assertGreaterEqual(hazards['Grave Robber'], 65.0)
+        self.assertGreaterEqual(hazards['Defias Night Runner'], 65.0)
+        self.assertGreaterEqual(hazards['Skeletal Healer'], 65.0)
+        self.assertGreaterEqual(hazards['Plague Spreader'], 65.0)
+
+        nav = Detour3DNavigator(mmaps_dir=DEFAULT_MMAPS_DIR, exclusions=[], max_slope_deg=30.0)
+        if nav.available():
+            wps = route_doc['waypoints_world']
+            for idx in range(len(wps)):
+                seg = nav.plan_path_world(
+                    wps[idx], wps[(idx + 1) % len(wps)],
+                    map_id=0, max_slope_deg=30.0, allow_lateral_bypass=False,
+                )
+                self.assertTrue(seg['ok'], f'dw21 edge {idx} failed: {seg}')
+                self.assertTrue(seg['slope_ok'], f'dw21 edge {idx} slope fail: {seg}')
+                self.assertEqual(seg['bad_edge_count'], 0, f'dw21 edge {idx} bad edges: {seg}')
 
 
 if __name__ == '__main__':

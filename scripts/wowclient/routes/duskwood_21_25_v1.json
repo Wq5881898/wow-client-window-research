@@ -1,0 +1,61 @@
+{
+  "name": "暮色森林_21至25级_3D巡逻",
+  "route_library_map": "duskwood",
+  "route_library_name": "暮色森林_21至25级_3D巡逻",
+  "map_id": 0,
+  "zone": "duskwood",
+  "loop": true,
+  "source": "DUSKWOOD_CENTRAL_WEST_LOOP (acore_world Lv21-25 pure-melee Black Widow/Skeletal Horror/Green Recluse belt, 26 mobs / 1.81 per 100yd, 0 fleeing/casters/elites/Stitches) + offline 3D-Detour (.mmap) + .vmap (0 solid/trunk snags) validated",
+  "waypoints_world": [
+    [-10615.0, 500.0, 29.83],
+    [-10630.0, 415.0, 34.85],
+    [-10638.0, 315.0, 38.64],
+    [-10638.0, 207.0, 39.75],
+    [-10593.46, 153.0, 32.52],
+    [-10495.0, 155.0, 35.52],
+    [-10480.0, 85.0, 38.85],
+    [-10565.0, 60.0, 39.1],
+    [-10655.0, 44.0, 34.89],
+    [-10695.0, 65.0, 40.99],
+    [-10660.0, 125.0, 39.5],
+    [-10660.0, 260.0, 41.76],
+    [-10662.0, 385.0, 36.57],
+    [-10735.0, 410.0, 40.27],
+    [-10777.0, 488.46, 33.17],
+    [-10690.0, 530.0, 29.83]
+  ],
+  "approach_anchors_world": [
+    [-10335.0, 620.0, 28.37],
+    [-10430.0, 580.0, 31.03],
+    [-10560.0, 580.0, 30.56],
+    [-10615.0, 500.0, 29.83]
+  ],
+  "safe_escape_anchor": {
+    "world_xyz": [-10690.0, 405.0, 36.46],
+    "label": "Raven Hill abandoned town west safe clearing"
+  },
+  "hazard_clearances_yd": {
+    "Carrion Recluse": 88.6,
+    "Stitches": 92.4,
+    "Rotted One": 92.9,
+    "Mor'Ladim": 103.4,
+    "Bone Chewer": 104.7,
+    "Grave Robber": 105.9,
+    "Plague Spreader": 124.1,
+    "Skeletal Healer": 173.7,
+    "Skeletal Raider": 200.7,
+    "Defias Night Runner": 214.6,
+    "Skeletal Warder": 214.6,
+    "Commander Felstrom": 214.8,
+    "Lupos": 233.5,
+    "Defias Night Blade": 279.6
+  },
+  "nearby_mobs_acore_world": [
+    {"name": "Pygmy Venom Web Spider", "levels": [18, 19], "count_45yd": 4},
+    {"name": "Venom Web Spider", "levels": [19, 20], "count_45yd": 1},
+    {"name": "Rabid Dire Wolf", "levels": [20, 21], "count_45yd": 2},
+    {"name": "Green Recluse", "levels": [21, 22], "count_45yd": 3},
+    {"name": "Skeletal Horror", "levels": [23, 24], "count_45yd": 3},
+    {"name": "Black Widow Hatchling", "levels": [24, 25], "count_45yd": 13}
+  ]
+}
