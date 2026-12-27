@@ -507,5 +507,132 @@ class TestCollapsedTrainerCategoryHandling(unittest.TestCase):
         self.assertTrue(all(not sc['spells'] for sc in sim['schools']))
 
 
+class TestMandatoryFlightMasterUnlockHR026(unittest.TestCase):
+    def test_flight_unlock_tracker_persistence_and_aliases(self):
+        import tempfile
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_WETLANDS
+        from wowclient.town_service import (
+            FlightUnlockTracker,
+            check_mandatory_flight_unlock,
+            resolve_local_flight_master,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / 'unlocked_flights.json'
+            tracker = FlightUnlockTracker(['stormwind'], path=state_path)
+            self.assertTrue(tracker.is_unlocked('stormwind'))
+            self.assertFalse(tracker.is_unlocked('darkshire'))
+            self.assertIsNone(resolve_local_flight_master(HASH_ZONE_ELWYNN_FOREST))
+            self.assertEqual(resolve_local_flight_master(HASH_ZONE_DUSKWOOD).key, 'darkshire')
+            self.assertEqual(resolve_local_flight_master(HASH_ZONE_WETLANDS).key, 'menethil')
+
+            gate = check_mandatory_flight_unlock(HASH_ZONE_DUSKWOOD, tracker)
+            self.assertTrue(gate['unlock_required'])
+            self.assertEqual(gate['flight_master_key'], 'darkshire')
+            self.assertEqual(gate['reason'], 'hr026_unlock_flight_first:darkshire')
+
+            # Marking via zone alias normalizes to canonical FlightMasterSpec.key and persists.
+            recorded = tracker.mark_unlocked('duskwood')
+            self.assertEqual(recorded, 'darkshire')
+            self.assertTrue(state_path.exists())
+
+            reloaded = FlightUnlockTracker.load(state_path)
+            self.assertIn('darkshire', reloaded)
+            self.assertIn('stormwind', reloaded)
+            self.assertFalse(check_mandatory_flight_unlock(HASH_ZONE_DUSKWOOD, reloaded)['unlock_required'])
+
+    def test_build_town_visit_plan_and_run_town_visit_enforce_hr026_first_priority(self):
+        from wowclient.town_service import FlightUnlockTracker
+
+        tracker = FlightUnlockTracker(['stormwind'])
+        # Even when caller passes needs_unlock_flight=False, an unlocked local FM MUST be #1 mandatory!
+        plan = build_town_visit_plan(
+            'ironforge',
+            needs_unlock_flight=False,
+            unlocked_flights=tracker,
+            needs_sell=True,
+            needs_train=True,
+        )
+        names = [s['step'] for s in plan['steps']]
+        self.assertEqual(names[0], 'unlock_flight')
+        self.assertTrue(plan['steps'][0]['mandatory'])
+        self.assertTrue(plan['steps'][0]['halt_on_failure'])
+        self.assertEqual(plan['steps'][0]['rule'], 'HR-026')
+        self.assertEqual(plan['steps'][0]['flight_master_key'], 'ironforge')
+
+        # Missing handler for mandatory unlock_flight halts BEFORE vendoring or training!
+        seen = []
+        halt_missing = run_town_visit(
+            plan,
+            {'vendor_sell_repair': lambda _s: seen.append('sell') or True},
+            unlocked_flights=tracker,
+        )
+        self.assertFalse(halt_missing['ok'])
+        self.assertEqual(halt_missing['failed_step'], 'unlock_flight')
+        self.assertEqual(halt_missing['reason'], 'missing_mandatory_handler_unlock_flight')
+        self.assertEqual(seen, [])
+
+        # Failed unlock_flight halts BEFORE vendoring or training!
+        halt_failed = run_town_visit(
+            plan,
+            {
+                'unlock_flight': lambda _s: {'ok': False, 'reason': 'npc_unreachable'},
+                'vendor_sell_repair': lambda _s: seen.append('sell') or True,
+            },
+            unlocked_flights=tracker,
+        )
+        self.assertFalse(halt_failed['ok'])
+        self.assertEqual(halt_failed['failed_step'], 'unlock_flight')
+        self.assertEqual(seen, [])
+
+        # Successful unlock_flight records ironforge in tracker and proceeds to vendor & train!
+        ok_res = run_town_visit(
+            plan,
+            {
+                'unlock_flight': lambda _s: seen.append('unlock_flight') or {'ok': True},
+                'vendor_sell_repair': lambda _s: seen.append('sell') or {'ok': True},
+                'train_mage': lambda _s: seen.append('train') or {'ok': True},
+            },
+            unlocked_flights=tracker,
+        )
+        self.assertTrue(ok_res['ok'])
+        self.assertEqual(seen, ['unlock_flight', 'sell', 'train'])
+        self.assertTrue(tracker.is_unlocked('ironforge'))
+
+        # Subsequent visit to Ironforge skips redundant unlock_flight step.
+        plan2 = build_town_visit_plan(
+            'ironforge',
+            unlocked_flights=tracker,
+            needs_sell=True,
+        )
+        self.assertNotIn('unlock_flight', [s['step'] for s in plan2['steps']])
+
+    def test_enforce_flight_master_unlock_first_program_gate(self):
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.town_service import FlightUnlockTracker, enforce_flight_master_unlock_first
+
+        tracker = FlightUnlockTracker()
+        unlocked_specs = []
+        res1 = enforce_flight_master_unlock_first(
+            HASH_ZONE_WETLANDS,
+            tracker,
+            unlock_fn=lambda spec: unlocked_specs.append(spec.key) or {'ok': True},
+        )
+        self.assertTrue(res1['ok'])
+        self.assertTrue(res1['unlocked_now'])
+        self.assertEqual(unlocked_specs, ['menethil'])
+        self.assertTrue(tracker.is_unlocked('menethil'))
+
+        # Second call is a clean no-op.
+        res2 = enforce_flight_master_unlock_first(
+            HASH_ZONE_WETLANDS,
+            tracker,
+            unlock_fn=lambda spec: unlocked_specs.append(spec.key) or {'ok': True},
+        )
+        self.assertTrue(res2['ok'])
+        self.assertFalse(res2['unlocked_now'])
+        self.assertEqual(unlocked_specs, ['menethil'])
+
+
 if __name__ == '__main__':
     unittest.main()

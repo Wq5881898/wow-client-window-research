@@ -7,13 +7,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from wowclient.campaign import (
     CampaignConfig,
+    evaluate_zone_transition_alignment,
     plan_next_campaign_action,
     run_campaign_step,
 )
 from wowclient.constants import (
+    HASH_ZONE_DUSKWOOD,
+    HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_WESTERN_PLAGUELANDS,
+    HASH_ZONE_WETLANDS,
     HASH_ZONE_WINTERSPRING,
 )
+from wowclient.town_service import FlightUnlockTracker
+from wowclient.zone_registry import get_zone_spec
 
 
 class TestCampaignOrchestrator(unittest.TestCase):
@@ -110,6 +116,115 @@ class TestCampaignOrchestrator(unittest.TestCase):
         self.assertEqual(d_kal.target_hub_key, 'gadgetzan')
         k_steps = [s['step'] for s in d_kal.town_plan['steps']]
         self.assertIn('mailbox_loot_equip', k_steps)
+
+    def test_hr025_defers_zone_transition_before_even_training_level_when_current_zone_viable(self):
+        # Lv23 (77% XP) in Duskwood (viable 18-30) MUST finish Lv24 before moving to Wetlands!
+        d_lv23 = plan_next_campaign_action(
+            {'level': 23, 'zone_hash': HASH_ZONE_DUSKWOOD, 'bag_items': 20, 'xp_pct': 77.0},
+            CampaignConfig(target_level=60),
+            last_trained_level=22,
+            last_mail_level=20,
+        )
+        self.assertEqual(d_lv23.action, 'grind')
+        self.assertEqual(d_lv23.target_zone.key, 'duskwood')
+        self.assertIn('hr025_finish_even_level_before_transition', d_lv23.reason)
+        self.assertIn('lv23->24', d_lv23.reason)
+
+        # Direct helper check: Lv23 with zero viable mobs (±2 band) allows immediate transition.
+        d_zero_mobs = plan_next_campaign_action(
+            {'level': 23, 'zone_hash': HASH_ZONE_DUSKWOOD, 'bag_items': 20},
+            CampaignConfig(target_level=60),
+            last_trained_level=22,
+            last_mail_level=20,
+            current_zone_viable_mobs=0,
+        )
+        self.assertEqual(d_zero_mobs.action, 'travel_to_zone')
+        self.assertEqual(d_zero_mobs.target_zone.key, 'wetlands')
+
+        # Exhausted ±2 mob band (e.g. only Lv18-20 mobs left at Lv23 -> max 20 < 23-2) allows transition.
+        align_exhausted = evaluate_zone_transition_alignment(
+            level=23,
+            current_zone=get_zone_spec('duskwood'),
+            target_zone=get_zone_spec('wetlands'),
+            current_zone_mob_levels=(18, 20),
+        )
+        self.assertTrue(align_exhausted['allow_transition'])
+        self.assertEqual(align_exhausted['reason'], 'current_zone_mob_band_exhausted')
+
+        # Once Lv24 is reached in Duskwood (not yet trained at 24): piggyback train Lv24 spells first!
+        d_lv24_untrained = plan_next_campaign_action(
+            {'level': 24, 'zone_hash': HASH_ZONE_DUSKWOOD, 'bag_items': 20},
+            CampaignConfig(target_level=60),
+            last_trained_level=22,
+            last_mail_level=20,
+        )
+        self.assertEqual(d_lv24_untrained.action, 'town_service')
+        self.assertIn('piggyback_train:24', d_lv24_untrained.reason)
+
+        # After Lv24 spells are trained -> cleanly transitions to Wetlands!
+        d_lv24_trained = plan_next_campaign_action(
+            {'level': 24, 'zone_hash': HASH_ZONE_DUSKWOOD, 'bag_items': 20},
+            CampaignConfig(target_level=60),
+            last_trained_level=24,
+            last_mail_level=20,
+        )
+        self.assertEqual(d_lv24_trained.action, 'travel_to_zone')
+        self.assertEqual(d_lv24_trained.target_zone.key, 'wetlands')
+
+    def test_hr026_forces_local_flight_master_unlock_first_on_new_zone_before_grinding_or_moving(self):
+        tracker = FlightUnlockTracker(['stormwind', 'ironforge'])
+
+        # Entering Wetlands (Menethil Harbor not unlocked): MUST unlock Menethil FM #1 before grinding!
+        d_wet = plan_next_campaign_action(
+            {'level': 25, 'zone_hash': HASH_ZONE_WETLANDS, 'bag_items': 20},
+            CampaignConfig(target_level=60),
+            last_trained_level=24,
+            last_mail_level=20,
+            unlocked_flights=tracker,
+        )
+        self.assertEqual(d_wet.action, 'town_service')
+        self.assertEqual(d_wet.reason, 'hr026_unlock_flight_first:menethil')
+        self.assertEqual(d_wet.target_hub_key, 'menethil')
+        self.assertEqual(len(d_wet.town_plan['steps']), 1)
+        fm_step = d_wet.town_plan['steps'][0]
+        self.assertEqual(fm_step['step'], 'unlock_flight')
+        self.assertEqual(fm_step['flight_master_key'], 'menethil')
+        self.assertTrue(fm_step['mandatory'])
+        self.assertTrue(fm_step['halt_on_failure'])
+
+        # Even if training at Ironforge is due at Lv26, unlock local Menethil FM FIRST before leaving!
+        d_wet_lv26 = plan_next_campaign_action(
+            {'level': 26, 'zone_hash': HASH_ZONE_WETLANDS, 'bag_items': 20},
+            CampaignConfig(target_level=60),
+            last_trained_level=24,
+            last_mail_level=20,
+            unlocked_flights=tracker,
+        )
+        self.assertEqual(d_wet_lv26.action, 'town_service')
+        self.assertEqual(d_wet_lv26.target_hub_key, 'menethil')
+        self.assertEqual(d_wet_lv26.town_plan['steps'][0]['step'], 'unlock_flight')
+
+        # Once Menethil FM is marked unlocked -> proceeds directly to grinding Wetlands!
+        tracker.mark_unlocked('menethil')
+        d_wet_ready = plan_next_campaign_action(
+            {'level': 25, 'zone_hash': HASH_ZONE_WETLANDS, 'bag_items': 20},
+            CampaignConfig(target_level=60),
+            last_trained_level=24,
+            last_mail_level=20,
+            unlocked_flights=tracker,
+        )
+        self.assertEqual(d_wet_ready.action, 'grind')
+        self.assertEqual(d_wet_ready.target_zone.key, 'wetlands')
+
+        # Elwynn Forest (Goldshire) has no local Flight Master -> NOT blocked!
+        d_elwynn = plan_next_campaign_action(
+            {'level': 5, 'zone_hash': HASH_ZONE_ELWYNN_FOREST, 'bag_items': 10},
+            CampaignConfig(target_level=60),
+            last_trained_level=4,
+            unlocked_flights=FlightUnlockTracker(),
+        )
+        self.assertEqual(d_elwynn.action, 'grind')
+        self.assertEqual(d_elwynn.target_zone.key, 'elwynn-forest')
 
 
 if __name__ == '__main__':

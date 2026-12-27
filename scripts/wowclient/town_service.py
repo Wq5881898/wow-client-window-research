@@ -6,9 +6,14 @@ hardcodes NPC names, gossip buttons, patrolling flags, or indoor tower links.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+import json
+from pathlib import Path
+from typing import Callable, Iterable
 
+from .town import FLIGHT_MASTER_PROFILES, resolve_flight_master_profile
 from .town_registry import (
+    FlightMasterSpec,
+    find_town_hub_for_zone,
     get_town_hub,
     get_trainer_profile,
     get_vendor_profile,
@@ -17,8 +22,9 @@ from .town_registry import (
 
 DEFAULT_MAGE_TRAIN_MILESTONES: tuple[int, ...] = (4, 6, 10, 14, 20, 26, 30, 36, 40, 46, 50, 56, 58)
 
-# HR-021 atomic town pit-stop order: always clear junk / repair BEFORE looting mailbox
-# bags & gear so 16/16 starter backpacks never deadlock at the mailbox.
+# HR-021 / HR-026 atomic town pit-stop order:
+#   #1 unlock_flight (HR-026 mandatory first priority on every new zone/town)
+#   #2 vendor_sell_repair (HR-021 clear junk BEFORE looting mailbox bags/gear)
 TOWN_VISIT_STEP_ORDER: tuple[str, ...] = (
     'unlock_flight',
     'vendor_sell_repair',
@@ -28,6 +34,244 @@ TOWN_VISIT_STEP_ORDER: tuple[str, ...] = (
     'sync_consumables',
     'sync_mana_gem',
 )
+
+
+# ---------------------------------------------------------------------------
+# HR-026: Mandatory First-Priority Flight Master Unlock Gate & State Tracker
+# ---------------------------------------------------------------------------
+
+def _normalize_flight_key(key_or_spec) -> str:
+    if isinstance(key_or_spec, FlightMasterSpec):
+        return key_or_spec.key
+    try:
+        return resolve_flight_master_profile(key_or_spec).key
+    except KeyError:
+        return str(key_or_spec or '').strip().lower()
+
+
+def resolve_local_flight_master(zone_or_hub_or_hash) -> FlightMasterSpec | None:
+    """Resolve the local `FlightMasterSpec` inside a zone/town (never cross-zone).
+
+    Returns `None` for zones without an in-zone Flight Master (e.g. Elwynn Forest /
+    Goldshire whose hub has `flight_master_key=None`).
+    """
+    if zone_or_hub_or_hash is None:
+        return None
+    if isinstance(zone_or_hub_or_hash, FlightMasterSpec):
+        return zone_or_hub_or_hash
+
+    # 1. Check TOWN_HUBS first so Goldshire/Elwynn (`flight_master_key=None`) stays None
+    #    while every town with a local Flight Master resolves deterministically.
+    hub = find_town_hub_for_zone(zone_or_hub_or_hash)
+    if hub is not None:
+        if not hub.flight_master_key:
+            return None
+        return FLIGHT_MASTER_PROFILES.get(hub.flight_master_key)
+
+    # 2. Direct integer `zone_hash` lookup against `FLIGHT_MASTER_PROFILES`.
+    if isinstance(zone_or_hub_or_hash, int) and not isinstance(zone_or_hub_or_hash, bool):
+        for spec in FLIGHT_MASTER_PROFILES.values():
+            if spec.zone_hash is not None and int(spec.zone_hash) == int(zone_or_hub_or_hash):
+                return spec
+        return None
+
+    # 3. Direct key / alias / NPC name / node name lookup in `FLIGHT_MASTER_PROFILES`.
+    try:
+        return resolve_flight_master_profile(zone_or_hub_or_hash)
+    except KeyError:
+        return None
+
+
+class FlightUnlockTracker:
+    """Persistent state tracker of unlocked Alliance Flight Masters (HR-026).
+
+    Implements set-like containment/iteration so it can be passed directly into
+    `plan_flight(..., unlocked_keys=tracker)`, `plan_next_campaign_action(...)`,
+    `build_town_visit_plan(...)`, and `run_campaign_loop(...)`.
+    """
+
+    def __init__(
+        self,
+        unlocked: Iterable = (),
+        *,
+        path: Path | str | None = None,
+    ) -> None:
+        self._path: Path | None = Path(path) if path is not None else None
+        self._unlocked: set[str] = set()
+        for item in unlocked:
+            norm = _normalize_flight_key(item)
+            if norm:
+                self._unlocked.add(norm)
+
+    @classmethod
+    def load(cls, path: Path | str) -> 'FlightUnlockTracker':
+        """Load tracker state from a JSON file (returns empty tracker if file absent)."""
+        p = Path(path)
+        if not p.exists():
+            return cls((), path=p)
+        raw = json.loads(p.read_text(encoding='utf-8'))
+        items = raw.get('unlocked_flight_masters') if isinstance(raw, dict) else raw
+        return cls(items or (), path=p)
+
+    def save(self, path: Path | str | None = None) -> Path:
+        """Persist sorted unlocked Flight Master keys to JSON."""
+        target = Path(path) if path is not None else self._path
+        if target is None:
+            raise ValueError('no persistence path configured for FlightUnlockTracker')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            'schema_version': 1,
+            'unlocked_flight_masters': sorted(self._unlocked),
+        }
+        target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+        return target
+
+    def is_unlocked(self, key_or_zone) -> bool:
+        spec = resolve_local_flight_master(key_or_zone)
+        if spec is not None:
+            return spec.key in self._unlocked
+        norm = _normalize_flight_key(key_or_zone)
+        return bool(norm and norm in self._unlocked)
+
+    def mark_unlocked(self, key_or_zone) -> str:
+        spec = resolve_local_flight_master(key_or_zone)
+        norm = spec.key if spec is not None else _normalize_flight_key(key_or_zone)
+        if not norm:
+            raise ValueError(f'cannot record empty flight master key: {key_or_zone!r}')
+        self._unlocked.add(norm)
+        if self._path is not None:
+            self.save()
+        return norm
+
+    def needs_unlock_for_zone(self, zone_or_hub_or_hash) -> FlightMasterSpec | None:
+        spec = resolve_local_flight_master(zone_or_hub_or_hash)
+        if spec is None or spec.key in self._unlocked:
+            return None
+        return spec
+
+    def unlocked_keys(self) -> frozenset[str]:
+        return frozenset(self._unlocked)
+
+    def to_dict(self) -> dict:
+        return {'unlocked_flight_masters': sorted(self._unlocked)}
+
+    def __contains__(self, item: object) -> bool:
+        return self.is_unlocked(item)
+
+    def __iter__(self):
+        return iter(sorted(self._unlocked))
+
+    def __len__(self) -> int:
+        return len(self._unlocked)
+
+
+def is_flight_master_unlocked(
+    flight_master_key: str,
+    unlocked_flights: FlightUnlockTracker | Iterable | None,
+) -> bool:
+    """Return True if `flight_master_key` is recorded in `unlocked_flights`."""
+    if unlocked_flights is None:
+        return False
+    if isinstance(unlocked_flights, FlightUnlockTracker):
+        return unlocked_flights.is_unlocked(flight_master_key)
+    target = _normalize_flight_key(flight_master_key)
+    if not target:
+        return False
+    return any(_normalize_flight_key(item) == target for item in unlocked_flights)
+
+
+def check_mandatory_flight_unlock(
+    zone_or_hub_or_hash,
+    unlocked_flights: FlightUnlockTracker | Iterable | None,
+) -> dict:
+    """Evaluate HR-026 gate: is unlocking the local Flight Master required #1?"""
+    spec = resolve_local_flight_master(zone_or_hub_or_hash)
+    if spec is None:
+        return dict(
+            unlock_required=False,
+            flight_master_key=None,
+            spec=None,
+            reason='no_local_flight_master',
+        )
+    if is_flight_master_unlocked(spec.key, unlocked_flights):
+        return dict(
+            unlock_required=False,
+            flight_master_key=spec.key,
+            spec=spec,
+            reason='already_unlocked',
+        )
+    return dict(
+        unlock_required=True,
+        flight_master_key=spec.key,
+        spec=spec,
+        reason=f'hr026_unlock_flight_first:{spec.key}',
+    )
+
+
+def build_flight_unlock_first_plan(hub_or_zone_key) -> dict:
+    """Build an HR-026 mandatory #1 flight-master-unlock-only town plan."""
+    hub = find_town_hub_for_zone(hub_or_zone_key)
+    spec = resolve_local_flight_master(hub_or_zone_key)
+    if spec is None:
+        raise KeyError(f'no local flight master registered for {hub_or_zone_key!r}')
+    step = dict(
+        step='unlock_flight',
+        flight_master_key=spec.key,
+        npc_name=spec.npc_name,
+        node_name=spec.node_name,
+        taxi_node_id=int(spec.taxi_node_id),
+        mandatory=True,
+        rule='HR-026',
+        halt_on_failure=True,
+    )
+    return dict(
+        hub_key=hub.key if hub is not None else spec.key,
+        display_name=hub.display_name if hub is not None else spec.node_name,
+        zone=hub.zone if hub is not None else spec.zone,
+        zone_hash=hub.zone_hash if hub is not None else spec.zone_hash,
+        map_id=hub.map_id if hub is not None else int(spec.map_id),
+        steps=(step,),
+    )
+
+
+def enforce_flight_master_unlock_first(
+    zone_or_hub_or_hash,
+    unlocked_flights: FlightUnlockTracker | set[str],
+    *,
+    unlock_fn: Callable[[FlightMasterSpec], dict | bool],
+) -> dict:
+    """Program-level HR-026 entry gate: unlock local Flight Master before any other action."""
+    gate = check_mandatory_flight_unlock(zone_or_hub_or_hash, unlocked_flights)
+    if not gate['unlock_required']:
+        return dict(
+            ok=True,
+            unlocked_now=False,
+            flight_master_key=gate['flight_master_key'],
+            reason=gate['reason'],
+        )
+    spec = gate['spec']
+    assert spec is not None
+    res = unlock_fn(spec)
+    ok = res is True or (isinstance(res, dict) and bool(res.get('ok', False)))
+    if not ok:
+        return dict(
+            ok=False,
+            unlocked_now=False,
+            flight_master_key=spec.key,
+            reason=f'hr026_flight_unlock_failed:{spec.key}',
+            result=res,
+        )
+    if isinstance(unlocked_flights, FlightUnlockTracker):
+        unlocked_flights.mark_unlocked(spec.key)
+    elif isinstance(unlocked_flights, set):
+        unlocked_flights.add(spec.key)
+    return dict(
+        ok=True,
+        unlocked_now=True,
+        flight_master_key=spec.key,
+        reason=f'hr026_flight_unlocked:{spec.key}',
+        result=res,
+    )
 
 
 @dataclass(frozen=True)
@@ -131,6 +375,8 @@ def build_town_visit_plan(
     hub_key: str,
     *,
     needs_unlock_flight: bool = True,
+    unlocked_flights: FlightUnlockTracker | Iterable | None = None,
+    require_flight_unlock: bool = False,
     needs_sell: bool = False,
     needs_repair: bool = False,
     needs_bind_hearthstone: bool = False,
@@ -143,20 +389,40 @@ def build_town_visit_plan(
 ) -> dict:
     """Build an ordered town service checklist driven purely by `town_registry.py`.
 
-    Step order strictly follows HR-021:
+    Step order strictly follows HR-026 + HR-021:
       `unlock_flight -> vendor_sell_repair -> bind_hearthstone (if requested) ->
       train_mage -> mailbox_loot_equip -> sync_consumables -> sync_mana_gem`
-    so full 16/16 starter backpacks always clear junk BEFORE looting mailbox bags/gear.
+    so every new zone/town ALWAYS unlocks its local Flight Master #1 before any
+    vendoring, training, mailbox looting, or grinding, and full starter backpacks
+    always clear junk BEFORE looting mailbox bags/gear.
     """
     hub = get_town_hub(hub_key)
     steps: list[dict] = []
 
-    if needs_unlock_flight and hub.flight_master_key:
-        steps.append(dict(
-            step='unlock_flight',
-            flight_master_key=hub.flight_master_key,
-            halt_on_failure=False,
-        ))
+    if hub.flight_master_key:
+        fm_spec = FLIGHT_MASTER_PROFILES.get(hub.flight_master_key)
+        if unlocked_flights is not None:
+            fm_unlocked = is_flight_master_unlocked(hub.flight_master_key, unlocked_flights)
+            should_unlock = (not fm_unlocked) or bool(require_flight_unlock)
+            mandatory_unlock = not fm_unlocked
+        else:
+            should_unlock = bool(needs_unlock_flight or require_flight_unlock)
+            mandatory_unlock = bool(require_flight_unlock)
+
+        if should_unlock:
+            fm_step = dict(
+                step='unlock_flight',
+                flight_master_key=hub.flight_master_key,
+                halt_on_failure=bool(mandatory_unlock),
+            )
+            if fm_spec is not None:
+                fm_step['npc_name'] = fm_spec.npc_name
+                fm_step['node_name'] = fm_spec.node_name
+                fm_step['taxi_node_id'] = int(fm_spec.taxi_node_id)
+            if mandatory_unlock:
+                fm_step['mandatory'] = True
+                fm_step['rule'] = 'HR-026'
+            steps.append(fm_step)
 
     if (needs_sell or needs_repair) and hub.vendor_keys:
         vendor_key = None
@@ -232,6 +498,8 @@ def build_town_visit_plan(
 def run_town_visit(
     plan: dict,
     handlers: dict[str, Callable[[dict], dict | bool]],
+    *,
+    unlocked_flights: FlightUnlockTracker | set[str] | None = None,
 ) -> dict:
     """Execute a town visit plan step by step; halt immediately on `halt_on_failure` steps."""
     completed: list[str] = []
@@ -244,6 +512,17 @@ def run_town_visit(
         name = spec['step']
         fn = handlers.get(name)
         if fn is None:
+            if spec.get('mandatory') and spec.get('halt_on_failure'):
+                failed_step = name
+                return dict(
+                    ok=False,
+                    hub_key=plan.get('hub_key'),
+                    completed=tuple(completed),
+                    skipped=tuple(skipped),
+                    failed_step=failed_step,
+                    reason=f'missing_mandatory_handler_{name}',
+                    results=results,
+                )
             skipped.append(name)
             continue
         res = fn(spec)
@@ -251,6 +530,11 @@ def run_town_visit(
         ok = res is True or (isinstance(res, dict) and bool(res.get('ok', False)))
         if ok:
             completed.append(name)
+            if name == 'unlock_flight' and spec.get('flight_master_key') and unlocked_flights is not None:
+                if isinstance(unlocked_flights, FlightUnlockTracker):
+                    unlocked_flights.mark_unlocked(spec['flight_master_key'])
+                elif isinstance(unlocked_flights, set):
+                    unlocked_flights.add(_normalize_flight_key(spec['flight_master_key']))
         elif spec.get('halt_on_failure'):
             failed_step = name
             return dict(

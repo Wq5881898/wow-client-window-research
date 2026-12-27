@@ -2,24 +2,29 @@
 
 Composes the refactored registries and pure executors without duplicating any
 combat, navigation, flight, or town logic:
-- `zone_registry.next_zone_for_level` (Stage R3)
+- `zone_registry.next_zone_for_level` / `get_zone_spec` (Stage R3)
 - `town_registry.find_town_hub_for_zone` (Stage R4-A)
-- `town_service.should_visit_town` / `build_town_visit_plan` (Stage R4-D)
+- `town_service.should_visit_town` / `build_town_visit_plan` / HR-026 flight unlock gate (Stage R4-D)
 - `travel.flight_graph.plan_flight` (Stage R4-C)
+- HR-025: Zone transition & even-level spell-training alignment rule
+- HR-026: Mandatory #1 local Flight Master unlock on every new zone / town
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterable
 
 from .town_registry import find_town_hub_for_zone
 from .town_service import (
+    FlightUnlockTracker,
     TownServiceTriggerPolicy,
+    build_flight_unlock_first_plan,
     build_town_visit_plan,
+    check_mandatory_flight_unlock,
     should_visit_town,
 )
 from .travel.flight_graph import plan_flight
-from .zone_registry import ZoneSpec, next_zone_for_level
+from .zone_registry import ZoneSpec, get_zone_spec, next_zone_for_level
 
 
 @dataclass(frozen=True)
@@ -28,6 +33,7 @@ class CampaignConfig:
     target_level: int = 60
     town_policy: TownServiceTriggerPolicy = TownServiceTriggerPolicy()
     logout_on_target_level: bool = True
+    align_zone_transition_to_even_level: bool = True
 
 
 @dataclass(frozen=True)
@@ -42,23 +48,102 @@ class CampaignDecision:
     field_profile: str | None = None
 
 
+def evaluate_zone_transition_alignment(
+    *,
+    level: int,
+    current_zone: ZoneSpec | None,
+    target_zone: ZoneSpec,
+    target_level: int = 60,
+    current_zone_viable_mobs: int | bool | None = None,
+    current_zone_mob_levels: tuple[int, int] | None = None,
+    enforce_even_level_alignment: bool = True,
+) -> dict:
+    """Enforce HR-025: never abandon a viable grinding zone right before an even training level.
+
+    Example: leaving Duskwood at Lv23 (77% XP) right before Lv24 forces an immediate
+    extra town trip in the new distant region (Wetlands). Instead, finish Lv24 in
+    Duskwood first (then train Lv24 spells before traveling), UNLESS the current zone
+    has zero viable mobs in the `±2` level band.
+    """
+    lv = int(level)
+    if not enforce_even_level_alignment:
+        return dict(allow_transition=True, defer_to_level=None, reason='alignment_disabled')
+    if current_zone is None or int(current_zone.zone_hash) == int(target_zone.zone_hash):
+        return dict(allow_transition=True, defer_to_level=None, reason='same_or_unknown_zone')
+
+    # Check whether the current zone still has viable mobs in the ±2 band.
+    if current_zone_viable_mobs is not None:
+        viable_flag = bool(current_zone_viable_mobs) if isinstance(current_zone_viable_mobs, bool) else (int(current_zone_viable_mobs) > 0)
+        if not viable_flag:
+            return dict(
+                allow_transition=True,
+                defer_to_level=None,
+                reason='zero_viable_mobs_in_current_zone',
+            )
+
+    if current_zone_mob_levels is not None:
+        lo, hi = int(current_zone_mob_levels[0]), int(current_zone_mob_levels[1])
+        # Viable ±2 band overlap: [lo, hi] intersects [lv - 2, lv + 2].
+        if hi < lv - 2 or lo > lv + 2:
+            return dict(
+                allow_transition=True,
+                defer_to_level=None,
+                reason='current_zone_mob_band_exhausted',
+            )
+    elif not (int(current_zone.level_min) <= lv <= int(current_zone.level_max)):
+        return dict(
+            allow_transition=True,
+            defer_to_level=None,
+            reason='outside_current_zone_level_range',
+        )
+
+    # Current zone is viable: if we are on an odd level immediately preceding an even
+    # spell-training milestone, finish the even level here before relocating.
+    if lv >= 1 and lv % 2 == 1:
+        next_even = lv + 1
+        if next_even <= int(target_level):
+            return dict(
+                allow_transition=False,
+                defer_to_level=next_even,
+                reason=f'hr025_finish_even_level_before_transition:{current_zone.key}->{target_zone.key}:lv{lv}->{next_even}',
+            )
+
+    return dict(allow_transition=True, defer_to_level=None, reason='even_level_aligned')
+
+
+def _resolve_zone_spec_safe(zone_hash) -> ZoneSpec | None:
+    if zone_hash is None:
+        return None
+    try:
+        return get_zone_spec(int(zone_hash))
+    except KeyError:
+        return None
+
+
 def plan_next_campaign_action(
     snapshot: dict,
     cfg: CampaignConfig | None = None,
     *,
     last_trained_level: int | None = None,
     last_mail_level: int | None = None,
-    unlocked_flights: set[str] | frozenset[str] | None = None,
+    unlocked_flights: FlightUnlockTracker | set[str] | frozenset[str] | Iterable[str] | None = None,
     current_flight_hub_key: str | None = None,
+    current_zone_viable_mobs: int | bool | None = None,
+    current_zone_mob_levels: tuple[int, int] | None = None,
 ) -> CampaignDecision:
     """Decide the single next campaign step from a fresh player snapshot.
 
     Priority:
       1. Target level reached -> `'complete'` (never silently keep grinding past explicit cap).
       2. Zone unresolved -> `'blocked'`.
-      3. Town service needed (bags/durability/even-level train) -> `'town_service'`.
-      4. Currently outside target zone -> `'travel_to_zone'` (attaching flight plan when hubs known).
-      5. Otherwise -> `'grind'` using the zone's `field_profile` (if modernized) or `'legacy'`.
+      3. HR-026 Mandatory #1 Flight Master Unlock: when entering any new zone/town whose
+         local Flight Master (`FLIGHT_MASTER_PROFILES`) is not yet unlocked (when unlock
+         state is tracked), unlock it FIRST before grinding, vendoring, or moving on.
+      4. Town service needed (bags/durability/even-level train/mail) -> `'town_service'`.
+      5. Currently outside target zone -> HR-025 even-level alignment check:
+         defer transition and keep grinding current zone if it is still viable and an odd
+         level precedes an even spell-training level; otherwise `'travel_to_zone'`.
+      6. Otherwise -> `'grind'` using the zone's `field_profile` (if modernized) or `'legacy'`.
     """
     config = cfg or CampaignConfig()
     level = int(snapshot.get('level', 0) or 0)
@@ -77,9 +162,48 @@ def plan_next_campaign_action(
         )
 
     cur_zone_hash = snapshot.get('zone_hash')
-    hub = find_town_hub_for_zone(cur_zone_hash) if cur_zone_hash is not None else None
-    if hub is None:
-        hub = find_town_hub_for_zone(target_zone.zone_hash)
+    cur_zone = _resolve_zone_spec_safe(cur_zone_hash)
+    local_hub = find_town_hub_for_zone(cur_zone_hash) if cur_zone_hash is not None else None
+    hub = local_hub if local_hub is not None else find_town_hub_for_zone(target_zone.zone_hash)
+
+    effective_unlocked = unlocked_flights
+    if effective_unlocked is None and snapshot.get('unlocked_flights') is not None:
+        effective_unlocked = snapshot.get('unlocked_flights')
+
+    # Pre-evaluate HR-025 zone transition alignment so we know whether a zone change is
+    # actually imminent (which enables piggyback training at even levels like Lv24).
+    zone_mismatch = cur_zone_hash is not None and int(cur_zone_hash) != int(target_zone.zone_hash)
+    eff_viable_mobs = (
+        current_zone_viable_mobs
+        if current_zone_viable_mobs is not None
+        else snapshot.get('current_zone_viable_mobs')
+    )
+    eff_mob_levels = (
+        current_zone_mob_levels
+        if current_zone_mob_levels is not None
+        else snapshot.get('current_zone_mob_levels')
+    )
+    transition_alignment = (
+        evaluate_zone_transition_alignment(
+            level=level,
+            current_zone=cur_zone,
+            target_zone=target_zone,
+            target_level=config.target_level,
+            current_zone_viable_mobs=eff_viable_mobs,
+            current_zone_mob_levels=eff_mob_levels,
+            enforce_even_level_alignment=config.align_zone_transition_to_even_level,
+        )
+        if zone_mismatch
+        else dict(allow_transition=False, defer_to_level=None, reason='same_zone')
+    )
+    zone_transition_ready = bool(zone_mismatch and transition_alignment['allow_transition'])
+
+    # HR-026: Check whether the current zone/town has an unlocked local Flight Master.
+    fm_gate = (
+        check_mandatory_flight_unlock(cur_zone_hash, effective_unlocked)
+        if (effective_unlocked is not None and cur_zone_hash is not None)
+        else dict(unlock_required=False, flight_master_key=None, spec=None, reason='untracked')
+    )
 
     # Check if town maintenance (sell/repair/train/mail-gear) is required before grinding more.
     service = should_visit_town(
@@ -87,7 +211,9 @@ def plan_next_campaign_action(
         config.town_policy,
         last_trained_level=last_trained_level,
         last_mail_level=last_mail_level,
+        zone_transition=zone_transition_ready,
     )
+
     if service['visit_needed']:
         # Prefer hub with trainer (and mailbox when a mail-gear milestone is due).
         chosen_hub = hub
@@ -111,6 +237,21 @@ def plan_next_campaign_action(
                 alt = find_town_hub_for_zone('tanaris')
                 if alt is not None:
                     chosen_hub = alt
+
+        # HR-026: If the local zone's Flight Master is still locked AND town service would
+        # leave to a different hub, unlock the local Flight Master FIRST before departing!
+        if fm_gate['unlock_required'] and (
+            chosen_hub is None or chosen_hub.flight_master_key != fm_gate['flight_master_key']
+        ):
+            unlock_hub_key = local_hub.key if local_hub is not None else fm_gate['flight_master_key']
+            return CampaignDecision(
+                action='town_service',
+                reason=fm_gate['reason'],
+                target_zone=target_zone,
+                target_hub_key=unlock_hub_key,
+                town_plan=build_flight_unlock_first_plan(unlock_hub_key),
+            )
+
         if chosen_hub is None:
             return CampaignDecision(
                 action='blocked',
@@ -120,22 +261,48 @@ def plan_next_campaign_action(
         tplan = build_town_visit_plan(
             chosen_hub.key,
             needs_unlock_flight=bool(chosen_hub.flight_master_key),
+            unlocked_flights=effective_unlocked,
             needs_sell=service['needs_sell'],
             needs_repair=service['needs_repair'],
             needs_train=service['needs_train'],
             needs_mailbox=service['needs_mailbox'],
             mail_milestone_level=service.get('mail_milestone_level'),
         )
+        reasons = list(service['reasons'])
+        if fm_gate['unlock_required']:
+            reasons.insert(0, fm_gate['reason'])
         return CampaignDecision(
             action='town_service',
-            reason=','.join(service['reasons']),
+            reason=','.join(reasons),
             target_zone=target_zone,
             target_hub_key=chosen_hub.key,
             town_plan=tplan,
         )
 
+    # HR-026: No other town service needed, yet local Flight Master is NOT unlocked ->
+    # unlocking the local Flight Master is the #1 mandatory first step before grinding or moving on!
+    if fm_gate['unlock_required']:
+        unlock_hub_key = local_hub.key if local_hub is not None else fm_gate['flight_master_key']
+        return CampaignDecision(
+            action='town_service',
+            reason=fm_gate['reason'],
+            target_zone=target_zone,
+            target_hub_key=unlock_hub_key,
+            town_plan=build_flight_unlock_first_plan(unlock_hub_key),
+        )
+
     # Travel if character is in a different zone than the target leveling band.
-    if cur_zone_hash is not None and int(cur_zone_hash) != int(target_zone.zone_hash):
+    if zone_mismatch:
+        # HR-025: Defer zone transition when current zone is still viable right before an even level.
+        if not transition_alignment['allow_transition'] and cur_zone is not None:
+            return CampaignDecision(
+                action='grind',
+                reason=transition_alignment['reason'],
+                target_zone=cur_zone,
+                target_hub_key=local_hub.key if local_hub is not None else None,
+                field_profile=cur_zone.field_profile,
+            )
+
         target_hub = find_town_hub_for_zone(target_zone.zone_hash)
         fplan = None
         if (
@@ -146,7 +313,7 @@ def plan_next_campaign_action(
             fplan = plan_flight(
                 current_flight_hub_key,
                 target_hub.flight_master_key,
-                unlocked_keys=unlocked_flights,
+                unlocked_keys=effective_unlocked,
             )
         return CampaignDecision(
             action='travel_to_zone',

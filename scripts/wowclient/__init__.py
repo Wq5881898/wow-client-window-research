@@ -11,7 +11,7 @@ Layered modules (no `exec()` patching, fully injectable for offline tests):
   - `targeting`  : TargetPolicy, is_eligible_target, red_name_probes, loot_corpse_by_guid, rest_until_ready.
   - `patrol`     : PatrolConfig, run_patrol.
 """
-from . import auto, combat, config, constants, cursor, detour, nav3d, navigation, owner, patrol, recovery, rotation, route_library, spellbook, talents, targeting, telemetry, town, unstuck
+from . import auto, combat, config, constants, cursor, deeprun_tram, detour, nav3d, navigation, owner, patrol, recovery, rotation, route_library, spellbook, talents, targeting, telemetry, town, unstuck
 from .config import (
     BotPolicyConfig,
     CombatKiteConfig,
@@ -579,15 +579,39 @@ __all__ = [
     'save_route',
     'CampaignConfig',
     'CampaignDecision',
+    'evaluate_zone_transition_alignment',
     'plan_next_campaign_action',
     'run_campaign_step',
+    'deeprun_tram',
+    'DEEPRUN_TRAM_MAP_ID',
+    'IF_TRENCH_RAMP_RECOVERY_WORLD',
+    'SW_TRENCH_RAMP_RECOVERY_WORLD',
+    'DeeprunTramData',
+    'DeeprunTramPlan',
+    'TramPortalSpec',
+    'build_trench_recovery_path',
+    'ensure_pre_motion_ui_hygiene',
+    'is_in_deeprun_tram',
+    'is_in_track_trench',
+    'load_deeprun_tram_data',
+    'navigate_deeprun_tram',
+    'plan_deeprun_tram_transit',
+    'send_canonical_key',
+    'tap_canonical_key',
+    'walk_world_waypoints_3d',
     'plan_consumable_slot_sync',
     'sync_conjured_consumables',
     'RunContext',
     'classify_entry_state',
     'recover_or_enter',
     'handle_popup_deadlock',
+    'FlightUnlockTracker',
+    'build_flight_unlock_first_plan',
     'build_town_visit_plan',
+    'check_mandatory_flight_unlock',
+    'enforce_flight_master_unlock_first',
+    'is_flight_master_unlocked',
+    'resolve_local_flight_master',
     'run_town_visit',
     'should_visit_town',
     'get_indoor_route',
@@ -601,8 +625,27 @@ __all__ = [
 from .campaign import (
     CampaignConfig,
     CampaignDecision,
+    evaluate_zone_transition_alignment,
     plan_next_campaign_action,
     run_campaign_step,
+)
+from .deeprun_tram import (
+    DEEPRUN_TRAM_MAP_ID,
+    IF_TRENCH_RAMP_RECOVERY_WORLD,
+    SW_TRENCH_RAMP_RECOVERY_WORLD,
+    DeeprunTramData,
+    DeeprunTramPlan,
+    TramPortalSpec,
+    build_trench_recovery_path,
+    ensure_pre_motion_ui_hygiene,
+    is_in_deeprun_tram,
+    is_in_track_trench,
+    load_deeprun_tram_data,
+    navigate_deeprun_tram,
+    plan_deeprun_tram_transit,
+    send_canonical_key,
+    tap_canonical_key,
+    walk_world_waypoints_3d,
 )
 from .consumable_sync import (
     plan_consumable_slot_sync,
@@ -620,7 +663,13 @@ from .run_context import (
     recover_or_enter,
 )
 from .town_service import (
+    FlightUnlockTracker,
+    build_flight_unlock_first_plan,
     build_town_visit_plan,
+    check_mandatory_flight_unlock,
+    enforce_flight_master_unlock_first,
+    is_flight_master_unlocked,
+    resolve_local_flight_master,
     run_town_visit,
     should_visit_town,
 )
