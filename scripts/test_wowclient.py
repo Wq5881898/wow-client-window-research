@@ -17490,5 +17490,225 @@ class OwnerReportSerializationTests(unittest.TestCase):
             self.assertFalse(writer.errors)
 
 
+class WalkRouteGuardedDunAlgazFixesTests(unittest.TestCase):
+    def _make_runtime(self, initial_state, read_sequence=None):
+        t_now = [0.0]
+        events = []
+        seq = list(read_sequence or ())
+        latest = [dict(initial_state)]
+
+        class _FakeRT:
+            running = True
+
+            def clock(self):
+                return t_now[0]
+
+            def sleep(self, dt):
+                t_now[0] += dt
+
+            def phase(self, _name):
+                pass
+
+            def send_key(self, _vk, _down):
+                pass
+
+            def release_all_keys(self):
+                events.append(('release_all_keys', round(t_now[0], 3)))
+
+            def read(self, **_kw):
+                if seq:
+                    latest[0] = dict(seq.pop(0))
+                return dict(latest[0])
+
+            def wait_ready(self, **_kw):
+                return dict(latest[0])
+
+            def multiple_attackers(self):
+                return False
+
+        return _FakeRT(), events, latest, t_now
+
+    def test_walk_route_guarded_stops_and_settles_before_handle_ambush_and_passes_caps(self):
+        from unittest.mock import patch
+
+        from wowclient.config import CombatKiteConfig
+        from wowclient.navigation import WalkResult
+        from wowclient.recovery import walk_route_guarded
+
+        def make_state(x, y, *, combat=False, dead=False, speed=0.0, seq=1):
+            return dict(
+                pos_x=x, pos_y=y, facing=0.0, speed=speed,
+                zone_hash=1, subzone_hash=0,
+                dead=dead, combat=combat, chat_open=False, game_menu=False,
+                health=1200, max_health=1200, mana=1800, max_mana=1800,
+                frost_armor=True, arcane_intellect=True,
+                sequence=seq, game_ms=seq * 100, player_guid='0xPLAYER1',
+            )
+
+        # Case 1: combat_config=None -> releases keys, waits for speed==0.0, passes max_level_delta=4, max_hp_cap=None
+        start = make_state(0.10, 0.10)
+        moving_combat = make_state(0.12, 0.10, combat=True, speed=7.0)
+        slowing_combat = make_state(0.12, 0.10, combat=True, speed=2.5)
+        stopped_combat = make_state(0.12, 0.10, combat=True, speed=0.0)
+        cleared = make_state(0.12, 0.10, combat=False, speed=0.0)
+        arrived = make_state(0.20, 0.10, combat=False, speed=0.0)
+
+        rt, events, _latest, _t = self._make_runtime(start, read_sequence=[slowing_combat, stopped_combat])
+        walk_calls = [0]
+        ambush_calls = []
+
+        def fake_walk(goal, state, **_kw):
+            walk_calls[0] += 1
+            if walk_calls[0] == 1:
+                return WalkResult(reached=False, reason='stop_condition', state=dict(moving_combat))
+            return WalkResult(reached=True, reason='arrived', state=dict(arrived))
+
+        def fake_ambush(state, origin, **kw):
+            events.append(('handle_ambush', state['speed']))
+            ambush_calls.append((dict(state), origin, dict(kw)))
+            return dict(state=dict(cleared), actions=['fight'], origin=origin)
+
+        with patch('wowclient.recovery.walk_to_waypoint', side_effect=fake_walk), \
+                patch('wowclient.recovery.handle_ambush', side_effect=fake_ambush):
+            rec = walk_route_guarded(
+                rt,
+                ((0.10, 0.10), (0.20, 0.10)),
+                cast_armor=False,
+                rest_after_ambush=False,
+                lease_type=InstantLease,
+            )
+
+        self.assertEqual(rec['result'], 'completed', rec)
+        self.assertEqual(len(ambush_calls), 1)
+        self.assertEqual(events[0][0], 'release_all_keys')
+        self.assertEqual(events[1], ('handle_ambush', 0.0))
+        st_seen, _origin, kw_seen = ambush_calls[0]
+        self.assertEqual(st_seen['speed'], 0.0)
+        self.assertEqual(kw_seen['max_level_delta'], 4)
+        self.assertIsNone(kw_seen['max_hp_cap'])
+
+        # Case 2: explicit combat_config -> passes effective_ambush_level_delta() and counterattack_max_hp
+        cfg = CombatKiteConfig(ambush_max_target_level_delta=3, counterattack_max_hp=1800)
+        rt2, _ev2, _l2, _t2 = self._make_runtime(start, read_sequence=[stopped_combat])
+        walk_calls2 = [0]
+        ambush_calls2 = []
+
+        def fake_walk2(goal, state, **_kw):
+            walk_calls2[0] += 1
+            if walk_calls2[0] == 1:
+                return WalkResult(reached=False, reason='stop_condition', state=dict(moving_combat))
+            return WalkResult(reached=True, reason='arrived', state=dict(arrived))
+
+        def fake_ambush2(state, origin, **kw):
+            ambush_calls2.append((dict(state), dict(kw)))
+            return dict(state=dict(cleared), actions=['fight'], origin=origin)
+
+        with patch('wowclient.recovery.walk_to_waypoint', side_effect=fake_walk2), \
+                patch('wowclient.recovery.handle_ambush', side_effect=fake_ambush2):
+            rec2 = walk_route_guarded(
+                rt2,
+                ((0.10, 0.10), (0.20, 0.10)),
+                cast_armor=False,
+                rest_after_ambush=False,
+                combat_config=cfg,
+                lease_type=InstantLease,
+            )
+
+        self.assertEqual(rec2['result'], 'completed', rec2)
+        self.assertEqual(len(ambush_calls2), 1)
+        self.assertEqual(ambush_calls2[0][0]['speed'], 0.0)
+        self.assertEqual(ambush_calls2[0][1]['max_level_delta'], 3)
+        self.assertEqual(ambush_calls2[0][1]['max_hp_cap'], 1800)
+
+        # Case 3: early abort during settle when combat clears before stop completes
+        rt3, ev3, _l3, _t3 = self._make_runtime(start, read_sequence=[make_state(0.12, 0.10, combat=False, speed=2.0)])
+        walk_calls3 = [0]
+        ambush_calls3 = []
+
+        def fake_walk3(goal, state, **_kw):
+            walk_calls3[0] += 1
+            if walk_calls3[0] == 1:
+                return WalkResult(reached=False, reason='stop_condition', state=dict(moving_combat))
+            return WalkResult(reached=True, reason='arrived', state=dict(arrived))
+
+        with patch('wowclient.recovery.walk_to_waypoint', side_effect=fake_walk3), \
+                patch('wowclient.recovery.handle_ambush', side_effect=lambda *a, **k: ambush_calls3.append(1)):
+            rec3 = walk_route_guarded(
+                rt3,
+                ((0.10, 0.10), (0.20, 0.10)),
+                cast_armor=False,
+                rest_after_ambush=False,
+                lease_type=InstantLease,
+            )
+
+        self.assertEqual(rec3['result'], 'completed', rec3)
+        self.assertEqual(ambush_calls3, [])
+        self.assertEqual(ev3[0][0], 'release_all_keys')
+
+        # Case 4: early abort during settle when player dies while settling
+        rt4, _ev4, _l4, _t4 = self._make_runtime(start, read_sequence=[make_state(0.12, 0.10, combat=True, dead=True, speed=3.0)])
+        ambush_calls4 = []
+
+        with patch('wowclient.recovery.walk_to_waypoint', return_value=WalkResult(reached=False, reason='stop_condition', state=dict(moving_combat))), \
+                patch('wowclient.recovery.handle_ambush', side_effect=lambda *a, **k: ambush_calls4.append(1)):
+            rec4 = walk_route_guarded(
+                rt4,
+                ((0.10, 0.10), (0.20, 0.10)),
+                cast_armor=False,
+                rest_after_ambush=False,
+                lease_type=InstantLease,
+            )
+
+        self.assertEqual(rec4['result'], 'died_on_route', rec4)
+        self.assertEqual(ambush_calls4, [])
+
+    def test_walk_route_guarded_strict_centerline_respects_max_step_s_and_continuous_run(self):
+        from unittest.mock import patch
+
+        from wowclient.navigation import WalkResult
+        from wowclient.recovery import walk_route_guarded
+
+        base = dict(
+            pos_x=0.10, pos_y=0.10, facing=0.0, speed=0.0,
+            zone_hash=1, subzone_hash=0,
+            dead=False, combat=False, chat_open=False, game_menu=False,
+            health=1200, max_health=1200, mana=1800, max_mana=1800,
+            frost_armor=True, arcane_intellect=True,
+            sequence=1, game_ms=100, player_guid='0xPLAYER1',
+        )
+        arrived = dict(base, pos_x=0.20, pos_y=0.10)
+
+        cases = [
+            # (detour_strafe, max_step_s, exp_step, exp_continuous, exp_steer)
+            (False, 0.85, 0.85, False, False),
+            (False, 1.80, 1.80, False, False),
+            (True, 0.85, 0.85, False, False),
+            (True, 1.25, 2.50, True, True),
+        ]
+        for detour_strafe, max_step_s, exp_step, exp_continuous, exp_steer in cases:
+            rt, _ev, _l, _t = self._make_runtime(base)
+            captured = []
+
+            def fake_walk(goal, state, **kw):
+                captured.append(dict(kw))
+                return WalkResult(reached=True, reason='arrived', state=dict(arrived))
+
+            with patch('wowclient.recovery.walk_to_waypoint', side_effect=fake_walk):
+                rec = walk_route_guarded(
+                    rt,
+                    ((0.10, 0.10), (0.20, 0.10)),
+                    cast_armor=False,
+                    detour_strafe=detour_strafe,
+                    max_step_s=max_step_s,
+                    lease_type=InstantLease,
+                )
+
+            self.assertEqual(rec['result'], 'completed', (detour_strafe, max_step_s, rec))
+            self.assertEqual(len(captured), 1)
+            self.assertAlmostEqual(captured[0]['max_step_s'], exp_step, places=6)
+            self.assertEqual(captured[0]['continuous_run'], exp_continuous)
+            self.assertEqual(captured[0]['steer_while_running'], exp_steer)
+
+
 if __name__ == '__main__':
     unittest.main()

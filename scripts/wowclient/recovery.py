@@ -1689,6 +1689,30 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 return rec
             if state['combat']:
                 out_of_combat_since = None
+                # Explicitly release held movement keys and wait up to 0.5s for momentum
+                # to settle to 0.0 before handle_ambush casts (prevents "Can't do that while moving").
+                release_keys = getattr(runtime, 'release_all_keys', None)
+                if callable(release_keys):
+                    release_keys()
+                if float(state.get('speed') or 0.0) > 0.0:
+                    settle_end = runtime.clock() + 0.5
+                    while (
+                        runtime.running
+                        and not state['dead']
+                        and state['combat']
+                        and float(state.get('speed') or 0.0) > 0.0
+                        and runtime.clock() < settle_end
+                    ):
+                        runtime.sleep(0.03)
+                        state = runtime.read()
+                if state['dead']:
+                    rec.update(result='died_on_route', final=state)
+                    return rec
+                if not state['combat']:
+                    reset_ambush_if_peaceful(state)
+                    continue
+                if not runtime.running:
+                    break
                 out = handle_ambush(
                     state,
                     'walk_route_guarded',
@@ -1708,6 +1732,16 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     action_bar=bar,
                     combat_config=combat_config,
                     retreat_config=retreat_config,
+                    max_level_delta=(
+                        combat_config.effective_ambush_level_delta()
+                        if combat_config is not None
+                        else 4
+                    ),
+                    max_hp_cap=(
+                        combat_config.counterattack_max_hp
+                        if combat_config is not None
+                        else None
+                    ),
                     nav3d=nav3d,
                     retreat_goal_world=retreat_goal_world,
                     escape_paths=escape_paths,
@@ -1748,6 +1782,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 continue
 
             reset_ambush_if_peaceful(state)
+            strict_centerline = (not detour_strafe) or (float(max_step_s) < 1.2)
             leg = walk_to_waypoint(
                 goal,
                 state,
@@ -1757,8 +1792,8 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                                    and (leg_guard is None or leg_guard(s, goal))),
                 arrival_radius=arrival_radius,
                 heading_tolerance=0.14,
-                continuous_run=True,
-                steer_while_running=True,
+                continuous_run=not strict_centerline,
+                steer_while_running=not strict_centerline,
                 steer_deadband_rad=0.175,
                 steer_stop_turn_rad=0.95,
                 stop_if=lambda s: bool(s['combat']) or (stop_if is not None and bool(stop_if(s))),
@@ -1767,7 +1802,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 downstream_goals=route[idx + 1:],
                 nav3d=nav3d,
                 zone_hash=state.get('zone_hash'),
-                max_step_s=max(max_step_s, 2.5),
+                max_step_s=float(max_step_s) if strict_centerline else max(max_step_s, 2.5),
                 timeout=max(1.0, deadline - runtime.clock()),
                 ghost=False,
                 clock=runtime.clock,
