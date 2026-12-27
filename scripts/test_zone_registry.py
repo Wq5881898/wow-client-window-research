@@ -275,6 +275,158 @@ class TestZoneRegistry(unittest.TestCase):
                 self.assertTrue(seg['slope_ok'], f'dw21 edge {idx} slope fail: {seg}')
                 self.assertEqual(seg['bad_edge_count'], 0, f'dw21 edge {idx} bad edges: {seg}')
 
+    def test_wetlands_25_28_field_profile_and_transit_validation(self):
+        import json
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.field_session import FIELD_PROFILES, ROUTES, load_field_profile
+        from wowclient.nav3d import DEFAULT_MMAPS_DIR, Detour3DNavigator
+
+        reg = load_zone_registry(force_reload=True)
+        self.assertEqual(reg['wetlands'].tier, 'modern_field_session')
+        self.assertEqual(reg['wetlands'].field_profile, 'wetlands-25-28')
+        self.assertEqual(next_zone_for_level(27).key, 'wetlands')
+
+        self.assertIn('wetlands-25-28', FIELD_PROFILES)
+        prof = load_field_profile('wetlands-25-28')
+        self.assertEqual(prof['zone_hash'], HASH_ZONE_WETLANDS)
+        self.assertEqual(prof['route'], 'wetlands_25_28_v1.json')
+        self.assertEqual(prof['exclusions'], [])
+        self.assertEqual(prof['target_levels'], [23, 28])
+        self.assertEqual(prof['pull_delta'], 2)
+        self.assertEqual(prof['ambush_delta'], 2)
+        self.assertEqual(prof['max_recoveries'], 5)
+        self.assertEqual(prof['max_slope_deg'], 44.0)
+        self.assertTrue(prof['disable_chase'])
+        self.assertTrue(prof['slow_push_approach'])
+        self.assertAlmostEqual(prof['slow_push_approach_step_s'], 1.15, places=4)
+        self.assertFalse(prof['prefer_explicit_escape_anchor'])
+        self.assertEqual(prof['action_bar_overrides']['blink_key'], '-')
+        self.assertEqual(prof['action_bar_overrides']['evocation_key'], '=')
+        self.assertEqual(prof['action_bar_overrides']['armor_mode'], 'frost_armor')
+        self.assertTrue(prof['validation']['ok'], prof['validation'])
+        self.assertEqual(prof['validation']['bad_edge_count'], 0)
+        self.assertEqual(prof['validation']['exclusion_hits'], 0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 15.0)
+        self.assertGreaterEqual(prof['validation']['length_yd'], 800.0)
+        self.assertLessEqual(prof['validation']['length_yd'], 1200.0)
+        self.assertEqual(len(prof['world']), 15)
+        self.assertIsNotNone(prof['escape'])
+        self.assertAlmostEqual(prof['escape'][0], 0.2879, delta=0.002)
+        self.assertAlmostEqual(prof['escape'][1], 0.1822, delta=0.002)
+
+        route_doc = json.loads((ROUTES / 'wetlands_25_28_v1.json').read_text(encoding='utf-8'))
+        mobs = route_doc['nearby_mobs_acore_world']
+        total_mobs = sum(int(m['count_45yd']) for m in mobs)
+        self.assertGreaterEqual(total_mobs, 25)
+        self.assertGreaterEqual(total_mobs / (prof['validation']['length_yd'] / 100.0), 2.5)
+        for bad_kw in ('mosshide', 'bluegill', 'dragonmaw', 'dark iron', 'whelp', 'fen lord', 'gnawbone', 'mirelow'):
+            self.assertFalse(any(bad_kw in m['name'].lower() for m in mobs), bad_kw)
+        hazards = route_doc['hazard_clearances_yd']
+        self.assertGreaterEqual(hazards['Elder Razormaw'], 55.0)
+        self.assertGreaterEqual(hazards['Fen Lord'], 65.0)
+        self.assertGreaterEqual(hazards['Mosshide Brute'], 70.0)
+        self.assertGreaterEqual(hazards['Mosshide Alpha'], 90.0)
+        self.assertGreaterEqual(hazards['Mosshide Mystic'], 90.0)
+        self.assertGreaterEqual(hazards['Bluegill Raider'], 100.0)
+        self.assertGreaterEqual(hazards['Gnawbone'], 130.0)
+
+        transit = route_doc['transit_from_ironforge']
+        anchors = transit['anchors_world']
+        self.assertGreaterEqual(len(anchors), 100)
+        self.assertEqual(anchors[0][:2], [-5032.0, -812.0])
+        self.assertEqual(anchors[-1][:2], route_doc['waypoints_world'][0][:2])
+        self.assertEqual(transit['menethil_flight_master_npc'], 'Shellei Brondir')
+        self.assertEqual(transit['bad_edge_count'], 0)
+        self.assertEqual(transit['vmap_collision_count'], 0)
+        self.assertLessEqual(transit['max_slope_deg'], 50.0)
+
+        nav = Detour3DNavigator(mmaps_dir=DEFAULT_MMAPS_DIR, exclusions=[], max_slope_deg=44.0)
+        if nav.available():
+            wps = route_doc['waypoints_world']
+            for idx in range(len(wps)):
+                seg = nav.plan_path_world(
+                    wps[idx], wps[(idx + 1) % len(wps)],
+                    map_id=0, max_slope_deg=44.0, allow_lateral_bypass=False,
+                )
+                self.assertTrue(seg['ok'], f'wl25 edge {idx} failed: {seg}')
+                self.assertTrue(seg['slope_ok'], f'wl25 edge {idx} slope fail: {seg}')
+                self.assertEqual(seg['bad_edge_count'], 0, f'wl25 edge {idx} bad edges: {seg}')
+            for idx in range(len(anchors) - 1):
+                seg = nav.plan_path_world(
+                    anchors[idx], anchors[idx + 1],
+                    map_id=0, max_slope_deg=50.0, allow_lateral_bypass=False,
+                )
+                self.assertTrue(seg['ok'], f'if->wl25 transit seg {idx} failed: {seg}')
+                self.assertTrue(seg['slope_ok'], f'if->wl25 transit seg {idx} slope fail: {seg}')
+                self.assertEqual(seg['bad_edge_count'], 0, f'if->wl25 transit seg {idx} bad edges: {seg}')
+
+    def test_wetlands_28_31_field_profile_validation(self):
+        import json
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.field_session import FIELD_PROFILES, ROUTES, load_field_profile
+        from wowclient.nav3d import DEFAULT_MMAPS_DIR, Detour3DNavigator
+
+        self.assertIn('wetlands-28-31', FIELD_PROFILES)
+        prof = load_field_profile('wetlands-28-31')
+        self.assertEqual(prof['zone_hash'], HASH_ZONE_WETLANDS)
+        self.assertEqual(prof['route'], 'wetlands_28_31_v1.json')
+        self.assertEqual(prof['exclusions'], [])
+        self.assertEqual(prof['target_levels'], [26, 31])
+        self.assertEqual(prof['pull_delta'], 2)
+        self.assertEqual(prof['ambush_delta'], 2)
+        self.assertEqual(prof['max_recoveries'], 5)
+        self.assertEqual(prof['max_slope_deg'], 44.0)
+        self.assertTrue(prof['disable_chase'])
+        self.assertTrue(prof['slow_push_approach'])
+        self.assertAlmostEqual(prof['slow_push_approach_step_s'], 1.15, places=4)
+        self.assertFalse(prof['prefer_explicit_escape_anchor'])
+        self.assertEqual(
+            prof['action_bar_overrides'],
+            load_field_profile('wetlands-25-28')['action_bar_overrides'],
+        )
+        self.assertTrue(prof['validation']['ok'], prof['validation'])
+        self.assertEqual(prof['validation']['bad_edge_count'], 0)
+        self.assertEqual(prof['validation']['exclusion_hits'], 0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 20.0)
+        self.assertGreaterEqual(prof['validation']['length_yd'], 850.0)
+        self.assertLessEqual(prof['validation']['length_yd'], 1300.0)
+        self.assertEqual(len(prof['world']), 24)
+        self.assertIsNotNone(prof['escape'])
+        self.assertAlmostEqual(prof['escape'][0], 0.6787, delta=0.002)
+        self.assertAlmostEqual(prof['escape'][1], 0.3834, delta=0.002)
+
+        route_doc = json.loads((ROUTES / 'wetlands_28_31_v1.json').read_text(encoding='utf-8'))
+        mobs = route_doc['nearby_mobs_acore_world']
+        total_mobs = sum(int(m['count_45yd']) for m in mobs)
+        self.assertGreaterEqual(total_mobs, 25)
+        self.assertGreaterEqual(total_mobs / (prof['validation']['length_yd'] / 100.0), 2.5)
+        for bad_kw in ('matriarch', 'whelp', 'dark iron', 'dragonmaw', 'mosshide', 'bluegill', 'wyrmkin'):
+            self.assertFalse(any(bad_kw in m['name'].lower() for m in mobs), bad_kw)
+        hazards = route_doc['hazard_clearances_yd']
+        self.assertGreaterEqual(hazards['Razormaw Matriarch'], 65.0)
+        self.assertGreaterEqual(hazards['Flamesnorting Whelp'], 95.0)
+
+        nav = Detour3DNavigator(mmaps_dir=DEFAULT_MMAPS_DIR, exclusions=[], max_slope_deg=44.0)
+        if nav.available():
+            wps = route_doc['waypoints_world']
+            for idx in range(len(wps)):
+                seg = nav.plan_path_world(
+                    wps[idx], wps[(idx + 1) % len(wps)],
+                    map_id=0, max_slope_deg=44.0, allow_lateral_bypass=False,
+                )
+                self.assertTrue(seg['ok'], f'wl28 edge {idx} failed: {seg}')
+                self.assertTrue(seg['slope_ok'], f'wl28 edge {idx} slope fail: {seg}')
+                self.assertEqual(seg['bad_edge_count'], 0, f'wl28 edge {idx} bad edges: {seg}')
+            app = route_doc['approach_anchors_world']
+            for idx in range(len(app) - 1):
+                seg = nav.plan_path_world(
+                    app[idx], app[idx + 1],
+                    map_id=0, max_slope_deg=44.0, allow_lateral_bypass=False,
+                )
+                self.assertTrue(seg['ok'], f'wl28 approach seg {idx} failed: {seg}')
+                self.assertTrue(seg['slope_ok'], f'wl28 approach seg {idx} slope fail: {seg}')
+                self.assertEqual(seg['bad_edge_count'], 0, f'wl28 approach seg {idx} bad edges: {seg}')
+
 
 if __name__ == '__main__':
     unittest.main()

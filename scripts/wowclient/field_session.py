@@ -10,7 +10,7 @@ from .cast_timer import CastTimer
 from .combat import BlinkTracker, NovaTracker, _normalize_escape_paths_world
 from .config import BotPolicyConfig, CombatKiteConfig, RestPolicyConfig, RetreatPolicyConfig
 from .constants import (
-    HASH_ZONE_DUSKWOOD, HASH_ZONE_DUSTWALLOW, HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_TANARIS, HASH_ZONE_WESTERN_PLAGUELANDS, HASH_ZONE_WESTFALL, HASH_ZONE_WINTERSPRING,
+    HASH_ZONE_DUSKWOOD, HASH_ZONE_DUSTWALLOW, HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_TANARIS, HASH_ZONE_WESTERN_PLAGUELANDS, HASH_ZONE_WESTFALL, HASH_ZONE_WETLANDS, HASH_ZONE_WINTERSPRING,
     load_live_action_bar_config, parse_key_spec,
     world_to_zone_norm, yards_to_norm_radius, zone_map_id, zone_norm_to_world, zone_xy_ratio,
 )
@@ -32,7 +32,8 @@ from .targeting import TargetPolicy
 
 
 ROUTES = Path(__file__).with_name('routes')
-FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21', 'duskwood-21-25', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
+FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21', 'duskwood-21-25',
+                  'wetlands-25-28', 'wetlands-28-31', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
                   'wpl-sorrowhill2', 'wpl-sorrowhill3', 'wpl-sorrowhill-road', 'wpl-54-56',
                   'wpl-54-56-new2', 'winterspring-fs-1', 'winterspring-fs-58')
 MAX_SLOPE = 44.0
@@ -173,6 +174,7 @@ def load_field_profile(name):
     elwynn = profile['zone'] == 'elwynn'
     westfall = profile['zone'] == 'westfall'
     duskwood = profile['zone'] == 'duskwood'
+    wetlands = profile['zone'] == 'wetlands'
     tanaris = profile['zone'] == 'tanaris'
     wpl = profile['zone'] == 'western-plaguelands'
     ws = profile['zone'] == 'winterspring'
@@ -180,6 +182,7 @@ def load_field_profile(name):
         HASH_ZONE_ELWYNN_FOREST if elwynn
         else HASH_ZONE_WESTFALL if westfall
         else HASH_ZONE_DUSKWOOD if duskwood
+        else HASH_ZONE_WETLANDS if wetlands
         else HASH_ZONE_WINTERSPRING if ws
         else HASH_ZONE_WESTERN_PLAGUELANDS if wpl
         else HASH_ZONE_TANARIS if tanaris
@@ -196,7 +199,7 @@ def load_field_profile(name):
             vmap_box,
             **({'z_range': vmap_z_range} if vmap_z_range is not None else {}),
         ))
-    elif elwynn or westfall or duskwood:
+    elif elwynn or westfall or duskwood or wetlands:
         exclusions = []
     else:
         exclusions = _json(table)['exclusions']
@@ -208,7 +211,7 @@ def load_field_profile(name):
             p_b = world_to_zone_norm(x1, y1, zone)
             boxes.append((min(p_a[0], p_b[0]), max(p_a[0], p_b[0]), min(p_a[1], p_b[1]), max(p_a[1], p_b[1])))
     boxes = tuple(boxes)
-    if (not (elwynn or westfall or duskwood) and not exclusions) or (tanaris and not boxes) or route['map_id'] != zone_map_id(zone):
+    if (not (elwynn or westfall or duskwood or wetlands) and not exclusions) or (tanaris and not boxes) or route['map_id'] != zone_map_id(zone):
         raise ValueError('route map or exclusion data unavailable')
     skip_points = {int(i) for i in (profile.get('skip_points') or ())}
     world = []

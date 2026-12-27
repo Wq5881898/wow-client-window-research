@@ -1,0 +1,218 @@
+{
+  "name": "湿地迅猛龙岭_28至31级_3D巡逻",
+  "route_library_map": "wetlands",
+  "route_library_name": "湿地迅猛龙岭_28至31级_3D巡逻",
+  "map_id": 0,
+  "zone": "wetlands",
+  "loop": true,
+  "source": "WETLANDS_RAPTOR_RIDGE_LOOP (acore_world Lv27-29 pure-melee Highland Razormaw & Elder Razormaw plateau, 29 mobs / 2.79 per 100yd, 0 fleeing/casters/elites) + offline 3D-Detour (.mmap max_slope=15.3deg, bad=0) + .vmap (0 solid/trunk snags) validated",
+  "waypoints_world": [
+    [
+      -3225.0,
+      -3352.0,
+      64.85
+    ],
+    [
+      -3205.0,
+      -3310.0,
+      65.5
+    ],
+    [
+      -3185.0,
+      -3275.0,
+      63.95
+    ],
+    [
+      -3157.0,
+      -3242.0,
+      60.01
+    ],
+    [
+      -3146.0,
+      -3200.0,
+      65.52
+    ],
+    [
+      -3112.0,
+      -3236.0,
+      65.88
+    ],
+    [
+      -3072.0,
+      -3179.0,
+      66.5
+    ],
+    [
+      -3052.0,
+      -3140.0,
+      64.33
+    ],
+    [
+      -3075.0,
+      -3188.0,
+      67.76
+    ],
+    [
+      -3108.0,
+      -3253.0,
+      65.61
+    ],
+    [
+      -3070.0,
+      -3263.0,
+      69.39
+    ],
+    [
+      -3055.0,
+      -3256.0,
+      68.9
+    ],
+    [
+      -3047.0,
+      -3207.0,
+      59.74
+    ],
+    [
+      -3029.0,
+      -3194.0,
+      59.33
+    ],
+    [
+      -3000.0,
+      -3194.0,
+      59.71
+    ],
+    [
+      -3028.87,
+      -3194.44,
+      59.58
+    ],
+    [
+      -3049.23,
+      -3209.85,
+      60.49
+    ],
+    [
+      -3055.0,
+      -3258.0,
+      69.19
+    ],
+    [
+      -3022.0,
+      -3290.0,
+      67.63
+    ],
+    [
+      -3074.0,
+      -3272.0,
+      68.57
+    ],
+    [
+      -3115.0,
+      -3264.0,
+      70.52
+    ],
+    [
+      -3130.0,
+      -3252.0,
+      65.27
+    ],
+    [
+      -3160.0,
+      -3248.0,
+      60.17
+    ],
+    [
+      -3190.0,
+      -3278.0,
+      64.33
+    ]
+  ],
+  "approach_anchors_world": [
+    [
+      -3232.62,
+      -2412.08,
+      16.2
+    ],
+    [
+      -3008.0,
+      -2581.33,
+      8.72
+    ],
+    [
+      -3157.33,
+      -2837.33,
+      21.41
+    ],
+    [
+      -3175.0,
+      -2940.0,
+      21.24
+    ],
+    [
+      -3250.0,
+      -3100.0,
+      22.43
+    ],
+    [
+      -3200.4,
+      -3200.4,
+      37.94
+    ],
+    [
+      -3185.0,
+      -3275.0,
+      63.95
+    ],
+    [
+      -3205.0,
+      -3310.0,
+      65.5
+    ],
+    [
+      -3225.0,
+      -3352.0,
+      64.85
+    ]
+  ],
+  "safe_escape_anchor": {
+    "world_xyz": [
+      -3204.53,
+      -3196.27,
+      36.09
+    ],
+    "label": "Raptor Ridge west approach ramp clearing (102.8 yd clear of nearest mob)"
+  },
+  "hazard_clearances_yd": {
+    "Razormaw Matriarch": 69.3,
+    "Flamesnorting Whelp": 101.9,
+    "Red Wyrmkin": 327.2,
+    "Red Dragonspawn": 371.7,
+    "Dark Iron Dwarf": 382.5,
+    "Red Scalebane": 470.9,
+    "Axtroz": 491.3,
+    "Dragonmaw Swamprunner": 740.6,
+    "Dragonmaw Bonewarder": 753.5,
+    "Dragonmaw Shadowwarder": 766.5,
+    "Dragonmaw Centurion": 777.2,
+    "Chieftain Nek'rosh": 785.8
+  },
+  "nearby_mobs_acore_world": [
+    {
+      "name": "Highland Razormaw",
+      "levels": [
+        27,
+        28
+      ],
+      "count_45yd": 20
+    },
+    {
+      "name": "Elder Razormaw",
+      "levels": [
+        29,
+        29
+      ],
+      "count_45yd": 9
+    }
+  ]
+}

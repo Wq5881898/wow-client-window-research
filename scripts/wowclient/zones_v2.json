@@ -51,8 +51,8 @@
       "xy_ratio": 0.6665,
       "atlas_source": "wetlands",
       "flight_master_key": "menethil",
-      "tier": "legacy_backport_pending",
-      "field_profile": null
+      "tier": "modern_field_session",
+      "field_profile": "wetlands-25-28"
     },
     "stranglethorn": {
       "display_name": "Stranglethorn Vale",
