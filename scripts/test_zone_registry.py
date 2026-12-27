@@ -176,7 +176,7 @@ class TestZoneRegistry(unittest.TestCase):
         wf15 = load_field_profile('westfall-15-19')['action_bar_overrides']
         self.assertEqual(wf15['blink_key'], 'none')
         self.assertEqual(wf15['evocation_key'], 'none')
-        expected_lv20 = dict(wf15, blink_key='-', evocation_key='f1')
+        expected_lv20 = dict(wf15, blink_key='-', evocation_key='=')
         self.assertEqual(prof['action_bar_overrides'], expected_lv20)
         self.assertTrue(prof['validation']['ok'], prof['validation'])
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
@@ -238,7 +238,7 @@ class TestZoneRegistry(unittest.TestCase):
             load_field_profile('duskwood-18-21')['action_bar_overrides'],
         )
         self.assertEqual(prof['action_bar_overrides']['blink_key'], '-')
-        self.assertEqual(prof['action_bar_overrides']['evocation_key'], 'f1')
+        self.assertEqual(prof['action_bar_overrides']['evocation_key'], '=')
         self.assertTrue(prof['validation']['ok'], prof['validation'])
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
