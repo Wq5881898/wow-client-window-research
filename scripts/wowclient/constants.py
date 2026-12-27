@@ -265,6 +265,8 @@ HASH_ZONE_WESTFALL = 36615
 HASH_ZONE_DUSKWOOD = 16437
 HASH_ZONE_WETLANDS = 27655
 HASH_ZONE_IRONFORGE = 61712
+HASH_ZONE_DUN_MOROGH = 25528
+HASH_ZONE_LOCH_MODAN = 64826
 HASH_ZONE_STORMWIND = 25509
 HASH_ZONE_STRANGLETHORN = 7960
 HASH_ZONE_DUSTWALLOW = 2294
@@ -329,9 +331,22 @@ DUSKWOOD_GHOST_Y_RATE = 0.00583
 WETLANDS_XY_RATIO = 0.6665
 WETLANDS_WALK_Y_RATE = 0.00254  # 7.0 yd/s / 2756.25 yd (Wetlands WorldMapArea height)
 WETLANDS_GHOST_Y_RATE = 0.00381
+# Ironforge WorldMapArea.dbc (id=341, area=1537, map=0):
+# locLeft=-713.5914, locRight=-1504.2164 (width 790.62506 yd),
+# locTop=-4569.2412, locBottom=-5096.8457 (height 527.60449 yd).
 # Normalized X/Y is map height / width, the inverse of the world width/height.
 IRONFORGE_MAP_HEIGHT_YD = 527.60449
 IRONFORGE_XY_RATIO = IRONFORGE_MAP_HEIGHT_YD / 790.62506
+# Dun Morogh WorldMapArea.dbc (id=27, area=1, map=0):
+# locLeft=1802.0833, locRight=-3122.9165 (width 4924.9998 yd),
+# locTop=-3877.0833, locBottom=-7160.4165 (height 3283.3332 yd).
+DUN_MOROGH_MAP_HEIGHT_YD = 3283.3332
+DUN_MOROGH_XY_RATIO = DUN_MOROGH_MAP_HEIGHT_YD / 4924.9998
+# Loch Modan WorldMapArea.dbc (id=35, area=38, map=0):
+# locLeft=-1993.7499, locRight=-4752.0830 (width 2758.3331 yd),
+# locTop=-4487.5000, locBottom=-6327.0830 (height 1839.5830 yd).
+LOCH_MODAN_MAP_HEIGHT_YD = 1839.5830
+LOCH_MODAN_XY_RATIO = LOCH_MODAN_MAP_HEIGHT_YD / 2758.3331
 # Stranglethorn Vale WorldMapArea.dbc (area=33, map=0):
 # locLeft=2220.8333, locRight=-4160.4165 (width 6381.2498 yd),
 # locTop=-11168.7500, locBottom=-15422.9160 (height 4254.1660 yd).
@@ -370,6 +385,9 @@ ZONE_WORLD_MAP_BOUNDS = {
     HASH_ZONE_DUSKWOOD: (833.3333, -1866.6666, -9716.6660, -11516.6660),
     HASH_ZONE_STORMWIND: (1722.9166, -14.5833, -7995.8330, -9154.1660),
     HASH_ZONE_WETLANDS: (-389.5833, -4525.0000, -2147.9165, -4904.1665),
+    HASH_ZONE_IRONFORGE: (-713.5914, -1504.2164, -4569.2412, -5096.8457),
+    HASH_ZONE_DUN_MOROGH: (1802.0833, -3122.9165, -3877.0833, -7160.4165),
+    HASH_ZONE_LOCH_MODAN: (-1993.7499, -4752.0830, -4487.5000, -6327.0830),
     HASH_ZONE_STRANGLETHORN: (2220.8333, -4160.4165, -11168.7500, -15422.9160),
     HASH_ZONE_DUSTWALLOW: (-974.9999, -6225.0000, -2033.3333, -5533.3330),
     HASH_ZONE_TANARIS: (-218.7500, -7118.7495, -5875.0000, -10475.0000),
@@ -385,6 +403,8 @@ ZONE_MAP_ID = {
     HASH_ZONE_STORMWIND: 0,
     HASH_ZONE_WETLANDS: 0,
     HASH_ZONE_IRONFORGE: 0,
+    HASH_ZONE_DUN_MOROGH: 0,
+    HASH_ZONE_LOCH_MODAN: 0,
     HASH_ZONE_STRANGLETHORN: 0,
     HASH_ZONE_WESTERN_PLAGUELANDS: 0,
     HASH_ZONE_ALTERAC_MOUNTAINS: 0,
@@ -427,6 +447,10 @@ def zone_xy_ratio(zone_hash):
         return WETLANDS_XY_RATIO
     if zone_hash == HASH_ZONE_IRONFORGE:
         return IRONFORGE_XY_RATIO
+    if zone_hash == HASH_ZONE_DUN_MOROGH:
+        return DUN_MOROGH_XY_RATIO
+    if zone_hash == HASH_ZONE_LOCH_MODAN:
+        return LOCH_MODAN_XY_RATIO
     if zone_hash == HASH_ZONE_STRANGLETHORN:
         return STV_XY_RATIO
     if zone_hash == HASH_ZONE_DUSTWALLOW:
@@ -452,6 +476,10 @@ def zone_yd_scale(zone_hash):
         return 2756.25
     if zone_hash == HASH_ZONE_IRONFORGE:
         return IRONFORGE_MAP_HEIGHT_YD
+    if zone_hash == HASH_ZONE_DUN_MOROGH:
+        return DUN_MOROGH_MAP_HEIGHT_YD
+    if zone_hash == HASH_ZONE_LOCH_MODAN:
+        return LOCH_MODAN_MAP_HEIGHT_YD
     if zone_hash == HASH_ZONE_STRANGLETHORN:
         return STV_MAP_HEIGHT_YD
     if zone_hash == HASH_ZONE_DUSTWALLOW:
@@ -465,6 +493,11 @@ def zone_yd_scale(zone_hash):
     if zone_hash == HASH_ZONE_WINTERSPRING:
         return WINTERSPRING_MAP_HEIGHT_YD
     return 2200.0
+
+
+def zone_map_height_yd(zone_hash):
+    """Return WorldMapArea north-south height in yards for the given zone hash."""
+    return zone_yd_scale(zone_hash)
 
 
 def yards_to_norm_radius(yards, zone_hash):

@@ -17359,6 +17359,117 @@ class TaxiFlightTests(unittest.TestCase):
         self.assertNotEqual(query.call_args_list[0].args[2], query.call_args_list[1].args[2])
 
 
+class KhazModanZoneBoundsTests(unittest.TestCase):
+    def test_ironforge_dun_morogh_loch_modan_hashes_bounds_and_scales(self):
+        from wowclient.constants import (
+            DUN_MOROGH_MAP_HEIGHT_YD,
+            DUN_MOROGH_XY_RATIO,
+            HASH_ZONE_DUN_MOROGH,
+            HASH_ZONE_IRONFORGE,
+            HASH_ZONE_LOCH_MODAN,
+            IRONFORGE_MAP_HEIGHT_YD,
+            IRONFORGE_XY_RATIO,
+            LOCH_MODAN_MAP_HEIGHT_YD,
+            LOCH_MODAN_XY_RATIO,
+            ZONE_MAP_ID,
+            ZONE_WORLD_MAP_BOUNDS,
+            world_to_zone_norm,
+            zone_map_height_yd,
+            zone_map_id,
+            zone_norm_to_world,
+            zone_xy_ratio,
+            zone_yd_scale,
+        )
+        from wowclient.town import get_flight_master_profile
+
+        self.assertEqual(HASH_ZONE_IRONFORGE, name_hash('Ironforge'))
+        self.assertEqual(HASH_ZONE_DUN_MOROGH, name_hash('Dun Morogh'))
+        self.assertEqual(HASH_ZONE_LOCH_MODAN, name_hash('Loch Modan'))
+
+        expected = (
+            (
+                HASH_ZONE_IRONFORGE,
+                (-713.5914, -1504.2164, -4569.2412, -5096.8457),
+                IRONFORGE_XY_RATIO,
+                IRONFORGE_MAP_HEIGHT_YD,
+                ((-4821.1, -1152.4), (-5032.0, -812.0)),
+            ),
+            (
+                HASH_ZONE_DUN_MOROGH,
+                (1802.0833, -3122.9165, -3877.0833, -7160.4165),
+                DUN_MOROGH_XY_RATIO,
+                DUN_MOROGH_MAP_HEIGHT_YD,
+                ((-5032.0, -812.0), (-5565.0, -1600.0), (-5118.59, -2251.06)),
+            ),
+            (
+                HASH_ZONE_LOCH_MODAN,
+                (-1993.7499, -4752.0830, -4487.5000, -6327.0830),
+                LOCH_MODAN_XY_RATIO,
+                LOCH_MODAN_MAP_HEIGHT_YD,
+                ((-4913.0, -2729.0), (-4678.0, -2701.0)),
+            ),
+        )
+        for zh, bounds, exp_ratio, exp_height, samples in expected:
+            self.assertIn(zh, ZONE_WORLD_MAP_BOUNDS)
+            self.assertEqual(ZONE_WORLD_MAP_BOUNDS[zh], bounds)
+            self.assertEqual(ZONE_MAP_ID[zh], 0)
+            self.assertEqual(zone_map_id(zh), 0)
+            self.assertAlmostEqual(zone_xy_ratio(zh), exp_ratio, places=6)
+            self.assertAlmostEqual(zone_map_height_yd(zh), exp_height, places=4)
+            self.assertAlmostEqual(zone_yd_scale(zh), exp_height, places=4)
+            for wx, wy in samples:
+                nx, ny = world_to_zone_norm(wx, wy, zh)
+                self.assertTrue(0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0, (zh, wx, wy, nx, ny))
+                rwx, rwy = zone_norm_to_world(nx, ny, zh)
+                self.assertAlmostEqual(rwx, wx, places=4)
+                self.assertAlmostEqual(rwy, wy, places=4)
+
+        # Cross-verify Ironforge Flight Master Gryth Thurden against DBC bounds.
+        fm = get_flight_master_profile('ironforge')
+        fm_nx, fm_ny = world_to_zone_norm(fm.world_xyz[0], fm.world_xyz[1], HASH_ZONE_IRONFORGE)
+        self.assertAlmostEqual(fm_nx, fm.npc_xy[0], delta=0.0005)
+        self.assertAlmostEqual(fm_ny, fm.npc_xy[1], delta=0.0005)
+
+    def test_ironforge_and_wetlands_transit_route_waypoints_map_into_khaz_modan_zones(self):
+        import json
+        from pathlib import Path
+        from wowclient.constants import (
+            HASH_ZONE_DUN_MOROGH,
+            HASH_ZONE_IRONFORGE,
+            HASH_ZONE_LOCH_MODAN,
+            HASH_ZONE_WETLANDS,
+            world_to_zone_norm,
+        )
+
+        routes_dir = Path(__file__).resolve().parent / 'wowclient' / 'routes'
+
+        def in_unit_box(wx, wy, zh):
+            nx, ny = world_to_zone_norm(wx, wy, zh)
+            return 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0
+
+        r_if = json.loads((routes_dir / 'elwynn_goldshire_to_ironforge_v1.json').read_text(encoding='utf-8'))
+        if_wps = r_if['if_tram_exit_to_if_gates_world']['waypoints_world']
+        self.assertGreater(len(if_wps), 0)
+        for idx, wp in enumerate(if_wps):
+            wx, wy = wp[0], wp[1]
+            self.assertTrue(
+                in_unit_box(wx, wy, HASH_ZONE_IRONFORGE) or in_unit_box(wx, wy, HASH_ZONE_DUN_MOROGH),
+                f'if_tram_exit_to_if_gates_world[{idx}] ({wx}, {wy}) outside Ironforge/Dun Morogh bounds',
+            )
+
+        r_wl = json.loads((routes_dir / 'wetlands_25_28_v1.json').read_text(encoding='utf-8'))
+        transit_wps = r_wl['transit_from_ironforge']['anchors_world']
+        self.assertGreater(len(transit_wps), 0)
+        for idx, wp in enumerate(transit_wps):
+            wx, wy = wp[0], wp[1]
+            self.assertTrue(
+                in_unit_box(wx, wy, HASH_ZONE_DUN_MOROGH)
+                or in_unit_box(wx, wy, HASH_ZONE_LOCH_MODAN)
+                or in_unit_box(wx, wy, HASH_ZONE_WETLANDS),
+                f'transit_from_ironforge[{idx}] ({wx}, {wy}) outside Dun Morogh/Loch Modan/Wetlands bounds',
+            )
+
+
 class OwnerReportSerializationTests(unittest.TestCase):
     def test_write_walk_report_with_ambush_fight(self):
         import json
