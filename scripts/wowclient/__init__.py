@@ -620,6 +620,22 @@ __all__ = [
     'get_zone_spec',
     'list_zones',
     'next_zone_for_level',
+    'transit_guard',
+    'CORPSE_POPUP_ABSENT',
+    'CORPSE_POPUP_COUNTDOWN_DISABLED',
+    'CORPSE_POPUP_ACCEPT_ENABLED',
+    'DEFAULT_CORPSE_ACCEPT_POINT',
+    'TRANSIENT_READ_SUBSTRINGS',
+    'is_transient_read_error',
+    'resilient_read',
+    'make_resilient_read',
+    'wait_for_corpse_popup_enabled',
+    'reanchor_transit_waypoint_monotonic',
+    'is_resurrection_sickness_suspected',
+    'fresh_tap_key',
+    'ensure_permanent_buffs_and_consumables',
+    'enforce_step0_combat_guard',
+    'prepare_transit_entry',
 ]
 
 from .campaign import (
@@ -677,4 +693,22 @@ from .zone_registry import (
     get_zone_spec,
     list_zones,
     next_zone_for_level,
+)
+from . import transit_guard
+from .transit_guard import (
+    CORPSE_POPUP_ABSENT,
+    CORPSE_POPUP_ACCEPT_ENABLED,
+    CORPSE_POPUP_COUNTDOWN_DISABLED,
+    DEFAULT_CORPSE_ACCEPT_POINT,
+    TRANSIENT_READ_SUBSTRINGS,
+    enforce_step0_combat_guard,
+    ensure_permanent_buffs_and_consumables,
+    fresh_tap_key,
+    is_resurrection_sickness_suspected,
+    is_transient_read_error,
+    make_resilient_read,
+    prepare_transit_entry,
+    reanchor_transit_waypoint_monotonic,
+    resilient_read,
+    wait_for_corpse_popup_enabled,
 )

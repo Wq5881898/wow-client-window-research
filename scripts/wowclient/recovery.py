@@ -657,6 +657,8 @@ def accept_corpse_popup_servo(runtime, *, inspect=False, countdown_timeout=135.0
             if state['corpse_popup_state'] == 0:
                 return dict(result='popup_disappeared_during_countdown', submitted=False, state=state)
             runtime.sleep(0.25)
+        if state.get('corpse_popup_state') == 1:
+            return dict(result='corpse_popup_countdown_timeout', submitted=False, state=state)
 
     def active():
         if not runtime.running or runtime.handed_off or runtime.command == 'stop':
@@ -1640,10 +1642,85 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
             ambush.recheck_token = None
             ambush.recheck_player = None
 
+    from .transit_guard import make_resilient_read, reanchor_transit_waypoint_monotonic
+
+    resilient_reader = make_resilient_read(runtime)
+
+    # HR-027: Step-0 combat self-defense BEFORE buffs, waypoint trimming, or walking.
+    if state.get('combat') or is_under_attack(state):
+        out_of_combat_since = None
+        release_keys = getattr(runtime, 'release_all_keys', None)
+        if callable(release_keys):
+            release_keys()
+        if float(state.get('speed') or 0.0) > 0.0:
+            settle_end = runtime.clock() + 0.5
+            while (
+                runtime.running
+                and not state['dead']
+                and state['combat']
+                and float(state.get('speed') or 0.0) > 0.0
+                and runtime.clock() < settle_end
+            ):
+                runtime.sleep(0.03)
+                state = resilient_reader()
+        if state['dead']:
+            rec.update(result='died_on_route', final=state)
+            return rec
+        if state.get('combat') and runtime.running:
+            first_goal = waypoints[0] if waypoints else xy(state)
+            init_out = handle_ambush(
+                state,
+                'walk_route_guarded_step0',
+                ambush_state=ambush,
+                read=resilient_reader,
+                send=runtime.send_key,
+                running=lambda: runtime.running,
+                multiple=runtime.multiple_attackers,
+                attacker_count=getattr(runtime, 'attacker_count', None),
+                recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
+                enable_two_mob_kite=True,
+                nova_tracker=nova,
+                blink_tracker=blink,
+                session_cooldowns=session_cooldowns,
+                heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), first_goal)),
+                in_bounds=in_bounds,
+                action_bar=bar,
+                combat_config=combat_config,
+                retreat_config=retreat_config,
+                max_level_delta=(
+                    combat_config.effective_ambush_level_delta()
+                    if combat_config is not None
+                    else 4
+                ),
+                max_hp_cap=(
+                    combat_config.counterattack_max_hp
+                    if combat_config is not None
+                    else None
+                ),
+                nav3d=nav3d,
+                retreat_goal_world=retreat_goal_world,
+                escape_paths=escape_paths,
+                clock=runtime.clock,
+                sleep=runtime.sleep,
+                lease_type=lease_type,
+            )
+            state = init_out['state']
+            rec['initial_combat_guard'] = init_out
+            rec['ambushes'].append(init_out)
+            if state['dead']:
+                rec.update(result='died_on_route', final=state)
+                return rec
+            if state['combat']:
+                rec.update(result='route_combat_unresolved', final=state)
+                return rec
+            reset_ambush_if_peaceful(state)
+            ambush.fight_used = False
+            ambush.retreat_used = False
+
     if cast_armor and not state['combat']:
         rec['armor'] = ensure_frost_armor(
             state,
-            read=runtime.read,
+            read=resilient_reader,
             send=runtime.send_key,
             allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
             action_bar=bar,
@@ -1661,7 +1738,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
         ):
             rec['arcane_intellect'] = ensure_arcane_intellect(
                 state,
-                read=runtime.read,
+                read=resilient_reader,
                 send=runtime.send_key,
                 allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
                 action_bar=bar,
@@ -1704,7 +1781,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                         and runtime.clock() < settle_end
                     ):
                         runtime.sleep(0.03)
-                        state = runtime.read()
+                        state = resilient_reader()
                 if state['dead']:
                     rec.update(result='died_on_route', final=state)
                     return rec
@@ -1717,7 +1794,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     state,
                     'walk_route_guarded',
                     ambush_state=ambush,
-                    read=runtime.read,
+                    read=resilient_reader,
                     send=runtime.send_key,
                     running=lambda: runtime.running,
                     multiple=runtime.multiple_attackers,
@@ -1779,6 +1856,18 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                         ambush.recheck_token = None
                         ambush.recheck_player = None
                     runtime.phase('walk_route_guarded')
+                if not state['combat'] and idx < len(route):
+                    eff_ratio = xy_ratio if xy_ratio is not None else ELWYNN_XY_RATIO
+                    new_idx = reanchor_transit_waypoint_monotonic(
+                        xy(state),
+                        route,
+                        idx,
+                        lookahead=25,
+                        dist_fn=lambda a, b: world_dist(a, b, eff_ratio),
+                    )
+                    if new_idx > idx:
+                        idx = new_idx
+                        goal = route[idx]
                 continue
 
             reset_ambush_if_peaceful(state)
@@ -1786,7 +1875,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
             leg = walk_to_waypoint(
                 goal,
                 state,
-                read=runtime.read,
+                read=resilient_reader,
                 send=runtime.send_key,
                 allowed=lambda s: (runtime.running and not s['dead'] and not s['chat_open'] and not s['game_menu']
                                    and (leg_guard is None or leg_guard(s, goal))),
