@@ -306,9 +306,290 @@ def validate_field_session_parity(
     return result
 
 
+HR028_LIVE_MAX_HEALTH_DROP_RATIO = 0.18
+HR028_LIVE_WARN_HEALTH_DROP_RATIO = 0.10
+
+# Core Mage buff & survival spell families (base + higher ranks)
+CORE_ARMOR_SPELL_IDS = frozenset({
+    168, 7300, 7301,                      # Frost Armor R1-R3
+    7302, 7320, 10219, 10220, 27124, 43008,  # Ice Armor R1-R6
+    6117, 22782, 22783, 27125, 43023, 43024, # Mage Armor R1-R6
+})
+ARCANE_INTELLECT_SPELL_IDS = frozenset({
+    1459, 1460, 1461, 10156, 10157, 27126, 42995,  # Arcane Intellect R1-R7
+    23028, 27127, 43002,                           # Arcane Brilliance R1-R3
+})
+MANA_SHIELD_SPELL_IDS = frozenset({
+    1463, 8494, 8495, 10191, 10192, 10193, 27131, 43019, 43020,  # Mana Shield R1-R9
+})
+SPELL_BITS_OBSERVABLE_IDS = frozenset({
+    116, 120, 122, 133, 168, 2136, 1459, 6143,
+    1953, 12472, 12051, 11426, 759, 11958, 6117,
+})
+
+
+def validate_live_character_parity(
+    state: dict[str, Any] | None,
+    *,
+    profile_name: str | None = None,
+    expected_max_health: int | float | None = None,
+) -> dict[str, Any]:
+    """Pure live-character parity audit against the Probehuman operational baseline.
+
+    Checks:
+      (a) Enemy nameplates enabled (`enemy_nameplates_on is True`) when
+          `nameplate_cvar_telemetry` is active.
+      (b) Zero unspent talent points (`has_unspent_talents` must be False).
+      (c) Lv20+ Icy Veins (`12472`) present in `known_spells` when spell telemetry
+          is available.
+      (d) HR-028 durability / intact `max_health` baseline check when
+          `expected_max_health` is supplied (`>=18%` drop = error, `10..18%` = warning).
+      (e) Core Mage buffs / survival spells learned (Frost/Ice/Mage Armor at Lv1+,
+          Arcane Intellect/Brilliance at Lv4+, Mana Shield `1463` at Lv20+ when full
+          spellbook telemetry is available rather than the 15-bit `spell_bits` subset).
+
+    Returns ``{ok, profile, level, warnings, errors, checks}``.
+    """
+    st = state if isinstance(state, dict) else {}
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    checks: dict[str, Any] = {}
+
+    raw_level = st.get('level')
+    try:
+        level = int(raw_level) if raw_level is not None and not isinstance(raw_level, bool) else 0
+    except (TypeError, ValueError):
+        level = 0
+
+    # (a) Enemy nameplates (CVar-backed Protocol v20+ telemetry)
+    if st.get('nameplate_cvar_telemetry'):
+        np_on = st.get('enemy_nameplates_on')
+        if np_on is True:
+            checks['enemy_nameplates'] = dict(ok=True, status='ok', enemy_nameplates_on=True)
+        else:
+            checks['enemy_nameplates'] = dict(ok=False, status='error', enemy_nameplates_on=np_on)
+            errors.append(dict(
+                code='enemy_nameplates_off',
+                enemy_nameplates_on=np_on,
+                message='Enemy nameplates (V / nameplateShowEnemies) are OFF in live telemetry',
+            ))
+    else:
+        checks['enemy_nameplates'] = dict(ok=True, status='skipped', reason='telemetry_unavailable')
+
+    # (b) Unspent talents
+    if 'has_unspent_talents' in st or st.get('extra_buff_telemetry'):
+        has_unspent = bool(st.get('has_unspent_talents'))
+        if has_unspent:
+            checks['unspent_talents'] = dict(ok=False, status='error', has_unspent_talents=True)
+            errors.append(dict(
+                code='unspent_talents',
+                level=level,
+                message='Character has unspent talent points (run bootstrap-char or apply-talents)',
+            ))
+        else:
+            checks['unspent_talents'] = dict(ok=True, status='ok', has_unspent_talents=False)
+    else:
+        checks['unspent_talents'] = dict(ok=True, status='skipped', reason='telemetry_unavailable')
+
+    # Decode spell telemetry availability
+    spell_bits_raw = st.get('spell_bits')
+    has_spell_bits_field = 'spell_bits' in st and spell_bits_raw is not None and not isinstance(spell_bits_raw, bool)
+    spell_bits_nonzero = False
+    if has_spell_bits_field:
+        try:
+            spell_bits_nonzero = int(spell_bits_raw) > 0
+        except (TypeError, ValueError):
+            spell_bits_nonzero = False
+
+    raw_known = st.get('known_spells')
+    known_set: set[int] = set()
+    if isinstance(raw_known, (list, tuple, set, frozenset)):
+        for sid in raw_known:
+            try:
+                if not isinstance(sid, bool):
+                    known_set.add(int(sid))
+            except (TypeError, ValueError):
+                pass
+    spell_telemetry_available = bool(known_set) or spell_bits_nonzero
+    # Full spellbook snapshot (can observe Mana Shield 1463, which is outside 15-bit spell_bits)
+    full_spellbook_available = bool(
+        spell_telemetry_available
+        and (
+            st.get('known_spells_complete') is True
+            or (not has_spell_bits_field and bool(known_set))
+            or bool(known_set - SPELL_BITS_OBSERVABLE_IDS)
+        )
+    )
+
+    # (c) Lv20+ Icy Veins (12472)
+    if level < 20:
+        checks['icy_veins'] = dict(ok=True, status='skipped', reason='below_level_20', level=level)
+    elif not spell_telemetry_available:
+        checks['icy_veins'] = dict(ok=True, status='skipped', reason='spell_telemetry_unavailable', level=level)
+    elif 12472 in known_set:
+        checks['icy_veins'] = dict(ok=True, status='ok', spell_id=12472, level=level)
+    else:
+        checks['icy_veins'] = dict(ok=False, status='error', spell_id=12472, level=level)
+        errors.append(dict(
+            code='missing_icy_veins',
+            spell_id=12472,
+            level=level,
+            message=f'Lv{level} character is missing Icy Veins (12472) in known_spells',
+        ))
+
+    # (d) HR-028 Durability / intact max_health baseline
+    exp_hp_valid = (
+        isinstance(expected_max_health, (int, float))
+        and not isinstance(expected_max_health, bool)
+        and int(expected_max_health) > 1
+    )
+    raw_cur_hp = st.get('max_health')
+    cur_hp_valid = (
+        isinstance(raw_cur_hp, (int, float))
+        and not isinstance(raw_cur_hp, bool)
+        and int(raw_cur_hp) > 1
+    )
+    if not exp_hp_valid:
+        checks['max_health_durability'] = dict(ok=True, status='skipped', reason='no_expected_max_health')
+    elif not cur_hp_valid:
+        checks['max_health_durability'] = dict(ok=True, status='skipped', reason='max_health_unavailable')
+    else:
+        exp_hp = int(expected_max_health)
+        cur_hp = int(raw_cur_hp)
+        drop_ratio = max(0.0, (exp_hp - cur_hp) / float(exp_hp))
+        drop_pct = round(drop_ratio * 100.0, 2)
+        if drop_ratio >= HR028_LIVE_MAX_HEALTH_DROP_RATIO:
+            checks['max_health_durability'] = dict(
+                ok=False,
+                status='error',
+                expected_max_health=exp_hp,
+                current_max_health=cur_hp,
+                drop_pct=drop_pct,
+            )
+            errors.append(dict(
+                code='hr028_max_health_drop',
+                expected_max_health=exp_hp,
+                current_max_health=cur_hp,
+                drop_pct=drop_pct,
+                message=(
+                    f'HR-028 red-gear durability alert: max_health dropped {drop_pct:.1f}% '
+                    f'({cur_hp} vs baseline {exp_hp})'
+                ),
+            ))
+        elif drop_ratio >= HR028_LIVE_WARN_HEALTH_DROP_RATIO:
+            checks['max_health_durability'] = dict(
+                ok=True,
+                status='warning',
+                expected_max_health=exp_hp,
+                current_max_health=cur_hp,
+                drop_pct=drop_pct,
+            )
+            warnings.append(dict(
+                code='durability_max_health_degraded',
+                expected_max_health=exp_hp,
+                current_max_health=cur_hp,
+                drop_pct=drop_pct,
+                message=(
+                    f'Durability warning: max_health is {drop_pct:.1f}% below baseline '
+                    f'({cur_hp} vs {exp_hp})'
+                ),
+            ))
+        else:
+            checks['max_health_durability'] = dict(
+                ok=True,
+                status='ok',
+                expected_max_health=exp_hp,
+                current_max_health=cur_hp,
+                drop_pct=drop_pct,
+            )
+
+    # (e) Core Mage buff / survival spells learned (level-gated to avoid low-level false positives)
+    if not spell_telemetry_available:
+        checks['core_spells'] = dict(ok=True, status='skipped', reason='spell_telemetry_unavailable')
+    else:
+        spell_details: dict[str, Any] = {}
+        missing_errors: list[str] = []
+        missing_warnings: list[str] = []
+
+        # Frost Armor (168) / Ice Armor (7302) / Mage Armor (6117) - Lv1+
+        if level == 0 or level >= 1:
+            has_armor = bool(known_set & CORE_ARMOR_SPELL_IDS)
+            spell_details['armor'] = dict(ok=has_armor, required_level=1)
+            if not has_armor:
+                missing_errors.append('armor(168/7302/6117)')
+                errors.append(dict(
+                    code='missing_core_armor_spell',
+                    level=level,
+                    expected_spell_ids=(168, 7302, 6117),
+                    message='Core Mage armor spell (Frost/Ice/Mage Armor) missing from known_spells',
+                ))
+
+        # Arcane Intellect (1459) / Arcane Brilliance (23028) - Lv4+
+        if level >= 4:
+            has_ai = bool(known_set & ARCANE_INTELLECT_SPELL_IDS)
+            spell_details['arcane_intellect'] = dict(ok=has_ai, required_level=4)
+            if not has_ai:
+                missing_warnings.append('arcane_intellect(1459)')
+                warnings.append(dict(
+                    code='missing_arcane_intellect',
+                    level=level,
+                    expected_spell_ids=(1459, 23028),
+                    message=f'Lv{level} character is missing Arcane Intellect (1459) in known_spells',
+                ))
+        else:
+            spell_details['arcane_intellect'] = dict(ok=True, status='skipped', reason='below_level_4')
+
+        # Mana Shield (1463) - Lv20+ (only asserted when full spellbook telemetry is available,
+        # or confirmed directly via active `mana_shield` buff bit)
+        if level >= 20:
+            if full_spellbook_available or st.get('mana_shield'):
+                has_ms = bool((known_set & MANA_SHIELD_SPELL_IDS) or st.get('mana_shield'))
+                spell_details['mana_shield'] = dict(ok=has_ms, required_level=20)
+                if not has_ms:
+                    missing_warnings.append('mana_shield(1463)')
+                    warnings.append(dict(
+                        code='missing_mana_shield',
+                        level=level,
+                        expected_spell_ids=(1463,),
+                        message=f'Lv{level} character is missing Mana Shield (1463) in known_spells',
+                    ))
+            else:
+                spell_details['mana_shield'] = dict(
+                    ok=True,
+                    status='skipped',
+                    reason='not_in_spell_bits_mask',
+                )
+        else:
+            spell_details['mana_shield'] = dict(ok=True, status='skipped', reason='below_level_20')
+
+        checks['core_spells'] = dict(
+            ok=(len(missing_errors) == 0),
+            status=('error' if missing_errors else ('warning' if missing_warnings else 'ok')),
+            full_spellbook_available=full_spellbook_available,
+            missing_errors=missing_errors,
+            missing_warnings=missing_warnings,
+            spells=spell_details,
+        )
+
+    return dict(
+        ok=(len(errors) == 0),
+        profile=profile_name,
+        level=level,
+        warnings=warnings,
+        errors=errors,
+        checks=checks,
+    )
+
+
 __all__ = [
+    'ARCANE_INTELLECT_SPELL_IDS',
     'COASTAL_WATER_PROFILES',
+    'CORE_ARMOR_SPELL_IDS',
+    'HR028_LIVE_MAX_HEALTH_DROP_RATIO',
+    'HR028_LIVE_WARN_HEALTH_DROP_RATIO',
+    'MANA_SHIELD_SPELL_IDS',
     'is_coastal_water_profile',
     'is_lv20_plus_profile',
     'validate_field_session_parity',
+    'validate_live_character_parity',
 ]

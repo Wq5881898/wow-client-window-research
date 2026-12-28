@@ -13582,21 +13582,30 @@ class FieldSessionRegressionTests(unittest.TestCase):
         zone = HASH_ZONE_WESTERN_PLAGUELANDS
         pos = world_to_zone_norm(1055.0, -1660.0, zone)
         combat_facing = 1.20
-        close_escape_h = (combat_facing + 0.35) % math.tau  # < 1.05 rad away from combat_facing
+        close_escape_h = (combat_facing + 0.35) % math.tau  # < 1.57 rad (forward/flank through mobs)
+        away_escape_h = (combat_facing + 2.40) % math.tau   # >= 1.57 rad (genuinely backing away)
 
-        # Part A: _two_mob_kite_back_heading accepts prefer_heading_fn even when angle < 1.05 rad
-        # as long as ray is clear of hard danger; rejects and falls back when ray hits hard danger.
+        # Part A: _two_mob_kite_back_heading accepts prefer_heading_fn when >= 1.57 rad away & clear,
+        # rejects forward/flank prefer_heading_fn (< 1.57 rad) in favor of ~180° opposite_clear,
+        # and rejects prefer_heading_fn when ray hits hard danger.
         st_h = _frame(
             map_id=0, zone_hash=zone, level=50,
             pos_x=pos[0], pos_y=pos[1], facing=combat_facing,
         )
         safe_bounds = make_box_bounds((0.0, 1.0, 0.0, 1.0), zone_hash=zone)
+        kh_away, ksrc_away, _ = _two_mob_kite_back_heading(
+            st_h, combat_facing, in_bounds=safe_bounds,
+            prefer_heading_fn=lambda _s: away_escape_h,
+        )
+        self.assertEqual(ksrc_away, 'prefer_retreat_anchor')
+        self.assertAlmostEqual(kh_away, away_escape_h, places=5)
+
         kh, ksrc, _ = _two_mob_kite_back_heading(
             st_h, combat_facing, in_bounds=safe_bounds,
             prefer_heading_fn=lambda _s: close_escape_h,
         )
-        self.assertEqual(ksrc, 'prefer_retreat_anchor')
-        self.assertAlmostEqual(kh, close_escape_h, places=5)
+        self.assertEqual(ksrc, 'opposite_clear')
+        self.assertAlmostEqual(kh, (combat_facing + math.pi) % math.tau, places=5)
 
         danger_bounds = make_box_bounds(
             (0.0, 1.0, 0.0, 1.0),
@@ -13605,7 +13614,7 @@ class FieldSessionRegressionTests(unittest.TestCase):
         )
         kh_d, ksrc_d, _ = _two_mob_kite_back_heading(
             st_h, combat_facing, in_bounds=danger_bounds,
-            prefer_heading_fn=lambda _s: close_escape_h,
+            prefer_heading_fn=lambda _s: away_escape_h,
         )
         self.assertNotEqual(ksrc_d, 'prefer_retreat_anchor')
 

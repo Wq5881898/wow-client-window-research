@@ -21,7 +21,7 @@ from .nav3d import (
     path_exclusion_hits, path_length_2d, validate_execution_path,
 )
 from .navigation import ClearedTrail, heading_to, world_dist, xy
-from .parity_gate import validate_field_session_parity
+from .parity_gate import validate_field_session_parity, validate_live_character_parity
 from .patrol import (
     PatrolConfig, _segment_hits_exclusion_boxes, dynamic_hazards_to_nav3d_exclusions,
     load_strategic_exclusion_boxes, make_box_bounds, point_in_any_hazard, prune_dynamic_hazards, run_patrol,
@@ -634,6 +634,131 @@ def _find_static_vmap_step_out_point(
                 offset_deg=deg,
                 extra_yd=extra_yd,
             )
+    return None
+
+
+def _find_exclusion_box_step_out_point(
+    start_norm,
+    boxes,
+    *,
+    zone,
+    ratio,
+    exclusions,
+    map_id,
+    hazards,
+    nav,
+    max_slope_deg=MAX_SLOPE,
+    extra_exclusions=(),
+    check_replan_fn=None,
+    nearest_goal_norm=None,
+    max_penetration_yd=18.0,
+    max_step_yd=24.0,
+):
+    """If `start_norm` drifted slightly inside the edge of a danger exclusion box (e.g., Blink
+    overshoot <= `max_penetration_yd`), find a 3D-Detour-verified shortest outward step-out point
+    strictly outside ALL `boxes` (without crossing any other exclusion box or steep slope) from
+    which normal loop rejoin succeeds. Refuses deep interior positions (`> max_penetration_yd`).
+    """
+    if not start_norm or len(start_norm) < 2 or not boxes:
+        return None
+    sx, sy = float(start_norm[0]), float(start_norm[1])
+    if not (math.isfinite(sx) and math.isfinite(sy)):
+        return None
+    hit_indices = [
+        idx_b for idx_b, (bx0, bx1, by0, by1) in enumerate(boxes)
+        if bx0 <= sx <= bx1 and by0 <= sy <= by1
+    ]
+    if not hit_indices:
+        return None
+    hit_set = set(hit_indices)
+    other_boxes = tuple(b for i, b in enumerate(boxes) if i not in hit_set)
+    yd1 = max(1e-7, yards_to_norm_radius(1.0, zone))
+    start_w = zone_norm_to_world(sx, sy, zone)
+    raw_candidates = []
+    for idx_b in hit_indices:
+        bx0, bx1, by0, by1 = boxes[idx_b]
+        for margin_yd in (2.5, 5.0):
+            my = yards_to_norm_radius(margin_yd, zone)
+            mx = my * float(ratio)
+            edge_specs = (
+                ((bx0, sy), (bx0 - mx, sy)),
+                ((bx1, sy), (bx1 + mx, sy)),
+                ((sx, by0), (sx, by0 - my)),
+                ((sx, by1), (sx, by1 + my)),
+            )
+            for edge_pt, cand_pt in edge_specs:
+                pen_yd = world_dist(start_norm, edge_pt, ratio) / yd1
+                if pen_yd > float(max_penetration_yd):
+                    continue
+                step_yd = world_dist(start_norm, cand_pt, ratio) / yd1
+                if step_yd <= 0.1 or step_yd > float(max_step_yd):
+                    continue
+                if _segment_hits_exclusion_boxes(cand_pt, cand_pt, boxes):
+                    continue
+                if other_boxes and _segment_hits_exclusion_boxes(start_norm, cand_pt, other_boxes):
+                    continue
+                if hazards and point_in_any_hazard(cand_pt, hazards, ratio):
+                    continue
+                goal_d = (
+                    world_dist(cand_pt, nearest_goal_norm, ratio) / yd1
+                    if nearest_goal_norm is not None
+                    else 0.0
+                )
+                raw_candidates.append((round(step_yd, 3), round(goal_d, 3), pen_yd, step_yd, cand_pt))
+
+    if not raw_candidates:
+        return None
+    raw_candidates.sort(key=lambda item: (item[0], item[1]))
+    all_ex = list(exclusions or ()) + list(extra_exclusions or ())
+    tol = yards_to_norm_radius(2.5, zone)
+    seen = []
+    for _, _, pen_yd, step_yd, cand_norm in raw_candidates:
+        if any(world_dist(cand_norm, prev, ratio) <= yd1 * 0.8 for prev in seen):
+            continue
+        seen.append(cand_norm)
+        if nav is None or not hasattr(nav, 'plan_path_norm'):
+            continue
+        res = nav.plan_path_norm(
+            start_norm,
+            cand_norm,
+            zone,
+            max_slope_deg=float(max_slope_deg),
+            epsilon_yd=2.0,
+            allow_lateral_bypass=True,
+            extra_exclusions=extra_exclusions,
+        )
+        pts = executable_waypoints(res)
+        if not pts:
+            continue
+        if world_dist(res['waypoints_norm'][0], start_norm, ratio) > tol:
+            continue
+        if world_dist(pts[-1], cand_norm, ratio) > tol:
+            continue
+        if other_boxes and any(
+            _segment_hits_exclusion_boxes(a, b, other_boxes)
+            for a, b in zip((start_norm,) + pts[:-1], pts)
+        ):
+            continue
+        if all_ex and path_exclusion_hits(
+            [zone_norm_to_world(*p, zone) for p in (start_norm,) + pts],
+            map_id,
+            all_ex,
+        ):
+            continue
+        if check_replan_fn is not None and not check_replan_fn(cand_norm):
+            continue
+        cand_w = zone_norm_to_world(*cand_norm, zone)
+        return dict(
+            cand_norm=cand_norm,
+            waypoints=pts,
+            cand_world=[round(cand_w[0], 3), round(cand_w[1], 3)],
+            start_world=[round(start_w[0], 3), round(start_w[1], 3)],
+            hit_box_indices=sorted(hit_indices),
+            other_boxes=other_boxes,
+            penetration_yd=round(pen_yd, 3),
+            step_yd=round(step_yd, 3),
+            max_slope_deg=res.get('max_slope_deg'),
+        )
     return None
 
 
@@ -1494,6 +1619,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
     report = dict(profile=profile['name'], route=profile['route'], task_result='not_started',
                   three_add_nova_kill_one_then_retreat=three_add_enabled,
                   parity_gate=parity_result,
+                  live_char_parity=None,
                   durability_guard=durability_guard.snapshot(),
                   approach=[], patrol=[], recovery=None, safety=None, safe_terminal=False)
     if profile.get('withheld_route'):
@@ -2246,6 +2372,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             if not initial_state.get('dead'):
                 durability_guard.observe_alive_state(initial_state, runtime.clock())
                 report['durability_guard'] = durability_guard.snapshot()
+            eff_expected_hp = (
+                expected_max_health
+                if expected_max_health is not None
+                else durability_guard.baseline_max_health
+            )
+            report['live_char_parity'] = validate_live_character_parity(
+                initial_state,
+                profile_name=profile['name'],
+                expected_max_health=eff_expected_hp,
+            )
             if not initial_state.get('dead') and is_under_attack(initial_state, prev_hp=initial_prev_hp):
                 guard_rec = finish('guard', transition=True)
                 report['initial_combat_guard'] = guard_rec
@@ -2283,6 +2419,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         max_recoveries = max(1, int(profile.get('max_recoveries', 1)))
         approach_hazard_waits = 0
         approach_vmap_step_outs = 0
+        approach_box_step_outs = 0
 
         def _try_wait_for_approach_hazards(cur_state, *, trigger, plan_reason=None):
             nonlocal approach_hazard_waits
@@ -2864,11 +3001,14 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                     points, why = plan_anchored_path(xy(state), reattach_via + (goal,), planned_leg)
                 else:
                     points, why = (), 'no_local_candidate'
-                    if origin_reached and world_dist(xy(state), goal, ratio) <= yards_to_norm_radius(95, zone):
-                        near_radius = yards_to_norm_radius(95, zone)
-                        for cand_idx in sorted(range(len(route)), key=lambda i: world_dist(xy(state), route[i], ratio)):
+                    if (origin_reached and route and segment_allowed(xy(state), xy(state))
+                            and (not anchors or world_dist(xy(state), goal, ratio) <= yards_to_norm_radius(95, zone))):
+                        near_radius = yards_to_norm_radius(95 if anchors else 180, zone)
+                        for cand_idx in sorted(range(len(route)), key=lambda i: world_dist(xy(state), route[i], ratio))[:5]:
                             if world_dist(xy(state), route[cand_idx], ratio) > near_radius:
                                 break
+                            if hazards and point_in_any_hazard(route[cand_idx], hazards, ratio):
+                                continue
                             cand_pts, cand_why = planned_leg(xy(state), route[cand_idx])
                             if cand_pts:
                                 idx = cand_idx
@@ -2877,6 +3017,21 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                 break
                     if not points:
                         points, why = connector(xy(state), goal, require_origin=not origin_reached)
+                if (not points and route and not anchors
+                        and segment_allowed(xy(state), xy(state))
+                        and why in ('unsafe_path', 'unsafe_path_connector', 'no_path', 'no_low_slope_3d_path', 'hazard_corridor_blocked')):
+                    near_fallback_r = yards_to_norm_radius(150, zone)
+                    for cand_idx in sorted(range(len(route)), key=lambda i: world_dist(xy(state), route[i], ratio))[:4]:
+                        if world_dist(xy(state), route[cand_idx], ratio) > near_fallback_r:
+                            break
+                        if hazards and point_in_any_hazard(route[cand_idx], hazards, ratio):
+                            continue
+                        cand_pts, cand_why = planned_leg(xy(state), route[cand_idx])
+                        if cand_pts:
+                            idx = cand_idx
+                            goal = route[cand_idx]
+                            points, why = cand_pts, cand_why
+                            break
                 if not points:
                     if why in ('unsafe_path', 'unsafe_path_connector', 'no_path', 'no_low_slope_3d_path', 'hazard_corridor_blocked'):
                         if approach_vmap_step_outs < MAX_APPROACH_VMAP_STEP_OUTS:
@@ -2991,6 +3146,119 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                     if wait_action == 'retry':
                                         continue
                                 return 'approach_' + str(step_res)
+                        if (approach_box_step_outs < MAX_APPROACH_VMAP_STEP_OUTS
+                                and boxes
+                                and _segment_hits_exclusion_boxes(xy(state), xy(state), boxes)):
+                            now_bso = runtime.clock()
+                            prune_dynamic_hazards(hazards, now_bso)
+                            extra_ex_bso = (
+                                dynamic_hazards_to_nav3d_exclusions(hazards, zone)
+                                + _active_stall_exclusions(now_bso)
+                            )
+                            nearest_route_pt = (
+                                min(route, key=lambda pt: world_dist(xy(state), pt, ratio))
+                                if route
+                                else goal
+                            )
+                            eff_slope_bso = float(profile.get('max_slope_deg', MAX_SLOPE))
+
+                            def _check_box_step_out_replan(cand_norm):
+                                if route:
+                                    for c_idx in sorted(range(len(route)), key=lambda i: world_dist(cand_norm, route[i], ratio))[:5]:
+                                        if world_dist(cand_norm, route[c_idx], ratio) <= yards_to_norm_radius(4, zone):
+                                            return True
+                                        c_pts, _ = planned_leg(cand_norm, route[c_idx], bypass=True)
+                                        if c_pts:
+                                            return True
+                                c_pts_g, _ = planned_leg(cand_norm, goal, bypass=True)
+                                return bool(c_pts_g)
+
+                            box_step_out = _find_exclusion_box_step_out_point(
+                                xy(state),
+                                boxes,
+                                zone=zone,
+                                ratio=ratio,
+                                exclusions=profile['exclusions'],
+                                map_id=map_id,
+                                hazards=hazards,
+                                nav=nav,
+                                max_slope_deg=eff_slope_bso,
+                                extra_exclusions=extra_ex_bso,
+                                check_replan_fn=_check_box_step_out_replan,
+                                nearest_goal_norm=nearest_route_pt,
+                            )
+                            if box_step_out is not None:
+                                approach_box_step_outs += 1
+                                b_wps = tuple(box_step_out['waypoints'])
+                                b_other_boxes = box_step_out['other_boxes']
+                                b_cand = box_step_out['cand_norm']
+
+                                def _box_step_out_leg_allowed(a, b, *, ghost=False):
+                                    now_bl = runtime.clock()
+                                    prune_dynamic_hazards(hazards, now_bl)
+                                    ex_bl = (
+                                        profile['exclusions']
+                                        + ([] if ghost else dynamic_hazards_to_nav3d_exclusions(hazards, zone))
+                                        + _active_stall_exclusions(now_bl)
+                                    )
+                                    pts_bl = [zone_norm_to_world(*p, zone) for p in (a, b)]
+                                    return not (
+                                        (not ghost and bool(b_other_boxes) and _segment_hits_exclusion_boxes(a, b, b_other_boxes))
+                                        or path_exclusion_hits(pts_bl, map_id, ex_bl)
+                                    )
+
+                                corridor = _box((xy(state),) + b_wps, yards_to_norm_radius(35, zone))
+                                active_bounds = make_box_bounds(
+                                    corridor, zone_hash=zone, allowed_subzones=None, exclusion_boxes=b_other_boxes,
+                                )
+                                b_leg = None
+                                for b_pt in b_wps:
+                                    if not runtime.running or runtime.clock() >= deadline:
+                                        return 'approach_interrupted'
+                                    b_leg = patrol(
+                                        (b_pt,),
+                                        corridor,
+                                        1,
+                                        approach=True,
+                                        route_leg_allowed=_box_step_out_leg_allowed,
+                                        arrival_radius=yards_to_norm_radius(1.5, zone),
+                                    )
+                                    if b_leg['result'] != 'max_laps_complete':
+                                        break
+                                    marched.append(b_pt)
+                                else:
+                                    b_leg = None
+                                b_res = 'max_laps_complete' if b_leg is None else b_leg.get('result')
+                                report.setdefault('box_step_out_events', []).append(dict(
+                                    attempt=approach_box_step_outs,
+                                    plan_reason=why,
+                                    hit_box_indices=box_step_out['hit_box_indices'],
+                                    penetration_yd=box_step_out['penetration_yd'],
+                                    step_yd=box_step_out['step_yd'],
+                                    max_slope_deg=box_step_out['max_slope_deg'],
+                                    start_world=box_step_out['start_world'],
+                                    cand_world=box_step_out['cand_world'],
+                                    waypoints_count=len(b_wps),
+                                    leg_result=b_res,
+                                ))
+                                if isinstance(getattr(runtime, 'report', None), dict):
+                                    runtime.persist(force=True)
+                                if b_res in ('target_level_reached', 'stopped_by_command'):
+                                    return b_res
+                                if b_res == 'max_laps_complete':
+                                    if route:
+                                        resume_route_idx = min(range(len(route)), key=lambda i: world_dist(b_cand, route[i], ratio))
+                                    continue
+                                if b_res == 'route_stalled_replan_required':
+                                    if _handle_route_stalled_replan(b_leg, state, fallback_goal=b_cand, phase='approach') == 'abort':
+                                        return 'approach_route_stalled'
+                                    continue
+                                if b_res == 'retreat_reattach_required':
+                                    force_bypass_approach = False
+                                    continue
+                                if b_res in ('player_dead', 'combat_pause', 'unsafe_route_leg', 'observation_retry'):
+                                    continue
+                                return 'approach_' + str(b_res)
                         wait_action = _try_wait_for_approach_hazards(
                             state,
                             trigger='connector_hazard_blocked',
@@ -3140,6 +3408,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             force_bypass_approach = False
             approach_hazard_waits = 0
             approach_vmap_step_outs = 0
+            approach_box_step_outs = 0
             marched = []
             march_retreat_idx[0] = None
             if isinstance(trail, PointRetreatTrail):
@@ -3225,8 +3494,12 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 if _handle_route_stalled_replan(result, state, fallback_goal=route[idx], phase='patrol') == 'abort':
                     return 'patrol_route_stalled'
                 continue
-            if result['result'] in ('player_dead', 'combat_pause', 'outside_patrol_bounds', 'out_of_bounds',
-                                    'observation_retry'):
+            if result['result'] in ('outside_patrol_bounds', 'out_of_bounds'):
+                if (pat_final and 'pos_x' in pat_final and 'pos_y' in pat_final and route):
+                    fin_pos = xy(pat_final)
+                    resume_route_idx = min(range(len(route)), key=lambda i: world_dist(fin_pos, route[i], ratio))
+                continue
+            if result['result'] in ('player_dead', 'combat_pause', 'observation_retry'):
                 continue
             return result['result']
         return 'transition_limit'

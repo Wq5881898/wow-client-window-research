@@ -1217,5 +1217,572 @@ class TestGhostModeAndWaterCrossings(unittest.TestCase):
         self.assertGreaterEqual(len(captured['waypoints']), 4)
 
 
+class TestTaskAOutdoorObstacleAndStallRecovery(unittest.TestCase):
+    def _make_ticking_lease(self, now_ref, tick_dt=0.05):
+        class _TickingLease:
+            def __init__(self, send_fn, duration_s):
+                self.send_fn = send_fn
+                self.duration_s = float(duration_s)
+                self.start_t = now_ref[0]
+                self.elapsed_on_exit = 0.0
+                self.expired = self
+
+            def is_set(self):
+                return (now_ref[0] - self.start_t) >= self.duration_s
+
+            def wait(self, _dt=None):
+                now_ref[0] += tick_dt
+                return self.is_set()
+
+            def __enter__(self):
+                self.send_fn(True)
+                return self
+
+            def __exit__(self, *_a):
+                self.elapsed_on_exit = now_ref[0] - self.start_t
+                self.send_fn(False)
+
+        return _TickingLease
+
+    def test_mid_step_sliding_window_breaks_vk_w_early_on_wall_hit_and_respects_startup_grace(self):
+        from wowclient.constants import DEFAULT_WALK_Y_RATE, ELWYNN_XY_RATIO, VK_W
+
+        # 1) Immediate wall hit during continuous_run=True (step_s=2.5s):
+        #    must break VK_W around ~0.55..0.65s instead of blind-pushing for 2.5s!
+        now = [0.0]
+        w_durations = []
+        w_down_t = [None]
+        detour_calls = []
+
+        def send_wall(vk, down):
+            if vk == VK_W:
+                if down:
+                    w_down_t[0] = now[0]
+                elif w_down_t[0] is not None:
+                    w_durations.append(now[0] - w_down_t[0])
+                    w_down_t[0] = None
+
+        st_wall = {'pos_x': 0.50, 'pos_y': 0.50, 'facing': 0.0, 'dead': False, 'combat': False, 'speed': 0.0}
+
+        def fake_detour(state, **_kw):
+            detour_calls.append(now[0])
+            return {'ok': True, 'stage': 'layer1_jump', 'state': dict(state, pos_y=0.4895)}
+
+        with mock.patch('wowclient.detour.attempt_detour_unstuck', side_effect=fake_detour):
+            res_wall = walk_to_waypoint(
+                (0.50, 0.49),
+                dict(st_wall),
+                read=lambda: dict(st_wall),
+                send=send_wall,
+                allowed=lambda _s: True,
+                arrival_radius=0.001,
+                continuous_run=True,
+                max_step_s=2.5,
+                timeout=10.0,
+                xy_ratio=ELWYNN_XY_RATIO,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                lease_type=self._make_ticking_lease(now, tick_dt=0.05),
+            )
+        self.assertTrue(res_wall.reached, res_wall)
+        self.assertEqual(len(detour_calls), 1)
+        self.assertGreaterEqual(len(w_durations), 1)
+        self.assertLess(w_durations[0], 1.0, f'Expected early VK_W break <1.0s, got {w_durations[0]:.2f}s')
+        self.assertGreaterEqual(w_durations[0], 0.50)
+
+        # 2) Mid-step wall hit AFTER running smoothly for 1.0s:
+        #    cumulative moved > min_step_move, yet sliding window catches stop at ~1.45s
+        #    and STILL triggers detour immediately via mid_step_stalled!
+        now2 = [0.0]
+        pos2 = [0.50, 0.50]
+        w_dur2 = []
+        w_down2 = [None]
+        detour_calls2 = []
+
+        def read_mid_hit():
+            if w_down2[0] is not None and (now2[0] - w_down2[0]) <= 1.0:
+                pos2[1] = 0.50 - (now2[0] - w_down2[0]) * DEFAULT_WALK_Y_RATE
+            return {'pos_x': pos2[0], 'pos_y': pos2[1], 'facing': 0.0, 'dead': False, 'combat': False, 'speed': 7.0}
+
+        def send_mid_hit(vk, down):
+            if vk == VK_W:
+                if down:
+                    w_down2[0] = now2[0]
+                elif w_down2[0] is not None:
+                    w_dur2.append(now2[0] - w_down2[0])
+                    w_down2[0] = None
+
+        def fake_detour2(state, **_kw):
+            detour_calls2.append(now2[0])
+            return {'ok': True, 'stage': 'layer2_detour', 'state': dict(state, pos_y=0.4795)}
+
+        with mock.patch('wowclient.detour.attempt_detour_unstuck', side_effect=fake_detour2):
+            res_mid = walk_to_waypoint(
+                (0.50, 0.48),
+                {'pos_x': 0.50, 'pos_y': 0.50, 'facing': 0.0, 'dead': False, 'combat': False, 'speed': 0.0},
+                read=read_mid_hit,
+                send=send_mid_hit,
+                allowed=lambda _s: True,
+                arrival_radius=0.001,
+                continuous_run=True,
+                max_step_s=2.5,
+                timeout=10.0,
+                xy_ratio=ELWYNN_XY_RATIO,
+                clock=lambda: now2[0],
+                sleep=lambda dt: now2.__setitem__(0, now2[0] + dt),
+                lease_type=self._make_ticking_lease(now2, tick_dt=0.05),
+            )
+        self.assertTrue(res_mid.reached, res_mid)
+        self.assertEqual(len(detour_calls2), 1)
+        self.assertLess(w_dur2[0], 1.8, f'Expected mid-step early break <1.8s, got {w_dur2[0]:.2f}s')
+        self.assertGreaterEqual(w_dur2[0], 1.35)
+
+        # 3) Normal startup acceleration grace (zero motion during initial 0.00..0.30s from rest,
+        #    normal speed thereafter): must NOT false-trigger stall or detour!
+        now3 = [0.0]
+        pos3 = [0.50, 0.50]
+        w_down3 = [False]
+        last_t3 = [0.0]
+
+        def read_grace():
+            if w_down3[0] and now3[0] > last_t3[0]:
+                # No displacement during initial 0.00..0.30s acceleration window
+                t_eff_start = max(last_t3[0], 0.30)
+                if now3[0] > t_eff_start:
+                    pos3[1] -= (now3[0] - t_eff_start) * DEFAULT_WALK_Y_RATE
+            last_t3[0] = now3[0]
+            return {'pos_x': pos3[0], 'pos_y': pos3[1], 'facing': 0.0, 'dead': False, 'combat': False, 'speed': 7.0}
+
+        def send_grace(vk, down):
+            if vk == VK_W:
+                w_down3[0] = bool(down)
+                last_t3[0] = now3[0]
+
+        res_grace = walk_to_waypoint(
+            (0.50, 0.4955),
+            {'pos_x': 0.50, 'pos_y': 0.50, 'facing': 0.0, 'dead': False, 'combat': False, 'speed': 0.0},
+            read=read_grace,
+            send=send_grace,
+            allowed=lambda _s: True,
+            arrival_radius=0.0005,
+            continuous_run=True,
+            max_step_s=2.5,
+            timeout=10.0,
+            xy_ratio=ELWYNN_XY_RATIO,
+            clock=lambda: now3[0],
+            sleep=lambda dt: now3.__setitem__(0, now3[0] + dt),
+            lease_type=self._make_ticking_lease(now3, tick_dt=0.05),
+        )
+        self.assertTrue(res_grace.reached, res_grace)
+        self.assertEqual(res_grace.detours, [])
+
+    def test_diagonal_wall_scrape_triggers_proportional_stall_and_detour3d_to_layer123_chain(self):
+        from wowclient.constants import ELWYNN_XY_RATIO, VK_W
+        import wowclient.navigation as nav_mod
+
+        # Reproduce diagonal wall-scrape with continuous_run=True (step_s=2.5s):
+        # moved=0.00070 (> old 0.00035 cap) and goal_progress=0.00040 (> old 0.00020 cap),
+        # which previously escaped stalled_step completely!
+        pos = [0.5000, 0.5000]
+        facing = [0.0]
+        scrape_count = [0]
+        detour3d_calls = []
+        sub_max_steps = []
+        layer123_calls = []
+
+        class _BlockedNav3D:
+            def replan_unstuck_norm(self, cur, goal, _zh):
+                detour3d_calls.append((cur, goal))
+                # Return a detour3d sub-waypoint that is still blocked by a thin pillar/tree
+                return dict(ok=True, reason='detour3d_replan', max_slope_deg=12.0, waypoints_norm=[(0.5000, 0.4950)])
+
+        def read():
+            return {
+                'pos_x': pos[0], 'pos_y': pos[1], 'facing': facing[0],
+                'dead': False, 'combat': False, 'speed': 7.0, 'game_ms': 1000,
+            }
+
+        def send(vk, down):
+            if vk == VK_W and down:
+                scrape_count[0] += 1
+                if scrape_count[0] == 1:
+                    # Diagonal wall scrape: 0.00040 toward goal + 0.00038 lateral (~0.00070 total world_dist)
+                    pos[0] += 0.00038
+                    pos[1] -= 0.00040
+
+        def fake_turn(goal_facing, _state, **_kw):
+            facing[0] = goal_facing % math.tau
+            return facing[0], []
+
+        orig_walk = nav_mod.walk_to_waypoint
+
+        def spy_walk(goal, state, **kw):
+            if kw.get('nav3d') is None and kw.get('detour_strafe') is False:
+                sub_max_steps.append(kw.get('max_step_s'))
+            return orig_walk(goal, state, **kw)
+
+        def fake_unstuck(state, **kw):
+            layer123_calls.append(dict(preferred_side=kw.get('preferred_side'), wide_detour=kw.get('wide_detour')))
+            pos[0] = 0.5000
+            pos[1] = 0.4895
+            return {'ok': True, 'stage': 'layer2_detour', 'state': read()}
+
+        with mock.patch('wowclient.navigation.walk_to_waypoint', side_effect=spy_walk), \
+             mock.patch('wowclient.navigation.turn_to', side_effect=fake_turn), \
+             mock.patch('wowclient.detour.attempt_detour_unstuck', side_effect=fake_unstuck):
+            res = orig_walk(
+                (0.5000, 0.4900),
+                read(),
+                read=read,
+                send=send,
+                allowed=lambda _s: True,
+                arrival_radius=0.001,
+                continuous_run=True,
+                detour_strafe=True,
+                nav3d=_BlockedNav3D(),
+                max_step_s=2.5,
+                timeout=15.0,
+                xy_ratio=ELWYNN_XY_RATIO,
+                clock=lambda: 100.0,
+                sleep=lambda _dt: None,
+                lease_type=_InstantLease,
+            )
+
+        self.assertTrue(res.reached, res)
+        self.assertEqual(len(detour3d_calls), 1)
+        self.assertEqual(len(layer123_calls), 1)
+        self.assertEqual([d['stage'] for d in res.detours], ['detour3d', 'layer2_detour'])
+        self.assertFalse(res.detours[0]['ok'])
+        self.assertTrue(res.detours[1]['ok'])
+        self.assertTrue(sub_max_steps, 'Expected detour3d sub-waypoint walk_to_waypoint call')
+        self.assertLessEqual(sub_max_steps[0], 0.85, f'detour3d sub-waypoint max_step_s too large: {sub_max_steps[0]}')
+
+    def test_cmd_walk_wetlands_transit_enables_detour_strafe_while_indoor_and_ironforge_disable_it(self):
+        from wowclient.cli import build_parser, cmd_walk
+        from wowclient.constants import HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_IRONFORGE, HASH_ZONE_WETLANDS
+        from wowclient.navigation import (
+            IRONFORGE_FM_TO_TRAINER,
+            MENETHIL_FLIGHT_MASTER_TO_GREENBELT,
+        )
+
+        parser = build_parser()
+
+        def run_case(route_name, start_xy, zone_hash):
+            captured_kw = {}
+            st = {
+                'pos_x': start_xy[0], 'pos_y': start_xy[1], 'facing': 0.0,
+                'map_id': 0, 'zone_hash': zone_hash, 'dead': False, 'combat': False,
+            }
+            fake_rt = mock.MagicMock()
+            fake_rt.__enter__.return_value = fake_rt
+            fake_rt.__exit__.return_value = False
+            fake_rt.report = {}
+            fake_rt.wait_ready.return_value = dict(st)
+
+            def fake_walk(_rt, _pts, **kw):
+                captured_kw.update(kw)
+                return {'result': 'completed', 'final': dict(st)}
+
+            args = parser.parse_args(['walk', '--route', route_name])
+            with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+                 mock.patch('wowclient.cli.walk_route_guarded', side_effect=fake_walk), \
+                 mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+                 mock.patch('wowclient.cli._emit'):
+                rc = cmd_walk(args)
+            self.assertEqual(rc, 0)
+            return captured_kw
+
+        kw_wet = run_case('menethil-greenbelt', MENETHIL_FLIGHT_MASTER_TO_GREENBELT[0], HASH_ZONE_WETLANDS)
+        self.assertTrue(kw_wet['detour_strafe'], 'wetlands_transit outdoor road must enable detour_strafe')
+
+        kw_wet_e = run_case('menethil-greenbelt-east-approach', (0.189746, 0.488762), HASH_ZONE_WETLANDS)
+        self.assertTrue(kw_wet_e['detour_strafe'], 'menethil-greenbelt-east-approach must enable detour_strafe')
+
+        kw_indoor = run_case('goldshire-trainer', (0.43, 0.65), HASH_ZONE_ELWYNN_FOREST)
+        self.assertFalse(kw_indoor['detour_strafe'], 'indoor route must keep detour_strafe=False')
+
+        kw_if = run_case('ironforge-fm-to-trainer', IRONFORGE_FM_TO_TRAINER[0], HASH_ZONE_IRONFORGE)
+        self.assertFalse(kw_if['detour_strafe'], 'ironforge narrow street must keep detour_strafe=False')
+
+
+class TestTaskBLiveCharacterParityAndBootstrapCli(unittest.TestCase):
+    def test_validate_live_character_parity_all_checks_and_boundaries(self):
+        from wowclient.parity_gate import validate_live_character_parity
+
+        # 1) Clean Lv24 live telemetry (15-bit spell_bits subset): passes with zero errors/warnings
+        good_live = {
+            'level': 24,
+            'max_health': 548,
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': True,
+            'extra_buff_telemetry': True,
+            'has_unspent_talents': False,
+            'spell_bits': 0x07FF,
+            'known_spells': (116, 122, 133, 168, 2136, 1459, 1953, 12472, 12051),
+        }
+        res_ok = validate_live_character_parity(good_live, profile_name='wetlands-greenbelt', expected_max_health=548)
+        self.assertTrue(res_ok['ok'], res_ok)
+        self.assertEqual(res_ok['errors'], [])
+        self.assertEqual(res_ok['warnings'], [])
+        self.assertEqual(res_ok['checks']['core_spells']['spells']['mana_shield']['reason'], 'not_in_spell_bits_mask')
+
+        # 2) Catch (a) enemy nameplates OFF, (b) unspent talents, (c) Lv20+ missing Icy Veins,
+        #    (d) HR-028 red gear >=18% max_health drop, (e) missing Armor + AI + Mana Shield
+        bad_full = {
+            'level': 24,
+            'max_health': 408,  # 25.5% drop vs 548
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': False,
+            'extra_buff_telemetry': True,
+            'has_unspent_talents': True,
+            'known_spells': (116, 133),  # explicit full snapshot (no spell_bits key)
+        }
+        res_bad = validate_live_character_parity(bad_full, profile_name='wetlands-greenbelt', expected_max_health=548)
+        self.assertFalse(res_bad['ok'])
+        err_codes = {e['code'] for e in res_bad['errors']}
+        warn_codes = {w['code'] for w in res_bad['warnings']}
+        self.assertEqual(
+            err_codes,
+            {'enemy_nameplates_off', 'unspent_talents', 'missing_icy_veins', 'hr028_max_health_drop', 'missing_core_armor_spell'},
+        )
+        self.assertEqual(warn_codes, {'missing_arcane_intellect', 'missing_mana_shield'})
+
+        # 3) Low-level (Lv3) character with only Fireball + Frost Armor: no false positives!
+        low_lv = {
+            'level': 3,
+            'max_health': 90,
+            'nameplate_cvar_telemetry': False,
+            'enemy_nameplates_on': None,
+            'known_spells': (133, 168),
+        }
+        res_low = validate_live_character_parity(low_lv, expected_max_health=90)
+        self.assertTrue(res_low['ok'], res_low)
+        self.assertEqual(res_low['warnings'], [])
+        self.assertEqual(res_low['checks']['icy_veins']['status'], 'skipped')
+        self.assertEqual(res_low['checks']['core_spells']['spells']['arcane_intellect']['status'], 'skipped')
+        self.assertEqual(res_low['checks']['core_spells']['spells']['mana_shield']['status'], 'skipped')
+
+        # 4) Higher-rank armor (Ice Armor 7302) + Mana Shield (1463) + yellow-gear warning (12.4% drop)
+        high_lv = {
+            'level': 36,
+            'max_health': 480,
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': True,
+            'has_unspent_talents': False,
+            'known_spells': (7302, 1459, 1463, 12472),
+        }
+        res_hi = validate_live_character_parity(high_lv, expected_max_health=548)
+        self.assertTrue(res_hi['ok'], res_hi)
+        self.assertEqual([w['code'] for w in res_hi['warnings']], ['durability_max_health_degraded'])
+
+        # 5) Lv19 missing Icy Veins is NOT an error yet
+        lv19 = {
+            'level': 19,
+            'spell_bits': 0x00FF,
+            'known_spells': (116, 133, 168, 1459),
+            'has_unspent_talents': False,
+        }
+        res_19 = validate_live_character_parity(lv19)
+        self.assertTrue(res_19['ok'], res_19)
+
+    def test_field_session_records_live_char_parity_without_blocking_nonfatal_warnings(self):
+        prof = load_field_profile('wetlands-greenbelt')
+        wp0 = prof['points'][0]
+        init_frame = {
+            'pos_x': wp0[0], 'pos_y': wp0[1], 'facing': 0.0, 'speed': 0.0,
+            'zone_hash': prof['zone_hash'], 'map_id': 0, 'dead': False, 'combat': False,
+            'level': 24, 'health': 548, 'max_health': 548, 'mana': 1000, 'max_mana': 1000,
+            'nameplate_cvar_telemetry': True, 'enemy_nameplates_on': False,
+            'extra_buff_telemetry': True, 'has_unspent_talents': True,
+            'spell_bits': 0x00FF, 'known_spells': (116, 133, 168, 1459),
+            'chat_open': False, 'game_menu': False,
+        }
+        rt = SimpleNamespace(
+            running=True,
+            clock=lambda: 100.0,
+            sleep=lambda _dt: None,
+            wait_ready=lambda **_kw: dict(init_frame),
+            report={},
+            persist=lambda **_kw: None,
+            allow_live_window_ops=False,
+            run_name='live_parity_report_test',
+        )
+        nav = mock.Mock()
+        nav.available.return_value = True
+        nav.estimate_ground_z.return_value = 10.0
+        patrol_called = [0]
+
+        def fake_patrol(_rt, _cfg, **_kw):
+            patrol_called[0] += 1
+            return {'result': 'completed', 'final': dict(init_frame)}
+
+        prev_ctrl = get_active_turn_controller()
+        set_active_turn_controller(TurnController(mode='mouse_rmb'))
+        try:
+            with mock.patch('wowclient.field_session.run_patrol', side_effect=fake_patrol), \
+                 mock.patch('wowclient.field_session.ensure_safe_finish', return_value={'result': 'guard_completed', 'final': {'combat': False, 'dead': False, 'speed': 0}}):
+                rep = run_field_session(
+                    rt, prof, budget_s=120.0, max_laps=1, after='guard',
+                    navigator=nav, expected_max_health=548, baseline_store_path=None,
+                )
+        finally:
+            set_active_turn_controller(prev_ctrl)
+
+        self.assertEqual(patrol_called[0], 1, 'Non-fatal live_char_parity gaps must not silently block grinding')
+        self.assertIsNotNone(rep.get('live_char_parity'))
+        self.assertFalse(rep['live_char_parity']['ok'])
+        codes = {e['code'] for e in rep['live_char_parity']['errors']}
+        self.assertIn('enemy_nameplates_off', codes)
+        self.assertIn('unspent_talents', codes)
+        self.assertIn('missing_icy_veins', codes)
+
+    def test_bootstrap_char_cli_parser_and_offline_dry_run(self):
+        from wowclient.cli import build_parser, cmd_bootstrap_char
+
+        parser = build_parser()
+        args = parser.parse_args([
+            'bootstrap-char',
+            '--dry-run',
+            '--offline-level', '20',
+            '--profile', 'wetlands-greenbelt',
+            '--bind', '3:2:4',
+            '--bind', '1:1:49',
+            '--expected-max-health', '548',
+        ])
+        self.assertTrue(args.dry_run)
+        self.assertEqual(args.offline_level, 20)
+        self.assertEqual(args.camera_view, 2)
+        self.assertEqual(args.bind, ['3:2:4', '1:1:49'])
+
+        emitted = []
+        with mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted.append(payload)):
+            rc = cmd_bootstrap_char(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(emitted), 1)
+        out = emitted[0]
+        self.assertEqual(out['result'], 'dry_run_ok')
+        self.assertTrue(out['offline'])
+        self.assertIn('/run SetActionBarToggles(1,1,1,1)', out['steps']['multi_bars']['commands'])
+        self.assertIn('/run SetView(2)', out['steps']['multi_bars']['commands'])
+        self.assertEqual(out['steps']['talents']['planned_count'], 11)
+        self.assertEqual(out['steps']['talents']['planned'][10]['talent_name'], 'Icy Veins')
+        self.assertEqual([b['slot'] for b in out['steps']['bind_spells']['bindings']], [4, 49])
+
+    def test_bootstrap_char_live_orchestration_reuses_all_primitives_and_audits_parity(self):
+        from wowclient.cli import build_parser, cmd_bootstrap_char
+        from wowclient.constants import VK_V
+
+        parser = build_parser()
+        now = [100.0]
+        live_state = {
+            'player_guid': 0xBEEF,
+            'level': 20,
+            'max_health': 548,
+            'health': 548,
+            'dead': False,
+            'combat': False,
+            'chat_open': False,
+            'game_menu': False,
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': False,
+            'extra_buff_telemetry': True,
+            'has_unspent_talents': True,
+            'spell_bits': 0x01FF,
+            'known_spells': (116, 122, 133, 168, 2136, 1459, 1953),
+        }
+        call_order = []
+        v_taps = []
+
+        def fake_tap(vk, **_kw):
+            v_taps.append(vk)
+            if vk == VK_V:
+                call_order.append('nameplates_v')
+                live_state['enemy_nameplates_on'] = True
+
+        fake_rt = mock.MagicMock()
+        fake_rt.__enter__.return_value = fake_rt
+        fake_rt.__exit__.return_value = False
+        fake_rt.running = True
+        fake_rt.report = {}
+        fake_rt.clock = lambda: now[0]
+        fake_rt.sleep = lambda dt: now.__setitem__(0, now[0] + dt)
+        fake_rt.wait_ready = lambda **_kw: dict(live_state)
+        fake_rt.read = lambda **_kw: dict(live_state)
+        fake_rt.tap_key = fake_tap
+
+        chat_cmds = []
+
+        def fake_chat(_rt, cmd, **_kw):
+            if not chat_cmds:
+                call_order.append('multi_bars')
+            chat_cmds.append(cmd)
+            return {'ok': True, 'cmd': cmd}
+
+        def fake_apply_talents(_rt, **_kw):
+            call_order.append('talents')
+            live_state['has_unspent_talents'] = False
+            live_state['known_spells'] = tuple(list(live_state['known_spells']) + [12472])
+            return {'result': 'applied', 'applied_count': 1}
+
+        def fake_bind(_rt, bindings, **_kw):
+            call_order.append('bind_spells')
+            return {'result': 'bound', 'bindings': list(bindings)}
+
+        baseline_saved = []
+
+        def fake_save_baseline(guid, hp, **_kw):
+            call_order.append('baseline')
+            baseline_saved.append((guid, hp))
+            return True
+
+        emitted = []
+        args = parser.parse_args([
+            'bootstrap-char',
+            '--profile', 'wetlands-greenbelt',
+            '--bind', '1:4:66',
+            '--bind', '1:1:49',
+        ])
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+             mock.patch('wowclient.town.send_chat_command', side_effect=fake_chat), \
+             mock.patch('wowclient.telemetry.wait_advancing_frames', return_value=([], None)), \
+             mock.patch('wowclient.cli.apply_talents', side_effect=fake_apply_talents), \
+             mock.patch('wowclient.cli.bind_spells_to_bar', side_effect=fake_bind), \
+             mock.patch('wowclient.cli.save_char_baseline', side_effect=fake_save_baseline), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+             mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted.append(payload)):
+            rc = cmd_bootstrap_char(args)
+
+        self.assertEqual(rc, 0, emitted)
+        self.assertEqual(call_order, ['multi_bars', 'nameplates_v', 'talents', 'bind_spells', 'baseline'])
+        self.assertIn('/run SetActionBarToggles(1,1,1,1)', chat_cmds)
+        self.assertIn('/run SetView(2)', chat_cmds)
+        self.assertIn('/reload', chat_cmds)
+        self.assertEqual(v_taps, [VK_V])
+        self.assertEqual(baseline_saved, [(0xBEEF, 548)])
+        out = emitted[0]
+        self.assertEqual(out['result'], 'bootstrapped')
+        self.assertTrue(out['live_char_parity']['ok'], out['live_char_parity'])
+
+        # Skip flags cleanly bypass multi-bars / talents / binds
+        emitted2 = []
+        args_skip = parser.parse_args([
+            'bootstrap-char',
+            '--skip-multi-bars',
+            '--skip-talents',
+            '--skip-binds',
+            '--skip-baseline',
+        ])
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+             mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted2.append(payload)):
+            rc2 = cmd_bootstrap_char(args_skip)
+        self.assertEqual(rc2, 0, emitted2)
+        self.assertEqual(emitted2[0]['steps']['multi_bars']['result'], 'skipped')
+        self.assertEqual(emitted2[0]['steps']['talents']['result'], 'skipped')
+        self.assertEqual(emitted2[0]['steps']['bind_spells']['result'], 'skipped')
+        self.assertEqual(emitted2[0]['steps']['baseline']['result'], 'skipped')
+        self.assertEqual(emitted2[0]['steps']['nameplates']['result'], 'already_on')
+
+
 if __name__ == '__main__':
     unittest.main()

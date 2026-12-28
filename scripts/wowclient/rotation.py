@@ -319,7 +319,13 @@ class IcyVeinsCombatSkill(CombatSkillModule):
         sp = self.spec
         if not sp.enabled or sp.key is None:
             return False
-        if state.get('icy_veins'):
+        tr = ctx.tracker_for(
+            sp.name,
+            sp.cooldown_s,
+            tracker_cls=IcyVeinsTracker,
+            duration_s=sp.duration_s or 20.0,
+        )
+        if state.get('icy_veins') or state.get('casting'):
             return False
         min_casts = max(1, int(sp.min_primary_casts or 0))
         if ctx.primary_casts_started() < min_casts:
@@ -328,12 +334,6 @@ class IcyVeinsCombatSkill(CombatSkillModule):
             return False
         if not state.get('target_exists') or state.get('target_dead'):
             return False
-        tr = ctx.tracker_for(
-            sp.name,
-            sp.cooldown_s,
-            tracker_cls=IcyVeinsTracker,
-            duration_s=sp.duration_s or 20.0,
-        )
         if getattr(tr, 'is_active', None) and tr.is_active(state, now):
             return False
         if not tr.ready(
@@ -879,6 +879,16 @@ class PrimaryCastSkill(CombatSkillModule):
                     or (t_max_now > 0 and t_hp_now * 100 <= 35 * t_max_now)
                 )
             )
+            iv_tr = ctx.cooldowns.get('icy_veins')
+            iv_instant_pending = bool(
+                iv_tr is not None
+                and not t.get('icy_veins')
+                and ctx.primary_casts_started() >= 1
+                and not (getattr(iv_tr, 'is_active', None) and iv_tr.is_active(t, now_t))
+                and iv_tr.ready(t, now_t, min_mana=60, spell_id=SPELL_ICY_VEINS, require_known=True, min_level=20)
+                and t_hp_now > 0
+                and (t_max_now <= 0 or t_hp_now * 2 >= t_max_now)
+            )
             early_lead_release = (
                 timer is not None
                 and has_v20_rem
@@ -887,6 +897,7 @@ class PrimaryCastSkill(CombatSkillModule):
                 and 0.0 < rem_ms <= timer.lead_ms
                 and not (0 < t_hp_now <= pre_overkill_limit)
                 and not fb_instant_pending
+                and not iv_instant_pending
             )
             cast_ended = (not t['casting']) and (saw_casting or (now_t - cast_start) > fallback_cast_s)
             if early_lead_release or cast_ended:
@@ -935,7 +946,8 @@ class PrimaryCastSkill(CombatSkillModule):
                             if cur.get('target_health', 0) < hp_at_finish:
                                 break
                 break
-            sleep(0.012 if (timer is not None and rem_ms <= 260.0) else 0.035)
+            tight_poll_ms = max(280.0, float(timer.lead_ms) + 120.0) if timer is not None else 260.0
+            sleep(0.012 if (timer is not None and rem_ms <= tight_poll_ms) else 0.035)
         return 'continue', cur
 
 

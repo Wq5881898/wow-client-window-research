@@ -250,8 +250,16 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
         dist_now = world_dist(start_pos, goal, xy_ratio)
         eff_max_step = max(max_step_s, 2.5) if continuous_run else max_step_s
         step_s = min(eff_max_step, max(0.16, (dist_now - arrival_radius * 0.4) / rate), max(0.05, deadline - clock()))
-        last_steer_mono = clock() - float(steer_cooldown_s)
+        step_start_mono = clock()
+        last_steer_mono = step_start_mono - float(steer_cooldown_s)
         steer_stop_turn_needed = False
+        mid_step_stalled = False
+        # Sliding-window mid-step stall detection: after 0.30s acceleration grace
+        # and >= 0.55s cumulative run, compare against the position >= 0.45s ago.
+        _mid_stall_min_run_s = 0.55
+        _mid_stall_window_s = 0.45
+        _mid_stall_grace_s = 0.30
+        pos_samples = [(step_start_mono, start_pos)]
         with lease_type(lambda down: send(VK_W, down), step_s) as lease:
             while not lease.expired.wait(0.035):
                 cur = read()
@@ -278,6 +286,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                         if steered is not None:
                             cur_p = read()
                             result.steps.append(cur_p)
+                            cur = cur_p
                             last_steer_mono = clock()
                             if (not allowed(cur_p)
                                     or (stop_if is not None and stop_if(cur_p))
@@ -291,6 +300,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                                 while not steer_lease.expired.wait(0.02):
                                     cur_p = read()
                                     result.steps.append(cur_p)
+                                    cur = cur_p
                                     if (not allowed(cur_p)
                                             or (stop_if is not None and stop_if(cur_p))
                                             or world_dist(xy(cur_p), goal, xy_ratio) <= arrival_radius):
@@ -299,6 +309,28 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                             last_steer_mono = clock()
                             if abort_step:
                                 break
+                sample_t = clock()
+                sample_pos = xy(cur)
+                pos_samples.append((sample_t, sample_pos))
+                elapsed_s = sample_t - step_start_mono
+                if elapsed_s >= _mid_stall_min_run_s and elapsed_s >= _mid_stall_grace_s:
+                    # Advance reference pointer to the latest sample at least 0.45s old.
+                    ref_idx = None
+                    for idx, (pt_t, _pt_pos) in enumerate(pos_samples):
+                        if (sample_t - pt_t) >= _mid_stall_window_s:
+                            ref_idx = idx
+                        else:
+                            break
+                    if ref_idx is not None:
+                        ref_t, ref_pos = pos_samples[ref_idx]
+                        if ref_idx > 0:
+                            del pos_samples[:ref_idx]
+                        window_dt = sample_t - ref_t
+                        window_moved = world_dist(ref_pos, sample_pos, xy_ratio)
+                        min_win_move = max(0.00010, window_dt * rate * 0.22)
+                        if window_moved < min_win_move:
+                            mid_step_stalled = True
+                            break
 
         if not continuous_run:
             sleep(0.08)
@@ -315,14 +347,20 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
             return result
         if steer_stop_turn_needed:
             continue
+        if world_dist(xy(state), goal, xy_ratio) <= arrival_radius:
+            result.reached = True
+            result.reason = 'arrived'
+            return result
 
         moved = world_dist(start_pos, xy(state), xy_ratio)
         goal_progress = dist_now - world_dist(xy(state), goal, xy_ratio)
         expected_move = step_s * rate
-        min_step_move = max(0.00008, min(0.00035, expected_move * 0.18))
+        min_step_move = max(0.00008, expected_move * 0.24)
+        min_goal_progress = max(0.00020, expected_move * 0.16)
         stalled_step = (
-            moved < min_step_move
-            or (step_s >= 0.45 and goal_progress < 0.00020)
+            mid_step_stalled
+            or moved < min_step_move
+            or (step_s >= 0.45 and goal_progress < min_goal_progress)
         )
         if stalled_step:
             stalls += 1
@@ -341,6 +379,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                     sub_origin = xy(state)
                     sub_ok = False
                     sub_reached_all = True
+                    sub_max_step_s = min(float(max_step_s), 0.85)
                     for swp in sub_wps:
                         if clock() >= deadline or not allowed(state) or (stop_if is not None and stop_if(state)):
                             sub_reached_all = False
@@ -357,7 +396,7 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                             max_stalls=1,
                             detour_strafe=False,
                             nav3d=None,
-                            max_step_s=max_step_s,
+                            max_step_s=sub_max_step_s,
                             timeout=min(12.0, max(1.0, deadline - clock())),
                             xy_ratio=xy_ratio,
                             ghost=ghost,

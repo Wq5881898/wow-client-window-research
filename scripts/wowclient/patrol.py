@@ -1657,6 +1657,92 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         prune_dynamic_hazards(dynamic_hazards, now_val)
         summary['dynamic_hazards'] = [h.to_dict(now=now_val) for h in dynamic_hazards]
 
+    def _point_to_segment_dist(pt, seg_a, seg_b):
+        px, py = float(pt[0]) / patrol_xy_ratio, float(pt[1])
+        ax, ay = float(seg_a[0]) / patrol_xy_ratio, float(seg_a[1])
+        bx, by = float(seg_b[0]) / patrol_xy_ratio, float(seg_b[1])
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            return math.hypot(px - ax, py - ay)
+        t_proj = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+        return math.hypot(px - (ax + t_proj * dx), py - (ay + t_proj * dy))
+
+    def _plan_3d_rejoin_waypoints(cur_pos, target_pt):
+        if cfg.route_leg_replan is None and cfg.nav3d is None:
+            return []
+        raw_pts = []
+        if cfg.route_leg_replan is not None:
+            try:
+                pts = cfg.route_leg_replan(cur_pos, target_pt)
+            except Exception:
+                pts = ()
+            if pts:
+                raw_pts = [tuple(p) for p in pts]
+        if (not raw_pts
+                and cfg.nav3d is not None
+                and cfg.zone_hash in ZONE_WORLD_MAP_BOUNDS
+                and hasattr(cfg.nav3d, 'plan_path_norm')):
+            nav_ready = getattr(cfg.nav3d, 'available', None)
+            if nav_ready is None or nav_ready():
+                extra_ex = (
+                    dynamic_hazards_to_nav3d_exclusions(dynamic_hazards, cfg.zone_hash)
+                    if dynamic_hazards
+                    else None
+                )
+                try:
+                    res = cfg.nav3d.plan_path_norm(
+                        cur_pos,
+                        target_pt,
+                        cfg.zone_hash,
+                        allow_lateral_bypass=True,
+                        extra_exclusions=extra_ex,
+                    )
+                except TypeError:
+                    res = None
+                if res and res.get('ok') and res.get('slope_ok') and res.get('exclusion_hits', 0) == 0:
+                    wps_norm = [tuple(p) for p in (res.get('waypoints_norm') or ())]
+                    if len(wps_norm) >= 2:
+                        raw_pts = wps_norm[1:]
+        if not raw_pts:
+            return []
+        while raw_pts and world_dist(cur_pos, raw_pts[0], patrol_xy_ratio) <= cfg.arrival_radius:
+            raw_pts.pop(0)
+        if not raw_pts:
+            return []
+        if len(raw_pts) == 1 and world_dist(raw_pts[0], target_pt, patrol_xy_ratio) <= cfg.arrival_radius:
+            return []
+        poly = [cur_pos] + raw_pts
+        for p_a, p_b in zip(poly, poly[1:]):
+            if _segment_hits_exclusion_boxes(p_a, p_b, cfg.bounds_exclusions or ()):
+                return []
+            if dynamic_hazards and segment_blocking_hazards(p_a, p_b, dynamic_hazards, patrol_xy_ratio):
+                return []
+        if not all(_in_field_xy(wp) for wp in raw_pts[:-1]):
+            return []
+        return raw_pts
+
+    def _turn_toward_nameplate(st_in, plate, phase_label):
+        if not isinstance(plate, dict) or 'x' not in plate:
+            return st_in
+        dx = float(plate['x']) - 960.0
+        delta_yaw = max(-0.75, min(0.75, -(dx / 960.0) * 0.65))
+        if abs(delta_yaw) < 0.08:
+            return st_in
+        target_hdg = (float(st_in.get('facing', 0.0)) + delta_yaw) % math.tau
+        turn_to(
+            target_hdg,
+            st_in,
+            read=runtime.read,
+            send=runtime.send_key,
+            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and in_field(s),
+            tolerance=0.12,
+            timeout=min(0.65, max(0.15, deadline() - runtime.clock())),
+            clock=runtime.clock,
+            lease_type=lease_type,
+        )
+        return read_patrol_resilient(phase_label)
+
     def _apply_hazard_plan(cur_pos, *, trigger='patrol_leg'):
         nonlocal corner_idx, hazard_corridor_blocked_reason
         now_val = runtime.clock()
@@ -1680,7 +1766,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             return plan
         if act == 'skip_forward':
             corner_idx = plan['corner_idx']
-            detour_queue.clear()
+            rejoin_wps = _plan_3d_rejoin_waypoints(cur_pos, corners[corner_idx])
+            detour_queue[:] = rejoin_wps
             summary['hazard_avoidance']['skips'] += 1
         elif act == 'detour_nav3d':
             corner_idx = plan['corner_idx']
@@ -1692,7 +1779,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             summary['hazard_avoidance']['detours_lateral'] += 1
         elif act == 'fallback_safe_corner':
             corner_idx = plan['corner_idx']
-            detour_queue.clear()
+            rejoin_wps = _plan_3d_rejoin_waypoints(cur_pos, corners[corner_idx])
+            detour_queue[:] = rejoin_wps
             summary['hazard_avoidance']['fallback_corners'] += 1
         elif act == 'blocked':
             detour_queue.clear()
@@ -2607,6 +2695,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     return_reason=True,
                 )
                 if np_outcome == 'hit_far' and runtime.running and not cur_state['combat'] and not cur_state['dead']:
+                    cur_state = _turn_toward_nameplate(cur_state, plate, 'patrol_slow_push_hit_far_turn')
+                    if cur_state['combat'] or cur_state['dead'] or not runtime.running:
+                        return cur_state, None
                     cur_state = _micro_close_in(cur_state, cur_state.get('target_guid'))
                     if cur_state['combat'] or cur_state['dead'] or not runtime.running:
                         return cur_state, None
@@ -3682,6 +3773,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     or segment_blocking_hazards(cur_xy_now, detour_queue[0], dynamic_hazards, patrol_xy_ratio)):
                 detour_queue.clear()
             elif (cfg.route_leg_replan is None
+                    and cfg.nav3d is None
                     and not point_in_any_hazard(corners[corner_idx], dynamic_hazards, patrol_xy_ratio)
                     and not segment_blocking_hazards(cur_xy_now, corners[corner_idx], dynamic_hazards, patrol_xy_ratio)
                     and not _segment_hits_exclusion_boxes(cur_xy_now, corners[corner_idx], cfg.bounds_exclusions or ())):
@@ -3731,6 +3823,40 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     walking_detour = True
                 else:
                     dest = corners[corner_idx]
+
+        # Off-route 3D Detour rejoin: if retreated/kited far off the main patrol segment,
+        # proactively plan a tree/slope-free 3D polyline back to `corners[corner_idx]` instead
+        # of cutting a 2D straight line through forests.
+        if (not detour_queue
+                and len(corners) >= 2
+                and (cfg.route_leg_replan is not None or cfg.nav3d is not None)):
+            prev_corner = corners[(corner_idx - 1) % len(corners)]
+            off_dist = _point_to_segment_dist(cur_xy_now, prev_corner, corners[corner_idx])
+            to_corner_dist = world_dist(cur_xy_now, corners[corner_idx], patrol_xy_ratio)
+            off_thresh = yards_to_norm_radius(15.0, cfg.zone_hash) if cfg.zone_hash else 0.0055
+            far_thresh = yards_to_norm_radius(22.0, cfg.zone_hash) if cfg.zone_hash else 0.0080
+            if off_dist > off_thresh and to_corner_dist > far_thresh:
+                off_attempts = summary.setdefault('offroute_replan_attempts', {})
+                off_key = f'{corner_idx}:{round(cur_xy_now[0], 3)}:{round(cur_xy_now[1], 3)}'
+                if off_attempts.get(off_key, 0) < 1 and sum(off_attempts.values()) < 20:
+                    off_attempts[off_key] = off_attempts.get(off_key, 0) + 1
+                    rejoin_pts = _plan_3d_rejoin_waypoints(cur_xy_now, corners[corner_idx])
+                    state = read_patrol_resilient('patrol_offroute_replan')
+                    if state['dead'] or state['combat'] or not runtime.running:
+                        continue
+                    cur_xy_now = xy(state)
+                    if rejoin_pts and (cfg.route_leg_allowed is None or cfg.route_leg_allowed(cur_xy_now, rejoin_pts[0])):
+                        detour_queue[:] = rejoin_pts
+                        dest = detour_queue[0]
+                        walking_detour = True
+                        summary['incidents'].append(dict(
+                            kind='offroute_3d_rejoin_planned',
+                            corner=corner_idx,
+                            cur_pos=[round(cur_xy_now[0], 6), round(cur_xy_now[1], 6)],
+                            goal=[round(corners[corner_idx][0], 6), round(corners[corner_idx][1], 6)],
+                            detour_waypoints=[[round(p[0], 6), round(p[1], 6)] for p in rejoin_pts],
+                            at_elapsed_s=round(runtime.clock() - started, 2),
+                        ))
 
         if cfg.route_leg_allowed is not None and not cfg.route_leg_allowed(cur_xy_now, dest):
             if cfg.route_leg_replan is not None:
@@ -3994,8 +4120,9 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                         if not runtime.running or t['dead'] or t['combat'] or not in_field(t):
                             break
 
-                if now >= next_progress_check:
-                    if world_dist(progress_pos, xy(t), patrol_xy_ratio) < 0.00004:
+                min_progress = max(0.00018, 0.45 * float(cfg.walk_y_rate) * 0.25)
+                if (now - leg_started) >= 0.30 and now >= next_progress_check:
+                    if world_dist(progress_pos, xy(t), patrol_xy_ratio) < min_progress:
                         stalled = True
                         break
                     progress_pos = xy(t)
@@ -4206,6 +4333,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 return_reason=True,
             )
             if np_outcome == 'hit_far' and runtime.running and not state['combat'] and not state['dead']:
+                # Turn toward off-center nameplate before closing in with W so we don't brush past at range.
+                state = _turn_toward_nameplate(state, nameplate_candidate, 'patrol_nameplate_hit_far_turn')
+                if not runtime.running or state['combat'] or state['dead'] or not in_field(state):
+                    continue
                 # Mob is at 36-40 yd nameplate edge: close in up to 1.0s (~7 yd), keeping a 0.25s
                 # (~1.7 yd) buffer past spell_range == 1, then settle stationary before casting.
                 far_guid = state.get('target_guid')

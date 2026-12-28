@@ -59,6 +59,7 @@ from .constants import (
     VK_0,
     VK_OEM_MINUS,
     VK_OEM_PLUS,
+    VK_V,
     WETLANDS_WALK_Y_RATE,
     WETLANDS_XY_RATIO,
     HASH_ZONE_ALTERAC_MOUNTAINS,
@@ -115,7 +116,8 @@ from .navigation import (
     xy,
 )
 from .owner import ClientRuntime
-from .field_session import FIELD_PROFILES, field_exit_code, load_field_profile, run_field_session
+from .field_session import FIELD_PROFILES, field_exit_code, load_field_profile, run_field_session, save_char_baseline
+from .parity_gate import validate_live_character_parity
 from .patrol import (
     DUSKWOOD_NORTH_BOX,
     DUSKWOOD_NORTH_EXCLUSIONS,
@@ -546,7 +548,7 @@ def cmd_walk(args):
                 cast_armor=not is_indoor and not ironforge,
                 arrival_radius=0.0025 if ironforge else (0.00042 if is_indoor else 0.00095),
                 max_step_s=0.42 if is_indoor else 0.85,
-                detour_strafe=not is_indoor and not wetlands_transit and not ironforge,
+                detour_strafe=not is_indoor and not ironforge,
                 trim_start=not args.no_trim and not wetlands_transit and not ironforge,
                 **(dict(leg_guard=ironforge_street_leg_avoids_nw_grate, xy_ratio=IRONFORGE_XY_RATIO, max_stalls=0) if ironforge else {}),
                 **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or getattr(args, 'zone', '') == 'wetlands') else {}),
@@ -1368,9 +1370,19 @@ def cmd_spellbook(args):
         return 0 if rec and rec['result'] == 'completed' else 1
 
 
-def cmd_bind_spells(args):
+def _parse_bind_specs(raw_specs, *, bind_file=None):
+    """Parse `--bind tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]` specs and optional JSON file."""
     bindings = []
-    for spec in args.bind:
+    if bind_file:
+        raw_json = json.loads(Path(bind_file).read_text(encoding='utf-8'))
+        items = raw_json.get('bindings', raw_json) if isinstance(raw_json, dict) else raw_json
+        if not isinstance(items, list):
+            raise SystemExit(f'invalid --bind-file {bind_file!r}; expected JSON list or {{"bindings": [...]}}')
+        for entry in items:
+            if not isinstance(entry, dict):
+                raise SystemExit(f'invalid binding entry in {bind_file!r}: {entry!r}')
+            bindings.append(dict(entry))
+    for spec in (raw_specs or ()):
         parts = spec.split(':')
         if len(parts) < 3:
             raise SystemExit(f'invalid --bind spec {spec!r}; expected tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
@@ -1382,6 +1394,84 @@ def cmd_bind_spells(args):
         if len(parts) >= 6 and parts[5]:
             item['slot_xy'] = [int(v) for v in parts[5].split(',')]
         bindings.append(item)
+    return bindings
+
+
+def _multi_bar_chat_commands(*, camera_view=2, reload_ui=True):
+    cmds = [
+        '/run SetActionBarToggles(1,1,1,1)',
+        "/run SetCVar('alwaysShowActionBars','1')",
+        f'/run SetView({int(camera_view)})',
+    ]
+    if reload_ui:
+        cmds.append('/reload')
+    return tuple(cmds)
+
+
+def _enable_multi_bars_and_camera(rt, *, camera_view=2, reload_ui=True):
+    """Enable all 4 extended action bars, reset camera to SetView(N), and optionally /reload."""
+    from .town import send_chat_command
+    from .telemetry import wait_advancing_frames
+
+    cmds = _multi_bar_chat_commands(camera_view=camera_view, reload_ui=reload_ui)
+    executed = []
+    for cmd in cmds:
+        r_cmd = send_chat_command(rt, cmd, wait_after_s=0.45, chunk_size=10)
+        executed.append(dict(command=cmd, ok=bool(r_cmd.get('ok')), detail=r_cmd))
+        if not r_cmd.get('ok'):
+            return dict(
+                ok=False,
+                result='enable_multi_bars_failed',
+                command=cmd,
+                detail=r_cmd,
+                executed=executed,
+            )
+    if reload_ui:
+        rt.sleep(2.5)
+        wait_advancing_frames(
+            lambda: rt.read(allow_ui_open=True),
+            count=3,
+            predicate=lambda s: not s.get('chat_open') and not s.get('game_menu'),
+            timeout=18.0,
+            running=lambda: rt.running,
+            clock=rt.clock,
+            sleep=rt.sleep,
+        )
+    return dict(ok=True, result='enabled', commands=list(cmds), executed=executed)
+
+
+def _ensure_enemy_nameplates_bootstrap(rt, state=None, *, verify_timeout_s=0.60):
+    """CVar-backed zero-chat enemy nameplate (V) check & self-heal (mirrors patrol.py)."""
+    cur = state if isinstance(state, dict) else rt.wait_ready(allow_ui_open=True)
+    if not cur.get('nameplate_cvar_telemetry') or cur.get('enemy_nameplates_on') is None:
+        return dict(ok=True, result='skipped_telemetry_unavailable', toggled=False, enemy_nameplates_on=None, state=cur)
+    if cur.get('enemy_nameplates_on') is True:
+        return dict(ok=True, result='already_on', toggled=False, enemy_nameplates_on=True, state=cur)
+    if cur.get('combat') or cur.get('chat_open') or cur.get('game_menu'):
+        return dict(ok=False, result='unsafe_state_for_v_toggle', toggled=False, enemy_nameplates_on=False, state=cur)
+    rt.tap_key(VK_V)
+    deadline = rt.clock() + float(verify_timeout_s)
+    latest = cur
+    while getattr(rt, 'running', True) and rt.clock() < deadline:
+        rt.sleep(0.05)
+        try:
+            latest = rt.read(allow_ui_open=True)
+        except (ValueError, RuntimeError):
+            break
+        if latest.get('enemy_nameplates_on') is True:
+            return dict(ok=True, result='enabled_via_v', toggled=True, enemy_nameplates_on=True, state=latest)
+    ok_now = latest.get('enemy_nameplates_on') is True
+    return dict(
+        ok=ok_now,
+        result='enabled_via_v' if ok_now else 'v_toggle_unconfirmed',
+        toggled=True,
+        enemy_nameplates_on=latest.get('enemy_nameplates_on'),
+        state=latest,
+    )
+
+
+def cmd_bind_spells(args):
+    bindings = _parse_bind_specs(args.bind)
     with ClientRuntime.live(
         run_prefix='bind_spells',
         expected_player_guid=args.player_guid,
@@ -1395,28 +1485,10 @@ def cmd_bind_spells(args):
                 _emit(entry, args.out)
                 return 1
             if getattr(args, 'enable_multi_bars', False):
-                from .town import send_chat_command
-                from .telemetry import wait_advancing_frames
-                for cmd in (
-                    '/run SetActionBarToggles(1,1,1,1)',
-                    "/run SetCVar('alwaysShowActionBars','1')",
-                    '/run SetView(2)',
-                    '/reload',
-                ):
-                    r_cmd = send_chat_command(rt, cmd, wait_after_s=0.45, chunk_size=10)
-                    if not r_cmd.get('ok'):
-                        _emit(dict(result='enable_multi_bars_failed', command=cmd, detail=r_cmd), args.out)
-                        return 1
-                rt.sleep(2.5)
-                wait_advancing_frames(
-                    lambda: rt.read(allow_ui_open=True),
-                    count=3,
-                    predicate=lambda s: not s.get('chat_open') and not s.get('game_menu'),
-                    timeout=18.0,
-                    running=lambda: rt.running,
-                    clock=rt.clock,
-                    sleep=rt.sleep,
-                )
+                mb = _enable_multi_bars_and_camera(rt, camera_view=2, reload_ui=True)
+                if not mb.get('ok'):
+                    _emit(dict(result='enable_multi_bars_failed', command=mb.get('command'), detail=mb.get('detail')), args.out)
+                    return 1
             if not bindings:
                 rt.io.capture(rt.telemetry.capture, 'after_enable_bars.png')
                 rec = dict(result='bound', bindings=[], shot=str(rt.io.directory / 'after_enable_bars.png'))
@@ -1430,6 +1502,277 @@ def cmd_bind_spells(args):
                 rec['safe_finish'] = fin
         _emit(rec, args.out)
         return 0 if rec and rec['result'] == 'bound' else 1
+
+
+def cmd_bootstrap_char(args):
+    """One-shot character parity bootstrap reusing all verified Probehuman primitives."""
+    plan = TalentTreePlan.load_from_file(args.plan_file) if args.plan_file else FROST_LEVELING_TALENT_TREE
+    spell_ids = None
+    if args.current_spells:
+        spell_ids = [int(tok.strip()) for tok in args.current_spells.split(',') if tok.strip()]
+    bindings = [] if args.skip_binds else _parse_bind_specs(args.bind, bind_file=args.bind_file)
+    mb_cmds = list(_multi_bar_chat_commands(camera_view=args.camera_view, reload_ui=not args.no_reload))
+
+    if args.dry_run and args.offline_level is not None:
+        from .talents import compute_next_talent_allocations, decode_character_talents
+        steps = {}
+        steps['multi_bars'] = (
+            dict(result='skipped')
+            if args.skip_multi_bars
+            else dict(result='dry_run_planned', commands=mb_cmds)
+        )
+        steps['nameplates'] = (
+            dict(result='skipped')
+            if args.skip_nameplates
+            else dict(result='dry_run_planned', method='cvar_verified_vk_v')
+        )
+        if args.skip_talents:
+            steps['talents'] = dict(result='skipped')
+        else:
+            decoded = decode_character_talents(spell_ids or (), level=args.offline_level)
+            planned = compute_next_talent_allocations(
+                current_spell_ids=spell_ids or (),
+                level=args.offline_level,
+                plan=plan,
+                max_points=args.max_points,
+            )
+            steps['talents'] = dict(
+                result='dry_run_ok',
+                plan_name=plan.name,
+                level=args.offline_level,
+                decoded=decoded,
+                planned=planned,
+                planned_count=len(planned),
+            )
+        steps['bind_spells'] = (
+            dict(result='skipped')
+            if args.skip_binds
+            else dict(result='dry_run_planned' if bindings else 'skipped_no_bindings', bindings=bindings)
+        )
+        steps['baseline'] = (
+            dict(result='skipped')
+            if args.skip_baseline
+            else dict(
+                result='dry_run_planned',
+                player_guid=args.player_guid,
+                expected_max_health=args.expected_max_health,
+            )
+        )
+        rec = dict(
+            result='dry_run_ok',
+            dry_run=True,
+            offline=True,
+            profile=args.profile,
+            level=args.offline_level,
+            steps=steps,
+        )
+        _emit(rec, args.out)
+        return 0
+
+    with ClientRuntime.live(
+        run_prefix='bootstrap_char',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            state = rt.wait_ready(allow_ui_open=True)
+            steps = {}
+            step_failures = []
+
+            if args.dry_run:
+                steps['multi_bars'] = (
+                    dict(result='skipped')
+                    if args.skip_multi_bars
+                    else dict(result='dry_run_planned', commands=mb_cmds)
+                )
+                if args.skip_nameplates:
+                    steps['nameplates'] = dict(result='skipped')
+                else:
+                    np_on = state.get('enemy_nameplates_on') if state.get('nameplate_cvar_telemetry') else None
+                    steps['nameplates'] = dict(
+                        result='dry_run_planned',
+                        telemetry=bool(state.get('nameplate_cvar_telemetry')),
+                        enemy_nameplates_on=np_on,
+                        would_toggle_v=(np_on is False),
+                    )
+                if args.skip_talents:
+                    steps['talents'] = dict(result='skipped')
+                else:
+                    steps['talents'] = apply_talents(
+                        rt,
+                        plan=plan,
+                        current_spell_ids=spell_ids,
+                        level=args.offline_level,
+                        max_points=args.max_points,
+                        dry_run=True,
+                        close_after=True,
+                        confirm_preview=args.confirm_preview,
+                        audit_chat=False,
+                        allow_ghost=bool(args.allow_ghost),
+                    )
+                steps['bind_spells'] = (
+                    dict(result='skipped')
+                    if args.skip_binds
+                    else dict(result='dry_run_planned' if bindings else 'skipped_no_bindings', bindings=bindings)
+                )
+                eff_hp = args.expected_max_health or (int(state.get('max_health') or 0) or None)
+                steps['baseline'] = (
+                    dict(result='skipped')
+                    if args.skip_baseline
+                    else dict(
+                        result='dry_run_planned',
+                        player_guid=state.get('player_guid') or args.player_guid,
+                        max_health=eff_hp,
+                    )
+                )
+                live_parity = validate_live_character_parity(
+                    state,
+                    profile_name=args.profile,
+                    expected_max_health=args.expected_max_health,
+                )
+                rec = dict(
+                    result='dry_run_ok',
+                    dry_run=True,
+                    offline=False,
+                    profile=args.profile,
+                    steps=steps,
+                    live_char_parity=live_parity,
+                    final=state,
+                )
+                rt.report['bootstrap_char'] = rec
+            else:
+                # Step 1: Multi-bars + camera SetView(N) + optional /reload
+                if args.skip_multi_bars:
+                    steps['multi_bars'] = dict(result='skipped')
+                else:
+                    mb = _enable_multi_bars_and_camera(
+                        rt,
+                        camera_view=args.camera_view,
+                        reload_ui=not args.no_reload,
+                    )
+                    steps['multi_bars'] = mb
+                    if not mb.get('ok'):
+                        step_failures.append('multi_bars')
+                    state = rt.wait_ready(allow_ui_open=True)
+
+                # Step 2: Enemy nameplates (CVar-verified V key)
+                if args.skip_nameplates:
+                    steps['nameplates'] = dict(result='skipped')
+                else:
+                    np_res = _ensure_enemy_nameplates_bootstrap(rt, state)
+                    state = np_res.pop('state', state)
+                    steps['nameplates'] = np_res
+                    if not np_res.get('ok'):
+                        step_failures.append('nameplates')
+
+                # Step 3: Frost leveling talent plan (Icy Veins at Lv20, etc.)
+                if args.skip_talents:
+                    steps['talents'] = dict(result='skipped')
+                elif (state.get('extra_buff_telemetry')
+                        and not state.get('has_unspent_talents')
+                        and spell_ids is None
+                        and args.offline_level is None):
+                    steps['talents'] = dict(result='no_unspent_talents', applied_count=0, level=int(state.get('level') or 0))
+                else:
+                    tal_res = apply_talents(
+                        rt,
+                        plan=plan,
+                        current_spell_ids=spell_ids,
+                        level=args.offline_level,
+                        max_points=args.max_points,
+                        dry_run=False,
+                        close_after=True,
+                        confirm_preview=args.confirm_preview,
+                        audit_chat=not args.no_audit,
+                        allow_ghost=bool(args.allow_ghost),
+                    )
+                    steps['talents'] = tal_res
+                    if tal_res.get('result') not in ('applied', 'already_up_to_date', 'dry_run_ok'):
+                        step_failures.append('talents')
+                    state = rt.wait_ready(allow_ui_open=True)
+
+                # Step 4: Spellbook -> ActionBar bindings (main bar, F1-F12, Shift+1 wand macro)
+                if args.skip_binds:
+                    steps['bind_spells'] = dict(result='skipped')
+                elif not bindings:
+                    steps['bind_spells'] = dict(result='skipped_no_bindings', bindings=[])
+                else:
+                    bind_res = bind_spells_to_bar(
+                        rt,
+                        bindings,
+                        allow_ghost=bool(args.allow_ghost),
+                    )
+                    steps['bind_spells'] = bind_res
+                    if bind_res.get('result') != 'bound':
+                        step_failures.append('bind_spells')
+                    state = rt.wait_ready(allow_ui_open=True)
+
+                # Step 5: Persist intact HR-028 durability max_health baseline
+                eff_expected_hp = args.expected_max_health
+                if args.skip_baseline:
+                    steps['baseline'] = dict(result='skipped')
+                else:
+                    eff_guid = state.get('player_guid') or args.player_guid
+                    raw_hp = args.expected_max_health if args.expected_max_health is not None else state.get('max_health')
+                    can_save = (
+                        eff_guid is not None
+                        and isinstance(raw_hp, (int, float))
+                        and not isinstance(raw_hp, bool)
+                        and int(raw_hp) > 1
+                        and (args.expected_max_health is not None or not state.get('dead'))
+                    )
+                    if can_save:
+                        saved = save_char_baseline(eff_guid, int(raw_hp))
+                        eff_expected_hp = int(raw_hp)
+                        steps['baseline'] = dict(
+                            result='saved' if saved else 'save_failed',
+                            player_guid=eff_guid,
+                            baseline_max_health=int(raw_hp),
+                        )
+                    else:
+                        steps['baseline'] = dict(
+                            result='skipped_unsuitable_state',
+                            player_guid=eff_guid,
+                            dead=bool(state.get('dead')),
+                            max_health=state.get('max_health'),
+                        )
+
+                # Step 6: Final live character parity audit
+                final_state = rt.wait_ready(allow_ui_open=True)
+                live_parity = validate_live_character_parity(
+                    final_state,
+                    profile_name=args.profile,
+                    expected_max_health=eff_expected_hp,
+                )
+                if step_failures:
+                    overall = 'bootstrap_incomplete'
+                elif not live_parity.get('ok'):
+                    overall = 'bootstrapped_parity_failed'
+                else:
+                    overall = 'bootstrapped'
+                rec = dict(
+                    result=overall,
+                    dry_run=False,
+                    offline=False,
+                    profile=args.profile,
+                    step_failures=step_failures,
+                    steps=steps,
+                    live_char_parity=live_parity,
+                    final=final_state,
+                )
+                rt.report['bootstrap_char'] = rec
+        finally:
+            fin = _run_safe_finish(rt, args)
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec and rec['result'] in ('bootstrapped', 'dry_run_ok') else 1
 
 
 class _TrackExplicitAction(argparse.Action):
@@ -2192,6 +2535,32 @@ def build_parser():
     p_bind.add_argument('--enable-multi-bars', action='store_true', help='Enable Bottom-Left & Bottom-Right action bars before binding')
     p_bind.add_argument('--bind', action='append', default=[], help='tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
     p_bind.set_defaults(func=cmd_bind_spells)
+
+    p_boot = sub.add_parser(
+        'bootstrap-char',
+        help='One-shot character parity bootstrap (multi-bars, SetView(2), enemy nameplates, talents, action-bar binds, HR-028 baseline, live parity audit)',
+    )
+    p_boot.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_boot.add_argument('--dry-run', action='store_true', help='Compute planned bootstrap steps & parity audit without sending input')
+    p_boot.add_argument('--profile', default=None, help='Optional field-session profile name for parity reporting')
+    p_boot.add_argument('--offline-level', type=int, default=None, help='Character level for offline dry-run or talent calculation override')
+    p_boot.add_argument('--plan-file', default=None, help='Optional JSON TalentTreePlan file (default: FROST_LEVELING_TALENT_TREE)')
+    p_boot.add_argument('--current-spells', default='', help='Comma-separated current character_talent spell IDs')
+    p_boot.add_argument('--max-points', type=int, default=None, help='Maximum talent points to spend')
+    p_boot.add_argument('--confirm-preview', action='store_true', help='Click PlayerTalentFrameLearnButton + StaticPopup1Button1 after selecting talents')
+    p_boot.add_argument('--no-audit', action='store_true', help='Skip talent chat audit')
+    p_boot.add_argument('--bind', action='append', default=[], help='tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
+    p_boot.add_argument('--bind-file', default=None, help='Optional JSON file containing spellbook-to-bar binding dicts')
+    p_boot.add_argument('--camera-view', type=int, default=2, help='Camera view index for SetView(N) (default: 2)')
+    p_boot.add_argument('--no-reload', action='store_true', help='Skip /reload after enabling multi-bars')
+    p_boot.add_argument('--expected-max-health', type=int, default=None, help='Explicit intact max_health baseline for HR-028 persistence & parity check')
+    p_boot.add_argument('--skip-multi-bars', action='store_true', help='Skip enabling extra action bars & SetView camera reset')
+    p_boot.add_argument('--skip-nameplates', action='store_true', help='Skip CVar-verified enemy nameplate (V) check/enable')
+    p_boot.add_argument('--skip-talents', action='store_true', help='Skip applying Frost leveling talent plan')
+    p_boot.add_argument('--skip-binds', action='store_true', help='Skip dragging spellbook bindings to action bars')
+    p_boot.add_argument('--skip-baseline', action='store_true', help='Skip persisting intact max_health baseline (HR-028)')
+    p_boot.add_argument('--allow-ghost', action='store_true', help='Allow talents/bind steps while ghost in graveyard')
+    p_boot.set_defaults(func=cmd_bootstrap_char)
 
     p_pat = sub.add_parser('patrol', help='Run bounded open-field patrol')
     p_pat.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

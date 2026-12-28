@@ -96,7 +96,8 @@ def check_display_ready(hwnd, pid=None, expected_rect=(0, 0, 1920, 1080),
     return dict(ready=ready, foreground=describe(fg), game=game, hits=hits)
 
 
-DEFAULT_TELEMETRY_ROI = (0, 646, 1920, 48)
+DEFAULT_TELEMETRY_ROI = (0, 18, 1920, 48)
+LEGACY_TELEMETRY_ROI = (0, 646, 1920, 48)
 
 
 def decode_live_frame(image, rows=DEFAULT_TELEMETRY_ROWS):

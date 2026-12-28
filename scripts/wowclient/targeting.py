@@ -277,7 +277,7 @@ def probe_visual_target(runtime, image, *, expected_name_hash=None,
 def detect_enemy_nameplates(
     image,
     *,
-    region=(0, 60, 1920, 658),
+    region=(0, 26, 1920, 658),
     extra_regions=((620, 740, 1920, 900),),
     min_width=72,
     edge_min_width=42,

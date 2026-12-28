@@ -227,6 +227,7 @@ from .parity_gate import (
     is_coastal_water_profile,
     is_lv20_plus_profile,
     validate_field_session_parity,
+    validate_live_character_parity,
 )
 from .town import (
     BAG_BAR_BUTTON_NAMES,
@@ -658,6 +659,7 @@ __all__ = [
     'is_coastal_water_profile',
     'is_lv20_plus_profile',
     'validate_field_session_parity',
+    'validate_live_character_parity',
 ]
 
 from .campaign import (

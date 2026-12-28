@@ -998,13 +998,23 @@ def _has_multiple_live_attackers(state, guid, multiple, attacker_count=None, *, 
 
 def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_bounds=None,
                                prefer_heading_fn=None):
-    """Select the safe retreat/cleared-trail heading for 2/3-mob Nova + turn + Blink kiting."""
+    """Select the safe retreat/cleared-trail heading for 2/3-mob Nova + turn + Blink kiting.
+
+    Enforces Winterfall ~180° back-off discipline: when `prefer_heading_fn` (`escape_paths`)
+    points within `< 1.57 rad` (90°) of `combat_facing` (charging through or flanking the frozen
+    mobs), prefer truly opposite `cleared_trail` or `(combat_facing + pi)` first, falling back
+    to `pref_h` ONLY if all backward rays hit hard danger.
+    """
     xy_ratio = zone_xy_ratio(state.get('zone_hash'))
+    combat_f = float(combat_facing) % math.tau
+    pref_h = None
+    pref_safe = False
     if prefer_heading_fn is not None:
-        pref_h = prefer_heading_fn(state)
-        if pref_h is not None:
-            pref_h = float(pref_h) % math.tau
-            if not _ray_hits_hard_danger(state, pref_h, in_bounds, xy_ratio=xy_ratio):
+        raw_pref = prefer_heading_fn(state)
+        if raw_pref is not None:
+            pref_h = float(raw_pref) % math.tau
+            pref_safe = not _ray_hits_hard_danger(state, pref_h, in_bounds, xy_ratio=xy_ratio)
+            if pref_safe and abs(angle_error(pref_h, combat_f)) >= 1.57:
                 return pref_h, 'prefer_retreat_anchor', None
     if cleared_trail is not None and hasattr(cleared_trail, 'backtrack_candidate'):
         cand = cleared_trail.backtrack_candidate(
@@ -1012,12 +1022,12 @@ def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_b
             in_bounds=in_bounds,
             min_dist=0.0060,
             max_dist=0.0900,
-            avoid_facing=combat_facing,
-            min_away_rad=1.05,
+            avoid_facing=combat_f,
+            min_away_rad=1.57 if pref_safe else 1.05,
         )
         if cand is not None:
             return cand['heading'], 'cleared_trail', cand['anchor']
-    opp = (float(combat_facing) + math.pi) % math.tau
+    opp = (combat_f + math.pi) % math.tau
     if in_bounds is not None:
         px, py = xy(state)
         for delta in (0.0, 0.35, -0.35, 0.70, -0.70, 1.05, -1.05):
@@ -1031,6 +1041,8 @@ def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_b
                     break
             if safe:
                 return cand_h, 'opposite_clear', None
+        if pref_h is not None and pref_safe:
+            return pref_h, 'prefer_retreat_anchor', None
     return opp, 'opposite_default', None
 
 
@@ -1351,11 +1363,53 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
                 require_known=False,
                 min_level=bar.blink_min_level,
             )):
+        # Maximize Frost Nova's 1.5s GCD window: if GCD is still active (>80ms) before Blink
+        # or if Blink returns REASON_NOT_READY, keep holding W along the safe kite heading
+        # (bounded up to +0.90s extra) instead of releasing W and standing still in sleep(0.25).
+        gcd_run_used_s = 0.0
+        gcd_run_cap_s = 0.90
+
+        def _run_w_during_gcd(cur_s, slice_s):
+            t_start = clock()
+            if slice_s <= 0.02 or not _kite_path_safe(cur_s, kite_h, dists=(0.005,)):
+                return cur_s, 0.0
+            with lease_type(lambda down: send(VK_W, down), slice_s) as gcd_lease:
+                while not gcd_lease.expired.wait(0.03):
+                    cur_s = read()
+                    if not running() or cur_s['dead'] or not cur_s['combat']:
+                        break
+                    if abort_fn is not None and abort_fn(cur_s):
+                        break
+                    if abs(angle_error(kite_h, cur_s.get('facing', 0.0) % math.tau)) > 0.26:
+                        break
+                    if not _kite_path_safe(cur_s, kite_h, dists=(0.005,)):
+                        break
+                    if 0 < int(cur_s.get('gcd_remaining_ms') or 0) <= 60:
+                        break
+            cur_s = read()
+            return cur_s, max(0.0, clock() - t_start)
+
+        pre_gcd_ms = int(state.get('gcd_remaining_ms') or 0)
+        if pre_gcd_ms > 80 and gcd_run_used_s < gcd_run_cap_s and _kite_path_safe(state, kite_h, dists=(0.005,)):
+            pre_slice = min(gcd_run_cap_s - gcd_run_used_s, max(0.08, (pre_gcd_ms - 50) / 1000.0))
+            state, dt_pre = _run_w_during_gcd(state, pre_slice)
+            gcd_run_used_s += dt_pre
+            if dt_pre > 0.01 and 'run_cleared_trail' not in rec['steps']:
+                rec['steps'].append('run_cleared_trail')
+
         # Retry Blink across a brief GCD window (e.g. Frost Nova 1.5s GCD collision)
         # so healthy 2-mob fights actually Blink to safety instead of face-tanking.
         b_res = None
         blink_gcd_deadline = clock() + 1.35
-        for _blink_try in range(3):
+        can_try_blink = (
+            running()
+            and not state.get('dead')
+            and bool(state.get('combat'))
+            and (abort_fn is None or not abort_fn(state))
+            and abs(angle_error(kite_h, state.get('facing', 0.0) % math.tau)) <= 0.26
+            and _kite_path_safe(state, kite_h, dists=(0.005, 0.011))
+        )
+        for _blink_try in range(3 if can_try_blink else 0):
             b_res = try_hotkey_blink(
                 state,
                 read=read,
@@ -1377,8 +1431,17 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
             if (b_err == REASON_NOT_READY or 'not_ready' in b_reason or 'failed' in b_reason or 'cooldown' in b_reason) and clock() < blink_gcd_deadline:
                 if hasattr(blink_tracker, 'retry_after_mono'):
                     blink_tracker.retry_after_mono = -1e9
-                sleep(0.25)
-                state = read()
+                if _kite_path_safe(state, kite_h, dists=(0.005,)) and gcd_run_used_s < gcd_run_cap_s:
+                    rem_gcd_ms = int(state.get('gcd_remaining_ms') or 0)
+                    wait_slice = min(
+                        gcd_run_cap_s - gcd_run_used_s,
+                        max(0.12, min(0.35, (rem_gcd_ms - 40) / 1000.0)) if rem_gcd_ms > 60 else 0.25,
+                    )
+                    state, dt_retry = _run_w_during_gcd(state, wait_slice)
+                    gcd_run_used_s += dt_retry
+                else:
+                    sleep(0.25)
+                    state = read()
                 if not running() or state.get('dead') or not state.get('combat'):
                     break
                 if abort_fn is not None and abort_fn(state):
@@ -1389,6 +1452,8 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
                     break
                 continue
             break
+        if gcd_run_used_s > 0.0:
+            rec['gcd_run_s'] = round(gcd_run_used_s, 3)
         rec['blink'] = b_res
         if b_res and b_res.get('succeeded'):
             blinked = True
@@ -1460,7 +1525,7 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
         deadline=clock() + 2.5,
         clock=clock,
         lease_type=lease_type,
-        tolerance=0.22,
+        tolerance=0.14,
     )
     if confirmed_back is None:
         return False, 'turn_to_target_unconfirmed', read(), rec
@@ -1828,6 +1893,9 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         fallback_run_s=c_cfg.kite_fallback_run_s,
                         use_blink=c_cfg.kite_blink_enabled,
                         require_nova=True,
+                        primary_guid=guid,
+                        randomize_kite_run=True,
+                        post_blink_run_range_s=(0.40, 0.60),
                         abort_fn=_abort_three_add,
                         clock=clock,
                         sleep=sleep,
@@ -2678,6 +2746,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             if not t.get('casting') or ctx.cast_timer is None:
                 return False
             rem = int(t.get('cast_remaining_ms') or 0)
+            if rem <= 0:
+                rem = ctx.cast_timer.remaining_ms(now=clock())
             return 0 < rem <= ctx.cast_timer.lead_ms
 
         if state['power'] < min_cast_mp:

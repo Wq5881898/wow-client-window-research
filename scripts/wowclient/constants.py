@@ -507,7 +507,7 @@ def yards_to_norm_radius(yards, zone_hash):
 # Runtime owner defaults.
 DEFAULT_OWNER_PORT = 18793
 DEFAULT_MUTEX_NAME = r'Global\WoWClientInputOwner.Probehuman'
-DEFAULT_TELEMETRY_ROWS = range(650, 686)
+DEFAULT_TELEMETRY_ROWS = tuple(range(18, 66)) + tuple(range(650, 686))
 
 # Fixed 1920x1080 UI control screen centers (always verify mouse_focus_hash before clicking).
 SCREEN_MAIN_MENU_BUTTON = (1285, 1055)     # MainMenuMicroButton

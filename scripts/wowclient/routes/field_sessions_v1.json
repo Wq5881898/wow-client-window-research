@@ -1273,7 +1273,7 @@
           -1000.0
         ]
       ],
-      "disable_chase": true,
+      "disable_chase": false,
       "slow_push_approach": false,
       "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
