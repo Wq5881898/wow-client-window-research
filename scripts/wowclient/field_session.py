@@ -2419,6 +2419,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         last_unsafe_leg_pos = None
         same_spot_unsafe_legs = 0
         recovery_count = 0
+        ghost_death_recorded = False
         last_corpse_pos = None
         max_recoveries = max(1, int(profile.get('max_recoveries', 1)))
         approach_hazard_waits = 0
@@ -2603,7 +2604,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                     return 'recovery_limit'
                 now_dead = runtime.clock()
                 durability_guard.observe_health(state, now_dead)
-                durability_guard.record_death(now_dead)
+                if not ghost_death_recorded:
+                    durability_guard.record_death(now_dead)
+                    ghost_death_recorded = True
                 report['durability_guard'] = durability_guard.snapshot()
                 if durability_guard.tripped:
                     return durability_guard.tripped_reason
@@ -2808,7 +2811,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                     exit_heading_fn=revive_exit_heading, in_bounds=active_bounds, action_bar=bar,
                     ghost_detour_strafe=True, ghost_xy_ratio=ratio,
                     live_exit_segment_allowed=(None if (live_exit_from_escape_path or live_exit_from_safe_anchor) else (segment_allowed if live_exit else None)),
-                    ghost_timeout=min(180.0, max(0.0, deadline - runtime.clock())),
+                    ghost_timeout=min(260.0, max(0.0, deadline - runtime.clock())),
                     escape_paths=escape_paths, nav3d=nav,
                     retreat_goal_world=retreat_goal_world,
                     retreat_config=retreat_cfg, combat_config=combat_kite_cfg,
@@ -2823,6 +2826,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 report['durability_guard'] = durability_guard.snapshot()
                 if durability_guard.tripped or revived.get('result') == 'death_loop_repair_required':
                     return durability_guard.tripped_reason or 'death_loop_repair_required'
+                if revived.get('result') in ('revived_safe', 'died_after_ambush', 'died_on_live_exit'):
+                    ghost_death_recorded = False
                 if revived.get('result') != 'revived_safe':
                     if (
                         recovery_count < max_recoveries
@@ -2840,6 +2845,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 if recovery_only:
                     return 'recovery_completed'
                 continue
+            ghost_death_recorded = False
             if recovery_only:
                 return 'recovery_completed'
             hr028_hp_trip = durability_guard.observe_alive_state(state, runtime.clock())
