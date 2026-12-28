@@ -503,6 +503,9 @@ def cmd_walk(args):
     heading_fn = (lambda s: heading_to(xy(s), route_pts[-1])) if is_road_transit else eastvale_safe_escape_heading
     wetlands_transit = not args.waypoints and args.route in (
         'menethil-greenbelt', 'menethil-greenbelt-east-approach')
+    if getattr(args, 'zone', '') == 'wetlands':
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_WETLANDS
+        heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=WETLANDS_XY_RATIO)
     if wetlands_transit:
         bounds_fn = lambda s: wetlands_greenbelt_transit_bounds(s, route=route_pts)
         heading_fn = lambda s: heading_to(xy(s), min(route_pts, key=lambda p: (
@@ -531,6 +534,12 @@ def cmd_walk(args):
                     rt.report['walk'] = rec
                     _emit(rec, args.out)
                     return 1
+            nav_walk = None
+            if not is_indoor and not ironforge and not getattr(args, 'allow_water', False):
+                from .nav3d import Detour3DNavigator
+                _cand_nav = Detour3DNavigator()
+                if _cand_nav.available():
+                    nav_walk = _cand_nav
             rec = walk_route_guarded(
                 rt,
                 route_pts,
@@ -540,6 +549,9 @@ def cmd_walk(args):
                 detour_strafe=not is_indoor and not wetlands_transit and not ironforge,
                 trim_start=not args.no_trim and not wetlands_transit and not ironforge,
                 **(dict(leg_guard=ironforge_street_leg_avoids_nw_grate, xy_ratio=IRONFORGE_XY_RATIO, max_stalls=0) if ironforge else {}),
+                **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or getattr(args, 'zone', '') == 'wetlands') else {}),
+                allow_water_transit=bool(getattr(args, 'allow_water', False)),
+                nav3d=nav_walk,
                 stop_if=stop_if,
                 snap_every=args.snap_every,
                 timeout=args.timeout,
@@ -1041,6 +1053,24 @@ def cmd_sell_junk(args):
             CHILLWIND_CAMP_REPAIR_MERCHANT[1],
             'western-plaguelands',
         ),
+        'edwina': (
+            'Edwina Monzor',
+            2.80,
+            (
+                (1180, 620),
+                (1175, 645),
+                (1160, 620),
+                (1200, 620),
+                (1140, 600),
+                (1080, 580),
+                (1020, 560),
+                (960, 560),
+                (1060, 620),
+                (1120, 650),
+                (1210, 650),
+            ),
+            'wetlands',
+        ),
     }
     npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
     if args.npc:
@@ -1050,6 +1080,9 @@ def cmd_sell_junk(args):
     if zone_mode == 'westfall':
         bounds_fn = westfall_open_bounds
         heading_fn = westfall_plains_escape_heading
+    elif zone_mode == 'wetlands':
+        bounds_fn = wetlands_menethil_bounds
+        heading_fn = lambda s: heading_to(xy(s), (0.1010, 0.5962), xy_ratio=WETLANDS_XY_RATIO)
     elif zone_mode == 'western-plaguelands':
         wpl_ratio = zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS)
         chillwind_anchor = CHILLWIND_CAMP_VENDOR_SPEC['stand_xy']
@@ -1363,9 +1396,34 @@ def cmd_bind_spells(args):
                 return 1
             if getattr(args, 'enable_multi_bars', False):
                 from .town import send_chat_command
-                send_chat_command(rt, '/run SetActionBarToggles(1,1,0,0);MultiActionBar_Update()', wait_after_s=0.45)
-            rec = bind_spells_to_bar(rt, bindings, allow_ghost=bool(getattr(args, 'allow_ghost', False)))
-            rt.report['bind_spells'] = rec
+                from .telemetry import wait_advancing_frames
+                for cmd in (
+                    '/run SetActionBarToggles(1,1,1,1)',
+                    "/run SetCVar('alwaysShowActionBars','1')",
+                    '/run SetView(2)',
+                    '/reload',
+                ):
+                    r_cmd = send_chat_command(rt, cmd, wait_after_s=0.45, chunk_size=10)
+                    if not r_cmd.get('ok'):
+                        _emit(dict(result='enable_multi_bars_failed', command=cmd, detail=r_cmd), args.out)
+                        return 1
+                rt.sleep(2.5)
+                wait_advancing_frames(
+                    lambda: rt.read(allow_ui_open=True),
+                    count=3,
+                    predicate=lambda s: not s.get('chat_open') and not s.get('game_menu'),
+                    timeout=18.0,
+                    running=lambda: rt.running,
+                    clock=rt.clock,
+                    sleep=rt.sleep,
+                )
+            if not bindings:
+                rt.io.capture(rt.telemetry.capture, 'after_enable_bars.png')
+                rec = dict(result='bound', bindings=[], shot=str(rt.io.directory / 'after_enable_bars.png'))
+                rt.report['bind_spells'] = rec
+            else:
+                rec = bind_spells_to_bar(rt, bindings, allow_ghost=bool(getattr(args, 'allow_ghost', False)))
+                rt.report['bind_spells'] = rec
         finally:
             fin = _run_safe_finish(rt, args)
             if rec is not None:
@@ -2010,6 +2068,8 @@ def build_parser():
     p_walk.add_argument('--stop-zone', type=int, default=None, help='Stop cleanly as soon as zone_hash equals this value')
     p_walk.add_argument('--snap-every', type=int, default=0, help='Capture wp_NN.png every N reached waypoints')
     p_walk.add_argument('--no-trim', action='store_true', help='Do not trim prefix waypoints')
+    p_walk.add_argument('--zone', choices=('', 'wetlands'), default='', help='Optional zone context for custom waypoints')
+    p_walk.add_argument('--allow-water', action='store_true', help='Allow shallow water crossing during guarded walk')
     p_walk.add_argument('--timeout', type=float, default=120.0)
     p_walk.set_defaults(func=cmd_walk)
 
@@ -2075,10 +2135,10 @@ def build_parser():
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard'), default='kurran')
+    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard', 'edwina'), default='kurran')
     p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
     p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
-    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands'), default='', help='Zone context for safe finish')
+    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands', 'wetlands'), default='', help='Zone context for safe finish')
     p_sell.add_argument('--walk-to-vendor', action='store_true', help='Walk 3D guarded route from WPL field to Chillwind Camp merchant before selling')
     p_sell.add_argument('--return-via-entry', action='store_true', help='Force reverse-entry return route (patrol -> entry end -> reversed entry with water transit -> Chillwind Camp)')
     p_sell.add_argument('--already-open', action='store_true', help='Skip NPC interact if MerchantFrame is already open')
@@ -2130,7 +2190,7 @@ def build_parser():
     p_bind.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_bind.add_argument('--allow-ghost', action='store_true', help='Allow binding spells while ghost in graveyard')
     p_bind.add_argument('--enable-multi-bars', action='store_true', help='Enable Bottom-Left & Bottom-Right action bars before binding')
-    p_bind.add_argument('--bind', action='append', required=True, help='tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
+    p_bind.add_argument('--bind', action='append', default=[], help='tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
     p_bind.set_defaults(func=cmd_bind_spells)
 
     p_pat = sub.add_parser('patrol', help='Run bounded open-field patrol')

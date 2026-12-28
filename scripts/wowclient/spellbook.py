@@ -51,24 +51,24 @@ ACTION_BUTTON_POINTS = {
 # Bottom-Left auxiliary action bar (`MultiBarBottomLeftButton1..12`, global slots 61..72)
 # screen centers at 1920x1080 (uiScale ~0.91); always verified by mouse_focus_hash.
 MULTI_BAR_BOTTOM_LEFT_POINTS = {
-    1: (338, 976),
-    2: (392, 976),
-    3: (446, 976),
-    4: (500, 976),
-    5: (554, 976),
-    6: (608, 976),
-    7: (662, 976),
-    8: (716, 976),
-    9: (770, 976),
-    10: (824, 976),
-    11: (878, 976),
-    12: (932, 976),
+    1: (338, 987),
+    2: (392, 987),
+    3: (446, 987),
+    4: (500, 987),
+    5: (554, 987),
+    6: (608, 987),
+    7: (662, 987),
+    8: (716, 987),
+    9: (770, 987),
+    10: (824, 987),
+    11: (878, 987),
+    12: (932, 987),
 }
 
 # Bottom-Right auxiliary action bar (`MultiBarBottomRightButton1..12`, global slots 49..60;
 # slot 49 = Shift+1 Wand Shoot) screen centers at 1920x1080 (uiScale ~0.91).
 MULTI_BAR_BOTTOM_RIGHT_POINTS = {
-    i: (994 + (i - 1) * 54, 976) for i in range(1, 13)
+    i: (1010 + (i - 1) * 54, 987) for i in range(1, 13)
 }
 
 ACTION_BUTTON_HASHES = {

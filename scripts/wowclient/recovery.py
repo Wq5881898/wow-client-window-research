@@ -1837,6 +1837,15 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
             lease_type=lease_type,
         )
         state = rec['armor']['after']
+        # Wait out Frost Armor's 1.5s GCD before casting Arcane Intellect so F3 is never swallowed.
+        if rec['armor'].get('cast') and not state['dead'] and not state['combat']:
+            gcd_end = runtime.clock() + 1.65
+            while runtime.running and runtime.clock() < gcd_end and not state['dead'] and not state['combat']:
+                gcd_ms = int(state.get('gcd_remaining_ms') or 0)
+                if gcd_ms <= 0 and (gcd_end - runtime.clock()) < 1.35:
+                    break
+                runtime.sleep(0.08)
+                state = resilient_reader()
         # HR-102: align Arcane Intellect refresh with Frost Armor before guarded transit.
         if (
             not state['dead']

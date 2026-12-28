@@ -341,7 +341,7 @@ def ensure_frost_armor(state, *, read, send, allowed, action_bar=None,
 def ensure_arcane_intellect(state, *, read, send, allowed, action_bar=None,
                             min_mana=60, clock=time.monotonic,
                             sleep=time.sleep, lease_type=TimedKey):
-    """Ensure Arcane Intellect (`4`, spell 1459) is cast when missing, learned, and out of combat."""
+    """Ensure Arcane Intellect (`F3`, spell 1459) is cast when missing, learned, and out of combat."""
     bar = action_bar or ActionBarConfig()
     if state.get('arcane_intellect'):
         return dict(submitted=False, succeeded=True, reason='already_active', before=state, after=state)
@@ -354,6 +354,20 @@ def ensure_arcane_intellect(state, *, read, send, allowed, action_bar=None,
             or state.get('chat_open')
             or state.get('game_menu')):
         return dict(submitted=False, succeeded=False, reason='not_ready', before=state, after=state)
+    # Wait out any active GCD (e.g. immediately after casting Frost Armor) so F3 is never swallowed.
+    if int(state.get('gcd_remaining_ms') or 0) > 0:
+        gcd_deadline = clock() + min(1.8, int(state.get('gcd_remaining_ms') or 0) / 1000.0 + 0.15)
+        while clock() < gcd_deadline and allowed(state) and int(state.get('gcd_remaining_ms') or 0) > 0:
+            sleep(0.06)
+            state = read()
+        if not allowed(state) or state.get('arcane_intellect'):
+            return dict(
+                submitted=False,
+                succeeded=bool(state.get('arcane_intellect')),
+                reason='already_active' if state.get('arcane_intellect') else 'interrupted_during_gcd',
+                before=state,
+                after=state,
+            )
     return cast_instant_hotkey(
         bar.arcane_intellect_key,
         bar.arcane_intellect_spell,
