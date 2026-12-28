@@ -730,12 +730,24 @@ class TestBatch2WetlandsFixes(unittest.TestCase):
         phase = [0]
 
         def fake_patrol(_rt, cfg, **_kw):
-            patrol_calls.append((len(cfg.waypoints), cfg.waypoints[0], cfg.max_laps))
+            patrol_calls.append((len(cfg.waypoints), cfg.waypoints[0], cfg.max_laps, len(cfg.bounds_exclusions)))
             phase[0] += 1
             if phase[0] == 1:
                 pos_cur[0], pos_cur[1] = pos_oob
                 return dict(result='outside_patrol_bounds', final=rt.read(), last_corner_idx=13)
             if len(cfg.waypoints) == 1 and cfg.max_laps == 1:
+                # Regression guard: box_step_out patrol MUST exclude the grazed box
+                # (`b_other_boxes`) so run_patrol's initial in_field check does not
+                # immediately abort with `outside_patrol_bounds`.
+                from wowclient.patrol import _segment_hits_exclusion_boxes
+                self.assertFalse(
+                    _segment_hits_exclusion_boxes(tuple(pos_cur), tuple(pos_cur), cfg.bounds_exclusions),
+                    'box_step_out patrol still included the grazed exclusion box in bounds_exclusions',
+                )
+                if _segment_hits_exclusion_boxes(tuple(pos_cur), tuple(pos_cur), prof['boxes']):
+                    self.assertEqual(len(cfg.bounds_exclusions), len(prof['boxes']) - 1)
+                else:
+                    self.assertEqual(len(cfg.bounds_exclusions), len(prof['boxes']))
                 pos_cur[0], pos_cur[1] = cfg.waypoints[0]
                 return dict(result='max_laps_complete', final=rt.read())
             return dict(result='max_laps_complete', final=rt.read())

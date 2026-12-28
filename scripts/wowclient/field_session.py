@@ -2243,7 +2243,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             return mh_pts, mh_why
         return pts, why
 
-    def config(points, bounds, *, laps, approach=False, route_leg_allowed=None, arrival_radius=None):
+    def config(points, bounds, *, laps, approach=False, route_leg_allowed=None, arrival_radius=None,
+               bounds_exclusions=None):
         slow_push = bool(
             profile.get('slow_push_approach', False)
             if approach
@@ -2255,13 +2256,14 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             else profile.get('slow_push_step_s', 1.25)
         )
         eff_route_leg_allowed = segment_allowed if route_leg_allowed is None else route_leg_allowed
+        eff_bounds_exclusions = boxes if bounds_exclusions is None else bounds_exclusions
         eff_arrival_radius = (
             yards_to_norm_radius(1.25 if approach and anchors else 4, zone)
             if arrival_radius is None
             else arrival_radius
         )
         return PatrolConfig(
-            waypoints=points, zone_hash=zone, bounds_box=bounds, bounds_exclusions=boxes,
+            waypoints=points, zone_hash=zone, bounds_box=bounds, bounds_exclusions=eff_bounds_exclusions,
             allowed_subzones=None, time_budget_s=max(0.01, deadline - runtime.clock()),
             no_gain_limit_s=420, return_to_field_radius=0.0, max_laps=laps,
             stop_at_level=stop_at_level, nav3d=nav, route_leg_allowed=eff_route_leg_allowed,
@@ -2328,7 +2330,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 max_target_level_delta=profile['pull_delta']),
         )
 
-    def patrol(points, bounds, laps, *, approach=False, route_leg_allowed=None, arrival_radius=None):
+    def patrol(points, bounds, laps, *, approach=False, route_leg_allowed=None, arrival_radius=None,
+               bounds_exclusions=None):
         try:
             result = run_patrol(
                 runtime,
@@ -2339,6 +2342,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                     approach=approach,
                     route_leg_allowed=route_leg_allowed,
                     arrival_radius=arrival_radius,
+                    bounds_exclusions=bounds_exclusions,
                 ),
                 escape_heading_fn=escape,
                 escape_bounds_fn=active_bounds, dynamic_hazards=hazards,
@@ -3222,6 +3226,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                         approach=True,
                                         route_leg_allowed=_box_step_out_leg_allowed,
                                         arrival_radius=yards_to_norm_radius(1.5, zone),
+                                        bounds_exclusions=b_other_boxes,
                                     )
                                     if b_leg['result'] != 'max_laps_complete':
                                         break
