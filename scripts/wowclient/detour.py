@@ -134,6 +134,9 @@ def pick_detour_side_order(
     tangent_angle_rad=DEFAULT_DETOUR_TANGENT_RAD,
     xy_ratio=ELWYNN_XY_RATIO,
     preferred_side=None,
+    nav3d=None,
+    zone_hash=None,
+    max_drop_yd=2.5,
 ):
     """Rank `'left'` vs `'right'` tangent detour sides by `in_bounds` & exclusion clearance.
 
@@ -184,9 +187,27 @@ def pick_detour_side_order(
             _min_exclusion_clearance(end_lat, excl, xy_ratio),
         )
 
+        # 3D bridge/cliff drop-off guard (HR-031): veto any lateral strafe side whose
+        # 3D navmesh probe falls off an unrailed bridge, pier, ramp, or cliff ledge.
+        lat_3d_unsafe = False
+        lat_3d_reason = 'unchecked'
+        eff_zone = zone_hash if zone_hash is not None else (state.get('zone_hash') if isinstance(state, dict) else None)
+        if nav3d is not None and eff_zone is not None and getattr(nav3d, 'available', lambda: False)() and hasattr(nav3d, 'probe_lateral_safety_norm'):
+            for probe_pt in (mid_lat, end_lat):
+                try:
+                    p3d = nav3d.probe_lateral_safety_norm(
+                        origin, probe_pt, eff_zone, max_drop_yd=max_drop_yd,
+                    )
+                except Exception:
+                    p3d = dict(safe=True, reason='probe_exception')
+                if isinstance(p3d, dict) and not p3d.get('safe', True):
+                    lat_3d_unsafe = True
+                    lat_3d_reason = str(p3d.get('reason') or '3d_unsafe')
+                    break
+
         # Strict boundary respect: if currently inside bounds, never pick a side whose
-        # lateral probe leaves `in_bounds` or enters an exclusion box.
-        eligible = (not lat_excluded) and (lat_in_bounds if origin_in_bounds else True)
+        # lateral probe leaves `in_bounds`, enters an exclusion box, or drops off a 3D ledge.
+        eligible = (not lat_excluded) and (not lat_3d_unsafe) and (lat_in_bounds if origin_in_bounds else True)
         diagnostics[side] = dict(
             tangent_heading=round(side_heading, 4),
             mid_lat=[round(mid_lat[0], 6), round(mid_lat[1], 6)],
@@ -196,6 +217,8 @@ def pick_detour_side_order(
             rejoin_in_bounds=bool(rejoin_in_bounds),
             lat_excluded=bool(lat_excluded),
             rejoin_excluded=bool(rejoin_excluded),
+            lat_3d_unsafe=bool(lat_3d_unsafe),
+            lat_3d_reason=lat_3d_reason,
             clearance=round(clearance, 6) if clearance < 1e8 else None,
             eligible=bool(eligible),
         )
@@ -278,6 +301,9 @@ def attempt_detour_unstuck(
     wide_flank_s=DEFAULT_WIDE_FLANK_S,
     wide_rejoin_s=DEFAULT_WIDE_REJOIN_S,
     wide_reverse_angle_rad=DEFAULT_WIDE_REVERSE_ANGLE_RAD,
+    nav3d=None,
+    zone_hash=None,
+    max_drop_yd=2.5,
     wall_follow_fallback=False,
     strafe_first=False,
     strafe_s=0.75,
@@ -440,6 +466,9 @@ def attempt_detour_unstuck(
         tangent_angle_rad=tangent_rad,
         xy_ratio=xy_ratio,
         preferred_side=preferred_side,
+        nav3d=nav3d,
+        zone_hash=zone_hash,
+        max_drop_yd=max_drop_yd,
     )
     if strafe_first and side_order:
         s_dur = max(0.45, min(1.20, float(strafe_s)))

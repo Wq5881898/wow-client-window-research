@@ -1360,6 +1360,118 @@
         -3606.25,
         -864.74
       ]
+    },
+    "duskwood-28-30": {
+      "route": "duskwood_28_30_v1.json",
+      "zone": "duskwood",
+      "max_slope_deg": 50.0,
+      "escape_world_xy": [
+        -10421.989,
+        -1126.022
+      ],
+      "escape_continue_world_xy": [
+        -10513.8,
+        -1258.79
+      ],
+      "prefer_explicit_escape_anchor": false,
+      "escape_path_max_entry_dist_yd": 220.0,
+      "danger_exclusion_boxes_world": [],
+      "disable_chase": false,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "skip_arrival_settle": true,
+      "cruise_heading_tolerance": 0.35,
+      "entry_path_passive_transit": true,
+      "entry_path_allow_water": true,
+      "entry_path_capture_radius_yd": 140.0,
+      "target_levels": [
+        23,
+        31
+      ],
+      "target_hp": 1800,
+      "pull_delta": 2,
+      "ambush_delta": 3,
+      "ambush_hp": 2200,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 70,
+      "rest_mana_pct": 35,
+      "rest_min_mana": 160,
+      "fight_budget_s": 32,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "ice_barrier_key": "none",
+        "cone_of_cold_key": "none",
+        "mana_gem_key": "none",
+        "conjure_mana_gem_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": true,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": true,
+      "safe_anchor_world_xy": [
+        -10513.8,
+        -1258.79
+      ]
+    },
+    "duskwood-28-30-p28": {
+      "route": "duskwood_28_30_p28_v1.json",
+      "zone": "duskwood",
+      "max_slope_deg": 50.0,
+      "escape_world_xy": [
+        -10218.556,
+        -1164.774
+      ],
+      "escape_continue_world_xy": [
+        -10513.8,
+        -1258.79
+      ],
+      "prefer_explicit_escape_anchor": false,
+      "escape_path_max_entry_dist_yd": 220.0,
+      "danger_exclusion_boxes_world": [],
+      "disable_chase": false,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "skip_arrival_settle": true,
+      "cruise_heading_tolerance": 0.35,
+      "entry_path_passive_transit": true,
+      "entry_path_allow_water": true,
+      "entry_path_capture_radius_yd": 140.0,
+      "target_levels": [
+        25,
+        31
+      ],
+      "target_hp": 1900,
+      "pull_delta": 2,
+      "ambush_delta": 3,
+      "ambush_hp": 2300,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 70,
+      "rest_mana_pct": 35,
+      "rest_min_mana": 160,
+      "fight_budget_s": 34,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "ice_barrier_key": "none",
+        "cone_of_cold_key": "none",
+        "mana_gem_key": "none",
+        "conjure_mana_gem_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": true,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": true,
+      "safe_anchor_world_xy": [
+        -10513.8,
+        -1258.79
+      ]
     }
   }
 }

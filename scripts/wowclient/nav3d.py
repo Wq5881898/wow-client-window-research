@@ -1220,3 +1220,148 @@ class Detour3DNavigator:
 
         return _fail(budget_reason, expansions=expansions)
 
+    def probe_lateral_safety_norm(
+        self,
+        origin_norm,
+        cand_norm,
+        zone_hash,
+        *,
+        max_drop_yd=2.5,
+        max_slope_deg=44.0,
+    ):
+        """Verify a short lateral detour/strafe step stays on continuous walkable 3D terrain.
+
+        Protects against unrailed bridges (e.g. Stormwind Valley of Heroes Bridge above moat),
+        cliffs, piers, and ramps where 2D `in_bounds` is True but stepping sideways drops into
+        water or empty space. Probes multi-layer Z heights so elevated bridges above a moat do
+        not pass merely because the moat floor exists 30 yd below.
+        """
+        if zone_hash not in ZONE_WORLD_MAP_BOUNDS or not self.available():
+            return dict(safe=True, reason='nav3d_unavailable')
+        mid = zone_map_id(zone_hash)
+        ox, oy = zone_norm_to_world(origin_norm[0], origin_norm[1], zone_hash)
+        cx, cy = zone_norm_to_world(cand_norm[0], cand_norm[1], zone_hash)
+        target_dist = math.hypot(cx - ox, cy - oy)
+        if target_dist < 0.25:
+            return dict(safe=True, reason='negligible_step')
+
+        # Probe origin ground Z quickly (cached 5-yd grid) plus an elevated bridge layer (+28 yd)
+        # so multi-layer overpasses (e.g. Valley of Heroes Bridge z=95 above moat z=65) never pass
+        # merely because the moat floor exists 30 yd below.
+        base_z = self.estimate_ground_z(ox, oy, map_id=mid)
+        probe_zs = (float(base_z) + 28.0, float(base_z)) if base_z is not None else (100.0, 40.0)
+        layer_zs = []
+        for zh in probe_zs:
+            wps = self.query_raw((ox, oy, zh), (cx, cy, zh), map_id=mid)
+            if not wps or len(wps) < 2:
+                continue
+            z0 = float(wps[0][2])
+            if all(abs(z0 - prev_z) > 3.0 for prev_z, _ in layer_zs):
+                layer_zs.append((z0, wps))
+
+        if not layer_zs:
+            return dict(safe=False, reason='no_navmesh_surface', target_dist=round(target_dist, 2))
+
+        # On multi-layer structures (bridge over water/moat), check the TOP surface (highest Z),
+        # because the player walks on the bridge deck, NOT the moat bottom 30 yd below.
+        layer_zs.sort(key=lambda item: item[0], reverse=True)
+        top_z, top_wps = layer_zs[0]
+        end_x, end_y, end_z = float(top_wps[-1][0]), float(top_wps[-1][1]), float(top_wps[-1][2])
+        end_err = math.hypot(end_x - cx, end_y - cy)
+        z_drop = top_z - end_z
+        raw_slope = compute_max_uphill_slope(top_wps, bidirectional=True)
+        slope = float(raw_slope[0]) if isinstance(raw_slope, tuple) else float(raw_slope)
+        if end_err > max(2.2, target_dist * 0.45):
+            return dict(
+                safe=False,
+                reason='ledge_or_missing_navmesh',
+                top_z=round(top_z, 2),
+                end_z=round(end_z, 2),
+                end_err=round(end_err, 2),
+            )
+        if z_drop > float(max_drop_yd):
+            return dict(
+                safe=False,
+                reason='steep_drop_off',
+                top_z=round(top_z, 2),
+                end_z=round(end_z, 2),
+                z_drop=round(z_drop, 2),
+            )
+        if slope > float(max_slope_deg):
+            return dict(
+                safe=False,
+                reason='steep_lateral_slope',
+                max_slope_deg=round(slope, 2),
+            )
+        return dict(
+            safe=True,
+            reason='ok',
+            top_z=round(top_z, 2),
+            end_z=round(end_z, 2),
+            max_slope_deg=round(slope, 2),
+        )
+
+    def find_3d_shore_escape_norm(
+        self,
+        origin_norm,
+        zone_hash,
+        *,
+        radii=(18.0, 32.0, 48.0),
+        max_slope_deg=44.0,
+    ):
+        """Plan a 3D Detour shore-escape path after surfacing from water (HR-031).
+
+        Probes 12 radial directions across `radii` and prefers the nearest walkable path
+        whose endpoint climbs onto strictly higher dry shore/ramp terrain.
+        """
+        if zone_hash not in ZONE_WORLD_MAP_BOUNDS or not self.available():
+            return dict(ok=False, reason='nav3d_unavailable', waypoints_norm=[])
+        mid = zone_map_id(zone_hash)
+        ox, oy = zone_norm_to_world(origin_norm[0], origin_norm[1], zone_hash)
+        oz = self.estimate_ground_z(ox, oy, map_id=mid, thorough=True)
+        if oz is None:
+            return dict(ok=False, reason='origin_z_unavailable', waypoints_norm=[])
+
+        best = None
+        for radius in radii:
+            for k in range(12):
+                ang = (math.tau * k) / 12.0
+                gx = ox + radius * math.cos(ang)
+                gy = oy + radius * math.sin(ang)
+                gz = self.estimate_ground_z(gx, gy, map_id=mid, z_hints=(oz + 5.0, oz, oz + 15.0))
+                if gz is None:
+                    continue
+                plan = self.plan_path_world(
+                    (ox, oy, oz),
+                    (gx, gy, gz),
+                    map_id=mid,
+                    max_slope_deg=max_slope_deg,
+                    epsilon_yd=2.0,
+                )
+                if not (plan.get('ok') and plan.get('slope_ok') and len(plan.get('waypoints_world') or ()) >= 2):
+                    continue
+                wps = plan['waypoints_world']
+                z_gain = float(wps[-1][2]) - float(wps[0][2])
+                score = (1 if z_gain >= 0.8 else 0, round(z_gain, 2), -float(plan.get('length_yd') or radius))
+                if best is None or score > best[0]:
+                    best = (score, plan, z_gain)
+            if best is not None and best[0][0] == 1:
+                break
+
+        if best is None:
+            return dict(ok=False, reason='no_shore_escape_path', waypoints_norm=[])
+        _, plan, z_gain = best
+        wps_norm = [
+            world_to_zone_norm(wx, wy, zone_hash)
+            for wx, wy, _wz in plan['waypoints_world'][1:]
+        ]
+        return dict(
+            ok=True,
+            reason='shore_escape_3d',
+            z_gain=round(z_gain, 2),
+            max_slope_deg=plan.get('max_slope_deg'),
+            length_yd=plan.get('length_yd'),
+            waypoints_norm=wps_norm,
+        )
+
+

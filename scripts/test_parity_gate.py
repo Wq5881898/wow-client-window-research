@@ -1784,5 +1784,237 @@ class TestTaskBLiveCharacterParityAndBootstrapCli(unittest.TestCase):
         self.assertEqual(emitted2[0]['steps']['nameplates']['result'], 'already_on')
 
 
+class TestCanonicalHearthAndGoldshireResume(unittest.TestCase):
+    def test_cli_hearth_subcommand_dispatches_guarded_hearthstone(self):
+        from wowclient.cli import build_parser, cmd_hearth
+        from wowclient.constants import HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_WETLANDS
+
+        parser = build_parser()
+        args = parser.parse_args([
+            '--after', 'guard',
+            'hearth',
+            '--dest-zone', 'elwynn',
+            '--escape-zone', 'wetlands',
+            '--max-attempts', '2',
+        ])
+        self.assertEqual(args.command, 'hearth')
+        self.assertEqual(args.dest_zone, 'elwynn')
+
+        fake_rt = mock.MagicMock()
+        fake_rt.__enter__.return_value = fake_rt
+        fake_rt.__exit__.return_value = False
+        fake_rt.report = {}
+        fake_rt.wait_ready.return_value = {
+            'zone_hash': HASH_ZONE_WETLANDS,
+            'pos_x': 0.22,
+            'pos_y': 0.52,
+            'dead': False,
+            'combat': False,
+        }
+
+        seen = {}
+
+        def fake_cast(rt, *, arrived_fn, max_attempts, **kw):
+            seen['max_attempts'] = max_attempts
+            seen['arrived_wetlands'] = arrived_fn({'zone_hash': HASH_ZONE_WETLANDS, 'dead': False})
+            seen['arrived_elwynn'] = arrived_fn({'zone_hash': HASH_ZONE_ELWYNN_FOREST, 'dead': False})
+            return {'ok': True, 'reason': 'arrived', 'attempts': 1}
+
+        emitted = []
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+             mock.patch('wowclient.cli.cast_hearthstone_guarded', side_effect=fake_cast), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+             mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted.append(payload)):
+            rc = cmd_hearth(args)
+
+        self.assertEqual(rc, 0, emitted)
+        self.assertEqual(seen['max_attempts'], 2)
+        self.assertFalse(seen['arrived_wetlands'])
+        self.assertTrue(seen['arrived_elwynn'])
+        self.assertEqual(emitted[0]['result'], 'arrived')
+        self.assertEqual(emitted[0]['dest_zone_hash'], HASH_ZONE_ELWYNN_FOREST)
+
+    def test_cmd_town_train_mage_resumes_directly_from_farley_hearth_landing(self):
+        from wowclient.cli import build_parser, cmd_town
+        from wowclient.navigation import GOLDSHIRE_INN_STAIRS_UP
+
+        parser = build_parser()
+        args = parser.parse_args(['--after', 'guard', 'town', '--action', 'train-mage', '--skip-walk-out'])
+
+        fake_rt = mock.MagicMock()
+        fake_rt.__enter__.return_value = fake_rt
+        fake_rt.__exit__.return_value = False
+        fake_rt.report = {}
+        fake_rt.wait_ready.return_value = {'pos_x': 0.4369, 'pos_y': 0.6579, 'dead': False}
+
+        walked_routes = []
+
+        def fake_walk(_rt, pts, **_kw):
+            walked_routes.append(tuple(pts))
+            return {'result': 'completed'}
+
+        emitted = []
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+             mock.patch('wowclient.cli.walk_route_guarded', side_effect=fake_walk), \
+             mock.patch('wowclient.cli.train_at_mage_trainer', return_value={'result': 'trained', 'trained': 5}), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+             mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted.append(payload)):
+            rc = cmd_town(args)
+
+        self.assertEqual(rc, 0, emitted)
+        self.assertEqual(len(walked_routes), 1)
+        self.assertEqual(walked_routes[0], ((0.4363, 0.6595), *GOLDSHIRE_INN_STAIRS_UP[2:]))
+
+    def test_canonical_walk_routes_load_goldshire_sw_fm_and_menethil_raptor_ridge(self):
+        from wowclient.cli import _load_canonical_walk_route, build_parser
+
+        parser = build_parser()
+        for rname in (
+            'goldshire-stormwind-gate',
+            'stormwind-gate-to-fm',
+            'stormwind-fm-to-gate',
+            'elwynn-to-duskwood-river',
+            'duskwood-river-to-darkshire-fm',
+            'menethil-raptor-ridge',
+        ):
+            args = parser.parse_args(['walk', '--route', rname])
+            self.assertEqual(args.route, rname)
+            pts = _load_canonical_walk_route(rname)
+            self.assertGreaterEqual(len(pts), 25, rname)
+            for x, y in pts:
+                self.assertGreater(x, 0.0)
+                self.assertLess(x, 1.0)
+                self.assertGreater(y, 0.0)
+                self.assertLess(y, 1.15)
+
+
+class TestHR031BridgeDropGuardAndWaterSurfaceEscape(unittest.TestCase):
+    def test_pick_detour_side_order_vetoes_3d_bridge_dropoff_sides(self):
+        from wowclient.constants import HASH_ZONE_STORMWIND
+        from wowclient.detour import pick_detour_side_order
+
+        class _BridgeNav:
+            def available(self):
+                return True
+
+            def probe_lateral_safety_norm(self, origin, cand, zone_hash, *, max_drop_yd=2.5, max_slope_deg=44.0):
+                # Both left and right of Valley of Heroes bridge drop into the moat!
+                return dict(safe=False, reason='steep_drop_off', top_z=95.0, end_z=65.65, z_drop=29.35)
+
+        ordered, diag = pick_detour_side_order(
+            (0.7005, 0.8103),
+            0.2,
+            state={'zone_hash': HASH_ZONE_STORMWIND},
+            in_bounds=lambda s: s.get('zone_hash') == HASH_ZONE_STORMWIND,
+            nav3d=_BridgeNav(),
+            zone_hash=HASH_ZONE_STORMWIND,
+        )
+        self.assertEqual(ordered, [])
+        self.assertTrue(diag['left']['lat_3d_unsafe'])
+        self.assertTrue(diag['right']['lat_3d_unsafe'])
+        self.assertEqual(diag['left']['lat_3d_reason'], 'steep_drop_off')
+
+    def test_real_nav3d_probe_lateral_safety_norm_returns_dict_without_tuple_error(self):
+        from wowclient.constants import HASH_ZONE_ELWYNN_FOREST
+        from wowclient.nav3d import Detour3DNavigator
+
+        nav = Detour3DNavigator()
+        if not nav.available():
+            self.skipTest('mmaps not available')
+        res = nav.probe_lateral_safety_norm((0.33268, 0.50014), (0.3340, 0.5015), HASH_ZONE_ELWYNN_FOREST)
+        self.assertIsInstance(res, dict)
+        self.assertIn('safe', res)
+        self.assertIn('reason', res)
+
+    def test_surface_and_escape_water_presses_space_first_then_plans_3d_shore_escape(self):
+        from wowclient.constants import HASH_ZONE_STORMWIND, VK_SPACE
+        from wowclient.navigation import is_submerged_or_drowning, surface_and_escape_water
+
+        # 1) Telemetry breath active triggers immediately
+        self.assertTrue(is_submerged_or_drowning({'dead': False, 'water_breath_active': True}))
+        # 2) Zero-reload fallback: out-of-combat drowning tick (-151 HP at swim speed) triggers
+        self.assertTrue(is_submerged_or_drowning(
+            {'dead': False, 'combat': False, 'health': 471, 'max_health': 622, 'speed': 4.7},
+            prev_state={'dead': False, 'combat': False, 'health': 622, 'max_health': 622, 'speed': 4.7},
+        ))
+        # 3) Normal combat damage does NOT falsely trigger drowning
+        self.assertFalse(is_submerged_or_drowning(
+            {'dead': False, 'combat': True, 'health': 471, 'max_health': 622, 'speed': 0.0},
+            prev_state={'dead': False, 'combat': True, 'health': 622, 'max_health': 622, 'speed': 0.0},
+        ))
+
+        sent_keys = []
+        reads = [0]
+
+        def fake_send(vk, down):
+            sent_keys.append((vk, down))
+
+        def fake_read():
+            reads[0] += 1
+            # Surface clears breath bar after first Space burst
+            return {
+                'pos_x': 0.69905, 'pos_y': 0.80270, 'facing': 0.0, 'speed': 4.5,
+                'dead': False, 'combat': False, 'health': 471, 'max_health': 622,
+                'zone_hash': HASH_ZONE_STORMWIND,
+                'water_breath_telemetry': True,
+                'water_breath_active': reads[0] <= 1,
+            }
+
+        shore_called = []
+
+        class _ShoreNav:
+            def available(self):
+                return True
+
+            def find_3d_shore_escape_norm(self, origin, zone_hash, **_kw):
+                shore_called.append((origin, zone_hash))
+                return dict(ok=True, reason='shore_escape_3d', z_gain=3.5, waypoints_norm=[(0.69905, 0.80270)])
+
+        class _FakeLease:
+            def __init__(self, fn, _dur):
+                self._fn = fn
+                self.expired = SimpleNamespace(wait=lambda _dt: True)
+
+            def __enter__(self):
+                self._fn(True)
+                return self
+
+            def __exit__(self, *exc):
+                self._fn(False)
+
+        init_st = {
+            'pos_x': 0.69905, 'pos_y': 0.80270, 'facing': 0.0, 'speed': 4.5,
+            'dead': False, 'combat': False, 'health': 471, 'max_health': 622,
+            'zone_hash': HASH_ZONE_STORMWIND,
+            'water_breath_telemetry': True, 'water_breath_active': True,
+        }
+        rec = surface_and_escape_water(
+            init_st,
+            read=fake_read,
+            send=fake_send,
+            allowed=lambda s: not s.get('dead'),
+            nav3d=_ShoreNav(),
+            zone_hash=HASH_ZONE_STORMWIND,
+            sleep=lambda _dt: None,
+            lease_type=_FakeLease,
+        )
+        self.assertTrue(rec['surfaced'], rec)
+        self.assertIn((VK_SPACE, True), sent_keys)
+        self.assertIn((VK_SPACE, False), sent_keys)
+        self.assertEqual(len(shore_called), 1)
+        self.assertEqual(rec['shore_escape']['reason'], 'shore_escape_3d')
+
+    def test_duskwood_28_30_target_levels_include_observed_23_27_mobs_and_nearest_loop_fallback_works_with_anchors(self):
+        from wowclient.field_session import load_field_profile
+        from wowclient.parity_gate import validate_field_session_parity
+
+        prof = load_field_profile('duskwood-28-30')
+        self.assertLessEqual(prof['target_levels'][0], 23)
+        self.assertGreaterEqual(prof['target_levels'][1], 30)
+        self.assertGreater(len(prof.get('approach_anchors') or ()), 0)
+        gate = validate_field_session_parity(prof, turn_mode='mouse_rmb')
+        self.assertTrue(gate['ok'], gate)
+
+
 if __name__ == '__main__':
     unittest.main()

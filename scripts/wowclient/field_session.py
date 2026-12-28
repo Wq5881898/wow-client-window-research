@@ -35,7 +35,7 @@ from .targeting import TargetPolicy
 
 
 ROUTES = Path(__file__).with_name('routes')
-FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21', 'duskwood-21-25',
+FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21', 'duskwood-21-25', 'duskwood-28-30', 'duskwood-28-30-p28',
                   'wetlands-greenbelt', 'wetlands-25-28', 'wetlands-28-31', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
                   'wpl-sorrowhill2', 'wpl-sorrowhill3', 'wpl-sorrowhill-road', 'wpl-54-56',
                   'wpl-54-56-new2', 'winterspring-fs-1', 'winterspring-fs-58')
@@ -1807,9 +1807,11 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                     extra_exclusions=extra_ex)
         points = executable_waypoints(result)
         # Verify actual endpoint connectors too, including Detour's initial snap.
-        tol = yards_to_norm_radius(2.0, zone)
+        # On `bypass=True` (off-navmesh tree-root/rock rejoin), allow up to 4.5 yd initial snap
+        # onto the adjacent walkable navmesh polygon instead of deadlocking in `guard_standby`.
+        start_tol = yards_to_norm_radius(4.5 if (bypass or ghost) else 2.0, zone)
         end_tol = yards_to_norm_radius(5.0 if ghost else 2.0, zone)
-        if (not points or world_dist(result['waypoints_norm'][0], start, ratio) > tol
+        if (not points or world_dist(result['waypoints_norm'][0], start, ratio) > start_tol
                 or world_dist(points[-1], target, ratio) > end_tol
                 or not all(segment_allowed(a, b, ghost=ghost) for a, b in zip((start,) + points, points + (target,)))):
             return (), result.get('reason') if not result.get('ok') else 'unsafe_path_connector'
@@ -3036,16 +3038,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                 break
                     if not points:
                         points, why = connector(xy(state), goal, require_origin=not origin_reached)
-                if (not points and route and not anchors
+                if (not points and route
                         and segment_allowed(xy(state), xy(state))
                         and why in ('unsafe_path', 'unsafe_path_connector', 'no_path', 'no_low_slope_3d_path', 'hazard_corridor_blocked')):
                     near_fallback_r = yards_to_norm_radius(150, zone)
-                    for cand_idx in sorted(range(len(route)), key=lambda i: world_dist(xy(state), route[i], ratio))[:4]:
+                    for cand_idx in sorted(range(len(route)), key=lambda i: world_dist(xy(state), route[i], ratio))[:5]:
                         if world_dist(xy(state), route[cand_idx], ratio) > near_fallback_r:
                             break
                         if hazards and point_in_any_hazard(route[cand_idx], hazards, ratio):
                             continue
-                        cand_pts, cand_why = planned_leg(xy(state), route[cand_idx])
+                        cand_pts, cand_why = planned_leg(xy(state), route[cand_idx], bypass=True)
                         if cand_pts:
                             idx = cand_idx
                             goal = route[cand_idx]

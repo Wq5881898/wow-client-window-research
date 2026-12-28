@@ -199,6 +199,8 @@ def _decode_v2(data):
                   armor_active=bool(data[53] & 1),
                   mage_armor=False,
                   mage_armor_telemetry=False,
+                  water_breath_active=False,
+                  water_breath_telemetry=False,
                   arcane_intellect=bool(data[53] & 2),
                   drinking=bool(data[53] & 4),
                   eating=bool(data[53] & 8),
@@ -239,6 +241,8 @@ def _base_state(data, table):
                   armor_active=bool(data[table['frost_armor'][0]] & 1),
                   mage_armor=False,
                   mage_armor_telemetry=False,
+                  water_breath_active=False,
+                  water_breath_telemetry=False,
                   arcane_intellect=bool(data[table['frost_armor'][0]] & 2),
                   drinking=bool(data[table['frost_armor'][0]] & 4),
                   eating=bool(data[table['frost_armor'][0]] & 8),
@@ -582,6 +586,12 @@ def _attempt(pixels, image, y, x, pitch):
                 result['mage_armor_telemetry'] = False
                 result['mage_armor'] = False
                 result['armor_active'] = bool(result['frost_armor'])
+            if fb_raw & 128:
+                result['water_breath_telemetry'] = True
+                result['water_breath_active'] = bool(fb_raw & 64)
+            else:
+                result['water_breath_telemetry'] = False
+                result['water_breath_active'] = False
             result['frostbolt_cast_ms'] = data[V20_OFFSETS['frostbolt_cast_time_20ms'][0]] * 20
             # Protocol v21 taxi telemetry defaults (strict v20 backward compatibility).
             result['taxi_telemetry'] = False

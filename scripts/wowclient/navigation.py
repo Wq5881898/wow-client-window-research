@@ -166,6 +166,106 @@ def _should_advance_downstream(cur_xy, goal, downstream_goals, xy_ratio):
     return False
 
 
+def is_submerged_or_drowning(state, prev_state=None):
+    """Return True when the player is submerged / showing Breath bar or taking drowning ticks (HR-031)."""
+    if not isinstance(state, dict) or state.get('dead'):
+        return False
+    if state.get('water_breath_active'):
+        return True
+    # Zero-reload fallback: out-of-combat sudden non-combat HP loss (~10-25% max HP drowning tick)
+    # while moving at swim speed (<= 5.5 yd/s) or stationary underwater.
+    if isinstance(prev_state, dict) and not state.get('combat') and not prev_state.get('combat'):
+        max_hp = int(state.get('max_health') or 0)
+        hp_now = int(state.get('health') or 0)
+        hp_prev = int(prev_state.get('health') or 0)
+        speed = float(state.get('speed') or 0.0)
+        if max_hp > 0 and hp_now > 0 and hp_prev > hp_now:
+            drop = hp_prev - hp_now
+            if drop >= max(30, int(max_hp * 0.08)) and speed <= 5.5:
+                return True
+    return False
+
+
+def surface_and_escape_water(
+    state,
+    *,
+    read,
+    send,
+    allowed,
+    nav3d=None,
+    zone_hash=None,
+    xy_ratio=ELWYNN_XY_RATIO,
+    surface_burst_s=1.6,
+    max_surface_bursts=4,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    lease_type=TimedKey,
+):
+    """Emergency anti-drowning recovery (HR-031): hold Space to surface FIRST, then 3D shore escape."""
+    rec = dict(
+        triggered=True,
+        surfaced=False,
+        surface_bursts=0,
+        shore_escape=None,
+        state=state,
+    )
+    cur = state
+    for burst in range(1, max(1, int(max_surface_bursts)) + 1):
+        if not allowed(cur) or cur.get('dead'):
+            rec['state'] = cur
+            return rec
+        rec['surface_bursts'] = burst
+        with lease_type(lambda down: send(VK_SPACE, down), float(surface_burst_s)) as lease:
+            while not lease.expired.wait(0.05):
+                cur = read()
+                if not allowed(cur) or cur.get('dead'):
+                    rec['state'] = cur
+                    return rec
+                if cur.get('water_breath_telemetry') and not cur.get('water_breath_active'):
+                    rec['surfaced'] = True
+                    break
+        sleep(0.10)
+        cur = read()
+        rec['state'] = cur
+        if cur.get('dead'):
+            return rec
+        if not cur.get('water_breath_active'):
+            rec['surfaced'] = True
+            break
+
+    # Step 2: once surfaced, attempt 3D Detour shore-escape onto dry ground if nav3d is available.
+    eff_zone = zone_hash if zone_hash is not None else cur.get('zone_hash')
+    if nav3d is not None and eff_zone is not None and getattr(nav3d, 'available', lambda: False)() and hasattr(nav3d, 'find_3d_shore_escape_norm'):
+        plan = nav3d.find_3d_shore_escape_norm(xy(cur), eff_zone)
+        rec['shore_escape'] = {k: v for k, v in plan.items() if k != 'waypoints_norm'}
+        if plan.get('ok') and plan.get('waypoints_norm'):
+            for swp in list(plan['waypoints_norm'])[:8]:
+                if not allowed(cur) or cur.get('dead'):
+                    break
+                step_res = walk_to_waypoint(
+                    swp,
+                    cur,
+                    read=read,
+                    send=send,
+                    allowed=allowed,
+                    arrival_radius=0.0012,
+                    max_stalls=1,
+                    detour_strafe=False,
+                    nav3d=None,
+                    max_step_s=0.85,
+                    timeout=10.0,
+                    xy_ratio=xy_ratio,
+                    clock=clock,
+                    sleep=sleep,
+                    lease_type=lease_type,
+                )
+                cur = step_res.state
+                rec['state'] = cur
+                if not step_res.reached:
+                    break
+    return rec
+
+
 def walk_to_waypoint(goal, state, *, read, send, allowed,
                      arrival_radius=0.00050, heading_tolerance=0.12,
                      stop_if=None, max_stalls=2, detour_strafe=True,
@@ -334,9 +434,43 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
 
         if not continuous_run:
             sleep(0.08)
+        prev_step_state = state
         state = read()
         result.steps.append(state)
         result.state = state
+
+        # HR-031 anti-drowning guard: if submerged/breath bar active or taking non-combat drowning ticks,
+        # immediately surface with Space FIRST, then run 3D Detour shore escape before continuing.
+        if not ghost and is_submerged_or_drowning(state, prev_step_state):
+            w_rec = surface_and_escape_water(
+                state,
+                read=read,
+                send=send,
+                allowed=allowed,
+                nav3d=nav3d,
+                zone_hash=(zone_hash if zone_hash is not None else state.get('zone_hash')),
+                xy_ratio=xy_ratio,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            result.detours.append(dict(
+                stage='water_surface_escape',
+                surfaced=bool(w_rec.get('surfaced')),
+                surface_bursts=int(w_rec.get('surface_bursts') or 0),
+                shore_escape=w_rec.get('shore_escape'),
+            ))
+            state = w_rec['state']
+            result.steps.append(state)
+            result.state = state
+            if stop_if is not None and stop_if(state):
+                result.reached = True
+                result.reason = 'stop_condition'
+                return result
+            if not allowed(state):
+                result.reason = 'gate_closed'
+                return result
+            continue
 
         if stop_if is not None and stop_if(state):
             result.reached = True
@@ -477,6 +611,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                     preferred_side=pref_side,
                     arrival_radius=arrival_radius,
                     wide_detour=bool(wide_detour or (stalls >= 2)),
+                    nav3d=nav3d,
+                    zone_hash=(zone_hash if zone_hash is not None else state.get('zone_hash')),
                     clock=clock,
                     sleep=sleep,
                     lease_type=lease_type,

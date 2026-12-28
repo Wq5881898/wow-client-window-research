@@ -162,6 +162,7 @@ from .patrol import (
 )
 from .recovery import (
     accept_corpse_popup_servo,
+    cast_hearthstone_guarded,
     certify_quiet_survival,
     ensure_safe_finish,
     enter_world_from_selection,
@@ -369,6 +370,7 @@ def _parse_xy_list(text):
 
 
 def _resolve_recover_routing(args):
+    from .constants import HASH_ZONE_STORMWIND
     if args.waypoints:
         waypoints = _parse_xy_list(args.waypoints)
     elif args.no_walk:
@@ -387,7 +389,10 @@ def _resolve_recover_routing(args):
         exit_waypoints = EASTVALE_GRASS_TO_WEST_EXIT
     bounds_fn = (
         duskwood_nw_escape_bounds if args.zone == HASH_ZONE_DUSKWOOD
-        else (westfall_open_bounds if args.zone == HASH_ZONE_WESTFALL else eastvale_safe_escape_bounds)
+        else (
+            (lambda s: s.get('zone_hash') == HASH_ZONE_STORMWIND) if args.zone == HASH_ZONE_STORMWIND
+            else (westfall_open_bounds if args.zone == HASH_ZONE_WESTFALL else eastvale_safe_escape_bounds)
+        )
     )
     heading_fn = (
         duskwood_nw_escape_heading if (args.zone == HASH_ZONE_DUSKWOOD and not args.exit_waypoints)
@@ -429,6 +434,7 @@ def cmd_recover(args):
                     _emit(rel_rec, args.out)
                     return 1
 
+            from .constants import HASH_ZONE_STORMWIND
             rec = recover_corpse_and_revive(
                 rt,
                 waypoints=waypoints,
@@ -441,6 +447,7 @@ def cmd_recover(args):
                 in_bounds=bounds_fn,
                 action_bar=action_bar,
                 flee_only=True,
+                ghost_detour_strafe=(args.zone != HASH_ZONE_STORMWIND),
             )
             if rel_rec is not None:
                 rec['release'] = rel_rec
@@ -462,7 +469,48 @@ def cmd_recover(args):
         return 0 if rec and rec['result'] in ok_results else 1
 
 
+def _load_canonical_walk_route(route_name):
+    """Load canonical 3D-validated transit waypoints from scripts/wowclient/routes/*.json."""
+    from .constants import HASH_ZONE_STORMWIND
+    routes_dir = Path(__file__).resolve().parent / 'routes'
+    if route_name == 'goldshire-stormwind-gate':
+        doc = json.loads((routes_dir / 'elwynn_goldshire_to_ironforge_v1.json').read_text(encoding='utf-8'))
+        pts_w = doc['goldshire_to_sw_tram_portal_world']['waypoints_world'][:60]
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_ELWYNN_FOREST) for p in pts_w)
+    if route_name == 'stormwind-gate-to-fm':
+        # Verified Valley of Heroes + Trade District cobblestone avenue (g2sw[49..76]) + 3D-Detour
+        # Trade District corner -> swfm[0] (72.6 yd, max_slope=6.6 deg), followed by the user-verified
+        # 38-point Gryphon Roost ramp (`stormwind_to_flight_master_v1.json`).
+        g2if = json.loads((routes_dir / 'elwynn_goldshire_to_ironforge_v1.json').read_text(encoding='utf-8'))
+        centerline = [(p[0], p[1]) for p in g2if['goldshire_to_sw_tram_portal_world']['waypoints_world'][49:77]]
+        bridge_to_swfm0 = (
+            (-8826.00, 619.00),
+            (-8815.00, 610.00),
+            (-8811.47, 599.73),
+        )
+        swfm = json.loads((routes_dir / 'stormwind_to_flight_master_v1.json').read_text(encoding='utf-8'))
+        sw_pts = [(w['xyz'][0], w['xyz'][1]) for w in swfm['waypoints']]
+        return tuple(world_to_zone_norm(x, y, HASH_ZONE_STORMWIND) for x, y in (*centerline, *bridge_to_swfm0, *sw_pts))
+    if route_name == 'stormwind-fm-to-gate':
+        return tuple(reversed(_load_canonical_walk_route('stormwind-gate-to-fm')))
+    if route_name == 'elwynn-to-duskwood-river':
+        doc = json.loads((routes_dir / 'stormwind_to_darkshire_river_v1.json').read_text(encoding='utf-8'))
+        wps = [w['xyz'] for w in doc['data']['routes'][0]['waypoints'][:47]]
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_ELWYNN_FOREST) for p in wps)
+    if route_name == 'duskwood-river-to-darkshire-fm':
+        doc = json.loads((routes_dir / 'stormwind_to_darkshire_river_v1.json').read_text(encoding='utf-8'))
+        wps = [w['xyz'] for w in doc['data']['routes'][0]['waypoints'][35:]]
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSKWOOD) for p in wps)
+    if route_name == 'menethil-raptor-ridge':
+        w25 = json.loads((routes_dir / 'wetlands_25_28_v1.json').read_text(encoding='utf-8'))
+        # Anchors [0..29] connect Menethil Harbor FM [-3792.6, -783.3] -> [-3232.6, -2412.1] (0.0 yd from wetlands_28_31 approach[0]).
+        pts_w = w25['approach_anchors_world'][:30]
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_WETLANDS) for p in pts_w)
+    raise KeyError(route_name)
+
+
 def cmd_walk(args):
+    from .constants import HASH_ZONE_STORMWIND
     routes = {
         'eastvale-grass': EASTVALE_GY_TO_GRASS_WAYPOINTS,
         'eastvale-west-exit': EASTVALE_GRASS_TO_WEST_EXIT,
@@ -479,6 +527,14 @@ def cmd_walk(args):
         'tharynn-road': GOLDSHIRE_THARYNN_TO_ROAD,
         'menethil-greenbelt': MENETHIL_FLIGHT_MASTER_TO_GREENBELT,
         'menethil-greenbelt-east-approach': ((0.189746, 0.488762), *MENETHIL_FLIGHT_MASTER_TO_GREENBELT[-3:]),
+    }
+    json_routes = {
+        'goldshire-stormwind-gate',
+        'stormwind-gate-to-fm',
+        'stormwind-fm-to-gate',
+        'elwynn-to-duskwood-river',
+        'duskwood-river-to-darkshire-fm',
+        'menethil-raptor-ridge',
     }
     indoor_routes = {
         'goldshire-blacksmith', 'blacksmith-road',
@@ -497,7 +553,7 @@ def cmd_walk(args):
     else:
         if not args.route:
             raise SystemExit('walk requires --route or --waypoints')
-        route_pts = routes[args.route]
+        route_pts = _load_canonical_walk_route(args.route) if args.route in json_routes else routes[args.route]
         route_tag = args.route.replace('-', '_')
         is_road_transit = args.route not in ('eastvale-grass', 'eastvale-west-exit')
         is_indoor = args.route in indoor_routes
@@ -505,9 +561,32 @@ def cmd_walk(args):
     heading_fn = (lambda s: heading_to(xy(s), route_pts[-1])) if is_road_transit else eastvale_safe_escape_heading
     wetlands_transit = not args.waypoints and args.route in (
         'menethil-greenbelt', 'menethil-greenbelt-east-approach')
-    if getattr(args, 'zone', '') == 'wetlands':
+    wetlands_highway = not args.waypoints and args.route == 'menethil-raptor-ridge'
+    stormwind_transit = not args.waypoints and args.route in ('stormwind-gate-to-fm', 'stormwind-fm-to-gate')
+    goldshire_to_sw = not args.waypoints and args.route == 'goldshire-stormwind-gate'
+    sw_to_elwynn = not args.waypoints and args.route == 'stormwind-fm-to-gate'
+    elwynn_to_duskwood = not args.waypoints and args.route == 'elwynn-to-duskwood-river'
+    duskwood_to_darkshire = not args.waypoints and args.route == 'duskwood-river-to-darkshire-fm'
+    if getattr(args, 'zone', '') == 'wetlands' or wetlands_highway:
         bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_WETLANDS
         heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=WETLANDS_XY_RATIO)
+    if stormwind_transit:
+        sw_ratio = zone_xy_ratio(HASH_ZONE_STORMWIND)
+        bounds_fn = (
+            (lambda s: s.get('zone_hash') in (HASH_ZONE_STORMWIND, HASH_ZONE_ELWYNN_FOREST))
+            if sw_to_elwynn
+            else (lambda s: s.get('zone_hash') == HASH_ZONE_STORMWIND)
+        )
+        heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=sw_ratio)
+    if goldshire_to_sw:
+        bounds_fn = lambda s: s.get('zone_hash') in (HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_STORMWIND)
+    if elwynn_to_duskwood:
+        bounds_fn = lambda s: s.get('zone_hash') in (HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_DUSKWOOD)
+        heading_fn = lambda s: heading_to(xy(s), route_pts[-1])
+    if duskwood_to_darkshire:
+        dw_ratio = zone_xy_ratio(HASH_ZONE_DUSKWOOD)
+        bounds_fn = lambda s: s.get('zone_hash') in (HASH_ZONE_DUSKWOOD, HASH_ZONE_ELWYNN_FOREST)
+        heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=dw_ratio)
     if wetlands_transit:
         bounds_fn = lambda s: wetlands_greenbelt_transit_bounds(s, route=route_pts)
         heading_fn = lambda s: heading_to(xy(s), min(route_pts, key=lambda p: (
@@ -516,7 +595,14 @@ def cmd_walk(args):
     if ironforge:
         bounds_fn = lambda s: ironforge_street_leg_avoids_nw_grate(s, xy(s))
         heading_fn = None
-    stop_if = (lambda s: s.get('zone_hash') == args.stop_zone) if args.stop_zone is not None else None
+    eff_stop_zone = args.stop_zone
+    if eff_stop_zone is None and goldshire_to_sw:
+        eff_stop_zone = HASH_ZONE_STORMWIND
+    elif eff_stop_zone is None and sw_to_elwynn:
+        eff_stop_zone = HASH_ZONE_ELWYNN_FOREST
+    elif eff_stop_zone is None and elwynn_to_duskwood:
+        eff_stop_zone = HASH_ZONE_DUSKWOOD
+    stop_if = (lambda s: s.get('zone_hash') == eff_stop_zone) if eff_stop_zone is not None else None
     with ClientRuntime.live(
         run_prefix='walk_' + route_tag,
         expected_player_guid=args.player_guid,
@@ -537,7 +623,8 @@ def cmd_walk(args):
                     _emit(rec, args.out)
                     return 1
             nav_walk = None
-            if not is_indoor and not ironforge and not getattr(args, 'allow_water', False):
+            eff_allow_water = bool(getattr(args, 'allow_water', False)) or elwynn_to_duskwood or duskwood_to_darkshire
+            if not is_indoor and not ironforge:
                 from .nav3d import Detour3DNavigator
                 _cand_nav = Detour3DNavigator()
                 if _cand_nav.available():
@@ -545,14 +632,16 @@ def cmd_walk(args):
             rec = walk_route_guarded(
                 rt,
                 route_pts,
-                cast_armor=not is_indoor and not ironforge,
-                arrival_radius=0.0025 if ironforge else (0.00042 if is_indoor else 0.00095),
-                max_step_s=0.42 if is_indoor else 0.85,
-                detour_strafe=not is_indoor and not ironforge,
+                cast_armor=not is_indoor and not ironforge and not stormwind_transit,
+                arrival_radius=0.0025 if ironforge else (0.0012 if stormwind_transit else (0.00042 if is_indoor else (0.0022 if (elwynn_to_duskwood or duskwood_to_darkshire) else 0.00095))),
+                max_step_s=0.55 if stormwind_transit else (0.42 if is_indoor else 0.85),
+                detour_strafe=not is_indoor and not ironforge and not stormwind_transit,
                 trim_start=not args.no_trim and not wetlands_transit and not ironforge,
                 **(dict(leg_guard=ironforge_street_leg_avoids_nw_grate, xy_ratio=IRONFORGE_XY_RATIO, max_stalls=0) if ironforge else {}),
-                **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or getattr(args, 'zone', '') == 'wetlands') else {}),
-                allow_water_transit=bool(getattr(args, 'allow_water', False)),
+                **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STORMWIND)) if stormwind_transit else {}),
+                **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_DUSKWOOD)) if duskwood_to_darkshire else {}),
+                **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or wetlands_highway or getattr(args, 'zone', '') == 'wetlands') else {}),
+                allow_water_transit=eff_allow_water,
                 nav3d=nav_walk,
                 stop_if=stop_if,
                 snap_every=args.snap_every,
@@ -571,8 +660,91 @@ def cmd_walk(args):
             if rec is not None:
                 rec['safe_finish'] = fin
         _emit(rec, args.out)
-        ok_res = {'completed', 'stop_condition'} if args.stop_zone is not None else {'completed'}
+        ok_res = {'completed', 'stop_condition'} if eff_stop_zone is not None else {'completed'}
         return 0 if rec and rec['result'] in ok_res else 1
+
+
+def cmd_hearth(args):
+    from .constants import HASH_ZONE_IRONFORGE, HASH_ZONE_STORMWIND
+
+    dest_zone_map = {
+        'elwynn': HASH_ZONE_ELWYNN_FOREST,
+        'goldshire': HASH_ZONE_ELWYNN_FOREST,
+        'westfall': HASH_ZONE_WESTFALL,
+        'duskwood': HASH_ZONE_DUSKWOOD,
+        'wetlands': HASH_ZONE_WETLANDS,
+        'stormwind': HASH_ZONE_STORMWIND,
+        'ironforge': HASH_ZONE_IRONFORGE,
+    }
+    dest_hash = args.dest_zone_hash
+    if dest_hash is None and args.dest_zone:
+        dest_hash = dest_zone_map[args.dest_zone]
+
+    esc_zone = args.escape_zone or ''
+    if esc_zone == 'wetlands':
+        heading_fn = wetlands_greenbelt_escape_heading
+        bounds_fn = wetlands_greenbelt_escape_bounds
+    elif esc_zone == 'westfall':
+        heading_fn = westfall_plains_escape_heading
+        bounds_fn = westfall_open_bounds
+    elif esc_zone == 'duskwood':
+        heading_fn = duskwood_nw_escape_heading
+        bounds_fn = duskwood_nw_escape_bounds
+    else:
+        heading_fn = lambda s: heading_to(xy(s), (0.430, 0.650))
+        bounds_fn = elwynn_open_road_bounds
+
+    with ClientRuntime.live(
+        run_prefix='hearth_' + (args.dest_zone or 'return'),
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(result='init', dest_zone_hash=dest_hash)
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            start = rt.wait_ready()
+            start_zone = start.get('zone_hash')
+            start_xy = xy(start)
+
+            def _arrived(st):
+                if not isinstance(st, dict) or st.get('dead'):
+                    return False
+                if dest_hash is not None:
+                    return st.get('zone_hash') == dest_hash
+                if start_zone is not None and st.get('zone_hash') != start_zone:
+                    return True
+                return (
+                    abs(float(st.get('pos_x', 0.0)) - start_xy[0]) > 0.05
+                    or abs(float(st.get('pos_y', 0.0)) - start_xy[1]) > 0.05
+                )
+
+            rec = cast_hearthstone_guarded(
+                rt,
+                arrived_fn=_arrived,
+                max_attempts=args.max_attempts,
+                cast_wait_s=args.cast_wait,
+                load_wait_s=args.load_wait,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            rec['dest_zone_hash'] = dest_hash
+            rec['result'] = 'arrived' if rec.get('ok') else str(rec.get('reason') or 'failed')
+            rt.report['hearth'] = rec
+            rt.io.capture(rt.telemetry.capture, 'hearth_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec.get('ok') else 1
 
 
 def cmd_town(args):
@@ -622,6 +794,23 @@ def cmd_town(args):
                     rec['walk_in'] = walk_route_guarded(
                         rt,
                         GOLDSHIRE_INN_LANDING_TO_TRAINER,
+                        cast_armor=False,
+                        arrival_radius=0.00042,
+                        max_step_s=0.42,
+                        detour_strafe=False,
+                        trim_start=False,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                    walk_in_ok = rec['walk_in']['result'] == 'completed'
+                    if not walk_in_ok:
+                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
+                elif (args.action == 'train-mage'
+                        and 0.4352 <= cur['pos_x'] <= 0.4395
+                        and 0.6565 <= cur['pos_y'] <= 0.6602):
+                    rec['walk_in'] = walk_route_guarded(
+                        rt,
+                        ((0.4363, 0.6595), *GOLDSHIRE_INN_STAIRS_UP[2:]),
                         cast_armor=False,
                         arrival_radius=0.00042,
                         max_step_s=0.42,
@@ -867,10 +1056,16 @@ def cmd_unlock_flight_master(args):
     zone_mode = profile.zone or 'wetlands'
     bounds_fn = (
         wetlands_menethil_bounds if zone_mode == 'wetlands'
-        else (westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds)
+        else (
+            (lambda s: s.get('zone_hash') == HASH_ZONE_DUSKWOOD) if zone_mode == 'duskwood'
+            else (westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds)
+        )
     )
     escape_xy = profile.escape_target_xy or (0.1010, 0.5962)
-    xy_ratio = WETLANDS_XY_RATIO if zone_mode == 'wetlands' else None
+    xy_ratio = (
+        WETLANDS_XY_RATIO if zone_mode == 'wetlands'
+        else (zone_xy_ratio(HASH_ZONE_DUSKWOOD) if zone_mode == 'duskwood' else None)
+    )
     heading_fn = (
         westfall_plains_escape_heading
         if zone_mode == 'westfall'
@@ -903,12 +1098,13 @@ def cmd_unlock_flight_master(args):
                     rt,
                     profile.approach_route,
                     cast_armor=False,
-                    arrival_radius=0.00050,
+                    arrival_radius=0.00080 if zone_mode == 'duskwood' else 0.00050,
                     max_step_s=0.55,
                     detour_strafe=False,
                     trim_start=True,
                     timeout=args.walk_timeout,
                     in_bounds=bounds_fn,
+                    **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
                 )
                 walk_in_ok = rec['walk_in']['result'] == 'completed'
                 if not walk_in_ok:
@@ -2402,8 +2598,14 @@ def build_parser():
             'innkeeper-road',
             'goldshire-tharynn',
             'tharynn-road',
+            'goldshire-stormwind-gate',
+            'stormwind-gate-to-fm',
+            'stormwind-fm-to-gate',
+            'elwynn-to-duskwood-river',
+            'duskwood-river-to-darkshire-fm',
             'menethil-greenbelt',
             'menethil-greenbelt-east-approach',
+            'menethil-raptor-ridge',
         ),
         default='',
     )
@@ -2415,6 +2617,26 @@ def build_parser():
     p_walk.add_argument('--allow-water', action='store_true', help='Allow shallow water crossing during guarded walk')
     p_walk.add_argument('--timeout', type=float, default=120.0)
     p_walk.set_defaults(func=cmd_walk)
+
+    p_hearth = sub.add_parser('hearth', help='Cast Hearthstone with HR-005 continuous combat-guard & retry')
+    p_hearth.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_hearth.add_argument(
+        '--dest-zone',
+        choices=('elwynn', 'goldshire', 'westfall', 'duskwood', 'wetlands', 'stormwind', 'ironforge'),
+        default='',
+        help='Expected destination zone name after Hearthstone completes',
+    )
+    p_hearth.add_argument('--dest-zone-hash', type=int, default=None, help='Explicit expected destination zone_hash')
+    p_hearth.add_argument(
+        '--escape-zone',
+        choices=('', 'elwynn', 'westfall', 'duskwood', 'wetlands'),
+        default='wetlands',
+        help='Current field zone context for HR-005 combat-guard defense during cast',
+    )
+    p_hearth.add_argument('--max-attempts', type=int, default=3)
+    p_hearth.add_argument('--cast-wait', type=float, default=13.0)
+    p_hearth.add_argument('--load-wait', type=float, default=25.0)
+    p_hearth.set_defaults(func=cmd_hearth)
 
     p_town = sub.add_parser('town', help='Goldshire town services: repair+bag audit or Mage spell training')
     p_town.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

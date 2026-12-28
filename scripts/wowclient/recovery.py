@@ -2017,7 +2017,15 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 **({'xy_ratio': xy_ratio} if xy_ratio is not None else {}),
             )
             state = leg.state
-            rec['legs'].append(dict(goal=list(goal), reached=leg.reached, reason=leg.reason, pos=list(xy(state)), zone_hash=state.get('zone_hash'), subzone_hash=state.get('subzone_hash')))
+            rec['legs'].append(dict(
+                goal=list(goal),
+                reached=leg.reached,
+                reason=leg.reason,
+                pos=list(xy(state)),
+                zone_hash=state.get('zone_hash'),
+                subzone_hash=state.get('subzone_hash'),
+                detours=list(leg.detours),
+            ))
             if state['combat']:
                 continue
             if stop_if is not None and stop_if(state):

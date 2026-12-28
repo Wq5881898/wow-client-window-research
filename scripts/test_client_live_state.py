@@ -419,6 +419,31 @@ class LiveStateTests(unittest.TestCase):
         bad_api = src + '\nCastSpellByName("Fireball")\n'
         self.assertTrue(any('FORBIDDEN_LIVE' in e for e in check_live_source(bad_api)))
 
+    def test_v22_water_breath_bits_decode_and_backward_compat(self):
+        from client_live_layout import V20_LAYOUT
+        # Bit 6 (64) = water_breath_active, bit 7 (128) = water_breath_telemetry.
+        base = {
+            'protocol': 20, 'length': 201, 'sequence': 31, 'game_ms': 60000,
+            'health': 622, 'max_health': 622, 'power': 1700, 'spell_range': 2,
+            'spell_learned': 1, 'frost_armor': 1, 'extra_buff_bits': 128,
+            'cast_remaining_ms': 0, 'gcd_remaining_ms': 0,
+            'frostbolt_cast_time_20ms': 125,
+        }
+        st_sub = decode(build_strip(build_payload(V20_LAYOUT, dict(base, fire_blast_in_range=2 | 4 | 8 | 32 | 64 | 128)), pitch=8.0, trailer=True))
+        self.assertTrue(st_sub['water_breath_telemetry'])
+        self.assertTrue(st_sub['water_breath_active'])
+        self.assertEqual(st_sub['fire_blast_in_range'], 2)
+        self.assertTrue(st_sub['enemy_nameplates_on'])
+
+        st_dry = decode(build_strip(build_payload(V20_LAYOUT, dict(base, fire_blast_in_range=1 | 4 | 8 | 32 | 128)), pitch=8.0, trailer=True))
+        self.assertTrue(st_dry['water_breath_telemetry'])
+        self.assertFalse(st_dry['water_breath_active'])
+        self.assertEqual(st_dry['fire_blast_in_range'], 1)
+
+        st_old = decode(build_strip(build_payload(V20_LAYOUT, dict(base, fire_blast_in_range=1 | 4 | 8 | 32)), pitch=8.0, trailer=True))
+        self.assertFalse(st_old['water_breath_telemetry'])
+        self.assertFalse(st_old['water_breath_active'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -276,12 +276,32 @@ local function has_enemy_nameplates_on()
   return 0
 end
 
--- Packed 1-byte v20 field (zero byte increment, keeps DATA_BYTES=215):
+local function has_water_breath_active()
+  if IsSubmerged then
+    local ok, sub = pcall(IsSubmerged)
+    if ok and (sub == 1 or sub == true) then
+      return 1
+    end
+  end
+  if GetMirrorTimerInfo then
+    for i = 1, 3 do
+      local ok, timer, value, maxvalue, scale, paused = pcall(GetMirrorTimerInfo, i)
+      if ok and timer == "BREATH" and maxvalue and maxvalue > 0 and value and value > 0 and (paused == 0 or not paused) then
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+-- Packed 1-byte v20/v22 field (zero byte increment, keeps DATA_BYTES unchanged):
 --   bits 0..1 (mask 3): Fire Blast 20yd range (0=OOR, 1=in_range, 2=unknown/no_target)
 --   bit 2 (4):          enemy_nameplates_on (GetCVar("nameplateShowEnemies") == "1")
 --   bit 3 (8):          nameplate_cvar_telemetry capability bit (always 1)
 --   bit 4 (16):         mage_armor active (6117 / 22782 / all ranks)
 --   bit 5 (32):         mage_armor_telemetry capability bit (always 1)
+--   bit 6 (64):         water_breath_active (IsSubmerged() or MirrorTimer BREATH active, HR-031)
+--   bit 7 (128):        water_breath_telemetry capability bit (always 1)
 local function fire_blast_in_range()
   local base = 2
   if UnitExists("target") then
@@ -295,7 +315,7 @@ local function fire_blast_in_range()
       end
     end
   end
-  return base + has_enemy_nameplates_on() * 4 + 8 + has_mage_armor() * 16 + 32
+  return base + has_enemy_nameplates_on() * 4 + 8 + has_mage_armor() * 16 + 32 + has_water_breath_active() * 64 + 128
 end
 
 local function frostbolt_cast_time_20ms()
