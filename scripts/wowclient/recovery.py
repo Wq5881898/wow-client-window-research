@@ -1143,6 +1143,24 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                         'max_slope_deg': gplan.get('max_slope_deg'),
                         'length_yd': gplan.get('length_yd'),
                     }
+                else:
+                    from .field_session import _find_graveyard_exit_3d_path
+                    gy_meta = {}
+                    gy_pts, gy_why = _find_graveyard_exit_3d_path(
+                        xy(state),
+                        corpse,
+                        zone=eff_zone_hash,
+                        nav=nav3d,
+                        map_id=int(state.get('map_id', 0) or 0),
+                        max_slope_deg=50.0,
+                        meta_out=gy_meta,
+                    )
+                    if gy_pts:
+                        route = list(gy_pts)
+                        used_nav3d_ghost_plan = True
+                        rec['ghost_nav3d_plan'] = dict(ok=True, mode='graveyard_exit_3d', **gy_meta)
+                    else:
+                        rec['ghost_nav3d_plan'] = dict(ok=False, reason=gy_why)
             except Exception:
                 pass
             # Refresh fresh telemetry frame after 3D Detour planning before sending movement keys.
@@ -1871,7 +1889,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 continue
 
             reset_ambush_if_peaceful(state)
-            strict_centerline = (not detour_strafe) or (float(max_step_s) < 1.2)
+            strict_centerline = not detour_strafe
             leg = walk_to_waypoint(
                 goal,
                 state,
@@ -1891,7 +1909,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 downstream_goals=route[idx + 1:],
                 nav3d=nav3d,
                 zone_hash=state.get('zone_hash'),
-                max_step_s=float(max_step_s) if strict_centerline else max(max_step_s, 2.5),
+                max_step_s=float(max_step_s) if strict_centerline else max(float(max_step_s), 2.5),
                 timeout=max(1.0, deadline - runtime.clock()),
                 ghost=False,
                 clock=runtime.clock,

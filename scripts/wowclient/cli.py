@@ -1785,9 +1785,12 @@ def cmd_field_session(args):
     if not (0 < args.budget < float('inf')) or args.max_laps < 0:
         _emit(dict(task_result='invalid_run_limits', safety=None, safe_terminal=False), args.out)
         return 2
+    restore_fg = bool(getattr(args, 'restore_foreground', True)) and not bool(
+        getattr(args, 'no_restore_foreground', False)
+    )
     with ClientRuntime.live(run_prefix='field_' + args.profile.replace('-', '_'),
                             expected_player_guid=args.player_guid, port=args.port,
-                            restore_foreground=args.restore_foreground) as rt:
+                            restore_foreground=restore_fg) as rt:
         entry = None
         if args.enter_first:
             entry = _maybe_enter_first(rt, args, allow_ghost_or_alive=True)
@@ -1809,6 +1812,7 @@ def cmd_field_session(args):
             start_at_origin=getattr(args, 'start_at_origin', False),
             three_add_nova_kill_one_then_retreat=three_add_override,
             armor_mode=getattr(args, 'armor', None),
+            allow_keyboard_turn=(getattr(args, 'turn_mode', None) == 'keyboard'),
         )
         if entry is not None:
             report['entry'] = entry
@@ -2189,7 +2193,8 @@ def build_parser():
     p_field.add_argument('--validate-only', action='store_true', help='Validate route files offline without opening a runtime')
     p_field.add_argument('--turn-mode', choices=('keyboard', 'mouse_rmb', 'hybrid'), default=None, help='Pluggable turning backend mode')
     p_field.add_argument('--armor', choices=('frost_armor', 'mage_armor'), default=None, help='Override Mage armor buff mode (frost_armor or mage_armor)')
-    p_field.set_defaults(func=cmd_field_session)
+    p_field.add_argument('--no-restore-foreground', action='store_true', default=False, help='Disable automatic Wow.exe foreground restoration for this field session')
+    p_field.set_defaults(func=cmd_field_session, restore_foreground=True)
 
     p_auto = sub.add_parser('auto', help='Autonomous leveling state machine (classify -> recover -> town -> grind)')
     p_auto.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

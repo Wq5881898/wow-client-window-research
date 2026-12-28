@@ -143,6 +143,29 @@ class WalkResult:
     detours: list = field(default_factory=list)
 
 
+def _should_advance_downstream(cur_xy, goal, downstream_goals, xy_ratio):
+    """Return True if `cur_xy` has already bypassed `goal` toward a downstream waypoint.
+
+    Prevents 180-degree backtracking after clearing a tree/obstacle around an
+    intermediate waypoint.
+    """
+    if not downstream_goals:
+        return False
+    d_goal = world_dist(cur_xy, goal, xy_ratio)
+    best_down_dist = min(world_dist(cur_xy, dg, xy_ratio) for dg in downstream_goals)
+    if best_down_dist + 0.0002 < d_goal:
+        return True
+    dg0 = downstream_goals[0]
+    d_cur_dg0 = world_dist(cur_xy, dg0, xy_ratio)
+    d_goal_dg0 = world_dist(goal, dg0, xy_ratio)
+    if d_goal > 1e-6 and d_cur_dg0 > 1e-6 and d_cur_dg0 < d_goal_dg0:
+        h_goal = heading_to(cur_xy, goal, xy_ratio)
+        h_dg0 = heading_to(cur_xy, dg0, xy_ratio)
+        if abs(angle_error(h_goal, h_dg0)) > 1.85:
+            return True
+    return False
+
+
 def walk_to_waypoint(goal, state, *, read, send, allowed,
                      arrival_radius=0.00050, heading_tolerance=0.12,
                      stop_if=None, max_stalls=2, detour_strafe=True,
@@ -317,8 +340,10 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                     sub_wps = list(replan['waypoints_norm'])[:12]
                     sub_origin = xy(state)
                     sub_ok = False
+                    sub_reached_all = True
                     for swp in sub_wps:
                         if clock() >= deadline or not allowed(state) or (stop_if is not None and stop_if(state)):
+                            sub_reached_all = False
                             break
                         sub_res = walk_to_waypoint(
                             swp,
@@ -358,20 +383,36 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                             result.reason = 'arrived'
                             return result
                         if not sub_res.reached:
+                            sub_reached_all = False
                             break
                     sub_moved = world_dist(sub_origin, xy(state), xy_ratio)
-                    sub_ok = sub_moved >= max(0.0008, arrival_radius * 0.6)
+                    sub_goal_progress = dist_now - world_dist(xy(state), goal, xy_ratio)
+                    sub_ok = bool(
+                        (sub_reached_all and sub_moved >= max(0.0008, arrival_radius * 0.6))
+                        or (sub_moved >= max(0.0012, arrival_radius * 0.8) and sub_goal_progress >= max(0.0005, arrival_radius * 0.4))
+                    )
                     result.detours.append(dict(
                         stage='detour3d',
                         reason=replan.get('reason'),
                         max_slope_deg=replan.get('max_slope_deg'),
                         sub_wps=len(sub_wps),
                         moved=round(sub_moved, 5),
+                        goal_progress=round(sub_goal_progress, 5),
+                        sub_reached_all=sub_reached_all,
                         ok=sub_ok,
                     ))
                     if sub_ok:
                         stalls = 0
+                        if _should_advance_downstream(xy(state), goal, downstream_goals, xy_ratio):
+                            result.detours[-1]['advanced_downstream'] = True
+                            result.reached = True
+                            result.reason = 'detour_advanced_to_downstream'
+                            result.state = state
+                            return result
                         continue
+            # When nav3d replanning fails or a thin obstacle (e.g. tree trunk missing from
+            # mmaps) still blocks sub-waypoints (`not sub_ok`), immediately fall through to
+            # `attempt_detour_unstuck` in the SAME stall iteration.
             if detour_strafe and stalls <= max_stalls:
                 from .detour import attempt_detour_unstuck
 
@@ -419,17 +460,14 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                 if det['ok']:
                     stalls = 0
                     cur_xy = xy(state)
-                    # If detour already carried us closer to a downstream waypoint than to the
-                    # bypassed intermediate `goal`, advance forward instead of turning backward!
-                    if downstream_goals:
-                        d_goal = world_dist(cur_xy, goal, xy_ratio)
-                        best_down_dist = min(world_dist(cur_xy, dg, xy_ratio) for dg in downstream_goals)
-                        if best_down_dist + 0.0002 < d_goal:
-                            result.detours[-1]['advanced_downstream'] = True
-                            result.reached = True
-                            result.reason = 'detour_advanced_to_downstream'
-                            result.state = state
-                            return result
+                    # If detour already carried us closer to / past `goal` toward a downstream
+                    # waypoint, advance forward instead of 180-degree backtracking.
+                    if _should_advance_downstream(cur_xy, goal, downstream_goals, xy_ratio):
+                        result.detours[-1]['advanced_downstream'] = True
+                        result.reached = True
+                        result.reason = 'detour_advanced_to_downstream'
+                        result.state = state
+                        return result
                     # Explicitly re-acquire the exact heading back toward `goal` right after clearing the obstacle.
                     reacq_h = heading_to(cur_xy, goal, xy_ratio)
                     if abs(angle_error(reacq_h, state['facing'])) > heading_tolerance:
@@ -627,7 +665,10 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
     """Sequentially follow ordered `waypoints`, returning `(ok, reason, last_state, leg_records)`."""
     deadline = clock() + total_timeout
     records = []
-    for goal in waypoints:
+    wp_list = list(waypoints)
+    idx = 0
+    while idx < len(wp_list):
+        goal = wp_list[idx]
         if stop_if is not None and stop_if(state):
             return True, 'stop_condition', state, records
         remaining = deadline - clock()
@@ -642,6 +683,7 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
             arrival_radius=arrival_radius,
             stop_if=stop_if,
             detour_strafe=detour_strafe,
+            downstream_goals=tuple(wp_list[idx + 1:]),
             continuous_run=continuous_run,
             steer_while_running=steer_while_running,
             steer_deadband_rad=steer_deadband_rad,
@@ -673,6 +715,14 @@ def follow_waypoints(waypoints, state, *, read, send, allowed,
             return True, 'stop_condition', state, records
         if not leg.reached:
             return False, leg.reason, state, records
+        if leg.reason == 'detour_advanced_to_downstream' and idx + 1 < len(wp_list):
+            cur_xy = xy(state)
+            idx = min(
+                range(idx + 1, len(wp_list)),
+                key=lambda j: world_dist(cur_xy, wp_list[j], xy_ratio),
+            )
+        else:
+            idx += 1
     return True, 'completed', state, records
 
 

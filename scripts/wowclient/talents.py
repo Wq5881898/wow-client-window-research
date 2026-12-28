@@ -319,9 +319,10 @@ def load_talent_build_profile(build_name=None, profile_path=None):
 
 # DPS-optimal Frost Mage solo leveling tree (Lv10–Lv80, 0/0/71) loaded from
 # `talent_build_profile.json` (with inline fallback if file is absent):
-#   Lv10-40 (31pt): 0/0/31 -> Improved Frostbolt 5/5, Frostbite 3/3, Precision 3/3,
-#     Permafrost 3/3, Ice Shards 3/3, Piercing Ice 3/3, Icy Veins 1/1, Arctic Reach 2/2,
-#     Frost Channeling 3/3, Shatter 3/3, Cold Snap 1/1, Ice Barrier 1/1
+#   Lv10-40 (31pt): 0/0/31 -> Improved Frostbolt 5/5 (Lv10-14), Frostbite 3/3 (Lv15-17),
+#     Precision 2/3 (Lv18-19), Icy Veins 1/1 (Lv20, 11th pt), Precision 3/3 (Lv21),
+#     Piercing Ice 3/3 (Lv22-24), Permafrost 3/3 (Lv25-27), Ice Shards 3/3 (Lv28-30),
+#     Arctic Reach 2/2, Frost Channeling 3/3, Shatter 3/3, Cold Snap 1/1, Ice Barrier 1/1
 #   Lv41-42: Cold as Ice 2/2 (Icy Veins CD 180s->144s, highest DPS)
 #   Lv43-44: Shattered Barrier 2/2 (35pt tier unlock + free Frost Nova on shield break)
 #   Lv45-46: Fingers of Frost 2/2 (Shatter proc, highest Lv45 DPS)
@@ -341,11 +342,12 @@ else:
         steps=(
             TalentAllocationStep('Improved Frostbolt', 5, 3, 'Lv10-14: -0.5s Frostbolt cast time'),
             TalentAllocationStep('Frostbite', 3, 3, 'Lv15-17: 15% chill freeze'),
-            TalentAllocationStep('Precision', 3, 3, 'Lv18-20: +3% hit & -3% mana'),
-            TalentAllocationStep('Permafrost', 3, 3, 'Lv21-23: +3s chill & +10% slow'),
-            TalentAllocationStep('Ice Shards', 3, 3, 'Lv24-26: +100% Frost crit dmg'),
-            TalentAllocationStep('Piercing Ice', 3, 3, 'Lv27-29: +6% Frost damage'),
-            TalentAllocationStep('Icy Veins', 1, 3, 'Lv30: +20% spell haste'),
+            TalentAllocationStep('Precision', 2, 3, 'Lv18-19: +2% hit & -2% mana (10 pts unlocks tier 2)'),
+            TalentAllocationStep('Icy Veins', 1, 3, 'Lv20 (11th pt): +20% spell haste'),
+            TalentAllocationStep('Precision', 3, 3, 'Lv21: finish +3% hit & -3% mana'),
+            TalentAllocationStep('Piercing Ice', 3, 3, 'Lv22-24: +6% Frost damage'),
+            TalentAllocationStep('Permafrost', 3, 3, 'Lv25-27: +3s chill & +10% slow'),
+            TalentAllocationStep('Ice Shards', 3, 3, 'Lv28-30: +100% Frost crit dmg'),
             TalentAllocationStep('Arctic Reach', 2, 3, 'Lv31-32: +20% range'),
             TalentAllocationStep('Frost Channeling', 3, 3, 'Lv33-35: -10% Frost mana cost'),
             TalentAllocationStep('Shatter', 3, 3, 'Lv36-38: +50% crit vs frozen'),

@@ -5,15 +5,24 @@
       "route": "elwynn_fs_v1.json",
       "zone": "elwynn",
       "max_slope_deg": 50.0,
-      "escape_world_xy": [-9460.0, 60.0],
-      "escape_continue_world_xy": [-9460.0, 60.0],
+      "escape_world_xy": [
+        -9460.0,
+        60.0
+      ],
+      "escape_continue_world_xy": [
+        -9460.0,
+        60.0
+      ],
       "prefer_explicit_escape_anchor": false,
       "danger_exclusion_boxes_world": [],
       "disable_chase": true,
-      "slow_push_approach": true,
-      "slow_push_approach_step_s": 1.15,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
-      "target_levels": [4, 10],
+      "target_levels": [
+        4,
+        10
+      ],
       "target_hp": 420,
       "pull_delta": 2,
       "ambush_delta": 3,
@@ -27,16 +36,6 @@
       "point_retreat": false,
       "sync_mana_gem": false,
       "action_bar_overrides": {
-        "fireball_key": "1",
-        "frost_armor_key": "2",
-        "arcane_intellect_key": "3",
-        "conjure_food_key": "4",
-        "fire_blast_key": "5",
-        "conjure_water_key": "6",
-        "frostbolt_key": "7",
-        "frost_nova_key": "8",
-        "water_key": "9",
-        "food_key": "0",
         "blink_key": "none",
         "icy_veins_key": "none",
         "ice_barrier_key": "none",
@@ -54,15 +53,24 @@
       "route": "westfall_10_15_v1.json",
       "zone": "westfall",
       "max_slope_deg": 50.0,
-      "escape_world_xy": [-10580.0, 1040.0],
-      "escape_continue_world_xy": [-10580.0, 1040.0],
+      "escape_world_xy": [
+        -10580.0,
+        1040.0
+      ],
+      "escape_continue_world_xy": [
+        -10580.0,
+        1040.0
+      ],
       "prefer_explicit_escape_anchor": false,
       "danger_exclusion_boxes_world": [],
       "disable_chase": true,
-      "slow_push_approach": true,
-      "slow_push_approach_step_s": 1.15,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
-      "target_levels": [9, 16],
+      "target_levels": [
+        9,
+        16
+      ],
       "target_hp": 650,
       "pull_delta": 2,
       "ambush_delta": 2,
@@ -76,16 +84,6 @@
       "point_retreat": false,
       "sync_mana_gem": false,
       "action_bar_overrides": {
-        "fireball_key": "1",
-        "frost_armor_key": "2",
-        "arcane_intellect_key": "3",
-        "conjure_food_key": "4",
-        "fire_blast_key": "5",
-        "conjure_water_key": "6",
-        "frostbolt_key": "7",
-        "frost_nova_key": "8",
-        "water_key": "9",
-        "food_key": "0",
         "blink_key": "none",
         "icy_veins_key": "none",
         "ice_barrier_key": "none",
@@ -103,15 +101,24 @@
       "route": "westfall_15_19_v2.json",
       "zone": "westfall",
       "max_slope_deg": 50.0,
-      "escape_world_xy": [-10670.0, 1035.0],
-      "escape_continue_world_xy": [-10670.0, 1035.0],
+      "escape_world_xy": [
+        -10670.0,
+        1035.0
+      ],
+      "escape_continue_world_xy": [
+        -10670.0,
+        1035.0
+      ],
       "prefer_explicit_escape_anchor": false,
       "danger_exclusion_boxes_world": [],
       "disable_chase": true,
-      "slow_push_approach": true,
-      "slow_push_approach_step_s": 1.15,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
-      "target_levels": [13, 19],
+      "target_levels": [
+        13,
+        19
+      ],
       "target_hp": 950,
       "pull_delta": 1,
       "ambush_delta": 2,
@@ -125,16 +132,6 @@
       "point_retreat": false,
       "sync_mana_gem": false,
       "action_bar_overrides": {
-        "fireball_key": "1",
-        "frost_armor_key": "2",
-        "arcane_intellect_key": "3",
-        "conjure_food_key": "4",
-        "fire_blast_key": "5",
-        "conjure_water_key": "6",
-        "frostbolt_key": "7",
-        "frost_nova_key": "8",
-        "water_key": "9",
-        "food_key": "0",
         "blink_key": "none",
         "icy_veins_key": "none",
         "ice_barrier_key": "none",
@@ -152,21 +149,38 @@
       "route": "duskwood_18_21_v1.json",
       "zone": "duskwood",
       "max_slope_deg": 44.0,
-      "escape_world_xy": [-10335.0, 620.0],
-      "escape_continue_world_xy": [-10335.0, 620.0],
+      "escape_world_xy": [
+        -10335.0,
+        620.0
+      ],
+      "escape_continue_world_xy": [
+        -10335.0,
+        620.0
+      ],
       "prefer_explicit_escape_anchor": false,
       "road_recovery": {
-        "near_world_xy": [-10606.8, 294.1],
+        "near_world_xy": [
+          -10606.8,
+          294.1
+        ],
         "radius_yd": 90.0,
-        "via_world_xy": [[-10615.0, 500.0]],
+        "via_world_xy": [
+          [
+            -10615.0,
+            500.0
+          ]
+        ],
         "skip_anchors": 2
       },
       "danger_exclusion_boxes_world": [],
       "disable_chase": true,
-      "slow_push_approach": true,
-      "slow_push_approach_step_s": 1.15,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
-      "target_levels": [17, 22],
+      "target_levels": [
+        17,
+        22
+      ],
       "target_hp": 1150,
       "pull_delta": 2,
       "ambush_delta": 2,
@@ -180,20 +194,10 @@
       "point_retreat": false,
       "sync_mana_gem": false,
       "action_bar_overrides": {
-        "fireball_key": "1",
-        "frost_armor_key": "2",
-        "arcane_intellect_key": "3",
-        "conjure_food_key": "4",
-        "fire_blast_key": "5",
-        "conjure_water_key": "6",
-        "frostbolt_key": "7",
-        "frost_nova_key": "8",
-        "water_key": "9",
-        "food_key": "0",
-        "blink_key": "-",
+        "blink_key": "none",
         "icy_veins_key": "none",
         "ice_barrier_key": "none",
-        "evocation_key": "=",
+        "evocation_key": "none",
         "cone_of_cold_key": "none",
         "mana_gem_key": "none",
         "conjure_mana_gem_key": "none",
@@ -207,15 +211,24 @@
       "route": "duskwood_21_25_v1.json",
       "zone": "duskwood",
       "max_slope_deg": 44.0,
-      "escape_world_xy": [-10690.0, 405.0],
-      "escape_continue_world_xy": [-10690.0, 405.0],
+      "escape_world_xy": [
+        -10690.0,
+        405.0
+      ],
+      "escape_continue_world_xy": [
+        -10690.0,
+        405.0
+      ],
       "prefer_explicit_escape_anchor": false,
       "danger_exclusion_boxes_world": [],
       "disable_chase": true,
-      "slow_push_approach": true,
-      "slow_push_approach_step_s": 1.15,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
-      "target_levels": [19, 25],
+      "target_levels": [
+        19,
+        25
+      ],
       "target_hp": 1400,
       "pull_delta": 2,
       "ambush_delta": 2,
@@ -229,20 +242,7 @@
       "point_retreat": false,
       "sync_mana_gem": false,
       "action_bar_overrides": {
-        "fireball_key": "1",
-        "frost_armor_key": "2",
-        "arcane_intellect_key": "3",
-        "conjure_food_key": "4",
-        "fire_blast_key": "5",
-        "conjure_water_key": "6",
-        "frostbolt_key": "7",
-        "frost_nova_key": "8",
-        "water_key": "9",
-        "food_key": "0",
-        "blink_key": "-",
-        "icy_veins_key": "none",
         "ice_barrier_key": "none",
-        "evocation_key": "=",
         "cone_of_cold_key": "none",
         "mana_gem_key": "none",
         "conjure_mana_gem_key": "none",
@@ -250,21 +250,31 @@
         "prefer_frostbolt": true,
         "armor_mode": "frost_armor",
         "mana_gem_enabled": false
-      }
+      },
+      "wand_finisher_enabled": true
     },
     "wetlands-25-28": {
       "route": "wetlands_25_28_v1.json",
       "zone": "wetlands",
       "max_slope_deg": 44.0,
-      "escape_world_xy": [-2650.0, -1580.0],
-      "escape_continue_world_xy": [-2650.0, -1580.0],
+      "escape_world_xy": [
+        -2650.0,
+        -1580.0
+      ],
+      "escape_continue_world_xy": [
+        -2650.0,
+        -1580.0
+      ],
       "prefer_explicit_escape_anchor": false,
       "danger_exclusion_boxes_world": [],
       "disable_chase": true,
-      "slow_push_approach": true,
-      "slow_push_approach_step_s": 1.15,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
-      "target_levels": [23, 28],
+      "target_levels": [
+        23,
+        28
+      ],
       "target_hp": 1700,
       "pull_delta": 2,
       "ambush_delta": 2,
@@ -278,20 +288,7 @@
       "point_retreat": false,
       "sync_mana_gem": false,
       "action_bar_overrides": {
-        "fireball_key": "1",
-        "frost_armor_key": "2",
-        "arcane_intellect_key": "3",
-        "conjure_food_key": "4",
-        "fire_blast_key": "5",
-        "conjure_water_key": "6",
-        "frostbolt_key": "7",
-        "frost_nova_key": "8",
-        "water_key": "9",
-        "food_key": "0",
-        "blink_key": "-",
-        "icy_veins_key": "none",
         "ice_barrier_key": "none",
-        "evocation_key": "=",
         "cone_of_cold_key": "none",
         "mana_gem_key": "none",
         "conjure_mana_gem_key": "none",
@@ -299,21 +296,31 @@
         "prefer_frostbolt": true,
         "armor_mode": "frost_armor",
         "mana_gem_enabled": false
-      }
+      },
+      "wand_finisher_enabled": true
     },
     "wetlands-28-31": {
       "route": "wetlands_28_31_v1.json",
       "zone": "wetlands",
       "max_slope_deg": 44.0,
-      "escape_world_xy": [-3204.53, -3196.27],
-      "escape_continue_world_xy": [-3204.53, -3196.27],
+      "escape_world_xy": [
+        -3204.53,
+        -3196.27
+      ],
+      "escape_continue_world_xy": [
+        -3204.53,
+        -3196.27
+      ],
       "prefer_explicit_escape_anchor": false,
       "danger_exclusion_boxes_world": [],
       "disable_chase": true,
-      "slow_push_approach": true,
-      "slow_push_approach_step_s": 1.15,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
       "dense_mob_mode": false,
-      "target_levels": [26, 31],
+      "target_levels": [
+        26,
+        31
+      ],
       "target_hp": 2000,
       "pull_delta": 2,
       "ambush_delta": 2,
@@ -327,63 +334,129 @@
       "point_retreat": false,
       "sync_mana_gem": false,
       "action_bar_overrides": {
-        "fireball_key": "1",
-        "frost_armor_key": "2",
-        "arcane_intellect_key": "3",
-        "conjure_food_key": "4",
-        "fire_blast_key": "5",
-        "conjure_water_key": "6",
-        "frostbolt_key": "7",
-        "frost_nova_key": "8",
-        "water_key": "9",
-        "food_key": "0",
-        "blink_key": "-",
-        "icy_veins_key": "none",
         "ice_barrier_key": "none",
-        "evocation_key": "=",
-        "cone_of_cold_key": "none",
-        "mana_gem_key": "none",
-        "conjure_mana_gem_key": "none",
         "mage_armor_key": "none",
         "prefer_frostbolt": true,
         "armor_mode": "frost_armor",
         "mana_gem_enabled": false
-      }
+      },
+      "wand_finisher_enabled": true
     },
     "wpl-sorrowhill-road": {
       "inherits": "wpl-sorrowhill2",
       "route": "wpl_sorrowhill_road_v2.json",
       "replace_points": {},
       "skip_points": [],
-      "road_recovery": {"near_world_xy": [1065.72, -1488.36], "radius_yd": 22,
-                        "via_world_xy": [1045.0, -1495.0], "skip_anchors": 1},
-      "road_join": {"near_world_xy": [1011.79, -1488.43], "radius_yd": 18,
-                    "via_world_xy": [[1030.0, -1490.0], [1033.0, -1558.0]]},
-      "reattach": null, "bank_reattach": null,
-      "last_reattach": {"near_world_xy": [1035.06, -1549.52], "radius_yd": 24,
-                        "via_world_xy": [[1033.0, -1558.0]], "route_index": 0},
+      "road_recovery": {
+        "near_world_xy": [
+          1065.72,
+          -1488.36
+        ],
+        "radius_yd": 22,
+        "via_world_xy": [
+          1045.0,
+          -1495.0
+        ],
+        "skip_anchors": 1
+      },
+      "road_join": {
+        "near_world_xy": [
+          1011.79,
+          -1488.43
+        ],
+        "radius_yd": 18,
+        "via_world_xy": [
+          [
+            1030.0,
+            -1490.0
+          ],
+          [
+            1033.0,
+            -1558.0
+          ]
+        ]
+      },
+      "reattach": null,
+      "bank_reattach": null,
+      "last_reattach": {
+        "near_world_xy": [
+          1035.06,
+          -1549.52
+        ],
+        "radius_yd": 24,
+        "via_world_xy": [
+          [
+            1033.0,
+            -1558.0
+          ]
+        ],
+        "route_index": 0
+      },
       "disable_chase": true,
       "dense_mob_mode": true,
       "escape_world_xy": null,
       "escape_continue_world_xy": null,
       "escape_via": null,
       "three_add_nova_kill_one_then_retreat": false,
-      "corpse_reattach": {"near_world_xy": [1018.480, -1596.496], "radius_yd": 5,
-                            "via_world_xy": [[1035.442, -1585.680]],
-                            "reverse_exit": true}
+      "corpse_reattach": {
+        "near_world_xy": [
+          1018.48,
+          -1596.496
+        ],
+        "radius_yd": 5,
+        "via_world_xy": [
+          [
+            1035.442,
+            -1585.68
+          ]
+        ],
+        "reverse_exit": true
+      }
     },
     "wpl-sorrowhill2": {
       "route": "wpl_sorrowhill2_v1.json",
       "zone": "western-plaguelands",
-      "escape_world_xy": [1035.442, -1585.680],
-      "escape_continue_world_xy": [1030.0, -1490.0],
-      "escape_via": {"when_wy_lt": -1645.0, "world_xy": [1033.386, -1632.834]},
+      "escape_world_xy": [
+        1035.442,
+        -1585.68
+      ],
+      "escape_continue_world_xy": [
+        1030.0,
+        -1490.0
+      ],
+      "escape_via": {
+        "when_wy_lt": -1645.0,
+        "world_xy": [
+          1033.386,
+          -1632.834
+        ]
+      },
       "prefer_explicit_escape_anchor": true,
       "danger_exclusion_boxes_world": [
-        [850.0, 1025.0, -1950.0, -1748.0],
-        [1025.0, 1090.0, -1950.0, -1760.0],
-        [1090.0, 1145.0, -1950.0, -1752.0],
-        [1090.0, 1175.0, -1765.0, -1700.0]
+        [
+          850.0,
+          1025.0,
+          -1950.0,
+          -1748.0
+        ],
+        [
+          1025.0,
+          1090.0,
+          -1950.0,
+          -1760.0
+        ],
+        [
+          1090.0,
+          1145.0,
+          -1950.0,
+          -1752.0
+        ],
+        [
+          1090.0,
+          1175.0,
+          -1765.0,
+          -1700.0
+        ]
       ],
       "disable_chase": true,
       "dense_mob_mode": true,
@@ -397,42 +470,192 @@
       "slow_push_step_s": 1.25,
       "slow_push_close_in_s": 1.05,
       "replace_points": {
-        "7": [1062.0, -1702.0, 61.2],
-        "8": [1070.5, -1723.4, 61.57],
-        "9": [1072.0, -1738.0, 62.35],
-        "10": [1068.0, -1727.5, 62.28],
-        "14": [1062.5, -1704.0, 61.07]
+        "7": [
+          1062.0,
+          -1702.0,
+          61.2
+        ],
+        "8": [
+          1070.5,
+          -1723.4,
+          61.57
+        ],
+        "9": [
+          1072.0,
+          -1738.0,
+          62.35
+        ],
+        "10": [
+          1068.0,
+          -1727.5,
+          62.28
+        ],
+        "14": [
+          1062.5,
+          -1704.0,
+          61.07
+        ]
       },
-      "skip_points": [11, 12],
-      "target_levels": [46, 54], "target_hp": 4200, "pull_delta": 2,
-      "ambush_delta": 4, "ambush_hp": 4200, "loot_budget_s": 1.4,
-      "rest_hp_pct": 78, "rest_mana_pct": 52,
-      "hazard_durations_s": [35, 60, 90], "hazard_radii_yd": [18, 22, 26],
-      "severe_hazard_durations_s": [300, 420, 600], "severe_hazard_radii_yd": [36, 40, 44],
+      "skip_points": [
+        11,
+        12
+      ],
+      "target_levels": [
+        46,
+        54
+      ],
+      "target_hp": 4200,
+      "pull_delta": 2,
+      "ambush_delta": 4,
+      "ambush_hp": 4200,
+      "loot_budget_s": 1.4,
+      "rest_hp_pct": 78,
+      "rest_mana_pct": 52,
+      "hazard_durations_s": [
+        35,
+        60,
+        90
+      ],
+      "hazard_radii_yd": [
+        18,
+        22,
+        26
+      ],
+      "severe_hazard_durations_s": [
+        300,
+        420,
+        600
+      ],
+      "severe_hazard_radii_yd": [
+        36,
+        40,
+        44
+      ],
       "retreat_reattach_dist_yd": 30.0,
-      "fight_budget_s": 30, "point_retreat": true, "sync_mana_gem": true,
-      "road_midpoint": [1030.0, -1490.0],
-      "road_corridor_anchors": [[1032.5, -1572.0]],
-      "road_join": {"near_world_xy": [1030.0, -1525.0], "radius_yd": 44.0,
-                    "via_world_xy": [[1033.0, -1525.0], [1032.5, -1572.0], [1035.442, -1585.680]]},
-      "road_recovery": {"near_world_xy": [990.75, -1489.41], "radius_yd": 30,
-                        "via_world_xy": [955.0, -1500.0]},
-      "last_reattach": {"near_world_xy": [1140.0, -1780.0], "radius_yd": 12,
-                        "via_world_xy": [[1140.0, -1780.0], [1109.33, -1749.33]], "route_index": 8},
-      "bank_reattach": {"near_world_xy": [1228.40, -1819.91], "radius_yd": 12,
-                        "via_world_xy": [[1225.0, -1835.0], [1140.0, -1780.0]], "route_index": 8},
-      "reattach": {"near_world_xy": [1252.109, -1796.552], "radius_yd": 95,
-                   "via_world_xy": [[1215.0, -1805.0], [1194.67, -1792.0], [1140.0, -1780.0]], "route_index": 8}
+      "fight_budget_s": 30,
+      "point_retreat": true,
+      "sync_mana_gem": true,
+      "road_midpoint": [
+        1030.0,
+        -1490.0
+      ],
+      "road_corridor_anchors": [
+        [
+          1032.5,
+          -1572.0
+        ]
+      ],
+      "road_join": {
+        "near_world_xy": [
+          1030.0,
+          -1525.0
+        ],
+        "radius_yd": 44.0,
+        "via_world_xy": [
+          [
+            1033.0,
+            -1525.0
+          ],
+          [
+            1032.5,
+            -1572.0
+          ],
+          [
+            1035.442,
+            -1585.68
+          ]
+        ]
+      },
+      "road_recovery": {
+        "near_world_xy": [
+          990.75,
+          -1489.41
+        ],
+        "radius_yd": 30,
+        "via_world_xy": [
+          955.0,
+          -1500.0
+        ]
+      },
+      "last_reattach": {
+        "near_world_xy": [
+          1140.0,
+          -1780.0
+        ],
+        "radius_yd": 12,
+        "via_world_xy": [
+          [
+            1140.0,
+            -1780.0
+          ],
+          [
+            1109.33,
+            -1749.33
+          ]
+        ],
+        "route_index": 8
+      },
+      "bank_reattach": {
+        "near_world_xy": [
+          1228.4,
+          -1819.91
+        ],
+        "radius_yd": 12,
+        "via_world_xy": [
+          [
+            1225.0,
+            -1835.0
+          ],
+          [
+            1140.0,
+            -1780.0
+          ]
+        ],
+        "route_index": 8
+      },
+      "reattach": {
+        "near_world_xy": [
+          1252.109,
+          -1796.552
+        ],
+        "radius_yd": 95,
+        "via_world_xy": [
+          [
+            1215.0,
+            -1805.0
+          ],
+          [
+            1194.67,
+            -1792.0
+          ],
+          [
+            1140.0,
+            -1780.0
+          ]
+        ],
+        "route_index": 8
+      }
     },
     "wpl-sorrowhill3": {
       "route": "wpl_sorrowhill3_v1.json",
       "zone": "western-plaguelands",
-      "escape_world_xy": [952.975, -1838.493],
-      "escape_continue_world_xy": [947.620, -1826.516],
+      "escape_world_xy": [
+        952.975,
+        -1838.493
+      ],
+      "escape_continue_world_xy": [
+        947.62,
+        -1826.516
+      ],
       "escape_via": null,
       "prefer_explicit_escape_anchor": true,
       "danger_exclusion_boxes_world": [
-        [1092.0, 1175.0, -1754.0, -1690.0]
+        [
+          1092.0,
+          1175.0,
+          -1754.0,
+          -1690.0
+        ]
       ],
       "disable_chase": true,
       "dense_mob_mode": true,
@@ -451,33 +674,173 @@
       "slow_push_step_s": 7.5,
       "slow_push_close_in_s": 1.05,
       "skip_arrival_settle": true,
-      "target_levels": [46, 54], "target_hp": 4200, "pull_delta": 2,
-      "ambush_delta": 4, "ambush_hp": 4200, "loot_budget_s": 1.4,
-      "rest_hp_pct": 78, "rest_mana_pct": 52,
-      "hazard_durations_s": [35, 60, 90], "hazard_radii_yd": [18, 22, 26],
-      "severe_hazard_durations_s": [300, 420, 600], "severe_hazard_radii_yd": [36, 40, 44],
+      "target_levels": [
+        46,
+        54
+      ],
+      "target_hp": 4200,
+      "pull_delta": 2,
+      "ambush_delta": 4,
+      "ambush_hp": 4200,
+      "loot_budget_s": 1.4,
+      "rest_hp_pct": 78,
+      "rest_mana_pct": 52,
+      "hazard_durations_s": [
+        35,
+        60,
+        90
+      ],
+      "hazard_radii_yd": [
+        18,
+        22,
+        26
+      ],
+      "severe_hazard_durations_s": [
+        300,
+        420,
+        600
+      ],
+      "severe_hazard_radii_yd": [
+        36,
+        40,
+        44
+      ],
       "retreat_reattach_dist_yd": 30.0,
-      "fight_budget_s": 30, "point_retreat": true, "sync_mana_gem": true,
-      "road_midpoint": [1030.0, -1490.0],
-      "road_corridor_anchors": [[1032.5, -1572.0]],
-      "road_join": {"near_world_xy": [985.0, -1836.0], "radius_yd": 85.0,
-                    "via_world_xy": [[947.62, -1826.516], [952.975, -1838.493], [964.357, -1846.73],
-                                     [974.289, -1847.153], [1002.714, -1846.675], [1015.525, -1842.842],
-                                     [1034.961, -1826.107], [1063.48, -1809.65], [1082.068, -1802.671],
-                                     [1100.615, -1796.927]]},
-      "road_recovery": {"near_world_xy": [990.75, -1489.41], "radius_yd": 30,
-                        "via_world_xy": [955.0, -1500.0]},
-      "reattach": {"near_world_xy": [985.0, -1836.0], "radius_yd": 90.0,
-                   "via_world_xy": [[947.62, -1826.516], [952.975, -1838.493], [964.357, -1846.73],
-                                    [974.289, -1847.153], [1002.714, -1846.675], [1015.525, -1842.842],
-                                    [1034.961, -1826.107], [1063.48, -1809.65], [1082.068, -1802.671],
-                                    [1100.615, -1796.927]], "route_index": 0}
+      "fight_budget_s": 30,
+      "point_retreat": true,
+      "sync_mana_gem": true,
+      "road_midpoint": [
+        1030.0,
+        -1490.0
+      ],
+      "road_corridor_anchors": [
+        [
+          1032.5,
+          -1572.0
+        ]
+      ],
+      "road_join": {
+        "near_world_xy": [
+          985.0,
+          -1836.0
+        ],
+        "radius_yd": 85.0,
+        "via_world_xy": [
+          [
+            947.62,
+            -1826.516
+          ],
+          [
+            952.975,
+            -1838.493
+          ],
+          [
+            964.357,
+            -1846.73
+          ],
+          [
+            974.289,
+            -1847.153
+          ],
+          [
+            1002.714,
+            -1846.675
+          ],
+          [
+            1015.525,
+            -1842.842
+          ],
+          [
+            1034.961,
+            -1826.107
+          ],
+          [
+            1063.48,
+            -1809.65
+          ],
+          [
+            1082.068,
+            -1802.671
+          ],
+          [
+            1100.615,
+            -1796.927
+          ]
+        ]
+      },
+      "road_recovery": {
+        "near_world_xy": [
+          990.75,
+          -1489.41
+        ],
+        "radius_yd": 30,
+        "via_world_xy": [
+          955.0,
+          -1500.0
+        ]
+      },
+      "reattach": {
+        "near_world_xy": [
+          985.0,
+          -1836.0
+        ],
+        "radius_yd": 90.0,
+        "via_world_xy": [
+          [
+            947.62,
+            -1826.516
+          ],
+          [
+            952.975,
+            -1838.493
+          ],
+          [
+            964.357,
+            -1846.73
+          ],
+          [
+            974.289,
+            -1847.153
+          ],
+          [
+            1002.714,
+            -1846.675
+          ],
+          [
+            1015.525,
+            -1842.842
+          ],
+          [
+            1034.961,
+            -1826.107
+          ],
+          [
+            1063.48,
+            -1809.65
+          ],
+          [
+            1082.068,
+            -1802.671
+          ],
+          [
+            1100.615,
+            -1796.927
+          ]
+        ],
+        "route_index": 0
+      }
     },
     "wpl-54-56": {
       "route": "wpl_54_56_v1.json",
       "zone": "western-plaguelands",
-      "escape_world_xy": [1480.837, -2061.041],
-      "escape_continue_world_xy": [1420.328, -2066.255],
+      "escape_world_xy": [
+        1480.837,
+        -2061.041
+      ],
+      "escape_continue_world_xy": [
+        1420.328,
+        -2066.255
+      ],
       "escape_via": null,
       "prefer_explicit_escape_anchor": true,
       "danger_exclusion_boxes_world": [],
@@ -501,25 +864,98 @@
       "entry_path_passive_transit": true,
       "entry_path_allow_water": true,
       "entry_path_capture_radius_yd": 140.0,
-      "target_levels": [50, 58], "target_hp": 4600, "pull_delta": 2,
-      "ambush_delta": 4, "ambush_hp": 4600, "loot_budget_s": 1.4,
-      "rest_hp_pct": 78, "rest_mana_pct": 52,
-      "hazard_durations_s": [35, 60, 90], "hazard_radii_yd": [18, 22, 26],
-      "severe_hazard_durations_s": [300, 420, 600], "severe_hazard_radii_yd": [36, 40, 44],
+      "target_levels": [
+        50,
+        58
+      ],
+      "target_hp": 4600,
+      "pull_delta": 2,
+      "ambush_delta": 4,
+      "ambush_hp": 4600,
+      "loot_budget_s": 1.4,
+      "rest_hp_pct": 78,
+      "rest_mana_pct": 52,
+      "hazard_durations_s": [
+        35,
+        60,
+        90
+      ],
+      "hazard_radii_yd": [
+        18,
+        22,
+        26
+      ],
+      "severe_hazard_durations_s": [
+        300,
+        420,
+        600
+      ],
+      "severe_hazard_radii_yd": [
+        36,
+        40,
+        44
+      ],
       "retreat_reattach_dist_yd": 30.0,
-      "fight_budget_s": 30, "point_retreat": true, "sync_mana_gem": true,
-      "road_midpoint": [1030.0, -1490.0],
-      "road_recovery": {"near_world_xy": [950.226, -1432.871], "radius_yd": 50.0,
-                        "via_world_xy": [[962.4, -1414.4], [1018.8, -1371.7], [1032.478, -1473.954]]},
-      "reattach": {"near_world_xy": [1420.328, -2066.255], "radius_yd": 90.0,
-                   "via_world_xy": [[1480.837, -2061.041], [1527.0, -1967.9]],
-                   "route_index": 0}
+      "fight_budget_s": 30,
+      "point_retreat": true,
+      "sync_mana_gem": true,
+      "road_midpoint": [
+        1030.0,
+        -1490.0
+      ],
+      "road_recovery": {
+        "near_world_xy": [
+          950.226,
+          -1432.871
+        ],
+        "radius_yd": 50.0,
+        "via_world_xy": [
+          [
+            962.4,
+            -1414.4
+          ],
+          [
+            1018.8,
+            -1371.7
+          ],
+          [
+            1032.478,
+            -1473.954
+          ]
+        ]
+      },
+      "reattach": {
+        "near_world_xy": [
+          1420.328,
+          -2066.255
+        ],
+        "radius_yd": 90.0,
+        "via_world_xy": [
+          [
+            1480.837,
+            -2061.041
+          ],
+          [
+            1527.0,
+            -1967.9
+          ]
+        ],
+        "route_index": 0
+      }
     },
     "wpl-54-56-new2": {
       "route": "wpl_54_56_new2_v1.json",
       "zone": "western-plaguelands",
-      "vmap_box": [900, 2040, -2180, -1380],
-      "vmap_z_range": [55, 95],
+      "vmap_box": [
+        900,
+        2040,
+        -2180,
+        -1380
+      ],
+      "vmap_z_range": [
+        55,
+        95
+      ],
       "escape_world_xy": null,
       "escape_continue_world_xy": null,
       "escape_via": null,
@@ -542,40 +978,105 @@
       "slow_push_step_s": 7.5,
       "slow_push_close_in_s": 1.05,
       "skip_arrival_settle": true,
-      "target_levels": [50, 58], "target_hp": 4600, "pull_delta": 2,
-      "ambush_delta": 4, "ambush_hp": 4600, "loot_budget_s": 1.4,
-      "rest_hp_pct": 78, "rest_mana_pct": 52,
-      "hazard_durations_s": [35, 60, 90], "hazard_radii_yd": [18, 22, 26],
-      "severe_hazard_durations_s": [300, 420, 600], "severe_hazard_radii_yd": [36, 40, 44],
+      "target_levels": [
+        50,
+        58
+      ],
+      "target_hp": 4600,
+      "pull_delta": 2,
+      "ambush_delta": 4,
+      "ambush_hp": 4600,
+      "loot_budget_s": 1.4,
+      "rest_hp_pct": 78,
+      "rest_mana_pct": 52,
+      "hazard_durations_s": [
+        35,
+        60,
+        90
+      ],
+      "hazard_radii_yd": [
+        18,
+        22,
+        26
+      ],
+      "severe_hazard_durations_s": [
+        300,
+        420,
+        600
+      ],
+      "severe_hazard_radii_yd": [
+        36,
+        40,
+        44
+      ],
       "retreat_reattach_dist_yd": 30.0,
-      "fight_budget_s": 30, "point_retreat": false, "sync_mana_gem": true
+      "fight_budget_s": 30,
+      "point_retreat": false,
+      "sync_mana_gem": true
     },
     "dustwallow-quagmire": {
       "route": "dustwallow_37_42_quagmire_v7.json",
       "zone": "dustwallow",
-      "escape_world_xy": [-3946.0, -3017.0],
-      "target_levels": [35, 46], "target_hp": 2800, "pull_delta": 2,
-      "ambush_delta": 2, "ambush_hp": 2800, "loot_budget_s": 2.2
+      "escape_world_xy": [
+        -3946.0,
+        -3017.0
+      ],
+      "target_levels": [
+        35,
+        46
+      ],
+      "target_hp": 2800,
+      "pull_delta": 2,
+      "ambush_delta": 2,
+      "ambush_hp": 2800,
+      "loot_budget_s": 2.2
     },
     "tanaris-40-43": {
       "route": "tanaris_40_43_loop_v1.json",
       "zone": "tanaris",
-      "insert_after": {"29": [-7522.6, -3698.2, 10.6]},
-      "target_levels": [38, 45], "target_hp": 2600, "pull_delta": 3,
-      "ambush_delta": 4, "ambush_hp": 3200, "loot_budget_s": 1.4
+      "insert_after": {
+        "29": [
+          -7522.6,
+          -3698.2,
+          10.6
+        ]
+      },
+      "target_levels": [
+        38,
+        45
+      ],
+      "target_hp": 2600,
+      "pull_delta": 3,
+      "ambush_delta": 4,
+      "ambush_hp": 3200,
+      "loot_budget_s": 1.4
     },
     "tanaris-43-46": {
       "route": "tanaris_43_46_user_new_v1.json",
       "zone": "tanaris",
-      "target_levels": [41, 49], "target_hp": 3400, "pull_delta": 2,
-      "ambush_delta": 4, "ambush_hp": 3200, "loot_budget_s": 1.4
+      "target_levels": [
+        41,
+        49
+      ],
+      "target_hp": 3400,
+      "pull_delta": 2,
+      "ambush_delta": 4,
+      "ambush_hp": 3200,
+      "loot_budget_s": 1.4
     },
     "tanaris-47-49": {
       "route": "tanaris_46_50_loop_v1.json",
       "withheld_route": "tanaris_46_50_user_new_v1.json",
       "zone": "tanaris",
-      "target_levels": [44, 51], "target_hp": 3600, "pull_delta": 4,
-      "ambush_delta": 4, "ambush_hp": 3600, "loot_budget_s": 1.4
+      "target_levels": [
+        44,
+        51
+      ],
+      "target_hp": 3600,
+      "pull_delta": 4,
+      "ambush_delta": 4,
+      "ambush_hp": 3600,
+      "loot_budget_s": 1.4
     },
     "winterspring-fs-1": {
       "route": "winterspring_fs_patrol1_draft_v1.json",
@@ -602,13 +1103,41 @@
       "slow_push_step_s": 7.5,
       "slow_push_close_in_s": 1.05,
       "skip_arrival_settle": true,
-      "target_levels": [54, 60], "target_hp": 5600, "pull_delta": 2,
-      "ambush_delta": 4, "ambush_hp": 5600, "loot_budget_s": 1.4,
-      "rest_hp_pct": 78, "rest_mana_pct": 52,
-      "hazard_durations_s": [35, 60, 90], "hazard_radii_yd": [18, 22, 26],
-      "severe_hazard_durations_s": [300, 420, 600], "severe_hazard_radii_yd": [36, 40, 44],
+      "target_levels": [
+        54,
+        60
+      ],
+      "target_hp": 5600,
+      "pull_delta": 2,
+      "ambush_delta": 4,
+      "ambush_hp": 5600,
+      "loot_budget_s": 1.4,
+      "rest_hp_pct": 78,
+      "rest_mana_pct": 52,
+      "hazard_durations_s": [
+        35,
+        60,
+        90
+      ],
+      "hazard_radii_yd": [
+        18,
+        22,
+        26
+      ],
+      "severe_hazard_durations_s": [
+        300,
+        420,
+        600
+      ],
+      "severe_hazard_radii_yd": [
+        36,
+        40,
+        44
+      ],
       "retreat_reattach_dist_yd": 30.0,
-      "fight_budget_s": 32, "point_retreat": false, "sync_mana_gem": true
+      "fight_budget_s": 32,
+      "point_retreat": false,
+      "sync_mana_gem": true
     },
     "winterspring-fs-58": {
       "route": "winterspring_fs_patrol58_draft_v1.json",
@@ -635,13 +1164,175 @@
       "slow_push_step_s": 7.5,
       "slow_push_close_in_s": 1.05,
       "skip_arrival_settle": true,
-      "target_levels": [54, 60], "target_hp": 5600, "pull_delta": 2,
-      "ambush_delta": 4, "ambush_hp": 5600, "loot_budget_s": 1.4,
-      "rest_hp_pct": 78, "rest_mana_pct": 52,
-      "hazard_durations_s": [35, 60, 90], "hazard_radii_yd": [18, 22, 26],
-      "severe_hazard_durations_s": [300, 420, 600], "severe_hazard_radii_yd": [36, 40, 44],
+      "target_levels": [
+        54,
+        60
+      ],
+      "target_hp": 5600,
+      "pull_delta": 2,
+      "ambush_delta": 4,
+      "ambush_hp": 5600,
+      "loot_budget_s": 1.4,
+      "rest_hp_pct": 78,
+      "rest_mana_pct": 52,
+      "hazard_durations_s": [
+        35,
+        60,
+        90
+      ],
+      "hazard_radii_yd": [
+        18,
+        22,
+        26
+      ],
+      "severe_hazard_durations_s": [
+        300,
+        420,
+        600
+      ],
+      "severe_hazard_radii_yd": [
+        36,
+        40,
+        44
+      ],
       "retreat_reattach_dist_yd": 30.0,
-      "fight_budget_s": 32, "point_retreat": false, "sync_mana_gem": true
+      "fight_budget_s": 32,
+      "point_retreat": false,
+      "sync_mana_gem": true
+    },
+    "wetlands-greenbelt": {
+      "route": "wetlands_greenbelt_lv24_26_v1.json",
+      "zone": "wetlands",
+      "max_slope_deg": 44.0,
+      "escape_world_xy": [
+        -3531.6,
+        -1390.4
+      ],
+      "escape_continue_world_xy": [
+        -3481.9,
+        -1431.7
+      ],
+      "prefer_explicit_escape_anchor": true,
+      "danger_exclusion_boxes_world": [
+        [
+          -3939.5,
+          -3250.4,
+          -1274.6,
+          -750.0
+        ],
+        [
+          -3426.8,
+          -3360.7,
+          -1365.5,
+          -1291.1
+        ],
+        [
+          -3856.8,
+          -3278.0,
+          -2250.5,
+          -1642.6
+        ],
+        [
+          -3294.5,
+          -3085.0,
+          -1878.3,
+          -1009.9
+        ],
+        [
+          -4050.0,
+          -3818.2,
+          -1800.0,
+          -1000.0
+        ]
+      ],
+      "disable_chase": true,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "target_levels": [
+        22,
+        26
+      ],
+      "target_hp": 1200,
+      "pull_delta": 2,
+      "ambush_delta": 2,
+      "ambush_hp": 1400,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 70,
+      "rest_mana_pct": 35,
+      "rest_min_mana": 140,
+      "fight_budget_s": 28,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "ice_barrier_key": "none",
+        "cone_of_cold_key": "none",
+        "mana_gem_key": "none",
+        "conjure_mana_gem_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": true,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": true,
+      "escape_paths": [
+        {
+          "name": "greenbelt_dry_spine_south_to_center",
+          "waypoints_world": [
+            [
+              -3687.01,
+              -1317.57,
+              12.47
+            ],
+            [
+              -3630.78,
+              -1349.0,
+              10.86
+            ],
+            [
+              -3596.05,
+              -1384.98,
+              10.78
+            ],
+            [
+              -3531.55,
+              -1390.35,
+              9.72
+            ],
+            [
+              -3494.9,
+              -1442.05,
+              9.57
+            ]
+          ]
+        },
+        {
+          "name": "greenbelt_dry_spine_north_to_center",
+          "waypoints_world": [
+            [
+              -3349.64,
+              -1489.6,
+              11.48
+            ],
+            [
+              -3432.33,
+              -1423.44,
+              9.92
+            ],
+            [
+              -3494.9,
+              -1442.05,
+              9.57
+            ],
+            [
+              -3531.55,
+              -1390.35,
+              9.72
+            ]
+          ]
+        }
+      ]
     }
   }
 }

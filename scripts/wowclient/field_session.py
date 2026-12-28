@@ -11,7 +11,7 @@ from .combat import BlinkTracker, NovaTracker, _normalize_escape_paths_world
 from .config import BotPolicyConfig, CombatKiteConfig, RestPolicyConfig, RetreatPolicyConfig
 from .constants import (
     HASH_ZONE_DUSKWOOD, HASH_ZONE_DUSTWALLOW, HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_TANARIS, HASH_ZONE_WESTERN_PLAGUELANDS, HASH_ZONE_WESTFALL, HASH_ZONE_WETLANDS, HASH_ZONE_WINTERSPRING,
-    load_live_action_bar_config, parse_key_spec,
+    load_live_action_bar_config, load_live_wand_finisher_config, parse_key_spec,
     world_to_zone_norm, yards_to_norm_radius, zone_map_id, zone_norm_to_world, zone_xy_ratio,
 )
 from .nav3d import (
@@ -19,6 +19,7 @@ from .nav3d import (
     path_exclusion_hits, path_length_2d, validate_execution_path,
 )
 from .navigation import ClearedTrail, heading_to, world_dist, xy
+from .parity_gate import validate_field_session_parity
 from .patrol import (
     PatrolConfig, _segment_hits_exclusion_boxes, dynamic_hazards_to_nav3d_exclusions,
     load_strategic_exclusion_boxes, make_box_bounds, point_in_any_hazard, prune_dynamic_hazards, run_patrol,
@@ -33,7 +34,7 @@ from .targeting import TargetPolicy
 
 ROUTES = Path(__file__).with_name('routes')
 FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21', 'duskwood-21-25',
-                  'wetlands-25-28', 'wetlands-28-31', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
+                  'wetlands-greenbelt', 'wetlands-25-28', 'wetlands-28-31', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
                   'wpl-sorrowhill2', 'wpl-sorrowhill3', 'wpl-sorrowhill-road', 'wpl-54-56',
                   'wpl-54-56-new2', 'winterspring-fs-1', 'winterspring-fs-58')
 MAX_SLOPE = 44.0
@@ -44,6 +45,285 @@ ROUTE_STALL_EXCLUSION_TTL_S = 45.0
 MAX_SAME_SPOT_ROUTE_STALLS = 3
 UNSAFE_LEG_SAME_SPOT_YD = 2.5
 MAX_SAME_SPOT_UNSAFE_LEGS = 3
+GRAVEYARD_EXIT_RING_RADII_YD = (8.0, 14.0, 20.0, 26.0)
+GRAVEYARD_EXIT_RING_ANGLES = 12
+GRAVEYARD_EXIT_STANDOFF_YD = 30.0
+HR028_DEATH_WINDOW_S = 900.0
+HR028_MAX_DEATHS_IN_WINDOW = 2
+HR028_MAX_HEALTH_DROP_RATIO = 0.18
+
+
+class DurabilityDeathCircuitBreaker:
+    """HR-028 durability / death-loop circuit breaker for field sessions.
+
+    Trips with ``'death_loop_repair_required'`` when EITHER:
+      - ``>= max_deaths_in_window`` (default 2) deaths occur within a rolling
+        ``death_window_s`` (default 900s = 15 min) window; OR
+      - alive ``max_health`` drops by ``>= max_health_drop_ratio`` (default 18%)
+        below the baseline ``max_health`` observed at session start (broken/red gear).
+    """
+
+    def __init__(
+        self,
+        *,
+        death_window_s=HR028_DEATH_WINDOW_S,
+        max_deaths_in_window=HR028_MAX_DEATHS_IN_WINDOW,
+        max_health_drop_ratio=HR028_MAX_HEALTH_DROP_RATIO,
+    ):
+        self.death_window_s = max(1.0, float(death_window_s))
+        self.max_deaths_in_window = max(1, int(max_deaths_in_window))
+        self.max_health_drop_ratio = max(0.01, min(0.95, float(max_health_drop_ratio)))
+        self.death_timestamps = []
+        self.baseline_max_health = None
+        self.last_max_health = None
+        self.tripped_reason = None
+        self.tripped_detail = None
+
+    def observe_alive_state(self, state, now):
+        """Record an alive telemetry frame and check for gear-broken max_health drop."""
+        if not isinstance(state, dict) or state.get('dead'):
+            return self.tripped_reason
+        raw_max_hp = state.get('max_health')
+        if not isinstance(raw_max_hp, (int, float)) or isinstance(raw_max_hp, bool):
+            return self.tripped_reason
+        cur_max_hp = int(raw_max_hp)
+        if cur_max_hp <= 1:
+            return self.tripped_reason
+        self.last_max_health = cur_max_hp
+        if self.baseline_max_health is None:
+            self.baseline_max_health = cur_max_hp
+            return self.tripped_reason
+        drop_ratio = (self.baseline_max_health - cur_max_hp) / float(self.baseline_max_health)
+        if drop_ratio >= self.max_health_drop_ratio:
+            self.tripped_reason = 'death_loop_repair_required'
+            self.tripped_detail = dict(
+                trigger='max_health_drop',
+                baseline_max_health=self.baseline_max_health,
+                current_max_health=cur_max_hp,
+                drop_pct=round(drop_ratio * 100.0, 2),
+                threshold_pct=round(self.max_health_drop_ratio * 100.0, 1),
+                at=round(float(now), 2),
+            )
+            return self.tripped_reason
+        return self.tripped_reason
+
+    def record_death(self, now):
+        """Record a death timestamp and trip if rolling 15-min window hits limit."""
+        ts = float(now)
+        cutoff = ts - self.death_window_s
+        self.death_timestamps = [t for t in self.death_timestamps if t >= cutoff]
+        self.death_timestamps.append(ts)
+        if len(self.death_timestamps) >= self.max_deaths_in_window:
+            self.tripped_reason = 'death_loop_repair_required'
+            self.tripped_detail = dict(
+                trigger='death_loop_window',
+                deaths_in_window=len(self.death_timestamps),
+                max_deaths_in_window=self.max_deaths_in_window,
+                window_s=self.death_window_s,
+                death_timestamps=[round(t, 2) for t in self.death_timestamps],
+                at=round(ts, 2),
+            )
+            return self.tripped_reason
+        return self.tripped_reason
+
+    def snapshot(self):
+        return dict(
+            tripped=self.tripped_reason is not None,
+            reason=self.tripped_reason,
+            detail=dict(self.tripped_detail) if isinstance(self.tripped_detail, dict) else None,
+            baseline_max_health=self.baseline_max_health,
+            last_max_health=self.last_max_health,
+            recent_deaths=len(self.death_timestamps),
+            death_window_s=self.death_window_s,
+            max_deaths_in_window=self.max_deaths_in_window,
+            max_health_drop_pct=round(self.max_health_drop_ratio * 100.0, 1),
+        )
+
+
+def _find_graveyard_exit_3d_path(
+    start_norm,
+    goal_norm,
+    *,
+    zone,
+    nav,
+    map_id=None,
+    max_slope_deg=MAX_SLOPE,
+    planned_leg_fn=None,
+    segment_allowed_fn=None,
+    exclusions=(),
+    radii_yd=GRAVEYARD_EXIT_RING_RADII_YD,
+    num_angles=GRAVEYARD_EXIT_RING_ANGLES,
+    standoff_yd=GRAVEYARD_EXIT_STANDOFF_YD,
+    budget_s=5.0,
+    meta_out=None,
+):
+    """Sample concentric rings around a fenced graveyard ghost spawn to find a valid 3D path.
+
+    Strictly honors HR-021 (ZERO silent 2D straight-line fallback):
+      - Every candidate point on rings (radii 8, 14, 20, 26 yd x 12 angles) must have
+        either a 3D Detour lead-in OR a terrain-verified low-slope Z lead-in
+        (``estimate_ground_z`` + bidirectional ``compute_max_uphill_slope <= max_slope_deg``),
+        AND a valid 3D Detour path from the ring exit point to within ``standoff_yd``
+        (default 30 yd resurrect popup range) of the corpse.
+    """
+    if nav is None or not start_norm or not goal_norm:
+        return (), 'no_graveyard_exit_3d_path'
+    eff_map_id = zone_map_id(zone) if map_id is None else int(map_id)
+    ratio = zone_xy_ratio(zone)
+    eff_slope = float(max_slope_deg)
+    start_w = zone_norm_to_world(*start_norm, zone)
+    goal_w = zone_norm_to_world(*goal_norm, zone)
+    if not (all(math.isfinite(v) for v in start_w) and all(math.isfinite(v) for v in goal_w)):
+        return (), 'no_graveyard_exit_3d_path'
+
+    tol_start = yards_to_norm_radius(2.5, zone)
+    tol_goal_strict = yards_to_norm_radius(2.5, zone)
+    tol_standoff = yards_to_norm_radius(float(standoff_yd), zone)
+    dedup_tol = yards_to_norm_radius(1.5, zone)
+    deadline_mono = time.monotonic() + max(0.5, float(budget_s))
+
+    def _seg_ok(a_n, b_n):
+        if segment_allowed_fn is None:
+            return True
+        return bool(segment_allowed_fn(a_n, b_n))
+
+    def _query_nav_norm(a_n, b_n, *, end_tol):
+        if not hasattr(nav, 'plan_path_norm'):
+            return (), None
+        try:
+            res = nav.plan_path_norm(
+                a_n,
+                b_n,
+                zone,
+                max_slope_deg=eff_slope,
+                epsilon_yd=2.0,
+                allow_lateral_bypass=True,
+                extra_exclusions=list(exclusions) if exclusions else None,
+            )
+        except TypeError:
+            res = nav.plan_path_norm(a_n, b_n, zone, max_slope_deg=eff_slope)
+        if not isinstance(res, dict):
+            return (), None
+        pts = executable_waypoints(res)
+        wps_norm = res.get('waypoints_norm') or ()
+        if (
+            pts
+            and wps_norm
+            and world_dist(wps_norm[0], a_n, ratio) <= tol_start
+            and world_dist(pts[-1], b_n, ratio) <= end_tol
+            and all(_seg_ok(a, b) for a, b in zip((a_n,) + pts[:-1], pts))
+        ):
+            return tuple(pts), 'ok'
+        return (), res.get('reason')
+
+    def _plan_3d_tail(cand_n, cand_w):
+        # Single 3D Detour query accepting either exact corpse arrival or <= 30 yd resurrect standoff.
+        pts, tail_reason = _query_nav_norm(cand_n, goal_norm, end_tol=tol_standoff)
+        if pts:
+            return pts, 'detour3d_standoff'
+        if planned_leg_fn is not None and not hasattr(nav, 'plan_path_norm'):
+            pts, _ = planned_leg_fn(cand_n, goal_norm)
+            if pts:
+                return tuple(pts), 'planned_leg_direct'
+        # Only try explicit 24 yd standoff point when direct query was blocked by corpse endpoint
+        # (not when cand itself is disconnected from the target region).
+        if tail_reason not in ('no_path', None):
+            seg_d = math.hypot(goal_w[0] - cand_w[0], goal_w[1] - cand_w[1])
+            if seg_d > 26.0 and 24.0 <= float(standoff_yd):
+                ux = (cand_w[0] - goal_w[0]) / seg_d
+                uy = (cand_w[1] - goal_w[1]) / seg_d
+                so_norm = world_to_zone_norm(goal_w[0] + ux * 24.0, goal_w[1] + uy * 24.0, zone)
+                so_pts, _ = _query_nav_norm(cand_n, so_norm, end_tol=tol_goal_strict)
+                if so_pts and world_dist(so_pts[-1], goal_norm, ratio) <= tol_standoff:
+                    return so_pts, 'detour3d_standoff_24yd'
+        return (), None
+
+    def _verify_lead_in(cand_n, cand_w, radius_yd):
+        # Fast terrain-verified low-slope lead-in check (strictly requires finite ground Z at
+        # every sample AND bidirectional slope <= max_slope_deg — zero silent 2D fallback).
+        est_z = getattr(nav, 'estimate_ground_z', None)
+        if callable(est_z) and _seg_ok(start_norm, cand_n):
+            n_steps = max(3, int(math.ceil(float(radius_yd) / 4.0)) + 1)
+            lead_xyz = []
+            z_ok = True
+            for si in range(n_steps):
+                frac = si / float(n_steps - 1)
+                px = start_w[0] + (cand_w[0] - start_w[0]) * frac
+                py = start_w[1] + (cand_w[1] - start_w[1]) * frac
+                try:
+                    pz = est_z(px, py, map_id=eff_map_id)
+                except TypeError:
+                    pz = est_z(px, py)
+                if pz is None or not math.isfinite(float(pz)):
+                    z_ok = False
+                    break
+                lead_xyz.append((px, py, float(pz)))
+            if z_ok:
+                max_ang, bad_edges = compute_max_uphill_slope(
+                    lead_xyz, max_slope_deg=eff_slope, bidirectional=True
+                )
+                if not bad_edges and max_ang <= eff_slope:
+                    return (cand_n,), 'low_slope_z_lead_in'
+
+        # Fallback to genuine 3D Detour lead-in when start IS on navmesh (e.g. winding gate).
+        lpts, _ = _query_nav_norm(start_norm, cand_n, end_tol=tol_goal_strict)
+        if lpts:
+            return lpts, 'detour3d_lead_in'
+        if planned_leg_fn is not None and not hasattr(nav, 'plan_path_norm'):
+            lpts, _ = planned_leg_fn(start_norm, cand_n)
+            if lpts:
+                return tuple(lpts), 'detour3d_lead_in'
+        return (), None
+
+    base_angle = math.atan2(goal_w[1] - start_w[1], goal_w[0] - start_w[0])
+    step_deg = 360.0 / max(1, int(num_angles))
+    ordered_deg = [0.0]
+    for k in range(1, int(num_angles)):
+        if k % 2 == 1:
+            d = ((k + 1) // 2) * step_deg
+        else:
+            d = -(k // 2) * step_deg
+        if abs(d) <= 180.0 + 1e-6 and all(abs(((d - prev + 180.0) % 360.0) - 180.0) > 1e-3 for prev in ordered_deg):
+            ordered_deg.append(d)
+
+    for radius_yd in radii_yd:
+        r = float(radius_yd)
+        if r <= 0.0:
+            continue
+        for deg in ordered_deg:
+            if time.monotonic() >= deadline_mono:
+                return (), 'no_graveyard_exit_3d_path'
+            theta = base_angle + math.radians(deg)
+            cand_w = (start_w[0] + r * math.cos(theta), start_w[1] + r * math.sin(theta))
+            cand_n = world_to_zone_norm(cand_w[0], cand_w[1], zone)
+            if not _seg_ok(start_norm, cand_n):
+                continue
+            lead_pts, lead_kind = _verify_lead_in(cand_n, cand_w, r)
+            if not lead_pts:
+                continue
+            tail_pts, tail_kind = _plan_3d_tail(cand_n, cand_w)
+            if not tail_pts:
+                continue
+            combined = list(lead_pts)
+            for pt in tail_pts:
+                if not combined or world_dist(combined[-1], pt, ratio) > dedup_tol:
+                    combined.append(pt)
+            if not combined:
+                continue
+            if isinstance(meta_out, dict):
+                meta_out.update(
+                    radius_yd=round(r, 2),
+                    angle_deg=round(deg, 1),
+                    lead_kind=lead_kind,
+                    tail_kind=tail_kind,
+                    cand_world=[round(cand_w[0], 2), round(cand_w[1], 2)],
+                    start_world=[round(start_w[0], 2), round(start_w[1], 2)],
+                    goal_world=[round(goal_w[0], 2), round(goal_w[1], 2)],
+                    waypoints_count=len(combined),
+                )
+            return tuple(combined), 'ok'
+
+    return (), 'no_graveyard_exit_3d_path'
 
 
 def executable_waypoints(plan):
@@ -899,7 +1179,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                       after='logout', selection_reference=None, guard_duration_s=120.0,
                       navigator=None, recovery_only=False, start_at_origin=False,
                       three_add_nova_kill_one_then_retreat=None,
-                      atlas_reporter=None, armor_mode=None):
+                      atlas_reporter=None, armor_mode=None,
+                      enforce_parity_gate=True, allow_keyboard_turn=False):
     """Bounded same-map connector, patrol, at most one corpse recovery and safe finish."""
     zone = profile['zone_hash']
     map_id = zone_map_id(zone)
@@ -922,6 +1203,18 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
     if armor_mode is not None:
         bar_overrides['armor_mode'] = str(armor_mode)
     bar = load_live_action_bar_config(**bar_overrides)
+    wand_overrides = {}
+    if isinstance(profile.get('wand_finisher'), dict):
+        wand_overrides.update(profile['wand_finisher'])
+    if 'wand_finisher_enabled' in profile and profile['wand_finisher_enabled'] is not None:
+        wand_overrides['enabled'] = bool(profile['wand_finisher_enabled'])
+    wand_cfg = load_live_wand_finisher_config(**wand_overrides) if wand_overrides else None
+    parity_result = validate_field_session_parity(
+        profile,
+        action_bar=bar,
+        allow_keyboard_turn=bool(allow_keyboard_turn),
+    )
+    durability_guard = DurabilityDeathCircuitBreaker()
     trail = PointRetreatTrail() if profile.get('point_retreat') else ClearedTrail()
     hazards = []
     stall_exclusions = []
@@ -973,6 +1266,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
     marched = []
     report = dict(profile=profile['name'], route=profile['route'], task_result='not_started',
                   three_add_nova_kill_one_then_retreat=three_add_enabled,
+                  parity_gate=parity_result,
+                  durability_guard=durability_guard.snapshot(),
                   approach=[], patrol=[], recovery=None, safety=None, safe_terminal=False)
     if profile.get('withheld_route'):
         report.update(withheld_route=profile['withheld_route'], withheld_validation=profile['withheld_validation'])
@@ -1351,11 +1646,34 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         ))
         return pts, 'ok'
 
+    def _try_graveyard_exit_3d(start, goal):
+        gy_meta = {}
+        eff_slope = float(profile.get('max_slope_deg', MAX_SLOPE))
+        pts, why = _find_graveyard_exit_3d_path(
+            start,
+            goal,
+            zone=zone,
+            nav=nav,
+            map_id=map_id,
+            max_slope_deg=eff_slope,
+            planned_leg_fn=lambda a, b: planned_leg(a, b, ghost=True),
+            segment_allowed_fn=lambda a, b: segment_allowed(a, b, ghost=True),
+            exclusions=_active_stall_exclusions(),
+            meta_out=gy_meta,
+        )
+        if pts:
+            report.setdefault('graveyard_exit_3d', []).append(gy_meta)
+        return pts, why
+
     def connector(start, goal, *, corpse=False, require_origin=False, prefer_goal=False, bypass=False):
         if not anchors:
             pts, why = planned_leg(start, goal, ghost=corpse, bypass=bypass)
             if pts:
                 return pts, why
+            if corpse:
+                gy_pts, gy_why = _try_graveyard_exit_3d(start, goal)
+                if gy_pts:
+                    return gy_pts, gy_why
             if not corpse and prefer_goal and hazards and not bypass:
                 pts, why = planned_leg(start, goal, bypass=True)
                 if pts:
@@ -1495,9 +1813,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             if direct_c:
                 return direct_c, direct_why
         if not pts:
-            return _multihop_rejoin_fallback(
+            mh_pts, mh_why = _multihop_rejoin_fallback(
                 start, goal, corpse=corpse, require_origin=require_origin, fallback_why=why,
             )
+            if mh_pts:
+                return mh_pts, mh_why
+            if corpse:
+                gy_pts, gy_why = _try_graveyard_exit_3d(start, goal)
+                if gy_pts:
+                    return gy_pts, gy_why
+            return mh_pts, mh_why
         return pts, why
 
     def config(points, bounds, *, laps, approach=False, route_leg_allowed=None, arrival_radius=None):
@@ -1525,6 +1850,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             route_leg_replan=lambda a, b: planned_leg(a, b, bypass=True)[0],
             arrival_radius=eff_arrival_radius,
             walk_y_rate=7 * yards_to_norm_radius(1, zone), action_bar=bar,
+            wand_finisher_config=wand_cfg,
             enable_loot=True, loot_budget_s=profile['loot_budget_s'], skip_loot_when_bags_full=True,
             use_consumables=True, enable_nameplate_scan=True,
             nameplate_scan_interval_s=0.25 if slow_push else PatrolConfig.nameplate_scan_interval_s,
@@ -1601,6 +1927,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
 
     def task():
         nonlocal active_bounds, marched
+        if enforce_parity_gate and not parity_result['ok']:
+            return 'parity_gate_failed'
         entry_info = (runtime.report.get('enter') if isinstance(getattr(runtime, 'report', None), dict) else None)
         entry_state = entry_info.get('state') if isinstance(entry_info, dict) else None
         initial_prev_hp = entry_state.get('health') if isinstance(entry_state, dict) else None
@@ -1608,6 +1936,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         # HR-005: First-frame combat self-defense BEFORE any 3D path planning, nav check, conjuring, or rest.
         if runtime.running and runtime.clock() < deadline:
             initial_state = runtime.wait_ready(allow_ui_open=True)
+            if not initial_state.get('dead'):
+                durability_guard.observe_alive_state(initial_state, runtime.clock())
+                report['durability_guard'] = durability_guard.snapshot()
             if not initial_state.get('dead') and is_under_attack(initial_state, prev_hp=initial_prev_hp):
                 guard_rec = finish('guard', transition=True)
                 report['initial_combat_guard'] = guard_rec
@@ -1821,6 +2152,10 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             if state.get('dead'):
                 if recovery_count >= max_recoveries:
                     return 'recovery_limit'
+                hr028_death_trip = durability_guard.record_death(runtime.clock())
+                report['durability_guard'] = durability_guard.snapshot()
+                if hr028_death_trip is not None and not recovery_only:
+                    return hr028_death_trip
                 recovery_count += 1
                 report['recovery'] = {}
                 report.setdefault('recoveries', []).append(report['recovery'])
@@ -2005,6 +2340,10 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 continue
             if recovery_only:
                 return 'recovery_completed'
+            hr028_hp_trip = durability_guard.observe_alive_state(state, runtime.clock())
+            report['durability_guard'] = durability_guard.snapshot()
+            if hr028_hp_trip is not None:
+                return hr028_hp_trip
             if is_under_attack(state):
                 report['transition_guard'] = finish('guard', transition=True)
                 if report['transition_guard'].get('result') == 'player_dead':
@@ -2446,6 +2785,12 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 trail.prefer_point = True
             active_bounds = make_box_bounds(field_box, zone_hash=zone, allowed_subzones=None, exclusion_boxes=boxes)
             result = patrol(route[idx:] + route[:idx], field_box, max_laps)
+            pat_final = result.get('final') if isinstance(result, dict) else None
+            if isinstance(pat_final, dict) and not pat_final.get('dead'):
+                hr028_pat_trip = durability_guard.observe_alive_state(pat_final, runtime.clock())
+                report['durability_guard'] = durability_guard.snapshot()
+                if hr028_pat_trip is not None:
+                    return hr028_pat_trip
             if result['result'] == 'retreat_reattach_required':
                 _clear_route_stall_state()
                 force_bypass_approach = False
@@ -2530,6 +2875,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
     except (RuntimeError, ValueError) as exc:
         report.update(task_result='task_error', error=str(exc))
     finally:
+        report['durability_guard'] = durability_guard.snapshot()
         if eff_atlas_reporter is not None and hasattr(eff_atlas_reporter, 'stats'):
             report['atlas_hazards'] = eff_atlas_reporter.stats()
         try:

@@ -16019,7 +16019,8 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
     def test_compute_next_talent_allocations_lv24_and_tier4_unlock(self):
         from wowclient.talents import compute_next_talent_allocations
 
-        # Lv24 with 11 spent -> exact 4 remaining points: Precision 3/3 + Permafrost 3/3
+        # Lv24 with 11 spent (ImpFB 5 + Frostbite 3 + Precision 2 + Icy Veins 1)
+        # -> exact 4 remaining points: Precision 3/3 (Lv21) + Piercing Ice 3/3 (Lv22-24)
         alloc24 = compute_next_talent_allocations(
             current_spell_ids=[12472, 12497, 16766, 29439],
             level=24,
@@ -16029,9 +16030,9 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
             [(a['talent_name'], a['from_rank'], a['to_rank'], a['expected_spell_id']) for a in alloc24],
             [
                 ('Precision', 2, 3, 29440),
-                ('Permafrost', 0, 1, 11175),
-                ('Permafrost', 1, 2, 12569),
-                ('Permafrost', 2, 3, 12571),
+                ('Piercing Ice', 0, 1, 11151),
+                ('Piercing Ice', 1, 2, 12952),
+                ('Piercing Ice', 2, 3, 12953),
             ],
         )
 
@@ -16042,18 +16043,18 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
             max_points=2,
         )
         self.assertEqual(len(alloc_cap), 2)
-        self.assertEqual([a['talent_name'] for a in alloc_cap], ['Precision', 'Permafrost'])
+        self.assertEqual([a['talent_name'] for a in alloc_cap], ['Precision', 'Piercing Ice'])
 
-        # Current talent profile prioritizes Ice Shards at Lv25-26.
+        # Lv25-26 after Precision 3/3 + Piercing Ice 3/3 prioritizes Permafrost.
         alloc26 = compute_next_talent_allocations(
-            current_spell_ids=[12472, 12497, 16766, 29440, 12571],
+            current_spell_ids=[12472, 12497, 16766, 29440, 12953],
             level=26,
         )
         self.assertEqual(
             [(a['talent_name'], a['to_rank'], a['button_name']) for a in alloc26],
             [
-                ('Ice Shards', 1, 'PlayerTalentFrameTalent4'),
-                ('Ice Shards', 2, 'PlayerTalentFrameTalent4'),
+                ('Permafrost', 1, 'PlayerTalentFrameTalent7'),
+                ('Permafrost', 2, 'PlayerTalentFrameTalent7'),
             ],
         )
 
@@ -16125,9 +16126,9 @@ class Lv23FiveTargetedImprovementsTests(unittest.TestCase):
         self.assertEqual(clicked, [
             'PlayerTalentFrameTab3',
             'PlayerTalentFrameTalent6',
-            'PlayerTalentFrameTalent7',
-            'PlayerTalentFrameTalent7',
-            'PlayerTalentFrameTalent7',
+            'PlayerTalentFrameTalent8',
+            'PlayerTalentFrameTalent8',
+            'PlayerTalentFrameTalent8',
             'PlayerTalentFrameCloseButton',
         ])
 
@@ -17682,7 +17683,8 @@ class WalkRouteGuardedDunAlgazFixesTests(unittest.TestCase):
             # (detour_strafe, max_step_s, exp_step, exp_continuous, exp_steer)
             (False, 0.85, 0.85, False, False),
             (False, 1.80, 1.80, False, False),
-            (True, 0.85, 0.85, False, False),
+            # HR-021: outdoor (detour_strafe=True) never silently disables continuous_run/steer
+            (True, 0.85, 2.50, True, True),
             (True, 1.25, 2.50, True, True),
         ]
         for detour_strafe, max_step_s, exp_step, exp_continuous, exp_steer in cases:

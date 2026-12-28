@@ -253,7 +253,9 @@ class ClientRuntime:
                  mutex=None, status_dir=None, port=None,
                  clock=time.monotonic, sleep=time.sleep,
                  allow_live_window_ops=False, hwnd=0,
-                 auto_dismiss_ui=False):
+                 auto_dismiss_ui=False,
+                 restore_foreground=False,
+                 restore_foreground_fn=None):
         self.run_name = run_name
         self.io = OwnerIO(run_dir)
         self.status_io = OwnerIO(status_dir) if status_dir else None
@@ -264,6 +266,9 @@ class ClientRuntime:
         self.sleep = sleep
         self.allow_live_window_ops = allow_live_window_ops
         self.hwnd = hwnd
+        self.restore_foreground = bool(restore_foreground)
+        self._restore_foreground_fn = restore_foreground_fn
+        self._last_fg_restore_mono = -1e9
 
         self.started = clock()
         self.started_wall = time.time()
@@ -371,6 +376,8 @@ class ClientRuntime:
                 allow_live_window_ops=True,
                 hwnd=hwnd,
                 auto_dismiss_ui=True,
+                restore_foreground=bool(restore_foreground),
+                restore_foreground_fn=(lambda: d.restore_foreground(hwnd)) if restore_foreground else None,
             )
             io_holder.append(runtime.io)
             return runtime
@@ -425,6 +432,33 @@ class ClientRuntime:
         self.report['phase'] = name
         self.io.event(name, 'transition')
 
+    def maybe_restore_foreground(self, disp=None):
+        """Restore Wow.exe to foreground when an external popup steals focus (throttled)."""
+        if not (self.restore_foreground and callable(self._restore_foreground_fn)) or self.handed_off:
+            return False
+        now = self.clock()
+        if (now - self._last_fg_restore_mono) < 1.5:
+            return False
+        info = disp if isinstance(disp, dict) else self.telemetry.display_check()
+        if info.get('ready'):
+            return True
+        game = info.get('game') if isinstance(info.get('game'), dict) else {}
+        if game and (not game.get('visible', True) or game.get('iconic', False)):
+            return False
+        self._last_fg_restore_mono = now
+        try:
+            self._restore_foreground_fn()
+            self.sleep(0.08)
+            rechk = self.telemetry.display_check()
+            if rechk.get('ready'):
+                self.report.setdefault('alerts', []).append(
+                    dict(kind='foreground_auto_restored', at=round(self.clock() - self.started, 2))
+                )
+                return True
+        except Exception:
+            pass
+        return False
+
     def can_send_input(self, *, require_fresh=True):
         if self.handed_off or self.command == 'force_stop':
             return False
@@ -432,8 +466,10 @@ class ClientRuntime:
             latest = self.latest
             if not (latest and not latest.get('dead') and latest.get('combat')):
                 return False
-        if not self.telemetry.display_check()['ready']:
-            return False
+        disp = self.telemetry.display_check()
+        if not disp['ready']:
+            if not self.maybe_restore_foreground(disp):
+                return False
         if require_fresh and not self.telemetry.is_fresh():
             return False
         return True
@@ -526,8 +562,12 @@ class ClientRuntime:
             try:
                 return self.read(allow_ui_open=allow_ui_open)
             except RuntimeError as exc:
-                if str(exc) == 'capture interrupted' and self.telemetry.display_check()['ready']:
-                    if not nudged[0]:
+                if str(exc) == 'capture interrupted':
+                    disp = self.telemetry.display_check()
+                    if not disp['ready']:
+                        if self.maybe_restore_foreground(disp):
+                            return self.read(allow_ui_open=allow_ui_open)
+                    elif not nudged[0]:
                         nudged[0] = True
                         self.input_backend.move_mouse_rel(0, 220)
                         self.sleep(0.08)

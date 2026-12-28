@@ -1094,6 +1094,7 @@ class PatrolConfig:
     facing_offsets: tuple = OPPOSITE_THEN_SIDES
     target_policy: TargetPolicy = field(default_factory=TargetPolicy)
     action_bar: ActionBarConfig = field(default_factory=ActionBarConfig)
+    wand_finisher_config: object = None
     policy_config: BotPolicyConfig = field(default_factory=BotPolicyConfig)
     blacklist_ttl_s: float = 25.0
     return_to_field_radius: float = 0.055
@@ -2798,6 +2799,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             nav3d=cfg.nav3d,
             retreat_goal_world=retreat_goal_world,
             escape_paths=escape_paths,
+            wand_finisher_config=cfg.wand_finisher_config,
             budget_s=(22.0 if source in ('patrol_second_add_kite', 'patrol_ambush_second_add_kite') else None),
             clock=runtime.clock,
             sleep=runtime.sleep,
@@ -3243,6 +3245,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             retreat_config=policy_cfg.retreat,
             session_cooldowns=session_cooldowns,
             recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
+            wand_finisher_config=cfg.wand_finisher_config,
             clock=runtime.clock,
             sleep=runtime.sleep,
             lease_type=lease_type,

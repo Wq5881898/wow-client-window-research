@@ -12,9 +12,9 @@ heading adjustments can switch seamlessly between:
 - ``hybrid``: Uses ``mouse_rmb`` for large turns (`abs(err) >= fast_turn_min_rad`)
   and ``keyboard`` for small micro-adjustments or fallback.
 
-Default mode is ``keyboard`` unless overridden via ``WOWCLIENT_TURN_MODE`` or
-explicit runtime configuration, keeping existing behavior 100% unchanged until
-calibrated and opted in.
+Default mode is ``mouse_rmb`` unless overridden via ``WOWCLIENT_TURN_MODE`` or
+explicit runtime configuration, with seamless automatic fallback to ``keyboard``
+whenever mouse operations are unavailable or unresponsive.
 """
 from __future__ import annotations
 
@@ -322,7 +322,7 @@ class TurnController:
 
     def __init__(
         self,
-        mode: str = 'keyboard',
+        mode: str = 'mouse_rmb',
         *,
         mouse_ops: MouseTurnOps | None = None,
         fast_turn_min_rad: float = 0.45,
@@ -540,8 +540,8 @@ _ACTIVE_CONTROLLER: TurnController | None = None
 
 
 def _env_default_mode() -> str:
-    raw = (os.environ.get('WOWCLIENT_TURN_MODE') or 'keyboard').strip().lower()
-    return raw if raw in VALID_TURN_MODES else 'keyboard'
+    raw = (os.environ.get('WOWCLIENT_TURN_MODE') or 'mouse_rmb').strip().lower()
+    return raw if raw in VALID_TURN_MODES else 'mouse_rmb'
 
 
 def get_active_turn_controller() -> TurnController:

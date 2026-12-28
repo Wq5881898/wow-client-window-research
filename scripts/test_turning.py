@@ -164,7 +164,18 @@ class TestPluggableTurning(unittest.TestCase):
         self.assertEqual(len(kb_calls), 1)
         self.assertEqual(ctrl.stats.mouse_turns, 1)
 
-    def test_global_pluggable_controller_swap_and_default_keyboard(self):
+    def test_global_pluggable_controller_swap_and_default_mouse_rmb(self):
+        import os
+        from unittest.mock import patch
+        from wowclient.turning import _env_default_mode
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('WOWCLIENT_TURN_MODE', None)
+            self.assertEqual(_env_default_mode(), 'mouse_rmb')
+            self.assertEqual(TurnController().mode, 'mouse_rmb')
+        with patch.dict(os.environ, {'WOWCLIENT_TURN_MODE': 'keyboard'}):
+            self.assertEqual(_env_default_mode(), 'keyboard')
+
         prev = get_active_turn_controller()
         try:
             world = _FakeWorld(facing=0.0, px_per_rad=180.0)

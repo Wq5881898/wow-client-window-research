@@ -212,9 +212,18 @@ from .talents import (
     total_talent_points_for_level,
 )
 from .field_session import (
+    DurabilityDeathCircuitBreaker,
+    _find_graveyard_exit_3d_path,
     plan_entry_path_transit,
     plan_reverse_entry_return_route,
     plan_wpl_54_56_new2_return_to_chillwind,
+)
+from . import parity_gate
+from .parity_gate import (
+    COASTAL_WATER_PROFILES,
+    is_coastal_water_profile,
+    is_lv20_plus_profile,
+    validate_field_session_parity,
 )
 from .town import (
     BAG_BAR_BUTTON_NAMES,
@@ -636,6 +645,13 @@ __all__ = [
     'ensure_permanent_buffs_and_consumables',
     'enforce_step0_combat_guard',
     'prepare_transit_entry',
+    'DurabilityDeathCircuitBreaker',
+    '_find_graveyard_exit_3d_path',
+    'parity_gate',
+    'COASTAL_WATER_PROFILES',
+    'is_coastal_water_profile',
+    'is_lv20_plus_profile',
+    'validate_field_session_parity',
 ]
 
 from .campaign import (

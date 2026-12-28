@@ -172,12 +172,13 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['ambush_delta'], 2)
         self.assertEqual(prof['max_recoveries'], 5)
         self.assertEqual(prof['max_slope_deg'], 44.0)
-        # Lv20 action bar overrides (Blink='-', Evocation='f1'); westfall-15-19 stays untouched.
+        # HR-029 unified action bar baseline: pre-20 profiles disable Lv20 spells with 'none'
+        # and carry zero key-remapping overrides.
         wf15 = load_field_profile('westfall-15-19')['action_bar_overrides']
         self.assertEqual(wf15['blink_key'], 'none')
         self.assertEqual(wf15['evocation_key'], 'none')
-        expected_lv20 = dict(wf15, blink_key='-', evocation_key='=')
-        self.assertEqual(prof['action_bar_overrides'], expected_lv20)
+        self.assertEqual(wf15['icy_veins_key'], 'none')
+        self.assertEqual(prof['action_bar_overrides'], wf15)
         self.assertTrue(prof['validation']['ok'], prof['validation'])
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
@@ -233,12 +234,12 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['ambush_delta'], 2)
         self.assertEqual(prof['max_recoveries'], 5)
         self.assertEqual(prof['max_slope_deg'], 44.0)
-        self.assertEqual(
-            prof['action_bar_overrides'],
-            load_field_profile('duskwood-18-21')['action_bar_overrides'],
-        )
-        self.assertEqual(prof['action_bar_overrides']['blink_key'], '-')
-        self.assertEqual(prof['action_bar_overrides']['evocation_key'], '=')
+        # HR-029: Lv20+ profiles inherit icy_veins_key/blink_key/evocation_key from action_bar_profile.json
+        self.assertNotIn('icy_veins_key', prof['action_bar_overrides'])
+        self.assertNotIn('blink_key', prof['action_bar_overrides'])
+        self.assertNotIn('evocation_key', prof['action_bar_overrides'])
+        self.assertEqual(prof['action_bar_overrides']['ice_barrier_key'], 'none')
+        self.assertTrue(prof['wand_finisher_enabled'])
         self.assertTrue(prof['validation']['ok'], prof['validation'])
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
@@ -297,12 +298,14 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['max_recoveries'], 5)
         self.assertEqual(prof['max_slope_deg'], 44.0)
         self.assertTrue(prof['disable_chase'])
-        self.assertTrue(prof['slow_push_approach'])
-        self.assertAlmostEqual(prof['slow_push_approach_step_s'], 1.15, places=4)
+        self.assertFalse(prof['slow_push_approach'])
+        self.assertGreaterEqual(prof['slow_push_approach_step_s'], 5.0)
         self.assertFalse(prof['prefer_explicit_escape_anchor'])
-        self.assertEqual(prof['action_bar_overrides']['blink_key'], '-')
-        self.assertEqual(prof['action_bar_overrides']['evocation_key'], '=')
+        self.assertNotIn('icy_veins_key', prof['action_bar_overrides'])
+        self.assertNotIn('blink_key', prof['action_bar_overrides'])
+        self.assertNotIn('evocation_key', prof['action_bar_overrides'])
         self.assertEqual(prof['action_bar_overrides']['armor_mode'], 'frost_armor')
+        self.assertTrue(prof['wand_finisher_enabled'])
         self.assertTrue(prof['validation']['ok'], prof['validation'])
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
@@ -377,13 +380,16 @@ class TestZoneRegistry(unittest.TestCase):
         self.assertEqual(prof['max_recoveries'], 5)
         self.assertEqual(prof['max_slope_deg'], 44.0)
         self.assertTrue(prof['disable_chase'])
-        self.assertTrue(prof['slow_push_approach'])
-        self.assertAlmostEqual(prof['slow_push_approach_step_s'], 1.15, places=4)
+        self.assertFalse(prof['slow_push_approach'])
+        self.assertGreaterEqual(prof['slow_push_approach_step_s'], 5.0)
         self.assertFalse(prof['prefer_explicit_escape_anchor'])
-        self.assertEqual(
-            prof['action_bar_overrides'],
-            load_field_profile('wetlands-25-28')['action_bar_overrides'],
-        )
+        self.assertNotIn('icy_veins_key', prof['action_bar_overrides'])
+        self.assertNotIn('blink_key', prof['action_bar_overrides'])
+        self.assertNotIn('evocation_key', prof['action_bar_overrides'])
+        self.assertNotIn('cone_of_cold_key', prof['action_bar_overrides'])
+        self.assertNotIn('mana_gem_key', prof['action_bar_overrides'])
+        self.assertEqual(prof['action_bar_overrides']['ice_barrier_key'], 'none')
+        self.assertTrue(prof['wand_finisher_enabled'])
         self.assertTrue(prof['validation']['ok'], prof['validation'])
         self.assertEqual(prof['validation']['bad_edge_count'], 0)
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
