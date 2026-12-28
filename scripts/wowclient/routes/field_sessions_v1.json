@@ -1241,6 +1241,7 @@
         -915.0
       ],
       "prefer_explicit_escape_anchor": true,
+      "escape_path_max_entry_dist_yd": 220.0,
       "danger_exclusion_boxes_world": [
         [
           -3939.5,

@@ -1744,6 +1744,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
 
     retreat_cfg = RetreatPolicyConfig(
         prefer_explicit_escape_anchor=prefer_explicit_escape,
+        **({'escape_path_max_entry_dist_yd': float(profile['escape_path_max_entry_dist_yd'])}
+           if profile.get('escape_path_max_entry_dist_yd') is not None else {}),
     )
     combat_kite_cfg = CombatKiteConfig(
         max_target_level_delta=profile['pull_delta'],
@@ -2826,9 +2828,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 report['durability_guard'] = durability_guard.snapshot()
                 if durability_guard.tripped or revived.get('result') == 'death_loop_repair_required':
                     return durability_guard.tripped_reason or 'death_loop_repair_required'
-                if revived.get('result') in ('revived_safe', 'died_after_ambush', 'died_on_live_exit'):
+                rev_final = revived.get('final') if isinstance(revived.get('final'), dict) else {}
+                revived_alive_ooc_timeout = bool(
+                    revived.get('result') == 'live_exit_timeout'
+                    and rev_final
+                    and not rev_final.get('dead')
+                    and not rev_final.get('combat')
+                )
+                if revived.get('result') in ('revived_safe', 'died_after_ambush', 'died_on_live_exit') or revived_alive_ooc_timeout:
                     ghost_death_recorded = False
-                if revived.get('result') != 'revived_safe':
+                if revived.get('result') != 'revived_safe' and not revived_alive_ooc_timeout:
                     if (
                         recovery_count < max_recoveries
                         and runtime.running

@@ -940,6 +940,71 @@ class TestBatch2WetlandsFixes(unittest.TestCase):
         self.assertEqual(rep['durability_guard']['recent_deaths'], 1)
         self.assertFalse(rep['durability_guard']['tripped'])
 
+    def test_t5_wetlands_escape_entry_dist_220_and_live_exit_timeout_alive_ooc_continues(self):
+        from wowclient.constants import HASH_ZONE_WETLANDS
+        from wowclient.field_session import load_field_profile, run_field_session
+
+        prof = load_field_profile('wetlands-greenbelt')
+        self.assertEqual(float(prof.get('escape_path_max_entry_dist_yd')), 220.0)
+
+        clk = _Clock(100.0)
+        is_dead = [True]
+
+        class _MockNav:
+            def available(self):
+                return True
+
+            def plan_path_norm(self, a, b, _z, **kw):
+                return dict(ok=True, slope_ok=True, max_slope_deg=2.0, exclusion_hits=0, waypoints_norm=[a, b])
+
+        class _RT:
+            running = True
+            running_for_combat = True
+            report = {}
+            latest = None
+            observed_max_power = 1700
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+
+            def persist(self, force=False):
+                pass
+
+            def wait_ready(self, **_kw):
+                return self.read()
+
+            def read(self):
+                st = _state(
+                    zone_hash=HASH_ZONE_WETLANDS, map_id=0, combat=False, dead=is_dead[0],
+                    corpse_exists=is_dead[0], corpse_x=0.2379, corpse_y=0.5983,
+                    pos_x=0.2125, pos_y=0.5689, level=25, health=1 if is_dead[0] else 565,
+                    max_health=565, power=0 if is_dead[0] else 1700, max_power=1700,
+                )
+                self.latest = st
+                return st
+
+        rt = _RT()
+        seen_entry_dist = []
+
+        def fake_revive(_rt, **kw):
+            seen_entry_dist.append(getattr(kw.get('retreat_config'), 'escape_path_max_entry_dist_yd', None))
+            is_dead[0] = False
+            return dict(result='live_exit_timeout', final=rt.read())
+
+        with mock.patch('wowclient.field_session.recover_corpse_and_revive', side_effect=fake_revive), \
+             mock.patch('wowclient.field_session.ensure_safe_finish', return_value={'result': 'guard_completed', 'final': rt.read()}):
+            rep = run_field_session(
+                rt, prof, budget_s=400.0, max_laps=1,
+                navigator=_MockNav(), enforce_parity_gate=False, recovery_only=True,
+                expected_max_health=565,
+            )
+
+        self.assertEqual(rep['task_result'], 'recovery_completed', rep)
+        self.assertEqual(seen_entry_dist, [220.0])
+
 
 if __name__ == '__main__':
     unittest.main()
