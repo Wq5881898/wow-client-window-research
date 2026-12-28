@@ -65,11 +65,20 @@ MULTI_BAR_BOTTOM_LEFT_POINTS = {
     12: (932, 976),
 }
 
+# Bottom-Right auxiliary action bar (`MultiBarBottomRightButton1..12`, global slots 49..60;
+# slot 49 = Shift+1 Wand Shoot) screen centers at 1920x1080 (uiScale ~0.91).
+MULTI_BAR_BOTTOM_RIGHT_POINTS = {
+    i: (994 + (i - 1) * 54, 976) for i in range(1, 13)
+}
+
 ACTION_BUTTON_HASHES = {
     i: name_hash(f'ActionButton{i}') for i in range(1, 13)
 }
 MULTI_BAR_BOTTOM_LEFT_HASHES = {
     i: name_hash(f'MultiBarBottomLeftButton{i}') for i in range(1, 13)
+}
+MULTI_BAR_BOTTOM_RIGHT_HASHES = {
+    i: name_hash(f'MultiBarBottomRightButton{i}') for i in range(1, 13)
 }
 
 # Mage conjured water & food item IDs across Lv1-Lv80 in descending rank order
@@ -298,6 +307,15 @@ def action_bar_slot_target(slot, *, bar=None):
       - Bar 2 (`bar=2` or `61 <= slot <= 72`): `MultiBarBottomLeftButton1..12`
     """
     slot = int(slot)
+    if bar == 3 or (bar is None and 49 <= slot <= 60):
+        btn_idx = (slot - 48) if slot >= 49 else slot
+        if not (1 <= btn_idx <= 12):
+            raise ValueError(f'Bar 3 button index out of range: slot={slot}')
+        return (
+            f'MultiBarBottomRightButton{btn_idx}',
+            MULTI_BAR_BOTTOM_RIGHT_HASHES[btn_idx],
+            MULTI_BAR_BOTTOM_RIGHT_POINTS[btn_idx],
+        )
     if bar == 2 or (bar is None and 61 <= slot <= 72):
         btn_idx = (slot - 60) if slot >= 61 else slot
         if not (1 <= btn_idx <= 12):
@@ -337,7 +355,7 @@ def _defend_if_ambushed(runtime, state, ambush, nova, action_bar):
     return out['state'], True
 
 
-def inspect_spellbook(runtime, *, tabs=(1, 2, 3, 4), action_bar=None):
+def inspect_spellbook(runtime, *, tabs=(1, 2, 3, 4), action_bar=None, allow_ghost=False):
     """Open Spellbook (`P`), capture each skill-line tab screenshot, and close cleanly."""
     bar = action_bar or ActionBarConfig()
     ambush = AmbushResponse(clock=runtime.clock)
@@ -345,13 +363,13 @@ def inspect_spellbook(runtime, *, tabs=(1, 2, 3, 4), action_bar=None):
     state = runtime.wait_ready(allow_ui_open=True)
     rec = dict(result='init', tabs_captured=[], shots=[], ambushed=False)
 
-    if state['dead']:
+    if state['dead'] and not allow_ghost:
         rec.update(result='player_dead', final=state)
         return rec
     if state['combat']:
         state, _ = _defend_if_ambushed(runtime, state, ambush, nova, bar)
         rec['ambushed'] = True
-        if state['dead'] or state['combat']:
+        if (state['dead'] and not allow_ghost) or state['combat']:
             rec.update(result='combat_interrupted', final=state)
             return rec
 
@@ -372,7 +390,7 @@ def inspect_spellbook(runtime, *, tabs=(1, 2, 3, 4), action_bar=None):
 
         for idx in tabs:
             state = runtime.read(allow_ui_open=True)
-            if state['combat'] or state['dead']:
+            if state['combat'] or (state['dead'] and not allow_ghost):
                 break
             pt = SPELLBOOK_TAB_POINTS.get(idx)
             if pt is None:
@@ -384,7 +402,7 @@ def inspect_spellbook(runtime, *, tabs=(1, 2, 3, 4), action_bar=None):
                 move_rel=runtime.move_mouse_rel,
                 click=lambda: runtime.click_mouse('left'),
                 active=active,
-                focus_check=lambda s, h=tab_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and not s.get('dead'),
+                focus_check=lambda s, h=tab_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and (allow_ghost or not s.get('dead')),
                 tolerance=16.0,
                 budget=3.5,
                 strip_nudge=strip_nudge,
@@ -412,11 +430,11 @@ def inspect_spellbook(runtime, *, tabs=(1, 2, 3, 4), action_bar=None):
     if state['combat'] and not state['dead']:
         state, _ = _defend_if_ambushed(runtime, state, ambush, nova, bar)
         rec['ambushed'] = True
-    rec.update(result='completed' if not state['dead'] else 'player_dead', final=state)
+    rec.update(result='completed' if (allow_ghost or not state['dead']) else 'player_dead', final=state)
     return rec
 
 
-def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
+def bind_spells_to_bar(runtime, bindings, *, action_bar=None, allow_ghost=False):
     """Drag one or more spells from Spellbook onto ActionBar slots via verified UI focus.
 
     Each item in `bindings` is a dict:
@@ -437,11 +455,11 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
     state = runtime.wait_ready(allow_ui_open=True)
     rec = dict(result='init', bindings=[], ambushed=False)
 
-    if state['dead'] or state['combat']:
+    if (state['dead'] and not allow_ghost) or state['combat']:
         if state['combat'] and not state['dead']:
             state, _ = _defend_if_ambushed(runtime, state, ambush, nova, bar)
             rec['ambushed'] = True
-        if state['dead'] or state['combat']:
+        if (state['dead'] and not allow_ghost) or state['combat']:
             rec.update(result='invalid_start_state', final=state)
             return rec
 
@@ -462,7 +480,7 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
     try:
         for item in bindings:
             state = runtime.wait_ready(allow_ui_open=True)
-            if state['combat'] or state['dead']:
+            if state['combat'] or (state['dead'] and not allow_ghost):
                 all_ok = False
                 break
             tab = int(item['tab'])
@@ -481,7 +499,7 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
                 move_rel=safe_move_rel,
                 click=lambda: runtime.click_mouse('left'),
                 active=active,
-                focus_check=lambda s, h=tab_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and not s.get('dead'),
+                focus_check=lambda s, h=tab_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and (allow_ghost or not s.get('dead')),
                 tolerance=16.0,
                 budget=5.0,
                 strip_nudge=strip_nudge,
@@ -504,8 +522,8 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
                 move_rel=safe_move_rel,
                 mouse_button=runtime.input_backend.mouse_button,
                 active=active,
-                start_focus_check=lambda s, h=src_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and not s.get('dead'),
-                end_focus_check=lambda s, h=dst_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and not s.get('dead'),
+                start_focus_check=lambda s, h=src_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and (allow_ghost or not s.get('dead')),
+                end_focus_check=lambda s, h=dst_hash: s.get('mouse_focus_hash') == h and not s.get('combat') and (allow_ghost or not s.get('dead')),
                 tolerance=14.0,
                 budget=8.0,
                 strip_nudge=strip_nudge,
@@ -538,5 +556,5 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None):
     if state['combat'] and not state['dead']:
         state, _ = _defend_if_ambushed(runtime, state, ambush, nova, bar)
         rec['ambushed'] = True
-    rec.update(result='bound' if (all_ok and not state['dead']) else 'partial_or_failed', final=state)
+    rec.update(result='bound' if (all_ok and (allow_ghost or not state['dead'])) else 'partial_or_failed', final=state)
     return rec

@@ -9,6 +9,8 @@
   "ice_barrier_min_mana": 305,
   "ice_barrier_ooc_min_mana_pct": 80,
   "ice_barrier_low_hp_pct": 80,
+  "mana_shield_hp_pct": 20,
+  "mana_shield_min_mana": 80,
   "mana_gem_enabled": true,
   "mana_gem_emergency_only": true,
   "mana_gem_add_mp_pct": 28,
@@ -28,6 +30,7 @@
     "max_shots": 2
   },
   "keys": {
+    "fireball_key": "1",
     "mage_armor_key": "2",
     "frostbolt_key": "3",
     "icy_veins_key": "4",
@@ -44,7 +47,11 @@
     "arcane_intellect_key": "F3",
     "conjure_water_key": "F4",
     "conjure_food_key": "F5",
-    "fireball_key": "F6",
-    "conjure_mana_gem_key": "F7"
+    "mana_shield_key": "F6",
+    "conjure_mana_gem_key": "F7",
+    "counterspell_key": "F9",
+    "polymorph_key": "F10",
+    "frost_ward_key": "F11",
+    "fire_ward_key": "F12"
   }
 }

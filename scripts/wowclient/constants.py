@@ -672,6 +672,8 @@ def load_live_action_bar_config(profile_path=None, **overrides):
             'ice_barrier_min_mana',
             'ice_barrier_ooc_min_mana_pct',
             'ice_barrier_low_hp_pct',
+            'mana_shield_hp_pct',
+            'mana_shield_min_mana',
             'frost_armor_spell',
             'mage_armor_spell',
         ):

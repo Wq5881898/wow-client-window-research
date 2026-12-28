@@ -1010,6 +1010,7 @@ def cmd_apply_talents(args):
                 close_after=not args.no_close,
                 confirm_preview=args.confirm_preview,
                 audit_chat=not args.no_audit,
+                allow_ghost=bool(getattr(args, 'allow_ghost', False)),
             )
             rt.report['apply_talents'] = rec
         finally:
@@ -1324,7 +1325,7 @@ def cmd_spellbook(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-            rec = inspect_spellbook(rt)
+            rec = inspect_spellbook(rt, allow_ghost=bool(getattr(args, 'allow_ghost', False)))
             rt.report['spellbook'] = rec
         finally:
             fin = _run_safe_finish(rt, args)
@@ -1360,7 +1361,10 @@ def cmd_bind_spells(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-            rec = bind_spells_to_bar(rt, bindings)
+            if getattr(args, 'enable_multi_bars', False):
+                from .town import send_chat_command
+                send_chat_command(rt, '/run SetActionBarToggles(1,1,0,0);MultiActionBar_Update()', wait_after_s=0.45)
+            rec = bind_spells_to_bar(rt, bindings, allow_ghost=bool(getattr(args, 'allow_ghost', False)))
             rt.report['bind_spells'] = rec
         finally:
             fin = _run_safe_finish(rt, args)
@@ -1813,6 +1817,7 @@ def cmd_field_session(args):
             three_add_nova_kill_one_then_retreat=three_add_override,
             armor_mode=getattr(args, 'armor', None),
             allow_keyboard_turn=(getattr(args, 'turn_mode', None) == 'keyboard'),
+            expected_max_health=getattr(args, 'expected_max_health', None),
         )
         if entry is not None:
             report['entry'] = entry
@@ -2065,6 +2070,7 @@ def build_parser():
     p_tal.add_argument('--confirm-preview', action='store_true', help='Click PlayerTalentFrameLearnButton + StaticPopup1Button1 after selecting talents')
     p_tal.add_argument('--no-close', action='store_true', help='Leave PlayerTalentFrame open after applying')
     p_tal.add_argument('--no-audit', action='store_true', help='Skip read-only /run print("TALENTS",...) audit')
+    p_tal.add_argument('--allow-ghost', action='store_true', help='Allow allocating talents while ghost in graveyard')
     p_tal.set_defaults(func=cmd_apply_talents)
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
@@ -2117,10 +2123,13 @@ def build_parser():
 
     p_sb = sub.add_parser('spellbook', help='Open Spellbook, capture tabs, and close cleanly')
     p_sb.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_sb.add_argument('--allow-ghost', action='store_true', help='Allow inspecting spellbook while ghost in graveyard')
     p_sb.set_defaults(func=cmd_spellbook)
 
     p_bind = sub.add_parser('bind-spells', help='Drag Spellbook buttons onto ActionBar slots via verified focus')
     p_bind.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_bind.add_argument('--allow-ghost', action='store_true', help='Allow binding spells while ghost in graveyard')
+    p_bind.add_argument('--enable-multi-bars', action='store_true', help='Enable Bottom-Left & Bottom-Right action bars before binding')
     p_bind.add_argument('--bind', action='append', required=True, help='tab:spell_button:slot[:tabx,taby:srcx,srcy:dstx,dsty]')
     p_bind.set_defaults(func=cmd_bind_spells)
 
@@ -2193,6 +2202,7 @@ def build_parser():
     p_field.add_argument('--validate-only', action='store_true', help='Validate route files offline without opening a runtime')
     p_field.add_argument('--turn-mode', choices=('keyboard', 'mouse_rmb', 'hybrid'), default=None, help='Pluggable turning backend mode')
     p_field.add_argument('--armor', choices=('frost_armor', 'mage_armor'), default=None, help='Override Mage armor buff mode (frost_armor or mage_armor)')
+    p_field.add_argument('--expected-max-health', type=int, default=None, help='Baseline intact max_health for HR-028 gear-damage detection')
     p_field.add_argument('--no-restore-foreground', action='store_true', default=False, help='Disable automatic Wow.exe foreground restoration for this field session')
     p_field.set_defaults(func=cmd_field_session, restore_foreground=True)
 

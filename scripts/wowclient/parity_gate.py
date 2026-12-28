@@ -15,10 +15,11 @@ Verifies critical invariants BEFORE a live field session begins grinding:
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
-from .constants import DEFAULT_ACTION_BAR_PROFILE_PATH, parse_key_spec
+from .constants import DEFAULT_ACTION_BAR_PROFILE_PATH, parse_key_spec, zone_norm_to_world
 from .talents import FROST_LEVELING_TALENT_TREE, compute_next_talent_allocations
 from .turning import get_active_turn_controller
 
@@ -207,6 +208,88 @@ def validate_field_session_parity(
                 profile=profile_name,
                 message=f'Coastal/water-adjacent profile {profile_name!r} has empty exclusion boxes',
             ))
+
+    # 5. HR-030 Escape Path Directionality (no escape_path into patrol center or away from safe_anchor)
+    raw_escape_paths = profile.get('escape_paths') if isinstance(profile, dict) else None
+    if isinstance(raw_escape_paths, (list, tuple)) and len(raw_escape_paths) > 0:
+        patrol_world = []
+        if isinstance(profile.get('world'), (list, tuple)) and profile['world']:
+            for pt in profile['world']:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    px, py = float(pt[0]), float(pt[1])
+                    if math.isfinite(px) and math.isfinite(py):
+                        patrol_world.append((px, py))
+        elif isinstance(profile.get('points'), (list, tuple)) and profile['points'] and profile.get('zone_hash'):
+            z_hash = profile['zone_hash']
+            for pt in profile['points']:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    wx, wy = zone_norm_to_world(float(pt[0]), float(pt[1]), z_hash)
+                    if math.isfinite(wx) and math.isfinite(wy):
+                        patrol_world.append((wx, wy))
+
+        centroid = None
+        loop_max_r = 0.0
+        if patrol_world:
+            cx = sum(p[0] for p in patrol_world) / float(len(patrol_world))
+            cy = sum(p[1] for p in patrol_world) / float(len(patrol_world))
+            centroid = (cx, cy)
+            loop_max_r = max(math.hypot(p[0] - cx, p[1] - cy) for p in patrol_world)
+
+        raw_safe_anchor = profile.get('safe_anchor_world_xy')
+        safe_anchor_xy = None
+        if isinstance(raw_safe_anchor, (list, tuple)) and len(raw_safe_anchor) >= 2:
+            sx, sy = float(raw_safe_anchor[0]), float(raw_safe_anchor[1])
+            if math.isfinite(sx) and math.isfinite(sy):
+                safe_anchor_xy = (sx, sy)
+
+        for idx, ep in enumerate(raw_escape_paths):
+            if isinstance(ep, dict):
+                ep_name = str(ep.get('name') or f'escape_path_{idx}')
+                raw_pts = ep.get('waypoints_world') or ()
+            elif isinstance(ep, (list, tuple)):
+                ep_name = f'escape_path_{idx}'
+                raw_pts = ep
+            else:
+                continue
+            pts = [
+                (float(pt[0]), float(pt[1]))
+                for pt in raw_pts
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                and math.isfinite(float(pt[0])) and math.isfinite(float(pt[1]))
+            ]
+            if len(pts) < 2:
+                continue
+            start_xy, end_xy = pts[0], pts[-1]
+            if safe_anchor_xy is not None:
+                d_start_safe = math.hypot(start_xy[0] - safe_anchor_xy[0], start_xy[1] - safe_anchor_xy[1])
+                d_end_safe = math.hypot(end_xy[0] - safe_anchor_xy[0], end_xy[1] - safe_anchor_xy[1])
+                if d_end_safe > d_start_safe + 1e-6:
+                    errors.append(dict(
+                        code='escape_path_away_from_safe_anchor',
+                        profile=profile_name,
+                        escape_path=ep_name,
+                        start_dist_yd=round(d_start_safe, 2),
+                        end_dist_yd=round(d_end_safe, 2),
+                        message=(
+                            f'HR-030 violation: escape_path {ep_name!r} terminates further from '
+                            f'safe_anchor_world_xy ({d_end_safe:.1f}yd > {d_start_safe:.1f}yd)'
+                        ),
+                    ))
+            if centroid is not None:
+                d_start_cent = math.hypot(start_xy[0] - centroid[0], start_xy[1] - centroid[1])
+                d_end_cent = math.hypot(end_xy[0] - centroid[0], end_xy[1] - centroid[1])
+                if d_end_cent < d_start_cent - 1e-6 and d_end_cent <= max(loop_max_r * 1.5, 80.0):
+                    errors.append(dict(
+                        code='escape_path_into_patrol_center',
+                        profile=profile_name,
+                        escape_path=ep_name,
+                        start_centroid_dist_yd=round(d_start_cent, 2),
+                        end_centroid_dist_yd=round(d_end_cent, 2),
+                        message=(
+                            f'HR-030 violation: escape_path {ep_name!r} terminates deeper inside '
+                            f'patrol centroid ({d_end_cent:.1f}yd < {d_start_cent:.1f}yd)'
+                        ),
+                    ))
 
     result = dict(
         ok=(len(errors) == 0),

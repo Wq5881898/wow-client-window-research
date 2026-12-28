@@ -5,6 +5,8 @@ import math
 import time
 from pathlib import Path
 
+from client_live_state import name_hash
+
 from .atlas_hazards import AtlasHazardReporter
 from .cast_timer import CastTimer
 from .combat import BlinkTracker, NovaTracker, _normalize_escape_paths_world
@@ -51,6 +53,134 @@ GRAVEYARD_EXIT_STANDOFF_YD = 30.0
 HR028_DEATH_WINDOW_S = 900.0
 HR028_MAX_DEATHS_IN_WINDOW = 2
 HR028_MAX_HEALTH_DROP_RATIO = 0.18
+DEFAULT_CHAR_BASELINES_PATH = Path(__file__).resolve().parents[2] / '.cache' / 'wowclient' / 'char_baselines.json'
+_DEFAULT_BASELINE_STORE = object()
+
+
+def _normalize_player_guid(player_guid):
+    if player_guid is None or isinstance(player_guid, bool):
+        return None
+    if isinstance(player_guid, int):
+        return f'0x{player_guid:016X}' if player_guid > 0 else None
+    text = str(player_guid).strip()
+    if not text or text in ('0', '0x0', '0x0000000000000000', 'None'):
+        return None
+    return text
+
+
+def load_char_baseline(player_guid, *, baseline_store_path=DEFAULT_CHAR_BASELINES_PATH):
+    """Load persisted intact ``baseline_max_health`` for ``player_guid``; returns ``int`` or ``None``."""
+    guid_key = _normalize_player_guid(player_guid)
+    if not guid_key or baseline_store_path is None:
+        return None
+    try:
+        path = Path(baseline_store_path)
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding='utf-8'))
+        chars = data.get('characters') if isinstance(data, dict) else None
+        entry = chars.get(guid_key) if isinstance(chars, dict) else None
+        raw = entry.get('baseline_max_health') if isinstance(entry, dict) else entry
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 1:
+            return int(raw)
+    except Exception:
+        return None
+    return None
+
+
+def save_char_baseline(player_guid, max_health, *, baseline_store_path=DEFAULT_CHAR_BASELINES_PATH, updated_at=None):
+    """Persist intact ``baseline_max_health`` for ``player_guid``; gracefully ignores I/O failures."""
+    guid_key = _normalize_player_guid(player_guid)
+    if not guid_key or baseline_store_path is None:
+        return False
+    if not isinstance(max_health, (int, float)) or isinstance(max_health, bool) or int(max_health) <= 1:
+        return False
+    try:
+        path = Path(baseline_store_path)
+        data = {'schema_version': 1, 'characters': {}}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+                    if not isinstance(data.get('characters'), dict):
+                        data['characters'] = {}
+            except Exception:
+                pass
+        data['characters'][guid_key] = {
+            'baseline_max_health': int(max_health),
+            'updated_at': round(float(time.time() if updated_at is None else updated_at), 2),
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        return True
+    except Exception:
+        return False
+
+
+def is_safe_live_exit_path(
+    revive_world,
+    path_pts_world,
+    *,
+    safe_anchor_world=None,
+    patrol_world=None,
+):
+    """HR-030 directional safety check for a candidate post-revive ``escape_path``.
+
+    Rejects any candidate path whose endpoint:
+      - is strictly FURTHER from ``safe_anchor_world`` than ``revive_world``
+        (when ``safe_anchor_world`` is provided); OR
+      - moves strictly CLOSER to the ``patrol_world`` centroid than ``revive_world``
+        (when ``patrol_world`` is provided and no safer-anchor improvement exists).
+    """
+    if not isinstance(revive_world, (list, tuple)) or len(revive_world) < 2:
+        return False
+    if not path_pts_world:
+        return False
+    end_pt = path_pts_world[-1]
+    if not isinstance(end_pt, (list, tuple)) or len(end_pt) < 2:
+        return False
+    try:
+        rx, ry = float(revive_world[0]), float(revive_world[1])
+        ex, ey = float(end_pt[0]), float(end_pt[1])
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(ex) and math.isfinite(ey)):
+        return False
+
+    safer_anchor_improvement = False
+    if isinstance(safe_anchor_world, (list, tuple)) and len(safe_anchor_world) >= 2:
+        try:
+            sx, sy = float(safe_anchor_world[0]), float(safe_anchor_world[1])
+        except (TypeError, ValueError):
+            sx = sy = float('nan')
+        if math.isfinite(sx) and math.isfinite(sy):
+            d_rev_safe = math.hypot(rx - sx, ry - sy)
+            d_end_safe = math.hypot(ex - sx, ey - sy)
+            if d_end_safe > d_rev_safe + 1e-6:
+                return False
+            if d_end_safe < d_rev_safe - 1e-6:
+                safer_anchor_improvement = True
+
+    if patrol_world and not safer_anchor_improvement:
+        valid_patrol = []
+        for pt in patrol_world:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                try:
+                    px, py = float(pt[0]), float(pt[1])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(px) and math.isfinite(py):
+                    valid_patrol.append((px, py))
+        if valid_patrol:
+            cx = sum(p[0] for p in valid_patrol) / float(len(valid_patrol))
+            cy = sum(p[1] for p in valid_patrol) / float(len(valid_patrol))
+            d_rev_cent = math.hypot(rx - cx, ry - cy)
+            d_end_cent = math.hypot(ex - cx, ey - cy)
+            if d_end_cent < d_rev_cent - 1e-6:
+                return False
+
+    return True
 
 
 class DurabilityDeathCircuitBreaker:
@@ -59,8 +189,10 @@ class DurabilityDeathCircuitBreaker:
     Trips with ``'death_loop_repair_required'`` when EITHER:
       - ``>= max_deaths_in_window`` (default 2) deaths occur within a rolling
         ``death_window_s`` (default 900s = 15 min) window; OR
-      - alive ``max_health`` drops by ``>= max_health_drop_ratio`` (default 18%)
-        below the baseline ``max_health`` observed at session start (broken/red gear).
+      - ``max_health`` (observed on EITHER alive OR dead/ghost frames) drops by
+        ``>= max_health_drop_ratio`` (default 18%) below the intact baseline
+        ``max_health`` (explicit ``expected_max_health``, persisted per-character
+        baseline, or first intact alive frame).
     """
 
     def __init__(
@@ -69,20 +201,70 @@ class DurabilityDeathCircuitBreaker:
         death_window_s=HR028_DEATH_WINDOW_S,
         max_deaths_in_window=HR028_MAX_DEATHS_IN_WINDOW,
         max_health_drop_ratio=HR028_MAX_HEALTH_DROP_RATIO,
+        expected_max_health=None,
+        player_guid=None,
+        baseline_store_path=_DEFAULT_BASELINE_STORE,
     ):
         self.death_window_s = max(1.0, float(death_window_s))
         self.max_deaths_in_window = max(1, int(max_deaths_in_window))
         self.max_health_drop_ratio = max(0.01, min(0.95, float(max_health_drop_ratio)))
         self.death_timestamps = []
+        self.player_guid = _normalize_player_guid(player_guid)
+        self.baseline_store_path = (
+            DEFAULT_CHAR_BASELINES_PATH
+            if baseline_store_path is _DEFAULT_BASELINE_STORE
+            else (Path(baseline_store_path) if baseline_store_path is not None else None)
+        )
         self.baseline_max_health = None
+        self._persisted_max_health = None
+        if isinstance(expected_max_health, (int, float)) and not isinstance(expected_max_health, bool) and int(expected_max_health) > 1:
+            self.baseline_max_health = int(expected_max_health)
+        elif self.player_guid is not None and self.baseline_store_path is not None:
+            loaded = load_char_baseline(self.player_guid, baseline_store_path=self.baseline_store_path)
+            if loaded is not None:
+                self.baseline_max_health = loaded
+                self._persisted_max_health = loaded
         self.last_max_health = None
         self.tripped_reason = None
         self.tripped_detail = None
 
-    def observe_alive_state(self, state, now):
-        """Record an alive telemetry frame and check for gear-broken max_health drop."""
-        if not isinstance(state, dict) or state.get('dead'):
+    @property
+    def tripped(self):
+        return self.tripped_reason is not None
+
+    def _bind_guid_and_load_baseline(self, state):
+        if not isinstance(state, dict):
+            return
+        guid = _normalize_player_guid(state.get('player_guid'))
+        if guid and self.player_guid is None:
+            self.player_guid = guid
+        if self.baseline_max_health is None and self.player_guid is not None and self.baseline_store_path is not None:
+            loaded = load_char_baseline(self.player_guid, baseline_store_path=self.baseline_store_path)
+            if loaded is not None:
+                self.baseline_max_health = loaded
+                self._persisted_max_health = loaded
+
+    def _maybe_persist_baseline(self, now):
+        if (
+            self.player_guid is None
+            or self.baseline_store_path is None
+            or self.baseline_max_health is None
+            or self._persisted_max_health == self.baseline_max_health
+        ):
+            return
+        if save_char_baseline(
+            self.player_guid,
+            self.baseline_max_health,
+            baseline_store_path=self.baseline_store_path,
+            updated_at=now,
+        ):
+            self._persisted_max_health = self.baseline_max_health
+
+    def observe_health(self, state, now=0.0):
+        """Record an alive OR dead/ghost telemetry frame and check for gear-broken max_health drop."""
+        if not isinstance(state, dict):
             return self.tripped_reason
+        self._bind_guid_and_load_baseline(state)
         raw_max_hp = state.get('max_health')
         if not isinstance(raw_max_hp, (int, float)) or isinstance(raw_max_hp, bool):
             return self.tripped_reason
@@ -90,14 +272,18 @@ class DurabilityDeathCircuitBreaker:
         if cur_max_hp <= 1:
             return self.tripped_reason
         self.last_max_health = cur_max_hp
+        is_dead = bool(state.get('dead'))
         if self.baseline_max_health is None:
-            self.baseline_max_health = cur_max_hp
+            if not is_dead:
+                self.baseline_max_health = cur_max_hp
+                self._maybe_persist_baseline(now)
             return self.tripped_reason
         drop_ratio = (self.baseline_max_health - cur_max_hp) / float(self.baseline_max_health)
         if drop_ratio >= self.max_health_drop_ratio:
             self.tripped_reason = 'death_loop_repair_required'
             self.tripped_detail = dict(
                 trigger='max_health_drop',
+                dead=is_dead,
                 baseline_max_health=self.baseline_max_health,
                 current_max_health=cur_max_hp,
                 drop_pct=round(drop_ratio * 100.0, 2),
@@ -105,7 +291,17 @@ class DurabilityDeathCircuitBreaker:
                 at=round(float(now), 2),
             )
             return self.tripped_reason
+        if not is_dead:
+            if cur_max_hp > self.baseline_max_health:
+                self.baseline_max_health = cur_max_hp
+            self._maybe_persist_baseline(now)
         return self.tripped_reason
+
+    def observe_alive_state(self, state, now):
+        """Record an alive telemetry frame and check for gear-broken max_health drop."""
+        if not isinstance(state, dict) or state.get('dead'):
+            return self.tripped_reason
+        return self.observe_health(state, now)
 
     def record_death(self, now):
         """Record a death timestamp and trip if rolling 15-min window hits limit."""
@@ -131,6 +327,7 @@ class DurabilityDeathCircuitBreaker:
             tripped=self.tripped_reason is not None,
             reason=self.tripped_reason,
             detail=dict(self.tripped_detail) if isinstance(self.tripped_detail, dict) else None,
+            player_guid=self.player_guid,
             baseline_max_health=self.baseline_max_health,
             last_max_health=self.last_max_health,
             recent_deaths=len(self.death_timestamps),
@@ -541,9 +738,16 @@ def load_field_profile(name):
         else route.get('entry_paths')
     )
     entry_paths = tuple(library_data_to_escape_paths(raw_entry_paths))
+    safe_anchor_xy = profile.get('safe_anchor_world_xy')
+    safe_anchor_norm = (
+        world_to_zone_norm(float(safe_anchor_xy[0]), float(safe_anchor_xy[1]), zone)
+        if isinstance(safe_anchor_xy, (list, tuple)) and len(safe_anchor_xy) >= 2
+        else None
+    )
     return dict(profile, name=name, zone_hash=zone, points=tuple(norm), world=world, exclusions=exclusions,
                 boxes=boxes, escape=world_to_zone_norm(*anchor, zone) if anchor is not None else None,
                 escape_continue=world_to_zone_norm(*continue_xy, zone) if continue_xy else None,
+                safe_anchor=safe_anchor_norm,
                 escape_paths=escape_paths,
                 entry_paths=entry_paths,
                 validation=validation,
@@ -1180,12 +1384,15 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                       navigator=None, recovery_only=False, start_at_origin=False,
                       three_add_nova_kill_one_then_retreat=None,
                       atlas_reporter=None, armor_mode=None,
-                      enforce_parity_gate=True, allow_keyboard_turn=False):
+                      enforce_parity_gate=True, allow_keyboard_turn=False,
+                      expected_max_health=None,
+                      baseline_store_path=_DEFAULT_BASELINE_STORE):
     """Bounded same-map connector, patrol, at most one corpse recovery and safe finish."""
     zone = profile['zone_hash']
     map_id = zone_map_id(zone)
     ratio = zone_xy_ratio(zone)
     route = profile['points']
+    patrol_world = profile.get('world') or tuple(zone_norm_to_world(*pt, zone) for pt in route)
     boxes = profile['boxes']
     forbidden_boxes_world = tuple(
         (min(wa[0], wb[0]), max(wa[0], wb[0]), min(wa[1], wb[1]), max(wa[1], wb[1]))
@@ -1214,7 +1421,27 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         action_bar=bar,
         allow_keyboard_turn=bool(allow_keyboard_turn),
     )
-    durability_guard = DurabilityDeathCircuitBreaker()
+    eff_baseline_store = (
+        baseline_store_path
+        if baseline_store_path is not _DEFAULT_BASELINE_STORE
+        else (DEFAULT_CHAR_BASELINES_PATH if bool(getattr(runtime, 'allow_live_window_ops', False)) else None)
+    )
+    durability_guard = DurabilityDeathCircuitBreaker(
+        expected_max_health=expected_max_health,
+        player_guid=getattr(runtime, 'expected_player_guid', None),
+        baseline_store_path=eff_baseline_store,
+    )
+    raw_safe_anchor = profile.get('safe_anchor_world_xy')
+    safe_anchor_world = (
+        (float(raw_safe_anchor[0]), float(raw_safe_anchor[1]))
+        if isinstance(raw_safe_anchor, (list, tuple)) and len(raw_safe_anchor) >= 2
+        else None
+    )
+    safe_anchor_norm = (
+        world_to_zone_norm(safe_anchor_world[0], safe_anchor_world[1], zone)
+        if safe_anchor_world is not None
+        else None
+    )
     trail = PointRetreatTrail() if profile.get('point_retreat') else ClearedTrail()
     hazards = []
     stall_exclusions = []
@@ -1438,7 +1665,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             + _active_stall_exclusions(now)
         )
         points = [zone_norm_to_world(*p, zone) for p in (a, b)]
-        return not (_segment_hits_exclusion_boxes(a, b, boxes) or path_exclusion_hits(points, map_id, exclusions))
+        return not ((not ghost and _segment_hits_exclusion_boxes(a, b, boxes)) or path_exclusion_hits(points, map_id, exclusions))
 
     def planned_leg(start, target, *, ghost=False, bypass=False):
         now = runtime.clock()
@@ -1453,8 +1680,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         points = executable_waypoints(result)
         # Verify actual endpoint connectors too, including Detour's initial snap.
         tol = yards_to_norm_radius(2.0, zone)
+        end_tol = yards_to_norm_radius(5.0 if ghost else 2.0, zone)
         if (not points or world_dist(result['waypoints_norm'][0], start, ratio) > tol
-                or world_dist(points[-1], target, ratio) > tol
+                or world_dist(points[-1], target, ratio) > end_tol
                 or not all(segment_allowed(a, b, ghost=ghost) for a, b in zip((start,) + points, points + (target,)))):
             return (), result.get('reason') if not result.get('ok') else 'unsafe_path_connector'
         return points, 'ok'
@@ -1665,6 +1893,67 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             report.setdefault('graveyard_exit_3d', []).append(gy_meta)
         return pts, why
 
+    def _try_ghost_water_crossing(start, goal):
+        """Plan 3D Detour + declarative ghost water-walk bridge for coastal/island graveyards."""
+        crossings = profile.get('ghost_water_crossings') or ()
+        if not crossings:
+            return (), 'no_ghost_water_crossing'
+        tol = yards_to_norm_radius(2.0, zone)
+        for item in crossings:
+            near_xy = item.get('from_near_world_xy')
+            isl_xy = item.get('island_shore_world')
+            main_xy = item.get('mainland_shore_world')
+            if not (near_xy and isl_xy and main_xy):
+                continue
+            rad_yd = float(item.get('radius_yd', 80.0))
+            near_n = world_to_zone_norm(float(near_xy[0]), float(near_xy[1]), zone)
+            if world_dist(start, near_n, ratio) > yards_to_norm_radius(rad_yd, zone):
+                continue
+            isl_n = world_to_zone_norm(float(isl_xy[0]), float(isl_xy[1]), zone)
+            main_n = world_to_zone_norm(float(main_xy[0]), float(main_xy[1]), zone)
+            leg1 = ()
+            d_start_isl = world_dist(start, isl_n, ratio)
+            d_start_main = world_dist(start, main_n, ratio)
+            start_w = zone_norm_to_world(*start, zone)
+            on_open_water = (
+                hasattr(nav, 'estimate_ground_z')
+                and nav.estimate_ground_z(start_w[0], start_w[1], map_id=map_id) is None
+            )
+            already_crossing = on_open_water or (d_start_main <= d_start_isl)
+            if not already_crossing and d_start_isl > tol:
+                leg1, why1 = planned_leg(start, isl_n, ghost=True, bypass=True)
+                if not leg1:
+                    continue
+            leg2, why2 = planned_leg(main_n, goal, ghost=True, bypass=True)
+            if not leg2:
+                # Corpse may sit on a small ridge; WoW triggers resurrect popup within ~35 yd.
+                main_w = zone_norm_to_world(*main_n, zone)
+                goal_w = zone_norm_to_world(*goal, zone)
+                seg_d = math.hypot(goal_w[0] - main_w[0], goal_w[1] - main_w[1])
+                if seg_d > 26.0:
+                    ux = (main_w[0] - goal_w[0]) / seg_d
+                    uy = (main_w[1] - goal_w[1]) / seg_d
+                    for so_yd in (20.0, 26.0):
+                        so_n = world_to_zone_norm(goal_w[0] + ux * so_yd, goal_w[1] + uy * so_yd, zone)
+                        leg2, why2 = planned_leg(main_n, so_n, ghost=True, bypass=True)
+                        if leg2:
+                            break
+            if not leg2:
+                continue
+            merged = list(leg1)
+            bridge_pts = (main_n, *leg2) if already_crossing else (isl_n, main_n, *leg2)
+            for pt_n in bridge_pts:
+                if not merged or world_dist(merged[-1], pt_n, ratio) > tol:
+                    merged.append(pt_n)
+            report.setdefault('ghost_water_crossings', []).append(dict(
+                name=item.get('name') or 'ghost_water_crossing',
+                leg1_wps=len(leg1),
+                leg2_wps=len(leg2),
+                total_wps=len(merged),
+            ))
+            return tuple(merged), 'ok'
+        return (), 'no_ghost_water_crossing'
+
     def connector(start, goal, *, corpse=False, require_origin=False, prefer_goal=False, bypass=False):
         if not anchors:
             pts, why = planned_leg(start, goal, ghost=corpse, bypass=bypass)
@@ -1674,6 +1963,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 gy_pts, gy_why = _try_graveyard_exit_3d(start, goal)
                 if gy_pts:
                     return gy_pts, gy_why
+                gw_pts, gw_why = _try_ghost_water_crossing(start, goal)
+                if gw_pts:
+                    return gw_pts, gw_why
             if not corpse and prefer_goal and hazards and not bypass:
                 pts, why = planned_leg(start, goal, bypass=True)
                 if pts:
@@ -1861,6 +2153,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             slow_push_step_s=slow_step_s,
             slow_push_close_in_s=float(profile.get('slow_push_close_in_s', PatrolConfig.slow_push_close_in_s)),
             skip_arrival_settle=bool(not approach and profile.get('skip_arrival_settle', False)),
+            cruise_heading_tolerance=float(
+                profile.get('cruise_heading_tolerance', PatrolConfig.cruise_heading_tolerance)
+            ),
             fight_budget_s=profile.get('fight_budget_s', PatrolConfig.fight_budget_s),
             hazard_avoid_s=profile.get('hazard_durations_s', (PatrolConfig.hazard_avoid_s,))[0],
             hazard_avoid_durations_s=tuple(profile.get('hazard_durations_s', PatrolConfig.hazard_avoid_durations_s)),
@@ -1888,6 +2183,18 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             target_policy=TargetPolicy(
                 min_level=profile['target_levels'][0], max_level=profile['target_levels'][1],
                 max_health=profile['target_hp'], require_ordinary=True, allow_rare=True,
+                excluded_name_hashes=(
+                    frozenset(
+                        set(TargetPolicy().excluded_name_hashes)
+                        | {
+                            name_hash(str(m))
+                            for m in (profile.get('excluded_mob_names') or ())
+                            if str(m).strip()
+                        }
+                    )
+                    if profile.get('excluded_mob_names')
+                    else TargetPolicy().excluded_name_hashes
+                ),
                 min_player_hp_pct=profile.get('rest_hp_pct', 75),
                 min_player_mana=profile.get('rest_min_mana', TargetPolicy.min_player_mana),
                 min_player_mana_pct=profile.get('rest_mana_pct', 48),
@@ -1972,6 +2279,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         last_unsafe_leg_pos = None
         same_spot_unsafe_legs = 0
         recovery_count = 0
+        last_corpse_pos = None
         max_recoveries = max(1, int(profile.get('max_recoveries', 1)))
         approach_hazard_waits = 0
         approach_vmap_step_outs = 0
@@ -2152,10 +2460,12 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             if state.get('dead'):
                 if recovery_count >= max_recoveries:
                     return 'recovery_limit'
-                hr028_death_trip = durability_guard.record_death(runtime.clock())
+                now_dead = runtime.clock()
+                durability_guard.observe_health(state, now_dead)
+                durability_guard.record_death(now_dead)
                 report['durability_guard'] = durability_guard.snapshot()
-                if hr028_death_trip is not None and not recovery_only:
-                    return hr028_death_trip
+                if durability_guard.tripped:
+                    return durability_guard.tripped_reason
                 recovery_count += 1
                 report['recovery'] = {}
                 report.setdefault('recoveries', []).append(report['recovery'])
@@ -2178,6 +2488,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 special = profile.get('corpse_reattach') or {}
                 live_exit = ()
                 live_exit_from_escape_path = False
+                live_exit_from_safe_anchor = False
                 if special.get('reverse_exit') and world_dist(
                         (state['corpse_x'], state['corpse_y']),
                         world_to_zone_norm(*special['near_world_xy'], zone), ratio
@@ -2193,19 +2504,31 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                         if not live_exit:
                             report['recovery']['plan_reason'] = why
                             return 'live_exit_path_unavailable'
+                revive_ref = (
+                    xy(state)
+                    if state.get('corpse_popup_state') in (1, 2)
+                    else (points[-1] if points else (state['corpse_x'], state['corpse_y']))
+                )
+                ref_wx, ref_wy = zone_norm_to_world(*revive_ref, zone)
                 if not live_exit and escape_paths:
-                    revive_ref = (
-                        xy(state)
-                        if state.get('corpse_popup_state') in (1, 2)
-                        else (points[-1] if points else (state['corpse_x'], state['corpse_y']))
-                    )
                     norm_eps = _normalize_escape_paths_world(escape_paths)
-                    ref_wx, ref_wy = zone_norm_to_world(*revive_ref, zone)
                     max_ep_entry_yd = float(getattr(retreat_cfg, 'escape_path_max_entry_dist_yd', 95.0))
                     ep_cands = []
                     ep_cand_map = {}
                     ep_per_path = {}
                     for p_idx, (p_name, p_pts) in enumerate(norm_eps):
+                        if not is_safe_live_exit_path(
+                            (ref_wx, ref_wy),
+                            p_pts,
+                            safe_anchor_world=safe_anchor_world,
+                            patrol_world=patrol_world,
+                        ):
+                            report['recovery'].setdefault('rejected_escape_paths', []).append(dict(
+                                name=p_name,
+                                reason='hr030_unsafe_direction',
+                                endpoint_world=[round(p_pts[-1][0], 2), round(p_pts[-1][1], 2)],
+                            ))
+                            continue
                         for k, pt in enumerate(p_pts):
                             d_k = math.hypot(pt[0] - ref_wx, pt[1] - ref_wy)
                             if d_k > max_ep_entry_yd:
@@ -2307,20 +2630,58 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                         live_exit = tuple(reversed(points))
                     else:
                         live_exit, _ = plan_anchored_path(xy(state), (anchors[-1],), planned_leg)
+                if not live_exit and safe_anchor_world is not None and safe_anchor_norm is not None:
+                    d_safe = math.hypot(safe_anchor_world[0] - ref_wx, safe_anchor_world[1] - ref_wy)
+                    if d_safe > 10.0:
+                        ux = (safe_anchor_world[0] - ref_wx) / d_safe
+                        uy = (safe_anchor_world[1] - ref_wy) / d_safe
+                        step_candidates = []
+                        for raw_step in (min(d_safe, 80.0), min(d_safe, 50.0), min(d_safe, 30.0)):
+                            if raw_step > 8.0 and all(abs(raw_step - prev) > 1.0 for prev in step_candidates):
+                                step_candidates.append(raw_step)
+                        for step_yd in step_candidates:
+                            step_norm = world_to_zone_norm(ref_wx + ux * step_yd, ref_wy + uy * step_yd, zone)
+                            step_pts, _step_why = planned_leg(revive_ref, step_norm, ghost=True, bypass=True)
+                            if step_pts:
+                                live_exit = step_pts
+                                live_exit_from_safe_anchor = True
+                                report['recovery']['live_exit_safe_anchor'] = dict(
+                                    mode='nav3d_safe_anchor_leg',
+                                    step_yd=round(step_yd, 2),
+                                    safe_anchor_world=[round(safe_anchor_world[0], 2), round(safe_anchor_world[1], 2)],
+                                    waypoint_count=len(live_exit),
+                                )
+                                break
+                revive_exit_heading = escape
+                if safe_anchor_norm is not None and not live_exit_from_escape_path and (live_exit_from_safe_anchor or not live_exit):
+                    revive_exit_heading = lambda st, _sa=safe_anchor_norm, _r=ratio: heading_to(xy(st), _sa, _r)
+                    report['recovery'].setdefault('live_exit_safe_anchor', dict(
+                        mode='heading_fallback',
+                        safe_anchor_world=[round(safe_anchor_world[0], 2), round(safe_anchor_world[1], 2)],
+                    ))
+                cur_corpse_pos = (state['corpse_x'], state['corpse_y'])
                 revived = recover_corpse_and_revive(
                     runtime, waypoints=points, exit_waypoints=live_exit, direct_corpse_approach=False,
-                    expected_zone_hash=zone, expected_corpse=(state['corpse_x'], state['corpse_y']),
-                    exit_heading_fn=escape, in_bounds=active_bounds, action_bar=bar,
+                    expected_zone_hash=zone, expected_corpse=cur_corpse_pos,
+                    expected_max_health=durability_guard.baseline_max_health,
+                    exit_heading_fn=revive_exit_heading, in_bounds=active_bounds, action_bar=bar,
                     ghost_detour_strafe=True, ghost_xy_ratio=ratio,
-                    live_exit_segment_allowed=(None if live_exit_from_escape_path else (segment_allowed if live_exit else None)),
-                    ghost_timeout=min(110.0, max(0.0, deadline - runtime.clock())),
+                    live_exit_segment_allowed=(None if (live_exit_from_escape_path or live_exit_from_safe_anchor) else (segment_allowed if live_exit else None)),
+                    ghost_timeout=min(180.0, max(0.0, deadline - runtime.clock())),
                     escape_paths=escape_paths, nav3d=nav,
                     retreat_goal_world=retreat_goal_world,
                     retreat_config=retreat_cfg, combat_config=combat_kite_cfg,
                     cleared_trail=trail,
                     nova_tracker=shared['nova_tracker'],
-                    blink_tracker=shared['blink_tracker'])
+                    blink_tracker=shared['blink_tracker'],
+                    previous_corpse=last_corpse_pos,
+                    pre_revive_clear_wait_s=(12.0 if last_corpse_pos is not None else 0.0),
+                    pre_revive_abort_fn=lambda s: durability_guard.observe_health(s, runtime.clock()))
+                last_corpse_pos = cur_corpse_pos
                 report['recovery']['revive'] = revived
+                report['durability_guard'] = durability_guard.snapshot()
+                if durability_guard.tripped or revived.get('result') == 'death_loop_repair_required':
+                    return durability_guard.tripped_reason or 'death_loop_repair_required'
                 if revived.get('result') != 'revived_safe':
                     if (
                         recovery_count < max_recoveries

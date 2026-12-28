@@ -1036,7 +1036,11 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                               combat_config=None,
                               cleared_trail=None,
                               nova_tracker=None,
-                              blink_tracker=None):
+                              blink_tracker=None,
+                              previous_corpse=None,
+                              same_corpse_radius_yd=25.0,
+                              pre_revive_clear_wait_s=0.0,
+                              pre_revive_abort_fn=None):
     """End-to-end ghost corpse run -> pre-align -> closed-loop accept -> live exit -> 32s certify.
 
     Safe to call from ANY point along the ghost run — including standing directly in
@@ -1235,6 +1239,92 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                     clock=runtime.clock,
                 )
                 state = runtime.read(allow_ui_open=True)
+
+    # Step 2.5: pre-revive safety guard (HR-028 / camping-mob wait & abort check).
+    def _corpse_hostile_detected(st):
+        if not isinstance(st, dict):
+            return False
+        if st.get('target_hostile') or st.get('hostile_nearby'):
+            return True
+        if int(st.get('attacker_count') or 0) > 0:
+            return True
+        if st.get('target_exists') and not st.get('target_dead'):
+            react = st.get('target_reaction')
+            if isinstance(react, (int, float)) and react <= 2:
+                return True
+        return False
+
+    def _corpse_pair_dist_yd(a_xy, b_xy):
+        if not (a_xy and b_xy and len(a_xy) >= 2 and len(b_xy) >= 2):
+            return float('inf')
+        ax, ay = float(a_xy[0]), float(a_xy[1])
+        bx, by = float(b_xy[0]), float(b_xy[1])
+        eff_zh = expected_zone_hash if expected_zone_hash is not None else state.get('zone_hash')
+        if eff_zh is not None and 0.0 <= ax <= 1.0 and 0.0 <= ay <= 1.0 and 0.0 <= bx <= 1.0 and 0.0 <= by <= 1.0:
+            try:
+                from .constants import zone_norm_to_world
+                aw = zone_norm_to_world(ax, ay, eff_zh)
+                bw = zone_norm_to_world(bx, by, eff_zh)
+                return math.hypot(aw[0] - bw[0], aw[1] - bw[1])
+            except Exception:
+                pass
+        if abs(ax) > 1.0 or abs(ay) > 1.0 or abs(bx) > 1.0 or abs(by) > 1.0:
+            return math.hypot(ax - bx, ay - by)
+        return world_dist((ax, ay), (bx, by), ghost_xy_ratio) * 1000.0
+
+    if not inspect_only:
+        if pre_revive_abort_fn is not None:
+            abort_reason = pre_revive_abort_fn(state)
+            if abort_reason:
+                reason_str = abort_reason if isinstance(abort_reason, str) else 'pre_revive_aborted'
+                rec['pre_revive_guard'] = dict(aborted=True, reason=reason_str, waited_s=0.0)
+                rec.update(result=reason_str, final=state)
+                return rec
+        same_spot_dist_yd = _corpse_pair_dist_yd(corpse, previous_corpse) if previous_corpse is not None else float('inf')
+        same_spot_repeat = same_spot_dist_yd <= float(same_corpse_radius_yd)
+        hostile_on_corpse = _corpse_hostile_detected(state)
+        clear_wait_s = max(0.0, float(pre_revive_clear_wait_s or 0.0))
+        if (same_spot_repeat or hostile_on_corpse) and clear_wait_s > 0.0:
+            runtime.phase('pre_revive_clear_wait')
+            wait_t0 = runtime.clock()
+            wait_deadline = wait_t0 + clear_wait_s
+            while runtime.running and runtime.clock() < wait_deadline:
+                if pre_revive_abort_fn is not None:
+                    abort_reason = pre_revive_abort_fn(state)
+                    if abort_reason:
+                        reason_str = abort_reason if isinstance(abort_reason, str) else 'pre_revive_aborted'
+                        rec['pre_revive_guard'] = dict(
+                            aborted=True,
+                            reason=reason_str,
+                            same_spot_repeat=same_spot_repeat,
+                            hostile_detected=hostile_on_corpse,
+                            waited_s=round(max(0.0, runtime.clock() - wait_t0), 2),
+                        )
+                        rec.update(result=reason_str, final=state)
+                        return rec
+                if not ghost_valid(state) or not popup_present(state):
+                    break
+                if not same_spot_repeat and not _corpse_hostile_detected(state):
+                    break
+                runtime.sleep(min(0.5, max(0.05, wait_deadline - runtime.clock())))
+                state = runtime.read(allow_ui_open=True)
+            waited_s = round(max(0.0, runtime.clock() - wait_t0), 2)
+            rec['pre_revive_guard'] = dict(
+                aborted=False,
+                same_spot_repeat=same_spot_repeat,
+                same_spot_dist_yd=(round(same_spot_dist_yd, 2) if math.isfinite(same_spot_dist_yd) else None),
+                hostile_detected=hostile_on_corpse,
+                hostile_cleared=not _corpse_hostile_detected(state),
+                waited_s=waited_s,
+            )
+            if pre_revive_abort_fn is not None:
+                abort_reason = pre_revive_abort_fn(state)
+                if abort_reason:
+                    reason_str = abort_reason if isinstance(abort_reason, str) else 'pre_revive_aborted'
+                    rec['pre_revive_guard']['aborted'] = True
+                    rec['pre_revive_guard']['reason'] = reason_str
+                    rec.update(result=reason_str, final=state)
+                    return rec
 
     # Step 3: closed-loop relative cursor accept.
     runtime.phase('corpse_popup_accept')

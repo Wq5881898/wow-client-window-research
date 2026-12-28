@@ -334,7 +334,8 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active
 
 def click_named_button(runtime, target_xy, button_name, *, button='left',
                        coord_space='uiparent', budget=5.0, max_steps=38,
-                       tolerance=3.5, inspect=False, state_guard=None):
+                       tolerance=3.5, inspect=False, state_guard=None,
+                       allow_ghost=False):
     """Aim via closed-loop relative cursor servo, verify `mouse_focus_hash`, and click once."""
     expected_hash = name_hash(button_name)
     cur_state = _read_advancing(runtime)
@@ -351,7 +352,7 @@ def click_named_button(runtime, target_xy, button_name, *, button='left',
         click=lambda: runtime.click_mouse(button, hold_s=0.05),
         active=_active_ui(runtime),
         focus_check=lambda s: (s.get('mouse_focus_hash') == expected_hash and not s['combat']
-                               and not s['dead'] and (state_guard is None or state_guard(s))),
+                               and (allow_ghost or not s['dead']) and (state_guard is None or state_guard(s))),
         inspect=inspect,
         tolerance=tolerance,
         max_steps=max_steps,

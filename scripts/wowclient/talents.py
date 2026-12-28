@@ -58,7 +58,7 @@ TALENT_TAB_CANDIDATES = {
     2: ((130, 540), (135, 532), (135, 548), (120, 540), (140, 162)),
     # Observed Tab3 focus at raw (140, 271) on the current 843-unit UI;
     # the wider fallback points can land on Tab4 instead.
-    3: ((154, 546), (205, 540), (210, 532), (210, 548), (190, 540), (220, 540), (220, 162)),
+    3: ((160, 555), (156, 558), (165, 553), (154, 546), (205, 540), (210, 532), (210, 548), (190, 540), (220, 540), (220, 162)),
 }
 
 UIPARENT_TALENT_LEARN_CANDIDATES = (
@@ -533,11 +533,11 @@ def talent_button_candidates(row, col, *, scroll_rows=0):
     return tuple(pts)
 
 
-def _click_first_focused(runtime, candidates, button_name, *, budget=3.0):
+def _click_first_focused(runtime, candidates, button_name, *, budget=3.0, allow_ghost=False):
     """Try `candidates` in UIParent space until `button_name` focuses and is clicked."""
     attempts = []
     for pt in candidates:
-        res = click_named_button(runtime, pt, button_name, budget=budget)
+        res = click_named_button(runtime, pt, button_name, budget=budget, allow_ghost=allow_ghost)
         attempts.append(dict(
             point=list(pt),
             button_name=button_name,
@@ -557,6 +557,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
                   level=None, max_points=None,
                   dry_run=False, close_after=True,
                   confirm_preview=False, audit_chat=True,
+                  allow_ghost=False,
                   click_budget=3.0, click_interval_s=0.45):
     """Open Talent panel (`N`), switch to target tab, allocate planned points, and close.
 
@@ -601,7 +602,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
     if not getattr(runtime, 'running', True):
         rec['result'] = 'stopped'
         return rec
-    if cur.get('dead') or cur.get('combat'):
+    if (cur.get('dead') and not allow_ghost) or cur.get('combat'):
         rec['result'] = 'dead_or_combat'
         return rec
     if dry_run:
@@ -624,7 +625,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
             rec['result'] = 'stopped'
             rec['final'] = st
             return rec
-        if st.get('dead') or st.get('combat'):
+        if (st.get('dead') and not allow_ghost) or st.get('combat'):
             rec['result'] = 'aborted_combat_or_dead'
             rec['final'] = st
             return rec
@@ -638,14 +639,28 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
                 TALENT_TAB_CANDIDATES.get(tab, ()),
                 tab_btn,
                 budget=click_budget,
+                allow_ghost=allow_ghost,
             )
+            if not tab_res:
+                # Frame may have already been open before initial VK_N toggled it closed; re-open once.
+                runtime.tap_key(VK_N)
+                runtime.sleep(0.55)
+                tab_res, tab_attempts2 = _click_first_focused(
+                    runtime,
+                    TALENT_TAB_CANDIDATES.get(tab, ()),
+                    tab_btn,
+                    budget=click_budget,
+                    allow_ghost=allow_ghost,
+                )
+                tab_attempts = tab_attempts + tab_attempts2
             rec['tab_clicks'].append(dict(tab=tab, button_name=tab_btn, ok=bool(tab_res), attempts=tab_attempts))
             if not tab_res:
                 rec['result'] = f'tab_{tab}_not_focused'
                 rec['final'] = _read_advancing(runtime)
                 if close_after:
                     rec['close'], _ = _click_first_focused(
-                        runtime, UIPARENT_TALENT_CLOSE_CANDIDATES, 'PlayerTalentFrameCloseButton', budget=2.5
+                        runtime, UIPARENT_TALENT_CLOSE_CANDIDATES, 'PlayerTalentFrameCloseButton', budget=2.5,
+                        allow_ghost=allow_ghost,
                     )
                 return rec
             active_tab = tab
@@ -674,6 +689,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
             cands,
             alloc['button_name'],
             budget=click_budget,
+            allow_ghost=allow_ghost,
         )
         entry = dict(
             step_index=step_idx,
@@ -705,6 +721,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
             UIPARENT_TALENT_LEARN_CANDIDATES,
             'PlayerTalentFrameLearnButton',
             budget=2.5,
+            allow_ghost=allow_ghost,
         )
         rec['confirm_click'] = dict(ok=bool(learn_res), attempts=learn_att)
         if learn_res:
@@ -737,6 +754,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
             UIPARENT_TALENT_CLOSE_CANDIDATES,
             'PlayerTalentFrameCloseButton',
             budget=2.5,
+            allow_ghost=allow_ghost,
         )
         rec['close'] = close_res
         runtime.sleep(0.25)
