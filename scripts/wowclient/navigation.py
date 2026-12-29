@@ -238,6 +238,14 @@ def surface_and_escape_water(
     if nav3d is not None and eff_zone is not None and getattr(nav3d, 'available', lambda: False)() and hasattr(nav3d, 'find_3d_shore_escape_norm'):
         plan = nav3d.find_3d_shore_escape_norm(xy(cur), eff_zone)
         rec['shore_escape'] = {k: v for k, v in plan.items() if k != 'waypoints_norm'}
+        for _refresh_i in range(12):
+            try:
+                cur = read()
+                break
+            except RuntimeError as _exc:
+                if str(_exc) not in ('waiting for advancing game frames', 'capture interrupted'):
+                    raise
+                sleep(0.06)
         if plan.get('ok') and plan.get('waypoints_norm'):
             for swp in list(plan['waypoints_norm'])[:8]:
                 if not allowed(cur) or cur.get('dead'):
@@ -502,12 +510,12 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
             if nav3d is not None and stalls <= max_stalls:
                 eff_zone = zone_hash if zone_hash is not None else state.get('zone_hash')
                 replan = nav3d.replan_unstuck_norm(xy(state), goal, eff_zone)
-                for _refresh_i in range(8):
+                for _refresh_i in range(12):
                     try:
                         state = read()
                         break
                     except RuntimeError:
-                        sleep(0.08)
+                        sleep(0.06)
                 if replan.get('ok') and replan.get('waypoints_norm'):
                     sub_wps = list(replan['waypoints_norm'])[:12]
                     sub_origin = xy(state)

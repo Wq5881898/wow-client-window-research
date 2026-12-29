@@ -2084,18 +2084,54 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             return tuple(merged), 'ok'
         return (), 'no_ghost_water_crossing'
 
+    def _try_ghost_via_anchor_2hop(start, goal):
+        """Generic 2-hop ghost routing via profile's escape/entry road anchors when a cliff/ridge
+        blocks the straight graveyard->corpse line (e.g. Duskwood GY -> Darkshire road -> corpse)."""
+        via_cands = []
+        esc_w = profile.get('escape_world_xy')
+        if isinstance(esc_w, (list, tuple)) and len(esc_w) >= 2:
+            via_cands.append(world_to_zone_norm(float(esc_w[0]), float(esc_w[1]), zone))
+        for ep in (escape_paths or ()):
+            ep_pts = ep.get('waypoints_world') if isinstance(ep, dict) else ep
+            if isinstance(ep_pts, (list, tuple)) and ep_pts:
+                tail = ep_pts[-1]
+                if isinstance(tail, (list, tuple)) and len(tail) >= 2:
+                    via_cands.append(world_to_zone_norm(float(tail[0]), float(tail[1]), zone))
+        for ep in (profile.get('entry_paths') or ()):
+            ep_pts = ep.get('waypoints_world') if isinstance(ep, dict) else ep
+            if isinstance(ep_pts, (list, tuple)):
+                for pt in ep_pts:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        via_cands.append(world_to_zone_norm(float(pt[0]), float(pt[1]), zone))
+        for ap in (anchors or ()):
+            via_cands.append(ap)
+        seen_via = []
+        for cand in via_cands:
+            if any(world_dist(cand, prev, ratio) <= yards_to_norm_radius(10.0, zone) for prev in seen_via):
+                continue
+            seen_via.append(cand)
+            via_pts, via_why = plan_anchored_path(
+                start, (cand, goal), lambda a, b: planned_leg(a, b, ghost=True)
+            )
+            if via_pts:
+                return via_pts, via_why
+        return (), 'no_ghost_via_anchor'
+
     def connector(start, goal, *, corpse=False, require_origin=False, prefer_goal=False, bypass=False):
         if not anchors:
             pts, why = planned_leg(start, goal, ghost=corpse, bypass=bypass)
             if pts:
                 return pts, why
             if corpse:
-                gy_pts, gy_why = _try_graveyard_exit_3d(start, goal)
-                if gy_pts:
-                    return gy_pts, gy_why
                 gw_pts, gw_why = _try_ghost_water_crossing(start, goal)
                 if gw_pts:
                     return gw_pts, gw_why
+                via_pts, via_why = _try_ghost_via_anchor_2hop(start, goal)
+                if via_pts:
+                    return via_pts, via_why
+                gy_pts, gy_why = _try_graveyard_exit_3d(start, goal)
+                if gy_pts:
+                    return gy_pts, gy_why
             if not corpse and prefer_goal and hazards and not bypass:
                 pts, why = planned_leg(start, goal, bypass=True)
                 if pts:
@@ -2234,6 +2270,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             direct_c, direct_why = planned_leg(start, goal, ghost=True)
             if direct_c:
                 return direct_c, direct_why
+            via_pts, via_why = _try_ghost_via_anchor_2hop(start, goal)
+            if via_pts:
+                return via_pts, via_why
         if not pts:
             mh_pts, mh_why = _multihop_rejoin_fallback(
                 start, goal, corpse=corpse, require_origin=require_origin, fallback_why=why,

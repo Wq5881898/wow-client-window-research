@@ -470,6 +470,32 @@ def attempt_detour_unstuck(
         zone_hash=zone_hash,
         max_drop_yd=max_drop_yd,
     )
+    # 3D drop-off probes inside pick_detour_side_order can exceed FrameGuard.max_age (0.7s);
+    # re-prime advancing telemetry frames before sending any movement key so send_key never
+    # raises 'input prohibited without fresh foreground observation'.
+    if nav3d is not None:
+        for _refresh_i in range(12):
+            try:
+                cur_state = read()
+                break
+            except RuntimeError as _exc:
+                if str(_exc) not in ('waiting for advancing game frames', 'capture interrupted'):
+                    raise
+                sleep(0.06)
+        if not _safe(cur_state):
+            return dict(
+                ok=False,
+                stage='aborted_gate',
+                method='aborted_gate',
+                side=None,
+                moved=round(world_dist(origin, xy(cur_state), xy_ratio), 6),
+                jump_moved=round(jump_moved, 6),
+                origin=list(origin),
+                after_pos=list(xy(cur_state)),
+                attempts=[],
+                side_scores=side_scores,
+                state=cur_state,
+            )
     if strafe_first and side_order:
         s_dur = max(0.45, min(1.20, float(strafe_s)))
         for s_side in side_order:

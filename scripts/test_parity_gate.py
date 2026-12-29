@@ -2087,6 +2087,91 @@ class TestHR032RestManaSyncAndExecuteParity(unittest.TestCase):
         self.assertGreaterEqual(fin['power'] * 100, 92 * fin['max_power'], fin)
         self.assertGreaterEqual(fin['health'] * 100, 90 * fin['max_health'], fin)
 
+    def test_duskwood_graveyard_two_hop_corpse_path_via_escape_anchor_passes_50deg(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, world_to_zone_norm
+        from wowclient.field_session import load_field_profile
+        from wowclient.nav3d import Detour3DNavigator
+
+        nav = Detour3DNavigator()
+        if not nav.available():
+            self.skipTest('mmaps not available')
+        prof = load_field_profile('duskwood-28-29')
+        gy = (0.74925, 0.58756)
+        corpse = (0.68135, 0.36812)
+        esc_w = prof['escape_world_xy']
+        via = world_to_zone_norm(float(esc_w[0]), float(esc_w[1]), HASH_ZONE_DUSKWOOD)
+        r1 = nav.plan_path_norm(gy, via, HASH_ZONE_DUSKWOOD, max_slope_deg=50.0)
+        r2 = nav.plan_path_norm(via, corpse, HASH_ZONE_DUSKWOOD, max_slope_deg=50.0)
+        self.assertTrue(r1.get('ok'), r1)
+        self.assertTrue(r2.get('ok'), r2)
+
+    def test_detour_refreshes_stale_frame_guard_after_nav3d_lateral_probes(self):
+        from wowclient.constants import HASH_ZONE_DUSKWOOD
+        from wowclient.detour import attempt_detour_unstuck
+
+        now = [10.0]
+        fresh = [True]
+        reads_since_probe = [0]
+        cur = dict(pos_x=0.7589, pos_y=0.5753, facing=0.4, speed=0.0, dead=True, combat=False,
+                   chat_open=False, game_menu=False, zone_hash=HASH_ZONE_DUSKWOOD, game_ms=1000, sequence=1)
+
+        class _SlowNav3D:
+            def available(self):
+                return True
+
+            def probe_lateral_safety_norm(self, *_a, **_kw):
+                now[0] += 0.45  # 4 probes = 1.8s > FrameGuard.max_age (0.7s)
+                fresh[0] = False
+                return dict(safe=True, reason='ok')
+
+        def read():
+            cur['sequence'] += 1
+            cur['game_ms'] += 50
+            if not fresh[0]:
+                reads_since_probe[0] += 1
+                if reads_since_probe[0] == 1:
+                    raise RuntimeError('waiting for advancing game frames')
+                fresh[0] = True
+            return dict(cur)
+
+        def send(vk, down):
+            if down and not fresh[0]:
+                raise RuntimeError('input prohibited without fresh foreground observation')
+            if down:
+                cur['pos_x'] -= 0.0025
+                cur['pos_y'] -= 0.0025
+
+        class _Lease:
+            def __init__(self, send_fn, dur):
+                self._send = send_fn
+                self._ticks = 0
+                self.expired = self
+            def wait(self, _dt):
+                self._ticks += 1
+                return self._ticks >= 2
+            def __enter__(self):
+                self._send(True)
+                return self
+            def __exit__(self, *_a):
+                self._send(False)
+
+        res = attempt_detour_unstuck(
+            dict(cur),
+            goal=(0.6813, 0.3681),
+            read=read,
+            send=send,
+            allowed=lambda s: True,
+            skip_jump=True,
+            nav3d=_SlowNav3D(),
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=_Lease,
+        )
+        self.assertTrue(fresh[0])
+        self.assertGreaterEqual(reads_since_probe[0], 2)
+        self.assertTrue(res.get('ok'), res)
+
 
 if __name__ == '__main__':
     unittest.main()

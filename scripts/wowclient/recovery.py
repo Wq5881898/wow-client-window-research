@@ -1182,6 +1182,24 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                              if direct_corpse_approach else waypoints)
             if direct_corpse_approach:
                 route.append(corpse)
+        # Ensure advancing fresh frames before ghost movement if upstream 3D connector/live_exit
+        # planning aged out FrameGuard (0.7s max_age).
+        _telem = getattr(runtime, 'telemetry', None)
+        if hasattr(runtime, 'wait_ready') and (_telem is None or (hasattr(_telem, 'is_fresh') and not _telem.is_fresh())):
+            try:
+                state = runtime.wait_ready(timeout=10.0, allow_ui_open=True)
+            except TypeError:
+                try:
+                    state = runtime.wait_ready(timeout=10.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        ghost_arrival_r = (
+            min(0.0045, max(0.00045, yards_to_norm_radius(6.0, eff_zone_hash)))
+            if eff_zone_hash is not None
+            else 0.00045
+        )
         ok, walk_reason, state, leg_records = follow_waypoints(
             route,
             state,
@@ -1189,7 +1207,7 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
             send=runtime.send_key,
             allowed=ghost_valid,
             stop_if=popup_present,
-            arrival_radius=0.00045,
+            arrival_radius=ghost_arrival_r,
             detour_strafe=ghost_detour_strafe,
             nav3d=nav3d,
             zone_hash=eff_zone_hash,
