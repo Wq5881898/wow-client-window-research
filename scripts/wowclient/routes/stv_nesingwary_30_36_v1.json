@@ -2,7 +2,7 @@
   "name": "荆棘谷 30-36",
   "route_library_map": "stranglethorn",
   "route_library_name": "荆棘谷 30-36",
-  "revision": "8f4f8b5a1799f2855e4896a3c2b4416d00c4b9e464811290653b694cc978b7d6",
+  "revision": "87405dae396d26f7c81fa363273184fe7a96db668efdde984e357aab34959169",
   "map_id": 0,
   "zone": "stranglethorn",
   "zone_hash": 7960,
@@ -759,9 +759,9 @@
           },
           {
             "xyz": [
-              -12139.633,
-              256.708,
-              3.036
+              -12110.952,
+              260.851,
+              7.804
             ]
           },
           {
