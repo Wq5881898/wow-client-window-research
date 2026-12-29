@@ -485,6 +485,188 @@ def extract_v2_patrol_and_escape_paths(
     }
 
 
+def decimate_travel_waypoints(
+    waypoints_xyz,
+    *,
+    rdp_epsilon_yd=1.8,
+    target_spacing_yd=20.0,
+    max_spacing_yd=25.0,
+    min_spacing_yd=14.0,
+    keep_turn_deg=18.0,
+):
+    """Decimate dense `route-plan/v2` travel waypoints to ~15-25 yd spacing.
+
+    Strictly preserves the exact first and last `[x, y, z]` coordinates and sharp
+    turning vertices while eliminating sub-5 yd micro-jitter from raw path dumps.
+    """
+    pts = [
+        [round(float(p[0]), 4), round(float(p[1]), 4), round(float(p[2]), 4)]
+        for p in _normalize_xyz_list(waypoints_xyz)
+    ]
+    if len(pts) <= 4:
+        return pts
+
+    def _dist2d(a, b):
+        return math.hypot(b[0] - a[0], b[1] - a[1])
+
+    def _rdp_indices(start_i, end_i):
+        if end_i - start_i <= 1:
+            return [start_i, end_i]
+        ax, ay = pts[start_i][0], pts[start_i][1]
+        bx, by = pts[end_i][0], pts[end_i][1]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        best_i = start_i
+        best_d = -1.0
+        for i in range(start_i + 1, end_i):
+            px, py = pts[i][0], pts[i][1]
+            if l2 < 1e-12:
+                d = math.hypot(px - ax, py - ay)
+            else:
+                t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
+                d = math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+            if d > best_d:
+                best_d = d
+                best_i = i
+        if best_d > float(rdp_epsilon_yd):
+            left = _rdp_indices(start_i, best_i)
+            right = _rdp_indices(best_i, end_i)
+            return left[:-1] + right
+        return [start_i, end_i]
+
+    base_indices = _rdp_indices(0, len(pts) - 1)
+    filled = [base_indices[0]]
+    for nxt in base_indices[1:]:
+        cur = filled[-1]
+        while nxt - cur > 1 and _dist2d(pts[cur], pts[nxt]) > float(max_spacing_yd):
+            best_k = min(
+                range(cur + 1, nxt),
+                key=lambda k: abs(_dist2d(pts[cur], pts[k]) - float(target_spacing_yd)),
+            )
+            if best_k <= cur:
+                break
+            filled.append(best_k)
+            cur = best_k
+        filled.append(nxt)
+
+    cleaned = [filled[0]]
+    for pos in range(1, len(filled) - 1):
+        p0 = pts[cleaned[-1]]
+        p1 = pts[filled[pos]]
+        p2 = pts[filled[pos + 1]]
+        d01 = _dist2d(p0, p1)
+        d02 = _dist2d(p0, p2)
+        v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
+        v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+        n1, n2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if n1 > 1e-6 and n2 > 1e-6:
+            cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (n1 * n2)))
+            turn_deg = math.degrees(math.acos(cos_a))
+        else:
+            turn_deg = 0.0
+        if d01 < float(min_spacing_yd) and d02 <= float(max_spacing_yd) and turn_deg < float(keep_turn_deg):
+            continue
+        cleaned.append(filled[pos])
+    cleaned.append(filled[-1])
+    return [pts[i] for i in cleaned]
+
+
+def bake_v2_travel_plan(
+    raw_entry,
+    *,
+    rdp_epsilon_yd=1.8,
+    target_spacing_yd=20.0,
+    max_spacing_yd=25.0,
+    min_spacing_yd=14.0,
+    keep_turn_deg=18.0,
+    swim_step_yd=21.0,
+):
+    """Bake a raw `route-plan/v2` multi-leg travel dump into a versioned local route JSON.
+
+    Decimates land legs to ~15-25 yd spacing (preserving exact start/end and key turns),
+    retains full `water` crossing metadata (`mode='swim'`, `entry`, `exit`, `width`,
+    `swim`, `peak`, `shore`, `note`, plus direct straight-line surface swim anchors),
+    and preserves top-level `revision` and `source_sha256` provenance.
+    """
+    if not isinstance(raw_entry, dict) or not isinstance(raw_entry.get('data'), dict):
+        raise RouteValidationError('raw_entry must be a route-plan/v2 dict with a "data" object')
+    raw_data = raw_entry['data']
+    if raw_data.get('schema') != ROUTE_SCHEMA_V2:
+        raise RouteValidationError(f"expected schema {ROUTE_SCHEMA_V2!r}, got {raw_data.get('schema')!r}")
+
+    baked_routes = []
+    for route in raw_data.get('routes') or ():
+        raw_wps = library_data_to_waypoints_world(route)
+        dec_wps = decimate_travel_waypoints(
+            raw_wps,
+            rdp_epsilon_yd=rdp_epsilon_yd,
+            target_spacing_yd=target_spacing_yd,
+            max_spacing_yd=max_spacing_yd,
+            min_spacing_yd=min_spacing_yd,
+            keep_turn_deg=keep_turn_deg,
+        )
+        # Preserve exact raw first/last coordinates verbatim
+        if raw_wps:
+            dec_wps[0] = [float(v) for v in raw_wps[0]]
+            dec_wps[-1] = [float(v) for v in raw_wps[-1]]
+        baked_routes.append({
+            'id': route.get('id'),
+            'name': route.get('name'),
+            'type': route.get('type', 'travel'),
+            'loop': bool(route.get('loop', False)),
+            'closingEdge': int(route.get('closingEdge', -1)),
+            'raw_waypoint_count': len(raw_wps),
+            'length_yd': round(path_length_2d(dec_wps), 2),
+            'waypoints': [{'xyz': pt} for pt in dec_wps],
+            'edges': build_sequential_edges(len(dec_wps), loop=False),
+        })
+
+    baked_water = None
+    raw_water = raw_data.get('water')
+    if isinstance(raw_water, dict):
+        entry = [float(v) for v in raw_water['entry']]
+        exit_pt = [float(v) for v in raw_water['exit']]
+        span_yd = math.hypot(exit_pt[0] - entry[0], exit_pt[1] - entry[1])
+        segs = max(1, int(round(span_yd / max(5.0, float(swim_step_yd)))))
+        direct_swim = [
+            [
+                round(entry[0] + (exit_pt[0] - entry[0]) * (k / segs), 4),
+                round(entry[1] + (exit_pt[1] - entry[1]) * (k / segs), 4),
+                round(entry[2] + (exit_pt[2] - entry[2]) * (k / segs), 4),
+            ]
+            for k in range(segs + 1)
+        ]
+        direct_swim[0] = entry
+        direct_swim[-1] = exit_pt
+        baked_water = {
+            k: v for k, v in raw_water.items() if k != 'chart'
+        }
+        baked_water['entry'] = entry
+        baked_water['exit'] = exit_pt
+        baked_water['direct_swim_waypoints'] = direct_swim
+        baked_water['raw_chart_samples'] = len(raw_water.get('chart') or ())
+
+    review = dict(raw_data.get('review') or {})
+    source_sha256 = review.get('source_sha256')
+    baked_data = {
+        'schema': ROUTE_SCHEMA_V2,
+        'source': raw_data.get('source'),
+        'default_patrol_id': raw_data.get('default_patrol_id'),
+        'routes': baked_routes,
+        'itinerary': list(raw_data.get('itinerary') or ()),
+        'review': review,
+    }
+    if baked_water is not None:
+        baked_data['water'] = baked_water
+
+    return {
+        'name': raw_entry.get('name'),
+        'revision': raw_entry.get('revision'),
+        'source_sha256': source_sha256,
+        'data': baked_data,
+    }
+
+
 def _normalize_xyz_list(waypoints_xyz):
     pts = []
     for idx, item in enumerate(waypoints_xyz or ()):

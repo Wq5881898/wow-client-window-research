@@ -592,8 +592,11 @@ __all__ = [
     'save_route',
     'CampaignConfig',
     'CampaignDecision',
+    'HUMAN_MAGE_DUSKWOOD_BANDS',
+    'build_lv30_darkshire_to_nesingwary_plan',
     'evaluate_zone_transition_alignment',
     'plan_next_campaign_action',
+    'resolve_duskwood_field_profile',
     'run_campaign_step',
     'deeprun_tram',
     'DEEPRUN_TRAM_MAP_ID',
@@ -665,8 +668,11 @@ __all__ = [
 from .campaign import (
     CampaignConfig,
     CampaignDecision,
+    HUMAN_MAGE_DUSKWOOD_BANDS,
+    build_lv30_darkshire_to_nesingwary_plan,
     evaluate_zone_transition_alignment,
     plan_next_campaign_action,
+    resolve_duskwood_field_profile,
     run_campaign_step,
 )
 from .deeprun_tram import (

@@ -2268,5 +2268,304 @@ class TestFourIronLawsAntiRegression(unittest.TestCase):
             self.assertGreaterEqual(len(nav_seeded._learned), 100)
 
 
+class TestSTVDarkshireRebelNesingwaryRoutes(unittest.TestCase):
+    def test_baked_stv_route_json_integrity_and_nizzle_coord_accuracy(self):
+        import json
+        import math
+        from pathlib import Path
+        from wowclient.constants import (
+            HASH_ZONE_DUSKWOOD,
+            HASH_ZONE_STRANGLETHORN,
+            ZONE_WORLD_MAP_BOUNDS,
+            world_to_zone_norm,
+            zone_norm_to_world,
+        )
+        from wowclient.town import FLIGHT_MASTER_PROFILES
+
+        route_path = (
+            Path(__file__).resolve().parent
+            / 'wowclient' / 'routes' / 'stv_darkshire_rebel_nesingwary_v1.json'
+        )
+        self.assertTrue(route_path.is_file(), f'missing {route_path}')
+        doc = json.loads(route_path.read_text(encoding='utf-8'))
+
+        # Provenance & schema checks
+        self.assertEqual(doc['data']['schema'], 'route-plan/v2')
+        self.assertEqual(
+            doc['revision'],
+            '1982b31a5eb1effaa510c879dfee50622e8f0be0fe683e9c60bc66045e1fd3d5',
+        )
+        self.assertEqual(
+            doc['source_sha256'],
+            'b98739784c6da9f55c149f17491c5c285880d29c52c70804cd549dc995d96ac6',
+        )
+        self.assertEqual(doc['data']['review']['source_sha256'], doc['source_sha256'])
+        self.assertEqual(len(doc['data']['routes']), 3)
+        self.assertEqual(
+            [item['mode'] for item in doc['data']['itinerary']],
+            ['land', 'land', 'swim', 'land'],
+        )
+
+        # Leg 1, Leg 2, Leg 4 exact start/end preservation & smoothed spacing (~15-25 yd)
+        leg1, leg2, leg4 = doc['data']['routes']
+        w1 = [p['xyz'] for p in leg1['waypoints']]
+        w2 = [p['xyz'] for p in leg2['waypoints']]
+        w4 = [p['xyz'] for p in leg4['waypoints']]
+        self.assertEqual(w1[0], [-10517.68, -1268.851, 40.282])
+        self.assertEqual(w1[-1], [-11322.4, -202.492, 75.6362])
+        self.assertEqual(w2[0], [-11322.4, -202.492, 75.6362])
+        self.assertEqual(w2[-1], [-11524.0, -52.0, 11.518348526019581])
+        self.assertEqual(w4[0], [-11586.0, -60.0, 10.62781405218183])
+        self.assertEqual(w4[-1], [-11609.3, -52.9532, 10.9376])
+
+        for label, wps in (('leg1', w1), ('leg2', w2)):
+            steps = [
+                math.hypot(wps[i + 1][0] - wps[i][0], wps[i + 1][1] - wps[i][1])
+                for i in range(len(wps) - 1)
+            ]
+            avg_step = sum(steps) / len(steps)
+            self.assertGreaterEqual(avg_step, 14.0, label)
+            self.assertLessEqual(avg_step, 25.0, label)
+            self.assertLessEqual(max(steps), 26.0, label)
+        self.assertEqual(len(w4), 4)
+
+        # Water segment metadata & straight-line direct swim points
+        water = doc['data']['water']
+        self.assertEqual(water['mode'], 'swim')
+        self.assertEqual(water['chart_role'], 'surface_reference_only')
+        self.assertEqual(water['entry'][:2], [-11524.0, -52.0])
+        self.assertEqual(water['exit'][:2], [-11586.0, -60.0])
+        self.assertAlmostEqual(water['width'], 62.514, delta=0.1)
+        self.assertAlmostEqual(water['swim'], 43.164, delta=0.1)
+        self.assertGreaterEqual(len(water['direct_swim_waypoints']), 2)
+        self.assertEqual(water['direct_swim_waypoints'][0][:2], [-11524.0, -52.0])
+        self.assertEqual(water['direct_swim_waypoints'][-1][:2], [-11586.0, -60.0])
+
+        # STV coordinate conversion verification using Rebel Camp FM Nizzle (< 5 yd tolerance)
+        self.assertIn(HASH_ZONE_STRANGLETHORN, ZONE_WORLD_MAP_BOUNDS)
+        self.assertIn(HASH_ZONE_DUSKWOOD, ZONE_WORLD_MAP_BOUNDS)
+        nizzle = FLIGHT_MASTER_PROFILES['rebel_camp']
+        nx, ny = world_to_zone_norm(nizzle.world_xyz[0], nizzle.world_xyz[1], HASH_ZONE_STRANGLETHORN)
+        self.assertAlmostEqual(nx, nizzle.npc_xy[0], delta=0.001)
+        self.assertAlmostEqual(ny, nizzle.npc_xy[1], delta=0.001)
+        wx, wy = zone_norm_to_world(nizzle.npc_xy[0], nizzle.npc_xy[1], HASH_ZONE_STRANGLETHORN)
+        err_yd = math.hypot(wx - nizzle.world_xyz[0], wy - nizzle.world_xyz[1])
+        self.assertLess(err_yd, 5.0, f'Nizzle STV conversion error too high: {err_yd:.3f} yd')
+        # Leg 1 end is ~24.6 yd from Nizzle
+        leg1_to_nizzle = math.hypot(w1[-1][0] - nizzle.world_xyz[0], w1[-1][1] - nizzle.world_xyz[1])
+        self.assertAlmostEqual(leg1_to_nizzle, 24.6, delta=1.0)
+
+    def test_cli_registers_darkshire_rebel_camp_and_executes_cross_zone_handoff(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from wowclient.cli import (
+            _build_stv_walk_segments,
+            _load_canonical_walk_route,
+            build_parser,
+            cmd_walk,
+        )
+        from wowclient.constants import HASH_ZONE_DUSKWOOD, HASH_ZONE_STRANGLETHORN
+
+        parser = build_parser()
+        args = parser.parse_args(['walk', '--route', 'darkshire-rebel-camp', '--timeout', '420'])
+        self.assertEqual(args.route, 'darkshire-rebel-camp')
+        pts = _load_canonical_walk_route('darkshire-rebel-camp')
+        self.assertGreaterEqual(len(pts), 80)
+        for x, y in pts:
+            self.assertGreater(x, 0.0)
+            self.assertLess(x, 1.0)
+            self.assertGreater(y, 0.0)
+            self.assertLess(y, 1.0)
+
+        segs = _build_stv_walk_segments('darkshire-rebel-camp')
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0]['zone_hash'], HASH_ZONE_DUSKWOOD)
+        self.assertEqual(segs[0]['stop_zone_hash'], HASH_ZONE_STRANGLETHORN)
+        self.assertEqual(segs[1]['zone_hash'], HASH_ZONE_STRANGLETHORN)
+        self.assertIsNone(segs[1]['stop_zone_hash'])
+        self.assertTrue(segs[0]['detour_strafe'] and segs[0]['continuous_run'])
+        self.assertTrue(segs[1]['detour_strafe'] and segs[1]['continuous_run'])
+
+        class _FakeRT:
+            def __init__(self, init_state):
+                self._init_state = init_state
+                self.report = {}
+                self.io = SimpleNamespace(capture=lambda *a, **kw: None)
+                self.telemetry = SimpleNamespace(capture=lambda *a, **kw: None)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def clock(self):
+                return 100.0
+
+            def wait_ready(self):
+                return dict(self._init_state)
+
+        fake_nav = SimpleNamespace(available=lambda: True)
+        fake_rt = _FakeRT({'zone_hash': HASH_ZONE_DUSKWOOD, 'pos_x': 0.7786, 'pos_y': 0.4450})
+        walk_calls = []
+
+        def fake_walk(_rt, wps, **kw):
+            walk_calls.append((tuple(wps), dict(kw)))
+            if len(walk_calls) == 1:
+                # Verify stop_if triggers immediately on entering Stranglethorn Vale
+                self.assertFalse(kw['stop_if']({'zone_hash': HASH_ZONE_DUSKWOOD}))
+                self.assertTrue(kw['stop_if']({'zone_hash': HASH_ZONE_STRANGLETHORN}))
+                return {
+                    'result': 'stop_condition',
+                    'legs': [],
+                    'ambushes': [],
+                    'final': {'zone_hash': HASH_ZONE_STRANGLETHORN, 'pos_x': 0.407, 'pos_y': 0.012},
+                }
+            return {
+                'result': 'completed',
+                'legs': [],
+                'ambushes': [],
+                'final': {'zone_hash': HASH_ZONE_STRANGLETHORN, 'pos_x': 0.3798, 'pos_y': 0.0361},
+            }
+
+        emitted = []
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+             mock.patch('wowclient.nav3d.Detour3DNavigator', return_value=fake_nav), \
+             mock.patch('wowclient.cli.walk_route_guarded', side_effect=fake_walk), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+             mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted.append(payload)):
+            rc = cmd_walk(args)
+
+        self.assertEqual(rc, 0, emitted)
+        self.assertEqual(len(walk_calls), 2)
+        self.assertTrue(walk_calls[0][1]['detour_strafe'])
+        self.assertIs(walk_calls[0][1]['nav3d'], fake_nav)
+        self.assertTrue(walk_calls[1][1]['detour_strafe'])
+        self.assertIs(walk_calls[1][1]['nav3d'], fake_nav)
+        self.assertIsNone(walk_calls[1][1]['stop_if'])
+        self.assertEqual(emitted[-1]['result'], 'completed')
+        self.assertEqual(len(emitted[-1]['segments']), 2)
+
+    def test_cli_registers_rebel_camp_nesingwary_with_direct_swim_no_land_nav3d_and_hr031_surface(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from wowclient.cli import (
+            _build_stv_walk_segments,
+            _load_canonical_walk_route,
+            build_parser,
+            cmd_walk,
+        )
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN, VK_SPACE
+        from wowclient.navigation import surface_and_escape_water
+
+        parser = build_parser()
+        args = parser.parse_args(['walk', '--route', 'rebel-camp-nesingwary', '--timeout', '240'])
+        self.assertEqual(args.route, 'rebel-camp-nesingwary')
+        pts = _load_canonical_walk_route('rebel-camp-nesingwary')
+        self.assertGreaterEqual(len(pts), 30)
+        for x, y in pts:
+            self.assertGreater(x, 0.0)
+            self.assertLess(x, 1.0)
+            self.assertGreater(y, 0.0)
+            self.assertLess(y, 1.0)
+
+        segs = _build_stv_walk_segments('rebel-camp-nesingwary')
+        self.assertEqual([s['mode'] for s in segs], ['land', 'swim', 'land'])
+        self.assertTrue(all(s['zone_hash'] == HASH_ZONE_STRANGLETHORN for s in segs))
+        self.assertTrue(segs[0]['use_nav3d'])
+        self.assertFalse(segs[1]['use_nav3d'])  # Swim segment MUST NOT use land 3D navmesh
+        self.assertTrue(segs[1]['allow_water_transit'])
+        self.assertTrue(segs[2]['use_nav3d'])
+
+        class _FakeRT:
+            def __init__(self, init_state):
+                self._init_state = init_state
+                self.report = {}
+                self.io = SimpleNamespace(capture=lambda *a, **kw: None)
+                self.telemetry = SimpleNamespace(capture=lambda *a, **kw: None)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def clock(self):
+                return 100.0
+
+            def wait_ready(self):
+                return dict(self._init_state)
+
+        fake_nav = SimpleNamespace(available=lambda: True)
+        fake_rt = _FakeRT({'zone_hash': HASH_ZONE_STRANGLETHORN, 'pos_x': 0.3798, 'pos_y': 0.0361})
+        walk_calls = []
+
+        def fake_walk(_rt, wps, **kw):
+            walk_calls.append((tuple(wps), dict(kw)))
+            return {
+                'result': 'completed',
+                'legs': [],
+                'ambushes': [],
+                'final': {'zone_hash': HASH_ZONE_STRANGLETHORN, 'pos_x': wps[-1][0], 'pos_y': wps[-1][1]},
+            }
+
+        emitted = []
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+             mock.patch('wowclient.nav3d.Detour3DNavigator', return_value=fake_nav), \
+             mock.patch('wowclient.cli.walk_route_guarded', side_effect=fake_walk), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+             mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted.append(payload)):
+            rc = cmd_walk(args)
+
+        self.assertEqual(rc, 0, emitted)
+        self.assertEqual(len(walk_calls), 3)
+        self.assertIs(walk_calls[0][1]['nav3d'], fake_nav)
+        self.assertIsNone(walk_calls[1][1]['nav3d'])  # River swim bypasses land 3D navmesh
+        self.assertTrue(walk_calls[1][1]['allow_water_transit'])
+        self.assertTrue(walk_calls[1][1]['detour_strafe'])
+        self.assertIs(walk_calls[2][1]['nav3d'], fake_nav)
+
+        # Verify HR-031 Space-bar surfacing protection STILL works when nav3d=None during river swim!
+        sent_keys = []
+        reads = [0]
+
+        class _FakeLease:
+            def __init__(self, fn, _dur):
+                self._fn = fn
+                self.expired = SimpleNamespace(wait=lambda _dt: True)
+
+            def __enter__(self):
+                self._fn(True)
+                return self
+
+            def __exit__(self, *a):
+                self._fn(False)
+                return False
+
+        def fake_read():
+            reads[0] += 1
+            return {
+                'pos_x': 0.357, 'pos_y': 0.091, 'facing': 0.0, 'speed': 4.7,
+                'dead': False, 'combat': False, 'zone_hash': HASH_ZONE_STRANGLETHORN,
+                'water_breath_telemetry': True,
+                'water_breath_active': reads[0] <= 1,
+            }
+
+        surf = surface_and_escape_water(
+            {'pos_x': 0.357, 'pos_y': 0.091, 'dead': False, 'water_breath_active': True, 'zone_hash': HASH_ZONE_STRANGLETHORN},
+            read=fake_read,
+            send=lambda vk, down: sent_keys.append((vk, down)),
+            allowed=lambda s: not s.get('dead'),
+            nav3d=None,
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            sleep=lambda _dt: None,
+            lease_type=_FakeLease,
+        )
+        self.assertTrue(surf['surfaced'])
+        self.assertGreaterEqual(surf['surface_bursts'], 1)
+        self.assertIsNone(surf['shore_escape'])
+        self.assertIn((VK_SPACE, True), sent_keys)
+
+
 if __name__ == '__main__':
     unittest.main()

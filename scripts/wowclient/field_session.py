@@ -63,8 +63,10 @@ def _normalize_player_guid(player_guid):
         return None
     if isinstance(player_guid, int):
         return f'0x{player_guid:016X}' if player_guid > 0 else None
-    text = str(player_guid).strip()
-    if not text or text in ('0', '0x0', '0x0000000000000000', 'None'):
+    if not isinstance(player_guid, str):
+        return None
+    text = player_guid.strip()
+    if not text or text in ('0', '0x0', '0x0000000000000000', 'None') or text.startswith('<'):
         return None
     return text
 
@@ -1550,7 +1552,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
     eff_baseline_store = (
         baseline_store_path
         if baseline_store_path is not _DEFAULT_BASELINE_STORE
-        else (DEFAULT_CHAR_BASELINES_PATH if bool(getattr(runtime, 'allow_live_window_ops', False)) else None)
+        else (DEFAULT_CHAR_BASELINES_PATH if getattr(runtime, 'allow_live_window_ops', False) is True else None)
     )
     durability_guard = DurabilityDeathCircuitBreaker(
         expected_max_health=expected_max_health,

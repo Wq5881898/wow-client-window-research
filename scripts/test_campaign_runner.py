@@ -7,7 +7,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from wowclient.campaign import CampaignConfig
 from wowclient.campaign_runner import run_campaign_loop
-from wowclient.constants import HASH_ZONE_WETLANDS, HASH_ZONE_WINTERSPRING
+from wowclient.constants import (
+    HASH_ZONE_DUSKWOOD,
+    HASH_ZONE_STRANGLETHORN,
+    HASH_ZONE_WETLANDS,
+    HASH_ZONE_WINTERSPRING,
+)
 from wowclient.run_context import RunContext
 from wowclient.town_service import FlightUnlockTracker
 
@@ -94,9 +99,10 @@ class TestCampaignRunner(unittest.TestCase):
         self.assertEqual(len(esc_calls), 2)
 
     def test_hr026_campaign_loop_unlocks_new_zone_flight_master_first_before_grinding(self):
+        # Human Alliance Lv20-30 Duskwood mainline: entering Duskwood at Lv25 unlocks Darkshire FM first!
         state = dict(
             level=25,
-            zone_hash=HASH_ZONE_WETLANDS,
+            zone_hash=HASH_ZONE_DUSKWOOD,
             bag_items=20,
             min_durability_pct=95.0,
             dead=False,
@@ -112,7 +118,7 @@ class TestCampaignRunner(unittest.TestCase):
             return {'ok': True}
 
         def grind_handler(dec, _ctx):
-            events.append(('grind', dec.target_zone.key))
+            events.append(('grind', dec.target_zone.key, dec.field_profile))
             state['level'] = 26
             return {'ok': True}
 
@@ -127,8 +133,62 @@ class TestCampaignRunner(unittest.TestCase):
         )
         self.assertTrue(res['ok'], res)
         self.assertEqual(res['reason'], 'target_level_reached:26')
-        self.assertEqual(events, [('unlock_flight', 'menethil'), ('grind', 'wetlands')])
-        self.assertTrue(tracker.is_unlocked('menethil'))
+        self.assertEqual(events, [('unlock_flight', 'darkshire'), ('grind', 'duskwood', 'duskwood-28-30')])
+        self.assertTrue(tracker.is_unlocked('darkshire'))
+
+    def test_hr026_campaign_loop_unlocks_rebel_camp_at_lv30_and_supports_legacy_wetlands_flag(self):
+        # Lv30 entering Stranglethorn Vale: unlocks Rebel Camp (Nizzle) FIRST before grinding STV!
+        stv_state = dict(
+            level=30,
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            bag_items=20,
+            min_durability_pct=95.0,
+            dead=False,
+            combat=False,
+            chat_open=False,
+            game_menu=False,
+        )
+        stv_tracker = FlightUnlockTracker(['stormwind', 'darkshire'])
+        stv_events = []
+
+        res_stv = run_campaign_loop(
+            lambda: dict(stv_state),
+            cfg=CampaignConfig(target_level=31),
+            ctx=RunContext(last_trained_level=30, last_mail_level=30),
+            town_handlers={'unlock_flight': lambda step: stv_events.append(('unlock_flight', step['flight_master_key'])) or {'ok': True}},
+            grind_fn=lambda dec, _c: stv_events.append(('grind', dec.target_zone.key)) or stv_state.__setitem__('level', 31) or {'ok': True},
+            unlocked_flights=stv_tracker,
+            max_steps=6,
+        )
+        self.assertTrue(res_stv['ok'], res_stv)
+        self.assertEqual(stv_events, [('unlock_flight', 'rebel_camp'), ('grind', 'stranglethorn')])
+        self.assertTrue(stv_tracker.is_unlocked('rebel_camp'))
+
+        # Legacy Wetlands opt-in (prefer_duskwood_20_30=False) continues to unlock Menethil first.
+        wet_state = dict(
+            level=25,
+            zone_hash=HASH_ZONE_WETLANDS,
+            bag_items=20,
+            min_durability_pct=95.0,
+            dead=False,
+            combat=False,
+            chat_open=False,
+            game_menu=False,
+        )
+        wet_tracker = FlightUnlockTracker(['stormwind', 'ironforge'])
+        wet_events = []
+        res_wet = run_campaign_loop(
+            lambda: dict(wet_state),
+            cfg=CampaignConfig(target_level=26, prefer_duskwood_20_30=False),
+            ctx=RunContext(last_trained_level=24, last_mail_level=20),
+            town_handlers={'unlock_flight': lambda step: wet_events.append(('unlock_flight', step['flight_master_key'])) or {'ok': True}},
+            grind_fn=lambda dec, _c: wet_events.append(('grind', dec.target_zone.key)) or wet_state.__setitem__('level', 26) or {'ok': True},
+            unlocked_flights=wet_tracker,
+            max_steps=6,
+        )
+        self.assertTrue(res_wet['ok'], res_wet)
+        self.assertEqual(wet_events, [('unlock_flight', 'menethil'), ('grind', 'wetlands')])
+        self.assertTrue(wet_tracker.is_unlocked('menethil'))
 
 
 if __name__ == '__main__':

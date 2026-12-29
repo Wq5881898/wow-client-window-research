@@ -53,6 +53,7 @@ from .constants import (
     HASH_WILD_TURKEY,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_STRANGLETHORN,
     HASH_ZONE_WESTFALL,
     HASH_ZONE_WETLANDS,
     PLAYER_GUID_PROBEHUMAN,
@@ -506,6 +507,144 @@ def _load_canonical_walk_route(route_name):
         # Anchors [0..29] connect Menethil Harbor FM [-3792.6, -783.3] -> [-3232.6, -2412.1] (0.0 yd from wetlands_28_31 approach[0]).
         pts_w = w25['approach_anchors_world'][:30]
         return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_WETLANDS) for p in pts_w)
+    if route_name == 'darkshire-rebel-camp':
+        doc = json.loads((routes_dir / 'stv_darkshire_rebel_nesingwary_v1.json').read_text(encoding='utf-8'))
+        wps = [w['xyz'] for w in doc['data']['routes'][0]['waypoints']]
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSKWOOD) for p in wps)
+    if route_name == 'rebel-camp-nesingwary':
+        segs = _build_stv_walk_segments('rebel-camp-nesingwary')
+        merged = []
+        for seg in segs:
+            for pt in seg['waypoints_norm']:
+                if not merged or merged[-1] != pt:
+                    merged.append(pt)
+        return tuple(merged)
+    raise KeyError(route_name)
+
+
+def _build_stv_walk_segments(route_name):
+    """Build multi-segment execution plan for baked Duskwood -> STV overland/swim routes.
+
+    - `darkshire-rebel-camp`:
+        Leg 1a (`land`, `HASH_ZONE_DUSKWOOD`, stops upon entering `HASH_ZONE_STRANGLETHORN`)
+        -> Leg 1b (`land`, `HASH_ZONE_STRANGLETHORN`, walks to Rebel Camp near Nizzle).
+        Outdoor `detour_strafe=True` (enabling `continuous_run=True`), 3D navmesh ON, HR-027 ON.
+    - `rebel-camp-nesingwary`:
+        Leg 2 (`land`, Rebel Camp -> river east bank `[-11524.0, -52.0]`, 3D navmesh ON)
+        -> Swim (`swim`, straight-line surface crossing `[-11524.0, -52.0] -> [-11586.0, -60.0]`,
+           `use_nav3d=False` so land 3D navmesh never overrides the swim while HR-031 Space
+           surfacing protection remains active)
+        -> Leg 4 (`land`, west bank `[-11586.0, -60.0]` -> Nesingwary `[-11609.3, -52.95]`, 3D navmesh ON).
+    """
+    routes_dir = Path(__file__).resolve().parent / 'routes'
+    doc = json.loads((routes_dir / 'stv_darkshire_rebel_nesingwary_v1.json').read_text(encoding='utf-8'))
+    data = doc['data']
+    routes = data['routes']
+    if route_name == 'darkshire-rebel-camp':
+        leg1_w = [w['xyz'] for w in routes[0]['waypoints']]
+        dw_pts = tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSKWOOD) for p in leg1_w)
+        # STV top bound is world_x = -11168.75; include all waypoints inside STV map area
+        # so trim_start seamlessly locks onto live STV coordinates after crossing the pass.
+        stv_leg1_w = [p for p in leg1_w if float(p[0]) <= -11168.75]
+        stv_pts = tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_STRANGLETHORN) for p in stv_leg1_w)
+        return (
+            {
+                'label': 'darkshire_to_stv_border',
+                'mode': 'land',
+                'zone_hash': HASH_ZONE_DUSKWOOD,
+                'allowed_zone_hashes': (HASH_ZONE_DUSKWOOD, HASH_ZONE_STRANGLETHORN),
+                'stop_zone_hash': HASH_ZONE_STRANGLETHORN,
+                'waypoints_world': tuple(tuple(float(v) for v in p) for p in leg1_w),
+                'waypoints_norm': dw_pts,
+                'xy_ratio': zone_xy_ratio(HASH_ZONE_DUSKWOOD),
+                'arrival_radius': yards_to_norm_radius(5.0, HASH_ZONE_DUSKWOOD),
+                'detour_strafe': True,
+                'continuous_run': True,
+                'use_nav3d': True,
+                'allow_water_transit': False,
+                'cast_armor': True,
+            },
+            {
+                'label': 'stv_border_to_rebel_camp',
+                'mode': 'land',
+                'zone_hash': HASH_ZONE_STRANGLETHORN,
+                'allowed_zone_hashes': (HASH_ZONE_STRANGLETHORN, HASH_ZONE_DUSKWOOD),
+                'stop_zone_hash': None,
+                'waypoints_world': tuple(tuple(float(v) for v in p) for p in stv_leg1_w),
+                'waypoints_norm': stv_pts,
+                'xy_ratio': zone_xy_ratio(HASH_ZONE_STRANGLETHORN),
+                'arrival_radius': yards_to_norm_radius(5.0, HASH_ZONE_STRANGLETHORN),
+                'detour_strafe': True,
+                'continuous_run': True,
+                'use_nav3d': True,
+                'allow_water_transit': False,
+                'cast_armor': True,
+            },
+        )
+    if route_name == 'rebel-camp-nesingwary':
+        leg2_w = [w['xyz'] for w in routes[1]['waypoints']]
+        water = data['water']
+        swim_w = list(water.get('direct_swim_waypoints') or (water['entry'], water['exit']))
+        leg4_w = [w['xyz'] for w in routes[2]['waypoints']]
+        stv_ratio = zone_xy_ratio(HASH_ZONE_STRANGLETHORN)
+        stv_arr = yards_to_norm_radius(5.0, HASH_ZONE_STRANGLETHORN)
+        return (
+            {
+                'label': 'rebel_camp_to_river_east',
+                'mode': 'land',
+                'zone_hash': HASH_ZONE_STRANGLETHORN,
+                'allowed_zone_hashes': (HASH_ZONE_STRANGLETHORN,),
+                'stop_zone_hash': None,
+                'waypoints_world': tuple(tuple(float(v) for v in p) for p in leg2_w),
+                'waypoints_norm': tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_STRANGLETHORN) for p in leg2_w),
+                'xy_ratio': stv_ratio,
+                'arrival_radius': stv_arr,
+                'detour_strafe': True,
+                'continuous_run': True,
+                'use_nav3d': True,
+                'allow_water_transit': True,
+                'cast_armor': True,
+            },
+            {
+                'label': 'river_swim_direct',
+                'mode': 'swim',
+                'zone_hash': HASH_ZONE_STRANGLETHORN,
+                'allowed_zone_hashes': (HASH_ZONE_STRANGLETHORN,),
+                'stop_zone_hash': None,
+                'waypoints_world': tuple(tuple(float(v) for v in p) for p in swim_w),
+                'waypoints_norm': tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_STRANGLETHORN) for p in swim_w),
+                'xy_ratio': stv_ratio,
+                'arrival_radius': stv_arr,
+                'detour_strafe': True,
+                'continuous_run': True,
+                'use_nav3d': False,
+                'allow_water_transit': True,
+                'cast_armor': False,
+                'water_meta': {
+                    'entry': list(water['entry']),
+                    'exit': list(water['exit']),
+                    'width': float(water.get('width', 0.0)),
+                    'swim': float(water.get('swim', 0.0)),
+                    'mode': str(water.get('mode', 'swim')),
+                },
+            },
+            {
+                'label': 'river_west_to_nesingwary',
+                'mode': 'land',
+                'zone_hash': HASH_ZONE_STRANGLETHORN,
+                'allowed_zone_hashes': (HASH_ZONE_STRANGLETHORN,),
+                'stop_zone_hash': None,
+                'waypoints_world': tuple(tuple(float(v) for v in p) for p in leg4_w),
+                'waypoints_norm': tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_STRANGLETHORN) for p in leg4_w),
+                'xy_ratio': stv_ratio,
+                'arrival_radius': yards_to_norm_radius(4.5, HASH_ZONE_STRANGLETHORN),
+                'detour_strafe': True,
+                'continuous_run': True,
+                'use_nav3d': True,
+                'allow_water_transit': True,
+                'cast_armor': False,
+            },
+        )
     raise KeyError(route_name)
 
 
@@ -535,6 +674,12 @@ def cmd_walk(args):
         'elwynn-to-duskwood-river',
         'duskwood-river-to-darkshire-fm',
         'menethil-raptor-ridge',
+        'darkshire-rebel-camp',
+        'rebel-camp-nesingwary',
+    }
+    stv_multi_routes = {
+        'darkshire-rebel-camp',
+        'rebel-camp-nesingwary',
     }
     indoor_routes = {
         'goldshire-blacksmith', 'blacksmith-road',
@@ -567,9 +712,32 @@ def cmd_walk(args):
     sw_to_elwynn = not args.waypoints and args.route == 'stormwind-fm-to-gate'
     elwynn_to_duskwood = not args.waypoints and args.route == 'elwynn-to-duskwood-river'
     duskwood_to_darkshire = not args.waypoints and args.route == 'duskwood-river-to-darkshire-fm'
+    stv_multi = not args.waypoints and args.route in stv_multi_routes
+    stv_segments = _build_stv_walk_segments(args.route) if stv_multi else ()
     if getattr(args, 'zone', '') == 'wetlands' or wetlands_highway:
         bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_WETLANDS
         heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=WETLANDS_XY_RATIO)
+    if getattr(args, 'zone', '') == 'stranglethorn':
+        stv_ratio = zone_xy_ratio(HASH_ZONE_STRANGLETHORN)
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_STRANGLETHORN
+        heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=stv_ratio)
+    if stv_multi:
+        if args.route == 'darkshire-rebel-camp':
+            dw_goal = stv_segments[0]['waypoints_norm'][-1]
+            stv_goal = stv_segments[1]['waypoints_norm'][-1]
+            dw_ratio = zone_xy_ratio(HASH_ZONE_DUSKWOOD)
+            stv_ratio = zone_xy_ratio(HASH_ZONE_STRANGLETHORN)
+            bounds_fn = lambda s: s.get('zone_hash') in (HASH_ZONE_DUSKWOOD, HASH_ZONE_STRANGLETHORN)
+            heading_fn = lambda s: (
+                heading_to(xy(s), stv_goal, xy_ratio=stv_ratio)
+                if s.get('zone_hash') == HASH_ZONE_STRANGLETHORN
+                else heading_to(xy(s), dw_goal, xy_ratio=dw_ratio)
+            )
+        else:
+            stv_goal = stv_segments[-1]['waypoints_norm'][-1]
+            stv_ratio = zone_xy_ratio(HASH_ZONE_STRANGLETHORN)
+            bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_STRANGLETHORN
+            heading_fn = lambda s: heading_to(xy(s), stv_goal, xy_ratio=stv_ratio)
     if stormwind_transit:
         sw_ratio = zone_xy_ratio(HASH_ZONE_STORMWIND)
         bounds_fn = (
@@ -629,25 +797,98 @@ def cmd_walk(args):
                 _cand_nav = Detour3DNavigator()
                 if _cand_nav.available():
                     nav_walk = _cand_nav
-            rec = walk_route_guarded(
-                rt,
-                route_pts,
-                cast_armor=not is_indoor and not ironforge and not stormwind_transit,
-                arrival_radius=0.0025 if ironforge else (0.0012 if stormwind_transit else (0.00042 if is_indoor else (0.0022 if (elwynn_to_duskwood or duskwood_to_darkshire) else 0.00095))),
-                max_step_s=0.55 if stormwind_transit else (0.42 if is_indoor else 0.85),
-                detour_strafe=not is_indoor and not ironforge and not stormwind_transit,
-                trim_start=not args.no_trim and not wetlands_transit and not ironforge,
-                **(dict(leg_guard=ironforge_street_leg_avoids_nw_grate, xy_ratio=IRONFORGE_XY_RATIO, max_stalls=0) if ironforge else {}),
-                **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STORMWIND)) if stormwind_transit else {}),
-                **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_DUSKWOOD)) if duskwood_to_darkshire else {}),
-                **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or wetlands_highway or getattr(args, 'zone', '') == 'wetlands') else {}),
-                allow_water_transit=eff_allow_water,
-                nav3d=nav_walk,
-                stop_if=stop_if,
-                snap_every=args.snap_every,
-                timeout=args.timeout,
-                in_bounds=bounds_fn,
-            )
+            if stv_multi:
+                deadline = rt.clock() + float(args.timeout)
+                cur_st = rt.wait_ready()
+                seg_records = []
+                overall_res = 'completed'
+                final_st = cur_st
+                for seg_i, seg in enumerate(stv_segments):
+                    # Smart resume: skip earlier Duskwood segment if already in STV,
+                    # or skip pre-river/swim segments if already across the river.
+                    if args.route == 'darkshire-rebel-camp' and seg_i == 0 and cur_st.get('zone_hash') == HASH_ZONE_STRANGLETHORN:
+                        seg_records.append(dict(label=seg['label'], mode=seg['mode'], skipped=True, reason='already_in_stranglethorn'))
+                        continue
+                    if args.route == 'rebel-camp-nesingwary' and cur_st.get('zone_hash') == HASH_ZONE_STRANGLETHORN:
+                        cur_wx, _cur_wy = zone_norm_to_world(*xy(cur_st), HASH_ZONE_STRANGLETHORN)
+                        if seg_i == 0 and cur_wx <= -11526.0:
+                            seg_records.append(dict(label=seg['label'], mode=seg['mode'], skipped=True, reason='already_past_east_bank'))
+                            continue
+                        if seg_i == 1 and cur_wx <= -11580.0:
+                            seg_records.append(dict(label=seg['label'], mode=seg['mode'], skipped=True, reason='already_on_west_bank'))
+                            continue
+                    rem_timeout = max(5.0, deadline - rt.clock())
+                    seg_allowed = tuple(seg['allowed_zone_hashes'])
+                    seg_bounds = lambda s, _zh=seg_allowed: s.get('zone_hash') in _zh
+                    seg_stop_zone = eff_stop_zone if eff_stop_zone is not None else seg.get('stop_zone_hash')
+                    seg_stop_if = (lambda s, _sz=seg_stop_zone: s.get('zone_hash') == _sz) if seg_stop_zone is not None else None
+                    seg_nav3d = nav_walk if seg.get('use_nav3d', True) else None
+                    seg_rec = walk_route_guarded(
+                        rt,
+                        seg['waypoints_norm'],
+                        cast_armor=bool(seg.get('cast_armor', True)),
+                        arrival_radius=float(seg['arrival_radius']),
+                        max_step_s=0.85,
+                        detour_strafe=bool(seg.get('detour_strafe', True)),
+                        trim_start=not args.no_trim,
+                        xy_ratio=float(seg['xy_ratio']),
+                        allow_water_transit=bool(seg.get('allow_water_transit', False)) or bool(getattr(args, 'allow_water', False)),
+                        nav3d=seg_nav3d,
+                        stop_if=seg_stop_if,
+                        snap_every=args.snap_every,
+                        timeout=rem_timeout,
+                        in_bounds=seg_bounds,
+                    )
+                    seg_entry = dict(
+                        label=seg['label'],
+                        mode=seg['mode'],
+                        zone_hash=seg['zone_hash'],
+                        use_nav3d=seg_nav3d is not None,
+                        allow_water_transit=bool(seg.get('allow_water_transit', False)),
+                        detour_strafe=bool(seg.get('detour_strafe', True)),
+                        continuous_run=bool(seg.get('detour_strafe', True)),
+                        result=seg_rec.get('result'),
+                        legs=seg_rec.get('legs', []),
+                        ambushes=seg_rec.get('ambushes', []),
+                    )
+                    seg_records.append(seg_entry)
+                    final_st = seg_rec.get('final') or cur_st
+                    cur_st = final_st
+                    seg_res = seg_rec.get('result')
+                    if eff_stop_zone is not None and seg_res == 'stop_condition' and cur_st.get('zone_hash') == eff_stop_zone:
+                        overall_res = 'stop_condition'
+                        break
+                    seg_ok = seg_res in ({'completed', 'stop_condition'} if seg.get('stop_zone_hash') is not None else {'completed'})
+                    if not seg_ok:
+                        overall_res = seg_res or 'segment_failed'
+                        break
+                rec = dict(
+                    result=overall_res,
+                    route=args.route,
+                    segments=seg_records,
+                    final=final_st,
+                )
+            else:
+                rec = walk_route_guarded(
+                    rt,
+                    route_pts,
+                    cast_armor=not is_indoor and not ironforge and not stormwind_transit,
+                    arrival_radius=0.0025 if ironforge else (0.0012 if stormwind_transit else (0.00042 if is_indoor else (0.0022 if (elwynn_to_duskwood or duskwood_to_darkshire) else 0.00095))),
+                    max_step_s=0.55 if stormwind_transit else (0.42 if is_indoor else 0.85),
+                    detour_strafe=not is_indoor and not ironforge and not stormwind_transit,
+                    trim_start=not args.no_trim and not wetlands_transit and not ironforge,
+                    **(dict(leg_guard=ironforge_street_leg_avoids_nw_grate, xy_ratio=IRONFORGE_XY_RATIO, max_stalls=0) if ironforge else {}),
+                    **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STORMWIND)) if stormwind_transit else {}),
+                    **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_DUSKWOOD)) if duskwood_to_darkshire else {}),
+                    **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STRANGLETHORN)) if getattr(args, 'zone', '') == 'stranglethorn' else {}),
+                    **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or wetlands_highway or getattr(args, 'zone', '') == 'wetlands') else {}),
+                    allow_water_transit=eff_allow_water,
+                    nav3d=nav_walk,
+                    stop_if=stop_if,
+                    snap_every=args.snap_every,
+                    timeout=args.timeout,
+                    in_bounds=bounds_fn,
+                )
             rt.report['walk'] = rec
             rt.io.capture(rt.telemetry.capture, 'walk_final.png')
         finally:
@@ -1095,18 +1336,24 @@ def cmd_bind_hearthstone(args):
 def cmd_unlock_flight_master(args):
     profile = get_flight_master_profile(args.node)
     zone_mode = profile.zone or 'wetlands'
-    bounds_fn = (
-        wetlands_menethil_bounds if zone_mode == 'wetlands'
-        else (
-            (lambda s: s.get('zone_hash') == HASH_ZONE_DUSKWOOD) if zone_mode == 'duskwood'
-            else (westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds)
-        )
-    )
-    escape_xy = profile.escape_target_xy or (0.1010, 0.5962)
-    xy_ratio = (
-        WETLANDS_XY_RATIO if zone_mode == 'wetlands'
-        else (zone_xy_ratio(HASH_ZONE_DUSKWOOD) if zone_mode == 'duskwood' else None)
-    )
+    if zone_mode == 'wetlands':
+        bounds_fn = wetlands_menethil_bounds
+    elif zone_mode == 'westfall':
+        bounds_fn = westfall_open_bounds
+    elif zone_mode == 'duskwood':
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSKWOOD
+    elif getattr(profile, 'zone_hash', None) is not None:
+        _zh = int(profile.zone_hash)
+        bounds_fn = lambda s, _z=_zh: s.get('zone_hash') == _z
+    else:
+        bounds_fn = elwynn_open_road_bounds
+    escape_xy = profile.escape_target_xy or profile.stand_xy or profile.npc_xy or (0.1010, 0.5962)
+    if zone_mode == 'wetlands':
+        xy_ratio = WETLANDS_XY_RATIO
+    elif getattr(profile, 'zone_hash', None) is not None:
+        xy_ratio = zone_xy_ratio(int(profile.zone_hash))
+    else:
+        xy_ratio = None
     heading_fn = (
         westfall_plains_escape_heading
         if zone_mode == 'westfall'
@@ -1134,14 +1381,17 @@ def cmd_unlock_flight_master(args):
                 _emit(entry, args.out)
                 return 1
             walk_in_ok = True
-            if not args.skip_walk_in and profile.approach_route:
+            walk_in_route = profile.approach_route
+            if not walk_in_route and (profile.stand_xy or profile.npc_xy):
+                walk_in_route = (profile.stand_xy or profile.npc_xy,)
+            if not args.skip_walk_in and walk_in_route:
                 rec['walk_in'] = walk_route_guarded(
                     rt,
-                    profile.approach_route,
+                    walk_in_route,
                     cast_armor=False,
-                    arrival_radius=0.00080 if zone_mode == 'duskwood' else 0.00050,
+                    arrival_radius=0.00080 if zone_mode in ('duskwood', 'stranglethorn') else 0.00050,
                     max_step_s=0.55,
-                    detour_strafe=False,
+                    detour_strafe=(zone_mode == 'stranglethorn'),
                     trim_start=True,
                     timeout=args.walk_timeout,
                     in_bounds=bounds_fn,
@@ -2644,6 +2894,8 @@ def build_parser():
             'stormwind-fm-to-gate',
             'elwynn-to-duskwood-river',
             'duskwood-river-to-darkshire-fm',
+            'darkshire-rebel-camp',
+            'rebel-camp-nesingwary',
             'menethil-greenbelt',
             'menethil-greenbelt-east-approach',
             'menethil-raptor-ridge',
@@ -2654,7 +2906,7 @@ def build_parser():
     p_walk.add_argument('--stop-zone', type=int, default=None, help='Stop cleanly as soon as zone_hash equals this value')
     p_walk.add_argument('--snap-every', type=int, default=0, help='Capture wp_NN.png every N reached waypoints')
     p_walk.add_argument('--no-trim', action='store_true', help='Do not trim prefix waypoints')
-    p_walk.add_argument('--zone', choices=('', 'wetlands'), default='', help='Optional zone context for custom waypoints')
+    p_walk.add_argument('--zone', choices=('', 'wetlands', 'stranglethorn'), default='', help='Optional zone context for custom waypoints')
     p_walk.add_argument('--allow-water', action='store_true', help='Allow shallow water crossing during guarded walk')
     p_walk.add_argument('--timeout', type=float, default=120.0)
     p_walk.set_defaults(func=cmd_walk)

@@ -27,6 +27,75 @@ from .travel.flight_graph import plan_flight
 from .zone_registry import ZoneSpec, get_zone_spec, next_zone_for_level
 
 
+HUMAN_MAGE_DUSKWOOD_BANDS: tuple[dict, ...] = (
+    {
+        'level_min': 18,
+        'level_max': 20,
+        'mob_levels': (18, 21),
+        'field_profile': 'duskwood-18-21',
+        'route_file': 'duskwood_18_21_v1.json',
+        'note': '暮色森林北岸 18-21 纯近战狼/蜘蛛带（可衔接至 Lv21）',
+    },
+    {
+        'level_min': 21,
+        'level_max': 23,
+        'mob_levels': (19, 22),
+        'field_profile': 'duskwood-21-25',
+        'route_file': 'duskwood_21_25_v1.json',
+        'note': '暮色森林中西 19-22/21-25 怪区（可刷至 Lv23-24）',
+    },
+    {
+        'level_min': 24,
+        'level_max': 26,
+        'mob_levels': (24, 26),
+        'field_profile': 'duskwood-28-30',
+        'route_file': 'duskwood_28_30_v1.json',
+        'note': '实测 1.88-2.04 KPM / 16.4k XP/h / 0 死（可刷至 Lv26）',
+    },
+    {
+        'level_min': 27,
+        'level_max': 27,
+        'mob_levels': (25, 28),
+        'field_profile': 'duskwood-28-30',
+        'route_file': 'duskwood_28_30_v1.json',
+        'note': 'Lv26-28 衔接段（暂复用已验 duskwood-28-30 / duskwood-28-29；后续按需补独立 25-28 环）',
+    },
+    {
+        'level_min': 28,
+        'level_max': 30,
+        'mob_levels': (28, 29),
+        'field_profile': 'duskwood-28-29',
+        'route_file': 'duskwood_28_29_v1.json',
+        'note': '实测 5.4h 642 杀 1.98 KPM / 18.5k XP/h / 0 死（可刷至 Lv30）',
+    },
+)
+
+
+def resolve_duskwood_field_profile(level: int) -> str:
+    """Resolve the verified Human Frost Mage Duskwood field profile for `level` (Lv18-30)."""
+    lv = int(level)
+    for band in HUMAN_MAGE_DUSKWOOD_BANDS:
+        if int(band['level_min']) <= lv <= int(band['level_max']):
+            return str(band['field_profile'])
+    return 'duskwood-18-21' if lv < 18 else 'duskwood-28-29'
+
+
+def build_lv30_darkshire_to_nesingwary_plan() -> dict:
+    """Return the canonical Lv30 transition chain: Stormwind -> Darkshire -> Rebel Camp -> Nesingwary."""
+    return {
+        'milestone_level': 30,
+        'from_zone': 'duskwood',
+        'to_zone': 'stranglethorn',
+        'steps': (
+            {'step': 'train_and_mail_stormwind', 'hub_key': 'stormwind', 'level': 30},
+            {'step': 'fly', 'from_node': 'stormwind', 'to_node': 'darkshire', 'dest_name': 'Darkshire, Duskwood'},
+            {'step': 'walk_route', 'route': 'darkshire-rebel-camp', 'cross_zone': ('duskwood', 'stranglethorn')},
+            {'step': 'unlock_flight', 'flight_master_key': 'rebel_camp', 'npc_name': 'Nizzle', 'mandatory': True, 'hr': 'HR-026'},
+            {'step': 'walk_route', 'route': 'rebel-camp-nesingwary', 'includes_swim': True, 'hr': 'HR-031'},
+        ),
+    }
+
+
 @dataclass(frozen=True)
 class CampaignConfig:
     """Top-level leveling campaign settings."""
@@ -34,6 +103,25 @@ class CampaignConfig:
     town_policy: TownServiceTriggerPolicy = TownServiceTriggerPolicy()
     logout_on_target_level: bool = True
     align_zone_transition_to_even_level: bool = True
+    prefer_duskwood_20_30: bool = True
+
+
+def _resolve_target_zone_for_campaign(level: int, config: CampaignConfig) -> ZoneSpec | None:
+    """Choose the target leveling zone, applying the Human Alliance Lv20-30 Duskwood mainline."""
+    lv = int(level)
+    if config.prefer_duskwood_20_30:
+        if 20 <= lv <= 29:
+            return get_zone_spec('duskwood')
+        if lv == 30:
+            return get_zone_spec('stranglethorn')
+    return next_zone_for_level(lv)
+
+
+def _resolve_field_profile_for_zone(zone_spec: ZoneSpec, level: int) -> str | None:
+    """Resolve the level-appropriate field profile for `zone_spec`."""
+    if zone_spec.key == 'duskwood':
+        return resolve_duskwood_field_profile(level)
+    return zone_spec.field_profile
 
 
 @dataclass(frozen=True)
@@ -154,7 +242,7 @@ def plan_next_campaign_action(
             reason=f'target_level_reached:{level}',
         )
 
-    target_zone = next_zone_for_level(level)
+    target_zone = _resolve_target_zone_for_campaign(level, config)
     if target_zone is None:
         return CampaignDecision(
             action='blocked',
@@ -300,7 +388,7 @@ def plan_next_campaign_action(
                 reason=transition_alignment['reason'],
                 target_zone=cur_zone,
                 target_hub_key=local_hub.key if local_hub is not None else None,
-                field_profile=cur_zone.field_profile,
+                field_profile=_resolve_field_profile_for_zone(cur_zone, level),
             )
 
         target_hub = find_town_hub_for_zone(target_zone.zone_hash)
@@ -328,7 +416,7 @@ def plan_next_campaign_action(
         reason=f'in_target_zone:{target_zone.key}',
         target_zone=target_zone,
         target_hub_key=hub.key if hub is not None else None,
-        field_profile=target_zone.field_profile,
+        field_profile=_resolve_field_profile_for_zone(target_zone, level),
     )
 
 

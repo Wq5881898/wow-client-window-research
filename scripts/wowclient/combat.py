@@ -3313,12 +3313,18 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 spell_id=bar.fire_blast_spell,
                 require_known=False,
             )
+            _obs_wand_dmg = (
+                session_cooldowns.get('observed_wand_dmg')
+                if isinstance(session_cooldowns, dict)
+                else None
+            )
             _wf_ok, _wf_why = should_use_wand_finisher(
                 state,
                 _wand_cfg,
                 fire_blast_ready=_fb_ready_w,
                 attacker_count=1,
                 shots_used=wand_shots_used,
+                observed_wand_dmg=_obs_wand_dmg,
             )
             if _wf_ok:
                 _wf_parsed_key = parse_key_spec(_wand_cfg.wand_key)
@@ -3339,8 +3345,14 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     fire_blast_ready=_fb_ready_w,
                     attacker_count=1,
                     shots_used=wand_shots_used,
+                    observed_wand_dmg=_obs_wand_dmg,
                 )
                 state = _wf_res['state']
+                if isinstance(session_cooldowns, dict) and _wf_res.get('observed_shot_dmg'):
+                    _new_wdmg = float(_wf_res['observed_shot_dmg'])
+                    session_cooldowns['observed_wand_dmg'] = (
+                        _new_wdmg if not _obs_wand_dmg else round(0.6 * _new_wdmg + 0.4 * float(_obs_wand_dmg), 1)
+                    )
                 _wf_shots = int(_wf_res.get('shots') or 0)
                 _wf_killed = bool(_wf_res.get('killed'))
                 _wf_reason = _wf_res.get('reason')

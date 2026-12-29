@@ -23,7 +23,9 @@
   "wand_finisher": {
     "enabled": false,
     "wand_key": "Shift+1",
-    "target_hp_pct_max": 5.0,
+    "target_hp_pct_max": 12.0,
+    "auto_two_shot_threshold": true,
+    "two_shot_hp_pct_cap": 20.0,
     "min_player_hp_pct": 50.0,
     "max_attackers": 1,
     "fire_blast_on_cd": true,

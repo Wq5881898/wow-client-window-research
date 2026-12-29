@@ -405,7 +405,8 @@ class TestWandFinisherLiveConfigAndCombatHook(unittest.TestCase):
         cfg = load_live_wand_finisher_config()
         self.assertEqual(cfg.enabled, profile_enabled)
         self.assertEqual(cfg.wand_key, 'Shift+1')
-        self.assertAlmostEqual(cfg.target_hp_pct_max, 5.0)
+        self.assertAlmostEqual(cfg.target_hp_pct_max, 12.0)
+        self.assertTrue(cfg.auto_two_shot_threshold)
         parsed = parse_key_spec(cfg.wand_key)
         self.assertIsInstance(parsed, KeyChord)
 
@@ -570,6 +571,53 @@ class TestWandFinisherLiveConfigAndCombatHook(unittest.TestCase):
         )
         self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
         self.assertEqual(res.outcome, 'target_dead_or_gone')
+
+    def test_hr034_two_wand_shot_dynamic_threshold_and_observed_damage(self):
+        from wowclient.constants import load_live_wand_finisher_config
+
+        # Baseline action_bar_profile.json enables auto_two_shot_threshold & 12% pct cap
+        cfg = load_live_wand_finisher_config(enabled=True)
+        self.assertTrue(cfg.auto_two_shot_threshold)
+        self.assertEqual(cfg.max_shots, 2)
+        self.assertGreaterEqual(cfg.target_hp_pct_max, 12.0)
+
+        # Lv32 mob at 120 / 950 HP (12.6% > 12.0% pct, but <= 2 * 61 = 122 HP -> 2 wand shots killable!)
+        st_killable = _base_state(level=32, health=650, max_health=712, target_health=120, target_max_health=950)
+        ok, reason = should_use_wand_finisher(st_killable, cfg, fire_blast_ready=False, attacker_count=1)
+        self.assertTrue(ok, reason)
+        self.assertEqual(reason, 'wand_execute_ok')
+
+        # Mob at 250 / 950 HP (26.3% > 20% cap & > 2 shots) -> must NOT wand, cast Frostbolt instead
+        st_too_high = _base_state(level=32, health=650, max_health=712, target_health=250, target_max_health=950)
+        ok2, reason2 = should_use_wand_finisher(st_too_high, cfg, fire_blast_ready=False, attacker_count=1)
+        self.assertFalse(ok2)
+        self.assertEqual(reason2, 'target_hp_pct_too_high')
+
+        # Observed wand damage of 75/shot allows 2-shot kill up to 150 HP (15.8% <= 20% cap)
+        st_obs = _base_state(level=32, health=650, max_health=712, target_health=145, target_max_health=950)
+        ok3, reason3 = should_use_wand_finisher(
+            st_obs, cfg, fire_blast_ready=False, attacker_count=1, observed_wand_dmg=75.0
+        )
+        self.assertTrue(ok3, reason3)
+
+    def test_hr034_wand_no_damage_aborts_after_first_shot_failsafe(self):
+        cfg = _enabled_cfg(auto_two_shot_threshold=True, target_hp_pct_max=12.0, max_shots=2, shoot_wait_s=1.2)
+        now = [0.0]
+        taps = []
+        st = _base_state(level=32, health=650, max_health=712, target_health=100, target_max_health=950)
+
+        res = try_wand_finish(
+            dict(st),
+            cfg,
+            tap_key_fn=lambda k: taps.append(k),
+            read_fn=lambda: dict(st),  # HP never drops (e.g. Shoot unbound or no wand equipped)
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+        )
+        self.assertEqual(len(taps), 1)
+        self.assertEqual(res['shots'], 1)
+        self.assertEqual(res['reason'], 'wand_no_damage')
+        self.assertFalse(res['killed'])
 
 
 if __name__ == '__main__':

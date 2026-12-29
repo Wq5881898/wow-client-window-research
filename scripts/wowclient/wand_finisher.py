@@ -25,6 +25,12 @@ WAND_MAX_RANGE_YD: float = 30.0
 DEFAULT_POLL_INTERVAL_S: float = 0.2
 
 
+def estimate_wand_shot_damage(level: int) -> int:
+    """Conservative level-scaled single wand shot damage estimate for 2-shot execute gating."""
+    lvl = max(1, int(level or 1))
+    return max(15, int(round(lvl * 1.9)))
+
+
 @dataclass(frozen=True)
 class WandFinisherConfig:
     """Frozen configuration for single-mob wand execute finishing."""
@@ -33,6 +39,8 @@ class WandFinisherConfig:
     wand_key: str | None = None
     target_hp_pct_max: float = 5.0
     target_hp_abs_max: int | None = None
+    auto_two_shot_threshold: bool = False
+    two_shot_hp_pct_cap: float = 20.0
     min_player_hp_pct: float = 50.0
     max_attackers: int = 1
     require_in_range: bool = True
@@ -75,6 +83,12 @@ class WandFinisherConfig:
                 0.0, min(100.0, float(data.get('target_hp_pct_max', defaults.target_hp_pct_max)))
             ),
             target_hp_abs_max=target_hp_abs_max,
+            auto_two_shot_threshold=bool(
+                data.get('auto_two_shot_threshold', defaults.auto_two_shot_threshold)
+            ),
+            two_shot_hp_pct_cap=max(
+                0.0, min(100.0, float(data.get('two_shot_hp_pct_cap', defaults.two_shot_hp_pct_cap)))
+            ),
             min_player_hp_pct=max(
                 0.0, min(100.0, float(data.get('min_player_hp_pct', defaults.min_player_hp_pct)))
             ),
@@ -138,6 +152,7 @@ def should_use_wand_finisher(
     fire_blast_ready: bool = False,
     attacker_count: int = 1,
     shots_used: int = 0,
+    observed_wand_dmg: float | None = None,
 ) -> tuple[bool, str]:
     """Pure decision gate for whether to execute a wand finish shot.
 
@@ -194,7 +209,16 @@ def should_use_wand_finisher(
     target_hp_pct = _get_target_hp_pct(state)
     if target_hp_pct is None:
         return False, 'unknown_target_hp'
-    if target_hp_pct > float(cfg.target_hp_pct_max) + 1e-9:
+    two_shot_killable = False
+    if cfg.auto_two_shot_threshold and raw_t_hp is not None and target_hp_pct <= float(cfg.two_shot_hp_pct_cap) + 1e-9:
+        rem_shots = max(1, int(cfg.max_shots) - int(shots_used))
+        if observed_wand_dmg is not None and float(observed_wand_dmg) > 0:
+            est_shot = max(12.0, float(observed_wand_dmg))
+        else:
+            est_shot = float(estimate_wand_shot_damage(int(state.get('level') or 0)))
+        if int(raw_t_hp) <= int(round(rem_shots * est_shot)):
+            two_shot_killable = True
+    if target_hp_pct > float(cfg.target_hp_pct_max) + 1e-9 and not two_shot_killable:
         return False, 'target_hp_pct_too_high'
 
     if cfg.target_hp_abs_max is not None:
@@ -270,11 +294,12 @@ def try_wand_finish(
     fire_blast_ready: bool = False,
     attacker_count: int = 1,
     shots_used: int = 0,
+    observed_wand_dmg: float | None = None,
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
 ) -> dict[str, Any]:
     """Bounded executor that fires up to ``cfg.max_shots`` wand shots.
 
-    Returns ``dict(used=bool, killed=bool, shots=int, reason=str, state=dict)``.
+    Returns ``dict(used=bool, killed=bool, shots=int, reason=str, state=dict, observed_shot_dmg=int|None)``.
     On every wait tick, checks player death, target death, combat exit,
     player HP drop, range loss, UI block, and ``max_shots`` budget.
     """
@@ -284,9 +309,10 @@ def try_wand_finish(
         fire_blast_ready=fire_blast_ready,
         attacker_count=attacker_count,
         shots_used=shots_used,
+        observed_wand_dmg=observed_wand_dmg,
     )
     if not ok:
-        return dict(used=False, killed=False, shots=0, reason=reason, state=state)
+        return dict(used=False, killed=False, shots=0, reason=reason, state=state, observed_shot_dmg=None)
 
     wand_key = str(cfg.wand_key).strip()
     start_xp = int(state.get('xp') or 0)
@@ -298,6 +324,7 @@ def try_wand_finish(
 
     cur = state
     shots_fired = 0
+    observed_shot_dmg: int | None = None
 
     for shot_idx in range(remaining_budget):
         if shot_idx > 0:
@@ -312,6 +339,7 @@ def try_wand_finish(
                 fire_blast_ready=fire_blast_ready,
                 attacker_count=eff_attackers,
                 shots_used=int(shots_used) + shots_fired,
+                observed_wand_dmg=(observed_shot_dmg if observed_shot_dmg is not None else observed_wand_dmg),
             )
             if not ok_next:
                 return dict(
@@ -320,13 +348,19 @@ def try_wand_finish(
                     shots=shots_fired,
                     reason=reason_next,
                     state=cur,
+                    observed_shot_dmg=observed_shot_dmg,
                 )
 
+        hp_before_shot = int(cur.get('target_health') or 0) if isinstance(cur, dict) and cur.get('target_health') is not None else None
         tap_key_fn(wand_key)
         shots_fired += 1
 
         if wait_s <= 0.0:
             cur = read_fn()
+            if hp_before_shot is not None and isinstance(cur, dict) and cur.get('target_health') is not None:
+                delta_hp = hp_before_shot - int(cur.get('target_health') or 0)
+                if delta_hp > 0:
+                    observed_shot_dmg = delta_hp
             stop_reason, killed = _check_tick_termination(
                 cur,
                 cfg,
@@ -341,6 +375,7 @@ def try_wand_finish(
                     shots=shots_fired,
                     reason=stop_reason,
                     state=cur,
+                    observed_shot_dmg=observed_shot_dmg,
                 )
             continue
 
@@ -355,6 +390,10 @@ def try_wand_finish(
             sleep_fn(dt)
             slept_s += dt
             cur = read_fn()
+            if hp_before_shot is not None and isinstance(cur, dict) and cur.get('target_health') is not None:
+                delta_hp = hp_before_shot - int(cur.get('target_health') or 0)
+                if delta_hp > 0:
+                    observed_shot_dmg = delta_hp
             stop_reason, killed = _check_tick_termination(
                 cur,
                 cfg,
@@ -369,6 +408,20 @@ def try_wand_finish(
                     shots=shots_fired,
                     reason=stop_reason,
                     state=cur,
+                    observed_shot_dmg=observed_shot_dmg,
+                )
+
+        # Fail-safe: if first wand shot dealt 0 damage across full shoot_wait_s (e.g. Shoot unbound
+        # or no wand equipped), fall back immediately to Frostbolt instead of wasting a 2nd GCD.
+        if shot_idx == 0 and hp_before_shot is not None and observed_shot_dmg is None and wait_s >= 0.8:
+            if isinstance(cur, dict) and cur.get('target_health') is not None and int(cur.get('target_health') or 0) >= hp_before_shot:
+                return dict(
+                    used=True,
+                    killed=False,
+                    shots=shots_fired,
+                    reason='wand_no_damage',
+                    state=cur,
+                    observed_shot_dmg=None,
                 )
 
     return dict(
@@ -377,6 +430,7 @@ def try_wand_finish(
         shots=shots_fired,
         reason='max_shots_reached',
         state=cur,
+        observed_shot_dmg=observed_shot_dmg,
     )
 
 
@@ -384,6 +438,7 @@ __all__ = [
     'DEFAULT_POLL_INTERVAL_S',
     'WAND_MAX_RANGE_YD',
     'WandFinisherConfig',
+    'estimate_wand_shot_damage',
     'should_use_wand_finisher',
     'try_wand_finish',
 ]
