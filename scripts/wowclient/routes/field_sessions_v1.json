@@ -1572,6 +1572,224 @@
         -10513.8,
         -1258.79
       ]
+    },
+    "stv-nesingwary-30-32": {
+      "route": "stv_nesingwary_30_36_v1.json",
+      "patrol_id": "patrol-1",
+      "zone": "stranglethorn",
+      "max_slope_deg": 44.0,
+      "escape_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "escape_continue_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "prefer_explicit_escape_anchor": false,
+      "escape_path_max_entry_dist_yd": 240.0,
+      "escape_paths": [
+        {
+          "name": "撤退路线 奈辛瓦利营地",
+          "waypoints_world": [
+            [
+              -11637.078,
+              17.368,
+              15.983
+            ],
+            [
+              -11609.3,
+              -52.95,
+              10.94
+            ]
+          ]
+        }
+      ],
+      "replace_points": {
+        "22": [
+          -11760.384,
+          -138.233,
+          4.729
+        ],
+        "23": [
+          -11789.203,
+          -159.793,
+          9.277
+        ],
+        "24": [
+          -11815.209,
+          -157.825,
+          14.58
+        ],
+        "25": [
+          -11835.953,
+          -144.73,
+          17.19
+        ],
+        "26": [
+          -11840.939,
+          -114.413,
+          24.403
+        ]
+      },
+      "danger_exclusion_boxes_world": [],
+      "disable_chase": false,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "skip_arrival_settle": true,
+      "cruise_heading_tolerance": 0.35,
+      "target_levels": [
+        30,
+        33
+      ],
+      "target_hp": 2400,
+      "pull_delta": 2,
+      "ambush_delta": 3,
+      "ambush_hp": 2700,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 75,
+      "rest_mana_pct": 40,
+      "rest_min_mana": 200,
+      "fight_budget_s": 34,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "ice_barrier_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": true,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": true,
+      "safe_anchor_world_xy": [
+        -11609.3,
+        -52.95
+      ]
+    },
+    "stv-nesingwary-32-34": {
+      "route": "stv_nesingwary_30_36_v1.json",
+      "patrol_id": "9ec38354a8f3c50f6fedf4b6eaa91be5",
+      "zone": "stranglethorn",
+      "max_slope_deg": 44.0,
+      "escape_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "escape_continue_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "prefer_explicit_escape_anchor": false,
+      "escape_path_max_entry_dist_yd": 240.0,
+      "escape_paths": [
+        {
+          "name": "撤退路线 东侧回奈辛瓦利",
+          "waypoints_world": [
+            [
+              -11561.844,
+              288.283,
+              37.947
+            ],
+            [
+              -11605.33,
+              213.33,
+              22.89
+            ],
+            [
+              -11594.93,
+              69.07,
+              15.95
+            ],
+            [
+              -11612.53,
+              -7.47,
+              10.84
+            ],
+            [
+              -11609.3,
+              -52.95,
+              10.94
+            ]
+          ]
+        },
+        {
+          "name": "撤退路线 西南回奈辛瓦利",
+          "waypoints_world": [
+            [
+              -11699.138,
+              205.646,
+              41.355
+            ],
+            [
+              -11605.33,
+              128.0,
+              16.49
+            ],
+            [
+              -11569.2,
+              105.88,
+              18.23
+            ],
+            [
+              -11584.0,
+              64.0,
+              16.22
+            ],
+            [
+              -11605.33,
+              21.33,
+              13.82
+            ],
+            [
+              -11612.53,
+              -7.47,
+              10.84
+            ],
+            [
+              -11609.3,
+              -52.95,
+              10.94
+            ]
+          ]
+        }
+      ],
+      "danger_exclusion_boxes_world": [],
+      "disable_chase": false,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "skip_arrival_settle": true,
+      "cruise_heading_tolerance": 0.35,
+      "target_levels": [
+        32,
+        35
+      ],
+      "target_hp": 2600,
+      "pull_delta": 2,
+      "ambush_delta": 3,
+      "ambush_hp": 2900,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 75,
+      "rest_mana_pct": 40,
+      "rest_min_mana": 220,
+      "fight_budget_s": 34,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "ice_barrier_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": true,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": true,
+      "safe_anchor_world_xy": [
+        -11609.3,
+        -52.95
+      ]
     }
   }
 }

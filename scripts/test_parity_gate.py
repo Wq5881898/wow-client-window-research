@@ -2566,6 +2566,183 @@ class TestSTVDarkshireRebelNesingwaryRoutes(unittest.TestCase):
         self.assertIsNone(surf['shore_escape'])
         self.assertIn((VK_SPACE, True), sent_keys)
 
+    def test_rebel_camp_nesingwary_valley_below_ridge_routes_directly_to_swim_exit(self):
+        """If Asf is already on the STV river-valley floor (Z~16) and the ridge climb >38 deg,
+        cmd_walk must skip climbing back up the cliff and swim directly to the west-bank landing."""
+        from types import SimpleNamespace
+        from unittest import mock
+        from wowclient.cli import build_parser, cmd_walk
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN, world_to_zone_norm
+        from wowclient.town import get_flight_master_profile
+
+        self.assertAlmostEqual(get_flight_master_profile('rebel_camp').face_heading, 4.65, places=2)
+
+        valley_n = world_to_zone_norm(-11555.2, -180.1, HASH_ZONE_STRANGLETHORN)
+        args = build_parser().parse_args(['walk', '--route', 'rebel-camp-nesingwary', '--timeout', '60'])
+
+        class _ValleyNav:
+            def available(self):
+                return True
+
+            def plan_path_norm(self, _a, _b, _zh, max_slope_deg=44.0, **_kw):
+                # Ridge climb is 41.5 deg -> fails 38 deg check
+                return {'ok': False, 'reason': 'slope_too_steep', 'max_slope_deg': 41.5}
+
+            def estimate_ground_z(self, wx, wy, map_id=0, **_kw):
+                if wx < -11570.0:
+                    return 10.7  # west-bank landing Z
+                return 16.0  # valley floor Z
+
+        class _FakeRT:
+            def __init__(self, st):
+                self._st = dict(st)
+                self.report = {}
+                self.io = SimpleNamespace(capture=lambda *a, **kw: None)
+                self.telemetry = SimpleNamespace(capture=lambda *a, **kw: None)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def clock(self):
+                return 0.0
+
+            def wait_ready(self, timeout=10.0):
+                return dict(self._st)
+
+        fake_nav = _ValleyNav()
+        fake_rt = _FakeRT({'zone_hash': HASH_ZONE_STRANGLETHORN, 'pos_x': valley_n[0], 'pos_y': valley_n[1]})
+        walk_calls = []
+
+        def fake_walk(_rt, wps, **kw):
+            walk_calls.append((tuple(wps), dict(kw)))
+            return {
+                'result': 'completed',
+                'legs': [],
+                'ambushes': [],
+                'final': {'zone_hash': HASH_ZONE_STRANGLETHORN, 'pos_x': wps[-1][0], 'pos_y': wps[-1][1]},
+            }
+
+        emitted = []
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_rt), \
+             mock.patch('wowclient.nav3d.Detour3DNavigator', return_value=fake_nav), \
+             mock.patch('wowclient.cli.walk_route_guarded', side_effect=fake_walk), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'guard_completed'}), \
+             mock.patch('wowclient.cli._emit', side_effect=lambda payload, _out: emitted.append(payload)):
+            rc = cmd_walk(args)
+
+        self.assertEqual(rc, 0, emitted)
+        # Segment 0 (uphill ridge) skipped; Segment 1 (direct valley->west-bank swim) + Segment 2 (west bank->Nesingwary) executed!
+        self.assertEqual(len(walk_calls), 2)
+        self.assertIsNone(walk_calls[0][1]['nav3d'])
+        self.assertTrue(walk_calls[0][1]['allow_water_transit'])
+        self.assertEqual(len(walk_calls[0][0]), 4)
+        self.assertIs(walk_calls[1][1]['nav3d'], fake_nav)
+        self.assertEqual(emitted[0]['segments'][0]['reason'], 'valley_below_ridge_direct_to_swim_exit')
+
+    def test_pushback_sidestep_vetoes_cliff_dropoff_strafe_side(self):
+        """HR-031 cliff guard: pushback_sidestep must NOT strafe left (VK_A) off a cliff when nav3d flags safe=False."""
+        from types import SimpleNamespace
+        from wowclient.combat import engage_single_target
+        from wowclient.config import CombatKiteConfig
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN, VK_A, VK_D
+
+        class _CliffLeftNav:
+            def __init__(self):
+                self.probed = []
+
+            def available(self):
+                return True
+
+            def probe_lateral_safety_norm(self, a, b, zh, max_drop_yd=2.5):
+                self.probed.append((a, b, zh, max_drop_yd))
+                # First probe is VK_A (left) -> cliff drop! Second probe is VK_D (right) -> safe!
+                return {'safe': len(self.probed) >= 2, 'reason': 'cliff_drop' if len(self.probed) == 1 else 'ok'}
+
+        class _FakeLease:
+            def __init__(self, fn, _dur):
+                self._fn = fn
+                self.expired = SimpleNamespace(wait=lambda _dt: True)
+
+            def __enter__(self):
+                self._fn(True)
+                return self
+
+            def __exit__(self, *a):
+                self._fn(False)
+                return False
+
+        t = [0.0]
+        sent = []
+        reads = [0]
+
+        def clock():
+            return t[0]
+
+        def sleep(dt):
+            t[0] += float(dt)
+
+        def send(vk, down):
+            sent.append((vk, down))
+
+        def read():
+            reads[0] += 1
+            d_pressed = any(vk == VK_D and down for vk, down in sent)
+            took_hit = reads[0] >= 2
+            return {
+                'pos_x': 0.378 + (0.0005 if d_pressed else 0.0), 'pos_y': 0.083,
+                'facing': 0.0, 'speed': 7.0 if d_pressed else 0.0,
+                'dead': False, 'combat': not d_pressed, 'zone_hash': HASH_ZONE_STRANGLETHORN,
+                'chat_open': False, 'game_menu': False, 'moving': False,
+                'health': 650 if took_hit else 712, 'max_health': 712,
+                'power': 2000, 'max_power': 2190,
+                'attacker_guid': '0xMOB1' if took_hit else '',
+                'attacker_serial': 2 if took_hit else 1,
+                'attacker_at': 1000 if took_hit else 0,
+                'game_ms': 1000 + int(t[0] * 1000),
+                'target_guid': '0xMOB1', 'target_exists': not d_pressed, 'target_dead': d_pressed,
+                'target_attackable': not d_pressed, 'target_player': False, 'target_reaction': 2,
+                'target_health': 0 if d_pressed else 600, 'target_max_health': 900,
+                'target_distance': 4.0, 'target_frozen': True,
+                'target_level': 31, 'target_hostile': True,
+                'spell_range': 1, 'target_range': 1, 'ghost': False, 'corpse_exists': False,
+                'casting': False, 'cast_spell_id': 0, 'cast_remaining_ms': 0,
+                'gcd_remaining_ms': 0, 'frost_nova_cd_ms': 0, 'blink_cd_ms': 0,
+                'ice_barrier_cd_ms': 25000, 'fire_blast_cd_ms': 8000, 'icy_veins_cd_ms': 180000,
+                'ice_barrier': False, 'frost_armor': True, 'arcane_intellect': True,
+                'has_frost_armor': True, 'has_ice_barrier': False,
+                'has_arcane_intellect': True, 'xp': 1000, 'xp_max': 44600, 'level': 32,
+                'water_breath_active': False, 'water_breath_telemetry': True,
+                'events': [], 'errors': [], 'ui_errors': [], 'seq': reads[0],
+            }
+
+        nav = _CliffLeftNav()
+        c_cfg = CombatKiteConfig(
+            melee_pushback_sidestep_s=0.4,
+            melee_pushback_nova_sidestep_enabled=True,
+        )
+        st0 = read()
+        engage_single_target(
+            st0,
+            '0xMOB1',
+            read=read,
+            send=send,
+            running=lambda: True,
+            multiple=lambda _s, _g=None: False,
+            budget_s=6.0,
+            combat_config=c_cfg,
+            nav3d=nav,
+            clock=clock,
+            sleep=sleep,
+            lease_type=_FakeLease,
+        )
+        # Verify nav3d probed both sides and VK_A was NEVER pressed!
+        self.assertGreaterEqual(len(nav.probed), 2)
+        self.assertNotIn((VK_A, True), sent)
+        self.assertIn((VK_D, True), sent)
+
 
 if __name__ == '__main__':
     unittest.main()

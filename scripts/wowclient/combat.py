@@ -1562,6 +1562,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                          combat_config=None,
                          retreat_config=None,
                          wand_finisher_config=None,
+                         nav3d=None,
                          session_cooldowns=None,
                          recently_killed_guids=None,
                          clock=time.monotonic, sleep=time.sleep,
@@ -2966,9 +2967,40 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     ctx.skill_counts['pushback_sidestep_attempts'] = ctx.skill_counts.get('pushback_sidestep_attempts', 0) + 1
                     start_pos = (float(state.get('pos_x', 0.0)), float(state.get('pos_y', 0.0)))
                     strafe_s = float(c_cfg.melee_pushback_sidestep_s)
-                    # Try strafe left (A) first; if blocked by obstacle (speed stays 0 after 0.22s),
-                    # switch immediately to strafe right (D) so we never stall against a tree/rock.
-                    for strafe_idx, strafe_vk in enumerate((VK_A, VK_D)):
+                    # HR-031 cliff/bridge drop-off guard: when nav3d is available, probe left (A)
+                    # and right (D) strafe endpoints so pushback_sidestep NEVER steps off a cliff
+                    # or narrow bridge ledge (e.g. STV Rebel Camp -> river ridge).
+                    strafe_vks = [VK_A, VK_D]
+                    _pb_zh = state.get('zone_hash')
+                    if (nav3d is not None and _pb_zh is not None
+                            and getattr(nav3d, 'available', lambda: False)()
+                            and hasattr(nav3d, 'probe_lateral_safety_norm')):
+                        from .constants import yards_to_norm_radius, zone_xy_ratio
+                        _pb_ratio = zone_xy_ratio(_pb_zh)
+                        _pb_dist = yards_to_norm_radius(max(6.0, strafe_s * 7.5), _pb_zh)
+                        _pb_facing = float(state.get('facing') or 0.0)
+                        _safe_vks = []
+                        for _cand_vk, _sign in ((VK_A, 1.0), (VK_D, -1.0)):
+                            _sh = (_pb_facing + _sign * (math.pi * 0.5)) % math.tau
+                            _fx, _fy = forward_vector(_sh, _pb_ratio)
+                            _probe_pt = (start_pos[0] + _fx * _pb_dist, start_pos[1] + _fy * _pb_dist)
+                            try:
+                                _p3d = nav3d.probe_lateral_safety_norm(
+                                    start_pos, _probe_pt, _pb_zh, max_drop_yd=2.5,
+                                )
+                            except Exception:
+                                _p3d = dict(safe=True)
+                            if not isinstance(_p3d, dict) or _p3d.get('safe', True):
+                                _safe_vks.append(_cand_vk)
+                        for _ri in range(12):
+                            try:
+                                state = read()
+                                break
+                            except RuntimeError:
+                                sleep(0.06)
+                        strafe_vks = _safe_vks
+                    # Try safe strafe directions (left A first, then right D); skip if both sides drop off a cliff.
+                    for strafe_idx, strafe_vk in enumerate(strafe_vks):
                         st_began = clock()
                         blocked = False
                         with lease_type(lambda down, k=strafe_vk: send(k, down), strafe_s) as st_lease:
@@ -6018,6 +6050,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             session_cooldowns=session_cooldowns,
             recently_killed_guids=recently_killed_guids,
             wand_finisher_config=wand_finisher_config,
+            nav3d=nav3d,
             **({'budget_s': float(budget_s)} if budget_s is not None else {}),
             clock=clock,
             sleep=sleep,

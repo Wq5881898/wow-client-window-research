@@ -11,6 +11,7 @@ Subcommands:
 """
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -114,6 +115,7 @@ from .navigation import (
     wetlands_menethil_bounds,
     wetlands_greenbelt_transit_bounds,
     MENETHIL_FLIGHT_MASTER_TO_GREENBELT,
+    world_dist,
     xy,
 )
 from .owner import ClientRuntime
@@ -803,6 +805,7 @@ def cmd_walk(args):
                 seg_records = []
                 overall_res = 'completed'
                 final_st = cur_st
+                next_swim_override_wps = None
                 for seg_i, seg in enumerate(stv_segments):
                     # Smart resume: skip earlier Duskwood segment if already in STV,
                     # or skip pre-river/swim segments if already across the river.
@@ -810,11 +813,11 @@ def cmd_walk(args):
                         seg_records.append(dict(label=seg['label'], mode=seg['mode'], skipped=True, reason='already_in_stranglethorn'))
                         continue
                     if args.route == 'rebel-camp-nesingwary' and cur_st.get('zone_hash') == HASH_ZONE_STRANGLETHORN:
-                        cur_wx, _cur_wy = zone_norm_to_world(*xy(cur_st), HASH_ZONE_STRANGLETHORN)
-                        if seg_i == 0 and cur_wx <= -11526.0:
+                        cur_wx, cur_wy = zone_norm_to_world(*xy(cur_st), HASH_ZONE_STRANGLETHORN)
+                        if seg_i == 0 and cur_wx <= -11526.0 and cur_wy >= -75.0:
                             seg_records.append(dict(label=seg['label'], mode=seg['mode'], skipped=True, reason='already_past_east_bank'))
                             continue
-                        if seg_i == 1 and cur_wx <= -11580.0:
+                        if seg_i == 1 and cur_wx <= -11580.0 and cur_wy >= -75.0:
                             seg_records.append(dict(label=seg['label'], mode=seg['mode'], skipped=True, reason='already_on_west_bank'))
                             continue
                     rem_timeout = max(5.0, deadline - rt.clock())
@@ -823,14 +826,104 @@ def cmd_walk(args):
                     seg_stop_zone = eff_stop_zone if eff_stop_zone is not None else seg.get('stop_zone_hash')
                     seg_stop_if = (lambda s, _sz=seg_stop_zone: s.get('zone_hash') == _sz) if seg_stop_zone is not None else None
                     seg_nav3d = nav_walk if seg.get('use_nav3d', True) else None
+                    seg_wps = tuple(seg['waypoints_norm'])
+                    seg_trim = not args.no_trim
+                    if seg.get('mode') == 'swim' and next_swim_override_wps is not None:
+                        seg_wps = next_swim_override_wps
+                        seg_trim = False
+                        next_swim_override_wps = None
+                    # If resuming a land segment >12 yd off-route (e.g. after combat kiting down a ridge),
+                    # first seek a gentle (<=38 deg) 3D Detour lead-in back onto the road; if the player is
+                    # already down on the river-valley floor before a swim segment and the ridge climb is steep,
+                    # route directly down the valley/river to the swim segment's landing instead of climbing
+                    # back up a 42-deg cliff.
+                    if (
+                        seg_nav3d is not None
+                        and seg.get('mode') == 'land'
+                        and seg_wps
+                        and cur_st.get('zone_hash') == seg['zone_hash']
+                        and hasattr(seg_nav3d, 'plan_path_norm')
+                    ):
+                        _cur_n = xy(cur_st)
+                        _nearest_i = min(
+                            range(len(seg_wps)),
+                            key=lambda idx: world_dist(_cur_n, seg_wps[idx], float(seg['xy_ratio'])),
+                        )
+                        _cur_w = zone_norm_to_world(*_cur_n, seg['zone_hash'])
+                        _near_w = zone_norm_to_world(*seg_wps[_nearest_i], seg['zone_hash'])
+                        if math.hypot(_cur_w[0] - _near_w[0], _cur_w[1] - _near_w[1]) > 12.0:
+                            try:
+                                _best_lead = None
+                                _best_idx = _nearest_i
+                                _best_slope = 999.0
+                                for _cand_i in range(_nearest_i, min(len(seg_wps), _nearest_i + 3)):
+                                    _lead = seg_nav3d.plan_path_norm(
+                                        _cur_n, seg_wps[_cand_i], seg['zone_hash'], max_slope_deg=38.0,
+                                    )
+                                    _lwps = (_lead.get('waypoints_norm') or ())[1:] if isinstance(_lead, dict) and _lead.get('ok') else ()
+                                    if _lwps:
+                                        _sl = float(_lead.get('max_slope_deg') or 38.0)
+                                        if _sl < _best_slope:
+                                            _best_slope = _sl
+                                            _best_lead = _lwps
+                                            _best_idx = _cand_i
+                                _next_seg = stv_segments[seg_i + 1] if (seg_i + 1) < len(stv_segments) else None
+                                if (
+                                    not _best_lead
+                                    and _next_seg is not None
+                                    and _next_seg.get('mode') == 'swim'
+                                    and _next_seg.get('zone_hash') == seg['zone_hash']
+                                    and _next_seg.get('waypoints_norm')
+                                ):
+                                    _swim_exit = tuple(_next_seg['waypoints_norm'][-1])
+                                    _exit_w = zone_norm_to_world(*_swim_exit, seg['zone_hash'])
+                                    _z_fn = getattr(seg_nav3d, 'estimate_ground_z', None)
+                                    _cur_z = _z_fn(_cur_w[0], _cur_w[1], map_id=0, z_hints=(15.0, 10.0, 20.0, 35.0)) if callable(_z_fn) else None
+                                    _exit_z = _z_fn(_exit_w[0], _exit_w[1], map_id=0, z_hints=(10.0, 15.0, 20.0)) if callable(_z_fn) else None
+                                    if _cur_z is not None and _exit_z is not None and abs(float(_cur_z) - float(_exit_z)) <= 10.0:
+                                        next_swim_override_wps = tuple(
+                                            (
+                                                round(_cur_n[0] + (t / 4.0) * (_swim_exit[0] - _cur_n[0]), 6),
+                                                round(_cur_n[1] + (t / 4.0) * (_swim_exit[1] - _cur_n[1]), 6),
+                                            )
+                                            for t in range(1, 5)
+                                        )
+                                        cur_st = rt.wait_ready(timeout=10.0)
+                                        seg_records.append(dict(
+                                            label=seg['label'],
+                                            mode=seg['mode'],
+                                            skipped=True,
+                                            reason='valley_below_ridge_direct_to_swim_exit',
+                                            cur_z=round(float(_cur_z), 2),
+                                            exit_z=round(float(_exit_z), 2),
+                                        ))
+                                        continue
+                                if not _best_lead:
+                                    for _cand_i in range(_nearest_i, min(len(seg_wps), _nearest_i + 3)):
+                                        _lead = seg_nav3d.plan_path_norm(
+                                            _cur_n, seg_wps[_cand_i], seg['zone_hash'], max_slope_deg=48.0,
+                                        )
+                                        _lwps = (_lead.get('waypoints_norm') or ())[1:] if isinstance(_lead, dict) and _lead.get('ok') else ()
+                                        if _lwps:
+                                            _sl = float(_lead.get('max_slope_deg') or 48.0)
+                                            if _sl < _best_slope:
+                                                _best_slope = _sl
+                                                _best_lead = _lwps
+                                                _best_idx = _cand_i
+                                if _best_lead:
+                                    seg_wps = tuple(_best_lead) + seg_wps[_best_idx + 1:]
+                                    seg_trim = False
+                                cur_st = rt.wait_ready(timeout=10.0)
+                            except Exception:
+                                pass
                     seg_rec = walk_route_guarded(
                         rt,
-                        seg['waypoints_norm'],
+                        seg_wps,
                         cast_armor=bool(seg.get('cast_armor', True)),
                         arrival_radius=float(seg['arrival_radius']),
                         max_step_s=0.85,
                         detour_strafe=bool(seg.get('detour_strafe', True)),
-                        trim_start=not args.no_trim,
+                        trim_start=seg_trim,
                         xy_ratio=float(seg['xy_ratio']),
                         allow_water_transit=bool(seg.get('allow_water_transit', False)) or bool(getattr(args, 'allow_water', False)),
                         nav3d=seg_nav3d,
