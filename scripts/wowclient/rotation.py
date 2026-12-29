@@ -516,11 +516,12 @@ class FireBlastCombatSkill(CombatSkillModule):
             eff_gcd_s = min(sp.gcd_s, round(sp.gcd_s / 1.2, 2)) if iv_active else sp.gcd_s
             gcd_until = fb_started + eff_gcd_s
             saw_gcd_nonzero = int(state.get('gcd_remaining_ms') or 0) > 0
+            retreat_check = executors.get('below_retreat_health') or below_retreat_health
             while clock() < gcd_until:
                 t = read()
                 state = t
                 if (t['dead'] or not running() or multiple(t, ctx.guid)
-                        or below_retreat_health(t)
+                        or retreat_check(t)
                         or t['target_guid'] != ctx.guid or t['target_dead']
                         or not t['combat']):
                     break
@@ -640,6 +641,7 @@ class PrimaryCastSkill(CombatSkillModule):
             ctx.turns_used += len(corrections)
 
         if result != 'started':
+            retreat_check = executors.get('below_retreat_health') or below_retreat_health
             after = observed_state if (observed_state is not None and result == f'error_{REASON_IN_PROGRESS}') else read()
             err_code = int(
                 (observed_state or {}).get('last_error_reason', 0)
@@ -654,7 +656,7 @@ class PrimaryCastSkill(CombatSkillModule):
             if ((result == f'error_{REASON_IN_PROGRESS}' or err_code == REASON_IN_PROGRESS)
                     and ctx.in_progress_fast_retries < max_fast
                     and running() and not after['dead']
-                    and not below_retreat_health(after)
+                    and not retreat_check(after)
                     and not multiple(after, ctx.guid)
                     and after['target_guid'] == ctx.guid and not after['target_dead']
                     and clock() < (ctx.finish_deadline or ctx.deadline)):
@@ -665,7 +667,7 @@ class PrimaryCastSkill(CombatSkillModule):
                 return 'continue', read()
             if (result == f'error_{REASON_NOT_READY}' and ctx.not_ready_retries < 4
                     and running() and not after['dead']
-                    and not below_retreat_health(after)
+                    and not retreat_check(after)
                     and not multiple(after, ctx.guid)
                     and after['target_guid'] == ctx.guid and not after['target_dead']
                     and clock() < (ctx.finish_deadline or ctx.deadline)):
@@ -678,7 +680,7 @@ class PrimaryCastSkill(CombatSkillModule):
                     and running() and not after['dead']
                     and after.get('combat')
                     and not after.get('chat_open') and not after.get('game_menu')
-                    and not below_retreat_health(after)
+                    and not retreat_check(after)
                     and not multiple(after, ctx.guid)
                     and after['target_guid'] == ctx.guid and not after['target_dead']
                     and clock() < (ctx.finish_deadline or ctx.deadline)):
@@ -690,7 +692,7 @@ class PrimaryCastSkill(CombatSkillModule):
                     and ctx.oor_cast_retries < 2
                     and running() and not after['dead']
                     and not after.get('chat_open') and not after.get('game_menu')
-                    and not below_retreat_health(after)
+                    and not retreat_check(after)
                     and not multiple(after, ctx.guid)
                     and after['target_guid'] == ctx.guid
                     and not after['target_dead']
@@ -703,7 +705,7 @@ class PrimaryCastSkill(CombatSkillModule):
                     if stepped is not None:
                         after = stepped
                         if (after.get('spell_range') == 1 and not after['dead']
-                                and not below_retreat_health(after)):
+                                and not retreat_check(after)):
                             ctx.skill_counts['out_of_range_recoveries'] += 1
                         return 'continue', after
                 if after.get('combat'):
@@ -718,7 +720,7 @@ class PrimaryCastSkill(CombatSkillModule):
                     and not after['dead']
                     and not after.get('chat_open')
                     and not after.get('game_menu')
-                    and not below_retreat_health(after)
+                    and not retreat_check(after)
                     and not multiple(after, ctx.guid)
                     and after['target_guid'] == ctx.guid
                     and not after['target_dead']
@@ -738,7 +740,7 @@ class PrimaryCastSkill(CombatSkillModule):
                 max_hp = int(after.get('max_health') or 0)
                 hp_safe = (
                     (max_hp > 0 and int(after.get('health') or 0) * 100 >= max_hp * 50)
-                    or (max_hp <= 0 and not below_retreat_health(after))
+                    or (max_hp <= 0 and not retreat_check(after))
                 )
                 if (ctx.spell_failed_retries < 3
                         and running()
@@ -746,7 +748,7 @@ class PrimaryCastSkill(CombatSkillModule):
                         and not after.get('chat_open')
                         and not after.get('game_menu')
                         and hp_safe
-                        and not below_retreat_health(after)
+                        and not retreat_check(after)
                         and not multiple(after, ctx.guid)
                         and after['target_guid'] == ctx.guid
                         and not after['target_dead']
@@ -785,7 +787,7 @@ class PrimaryCastSkill(CombatSkillModule):
                     and after.get('combat')
                     and not after.get('chat_open')
                     and not after.get('game_menu')
-                    and not below_retreat_health(after)
+                    and not retreat_check(after)
                     and not multiple(after, ctx.guid)
                     and after['target_guid'] == ctx.guid
                     and not after['target_dead']
@@ -800,19 +802,19 @@ class PrimaryCastSkill(CombatSkillModule):
                     sleep(0.05)
                     after = read()
                     if (after['dead'] or not after.get('combat')
-                            or below_retreat_health(after)
+                            or retreat_check(after)
                             or multiple(after, ctx.guid)
                             or after['target_guid'] != ctx.guid
                             or after['target_dead']):
                         break
                 return 'continue', after
             if (result == 'error_4' and after['combat']
-                    and not below_retreat_health(after) and not multiple(after, ctx.guid)):
+                    and not retreat_check(after) and not multiple(after, ctx.guid)):
                 recheck_end = min(ctx.deadline, clock() + 0.35)
                 while after['combat'] and clock() < recheck_end:
                     sleep(0.04)
                     after = read()
-                    if below_retreat_health(after) or multiple(after, ctx.guid):
+                    if retreat_check(after) or multiple(after, ctx.guid):
                         break
             return f'break:cast_{result}', after
 
@@ -845,6 +847,7 @@ class PrimaryCastSkill(CombatSkillModule):
         cur = observed_state
         hp_at_finish = cur.get('target_health', 0)
         pre_overkill_limit = ctx.dynamic_overkill_limit()
+        retreat_check = executors.get('below_retreat_health') or below_retreat_health
         while clock() < cast_until:
             t = read()
             cur = t
@@ -854,7 +857,7 @@ class PrimaryCastSkill(CombatSkillModule):
             if int(t.get('cast_remaining_ms') or 0) > 0:
                 has_v20_rem = True
             # Stage 2: Hard safety preemption on every frame (HP/ADD/dead/target/OOR/stop).
-            if (t['dead'] or multiple(t, ctx.guid) or below_retreat_health(t)
+            if (t['dead'] or multiple(t, ctx.guid) or retreat_check(t)
                     or not running() or t['target_dead'] or t['target_guid'] != ctx.guid):
                 break
             rem_ms = timer.update_from_frame(t, now=now_t) if timer is not None else (9999.0 if t['casting'] else 0.0)
@@ -937,7 +940,7 @@ class PrimaryCastSkill(CombatSkillModule):
                         while running() and clock() < flight_until:
                             sleep(0.03)
                             cur = read()
-                            if (cur['dead'] or multiple(cur, ctx.guid) or below_retreat_health(cur)
+                            if (cur['dead'] or multiple(cur, ctx.guid) or retreat_check(cur)
                                     or cur['target_dead'] or cur['target_guid'] != ctx.guid
                                     or not cur['combat']):
                                 if cur['target_dead'] or cur['target_guid'] != ctx.guid or not cur['combat']:

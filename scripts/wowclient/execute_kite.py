@@ -37,6 +37,68 @@ DEFAULT_MANA_SHIELD_ABSORB = 570   # Lv52 Mana Shield Rank 5
 DEFAULT_EST_FROSTBOLT_DMG = 610    # Lv58 Frostbolt Rank 10 baseline hit
 DEFAULT_EST_FIRE_BLAST_DMG = 430   # Lv58 Fire Blast baseline hit
 
+# WotLK 3.3.5a base shield absorption by character level (conservative base values, no SP inflation).
+_MANA_SHIELD_RANK_TABLE = (
+    (60, 715),
+    (52, 570),
+    (44, 390),
+    (36, 300),
+    (28, 210),
+    (20, 120),
+)
+_ICE_BARRIER_RANK_TABLE = (
+    (58, 818),
+    (52, 699),
+    (46, 568),
+    (40, 454),
+)
+
+
+def estimate_level_shield_absorb(level: int, *, kind: str = 'mana_shield') -> int:
+    """Return conservative WoW 3.3.5a base absorb for Ice Barrier or Mana Shield at `level`."""
+    lvl = int(level or 0)
+    table = _ICE_BARRIER_RANK_TABLE if kind == 'ice_barrier' else _MANA_SHIELD_RANK_TABLE
+    if lvl <= 0:
+        return DEFAULT_ICE_BARRIER_ABSORB if kind == 'ice_barrier' else DEFAULT_MANA_SHIELD_ABSORB
+    for req_lvl, absorb in table:
+        if lvl >= req_lvl:
+            return absorb
+    return 0
+
+
+def resolve_execute_kite_config(
+    state: dict,
+    *,
+    observed_hit: int = 0,
+    ema_frostbolt_dmg: float = 0.0,
+    fire_blast_ready: bool = True,
+    max_bolts: int = 2,
+    window_s: float = 9.0,
+) -> ExecuteKiteConfig:
+    """Build a level- and live-damage-scaled `ExecuteKiteConfig` (never hard-coded Lv58 values)."""
+    lvl = int(state.get('level') or 0)
+    obs = max(int(observed_hit or 0), int(round(ema_frostbolt_dmg or 0)))
+    if obs > 0:
+        est_fb = obs
+    elif lvl > 0:
+        est_fb = max(45, int(round(lvl * 4.8)))
+    else:
+        est_fb = DEFAULT_EST_FROSTBOLT_DMG
+    est_fblast = int(round(est_fb * 0.70)) if fire_blast_ready else 0
+    ib_abs = estimate_level_shield_absorb(lvl, kind='ice_barrier')
+    ms_abs = estimate_level_shield_absorb(lvl, kind='mana_shield')
+    min_mana = max(60, min(220, int(lvl * 4))) if lvl > 0 else 220
+    return ExecuteKiteConfig(
+        enabled=True,
+        max_bolts=max_bolts,
+        ice_barrier_absorb=ib_abs,
+        mana_shield_absorb=ms_abs,
+        est_frostbolt_dmg=est_fb,
+        est_fire_blast_dmg=est_fblast,
+        min_mana_to_start=min_mana,
+        window_s=window_s,
+    )
+
 
 @dataclass(frozen=True)
 class ExecuteKiteConfig:

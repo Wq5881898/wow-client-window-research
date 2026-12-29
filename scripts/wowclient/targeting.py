@@ -73,7 +73,7 @@ class TargetPolicy:
     min_player_hp_pct: int = 85
     min_player_mana: int = 260
     min_player_mana_pct: int = 70
-    rest_sync_mode: str = 'decoupled'
+    rest_sync_mode: str = 'sync_both'
     any_floor_pct: int = 85
     any_floor_min_hp_pct: int = 40
     max_target_level_delta: int = DEFAULT_MAX_TARGET_LEVEL_DELTA

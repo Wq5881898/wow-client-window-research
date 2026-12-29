@@ -291,6 +291,31 @@ def validate_field_session_parity(
                         ),
                     ))
 
+    # 6. HR-032 Rest Recovery Parity (once sitting, must restore mana >= 90% via sync_both)
+    if isinstance(profile, dict):
+        from .config import RestPolicyConfig
+        eff_target_mp = int(profile.get('rest_target_mana_pct', RestPolicyConfig.target_mana_pct))
+        eff_sync_mode = str(profile.get('rest_sync_mode', RestPolicyConfig.rest_sync_mode)).strip().lower()
+        if eff_target_mp < 90:
+            errors.append(dict(
+                code='rest_target_mana_below_90',
+                profile=profile_name,
+                rest_target_mana_pct=eff_target_mp,
+                expected='>= 90',
+                message=f'HR-032 violation: rest_target_mana_pct={eff_target_mp} < 90% for {profile_name!r}',
+            ))
+        if eff_sync_mode != 'sync_both':
+            errors.append(dict(
+                code='rest_sync_mode_not_sync_both',
+                profile=profile_name,
+                rest_sync_mode=eff_sync_mode,
+                expected='sync_both',
+                message=(
+                    f"HR-032 violation: rest_sync_mode={eff_sync_mode!r} for {profile_name!r} "
+                    f"(expected 'sync_both' so drinking always tops mana >= 90% before pulling)"
+                ),
+            ))
+
     result = dict(
         ok=(len(errors) == 0),
         profile=profile_name,

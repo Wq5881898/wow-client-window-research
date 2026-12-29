@@ -819,7 +819,9 @@ class TestTalentBuildProfileAndRestDefaults(unittest.TestCase):
         rc = RestPolicyConfig()
         self.assertEqual(rc.mp_trigger_pct, 48)
         self.assertEqual(rc.min_mana_pct, 48)
-        self.assertEqual(rc.target_mana_pct, 88)
+        self.assertGreaterEqual(rc.target_mana_pct, 90)
+        self.assertEqual(rc.target_mana_pct, 92)
+        self.assertEqual(rc.rest_sync_mode, 'sync_both')
 
         # Build a 1920x48 ROI strip with v20 payload and verify decode_live_roi_frame works directly
         data = build_payload(V20_LAYOUT, {

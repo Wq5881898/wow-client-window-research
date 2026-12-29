@@ -2266,6 +2266,21 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             if arrival_radius is None
             else arrival_radius
         )
+        _rest_hp = int(profile.get('rest_hp_pct', RestPolicyConfig.min_hp_pct))
+        _rest_mp = int(profile.get('rest_mana_pct', RestPolicyConfig.min_mana_pct))
+        _rest_min_mana = int(profile.get('rest_min_mana', RestPolicyConfig.min_mana))
+        _rest_target_hp = int(profile.get('rest_target_hp_pct', max(RestPolicyConfig.target_hp_pct, _rest_hp)))
+        _rest_target_mp = int(profile.get('rest_target_mana_pct', RestPolicyConfig.target_mana_pct))
+        _rest_sync = str(profile.get('rest_sync_mode', RestPolicyConfig.rest_sync_mode))
+        _rest_cfg = RestPolicyConfig(
+            min_hp_pct=_rest_hp,
+            min_mana=_rest_min_mana,
+            min_mana_pct=_rest_mp,
+            mp_trigger_pct=_rest_mp,
+            target_hp_pct=_rest_target_hp,
+            target_mana_pct=_rest_target_mp,
+            rest_sync_mode=_rest_sync,
+        )
         return PatrolConfig(
             waypoints=points, zone_hash=zone, bounds_box=bounds, bounds_exclusions=eff_bounds_exclusions,
             allowed_subzones=None, time_budget_s=max(0.01, deadline - runtime.clock()),
@@ -2299,16 +2314,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             ),
             mana_gem_sync=profile.get('sync_mana_gem', False),
             policy_config=BotPolicyConfig(
-                rest=(
-                    RestPolicyConfig(
-                        min_hp_pct=profile.get('rest_hp_pct', 75),
-                        min_mana=profile.get('rest_min_mana', 220),
-                        min_mana_pct=profile.get('rest_mana_pct', 48),
-                        mp_trigger_pct=profile.get('rest_mana_pct', 48),
-                    )
-                    if 'rest_min_mana' in profile
-                    else RestPolicyConfig()
-                ),
+                rest=_rest_cfg,
                 combat=combat_kite_cfg,
                 retreat=retreat_cfg,
             ),
@@ -2327,10 +2333,10 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                     if profile.get('excluded_mob_names')
                     else TargetPolicy().excluded_name_hashes
                 ),
-                min_player_hp_pct=profile.get('rest_hp_pct', 75),
-                min_player_mana=profile.get('rest_min_mana', TargetPolicy.min_player_mana),
-                min_player_mana_pct=profile.get('rest_mana_pct', 48),
-                rest_sync_mode='decoupled',
+                min_player_hp_pct=_rest_cfg.min_hp_pct,
+                min_player_mana=_rest_cfg.min_mana,
+                min_player_mana_pct=_rest_cfg.min_mana_pct,
+                rest_sync_mode=_rest_cfg.rest_sync_mode,
                 max_target_level_delta=profile['pull_delta']),
         )
 

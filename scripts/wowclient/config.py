@@ -119,9 +119,9 @@ class RestPolicyConfig:
     min_hp_pct: int = 85
     min_mana: int = 260
     min_mana_pct: int = 48
-    target_hp_pct: int = 87
-    target_mana_pct: int = 88
-    rest_sync_mode: str = 'decoupled'
+    target_hp_pct: int = 90
+    target_mana_pct: int = 92
+    rest_sync_mode: str = 'sync_both'
     any_floor_pct: int = 85
     any_floor_min_hp_pct: int = 40
     eat_when_sitting_hp_pct: int = 95

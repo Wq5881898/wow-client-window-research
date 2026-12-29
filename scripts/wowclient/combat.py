@@ -1679,9 +1679,18 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     defense_result = None
 
     from .constants import load_live_wand_finisher_config, parse_key_spec
+    from .execute_kite import estimate_level_shield_absorb, resolve_execute_kite_config
     from .wand_finisher import should_use_wand_finisher, try_wand_finish
 
     _wand_cfg = load_live_wand_finisher_config() if wand_finisher_config is None else wand_finisher_config
+
+    def _active_shield_absorb(t):
+        lvl = int(t.get('level') or 0)
+        if t.get('ice_barrier'):
+            return estimate_level_shield_absorb(lvl, kind='ice_barrier')
+        if t.get('mana_shield'):
+            return estimate_level_shield_absorb(lvl, kind='mana_shield')
+        return 0
 
     def _below_retreat(t):
         return is_below_retreat_health(t, retreat_low_hp_pct)
@@ -1723,7 +1732,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         if multiple(t, guid):
             return False
         max_hp = int(t.get('max_health') or 0)
-        if max_hp <= 0 or int(t.get('health') or 0) * 100 < c_cfg.second_mob_execute_player_min_hp_pct * max_hp:
+        eff_hp = int(t.get('health') or 0) + _active_shield_absorb(t)
+        if max_hp <= 0 or eff_hp * 100 < c_cfg.second_mob_execute_player_min_hp_pct * max_hp:
             return False
         if int(t.get('power') or 0) < c_cfg.second_mob_execute_min_mana:
             return False
@@ -1734,10 +1744,40 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             observed_hit=ctx.observed_hit,
         )
 
+    def _single_mob_two_bolt_execute(t):
+        """Bounded single-mob execute: effective HP (incl. active shield) > target HP and target HP <= 2 Frostbolts."""
+        if (t.get('dead') or not t.get('combat')
+                or t.get('target_guid') != guid
+                or t.get('target_dead')
+                or not t.get('target_attackable', True)
+                or multiple(t, guid)):
+            return False
+        if t.get('spell_range') != 1 or int(t.get('power') or 0) < min_cast_mp:
+            return False
+        t_hp = int(t.get('target_health') or 0)
+        if t_hp <= 0:
+            return False
+        bolt_dmg = max(int(ctx.observed_hit or 0), int(round(ctx.ema_frostbolt_dmg or 0)))
+        if bolt_dmg <= 0 or (clock() - ctx.hit_at) >= 6.0:
+            return False
+        eff_hp = int(t.get('health') or 0) + _active_shield_absorb(t)
+        return bool(eff_hp > t_hp and t_hp <= 2 * bolt_dmg)
+
+    def _in_bounded_execute_finish(t):
+        if ctx.finish_deadline is None or clock() >= ctx.finish_deadline:
+            return False
+        if not (two_mob_burst_active or not multiple(t, guid)):
+            return False
+        return bool(
+            may_finish(t, guid, ctx.observed_hit, (clock() - ctx.hit_at) < 6.0)
+            or _second_mob_execute_commit(t)
+            or _single_mob_two_bolt_execute(t)
+        )
+
     def _effective_below_retreat(t):
         if three_add_kill_one_active:
             return _three_add_below_abort_hp(t)
-        if _second_mob_execute_commit(t):
+        if _second_mob_execute_commit(t) or _in_bounded_execute_finish(t):
             return False
         return _below_retreat(t)
 
@@ -2623,7 +2663,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 outcome = defense_result = 'three_add_abort_low_hp'
                 break
             if ctx.finish_deadline is None:
-                ctx.finish_deadline = clock() + (6.0 if exec_commit_now else 5.0)
+                ctx.finish_deadline = clock() + (6.5 if (exec_commit_now or _single_mob_two_bolt_execute(state)) else 5.0)
             can_finish_execute = bool(
                 (two_mob_burst_active or not multiple(state, guid))
                 and (
@@ -2634,6 +2674,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         clock() < ctx.finish_deadline and (clock() - ctx.hit_at) < 6.0,
                     )
                     or (exec_commit_now and clock() < ctx.finish_deadline)
+                    or (_single_mob_two_bolt_execute(state) and clock() < ctx.finish_deadline)
                 )
             )
             if not can_finish_execute:
@@ -2647,10 +2688,25 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         and not state.get('ice_barrier')
                         and state.get('power', 0) >= int(getattr(bar, 'ice_barrier_min_mana', 305))
                     )
+                    _ms_min_mp = int(getattr(bar, 'mana_shield_min_mana', 80) or 80)
                     _ms_avail = bool(
                         getattr(bar, 'mana_shield_key', None) is not None
                         and not state.get('mana_shield')
-                        and state.get('power', 0) >= 180
+                        and state.get('power', 0) >= _ms_min_mp
+                    )
+                    _fb_tr_ek = ctx.tracker_for('fire_blast', bar.fire_blast_cooldown_s)
+                    _fb_ready_ek = bool(
+                        bar.fire_blast_key is not None
+                        and _fb_tr_ek.ready(
+                            state, clock(), min_mana=bar.fire_blast_min_mana,
+                            spell_id=bar.fire_blast_spell, require_known=False,
+                        )
+                    )
+                    _ek_cfg = resolve_execute_kite_config(
+                        state,
+                        observed_hit=ctx.observed_hit,
+                        ema_frostbolt_dmg=ctx.ema_frostbolt_dmg,
+                        fire_blast_ready=_fb_ready_ek,
                     )
                     _ek_dec = should_trigger_execute_kite(
                         state,
@@ -2660,6 +2716,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         already_used=execute_kite_used,
                         ice_barrier_available=_ib_avail,
                         mana_shield_available=_ms_avail,
+                        config=_ek_cfg,
                     )
                     if _ek_dec.should_kite:
                         execute_kite_used = True
@@ -2697,6 +2754,17 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                                 clock=clock, sleep=sleep, lease_type=lease_type,
                             )
                             return bool(r_ib.get('succeeded')), r_ib.get('after', s)
+                        def _ek_ms(s):
+                            if not _ms_avail or bar.mana_shield_key is None or s.get('mana_shield'):
+                                return bool(s.get('mana_shield')), s
+                            if s.get('dead') or s.get('chat_open') or s.get('game_menu') or s.get('power', 0) < _ms_min_mp:
+                                return False, s
+                            with lease_type(lambda down: send(bar.mana_shield_key, down), 0.06):
+                                pass
+                            sleep(0.08)
+                            s_ms = read()
+                            ctx.skill_counts['mana_shield_attempts'] = ctx.skill_counts.get('mana_shield_attempts', 0) + 1
+                            return bool(s_ms.get('mana_shield') or not s_ms.get('dead')), s_ms
                         def _ek_fb(s):
                             if s.get('spell_range') != 1:
                                 return False, s
@@ -2704,6 +2772,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                                 bar.frostbolt_key, bar.frostbolt_spell, guid,
                                 read=read, send=send,
                                 can_cast=lambda t: running() and not t['dead'] and not multiple(t, guid) and t.get('target_guid') == guid,
+                                retreat_health_fn=lambda _t: False,
                                 initial_state=s,
                                 clock=clock, sleep=sleep, lease_type=lease_type,
                             )
@@ -2732,7 +2801,9 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         ek_out, state, ek_rec = run_execute_kite(
                             state, guid, read=read, running=running, multiple=multiple,
                             cast_nova=_ek_nova, kite_blink=_ek_blink,
-                            cast_ice_barrier=_ek_ib, cast_frostbolt=_ek_fb, cast_fire_blast=_ek_fblast,
+                            cast_ice_barrier=_ek_ib, cast_mana_shield=_ek_ms,
+                            cast_frostbolt=_ek_fb, cast_fire_blast=_ek_fblast,
+                            config=_ek_cfg,
                             clock=clock,
                         )
                         ctx.casts.append(dict(spell='execute_kite', result=ek_out, **ek_rec))
@@ -3214,6 +3285,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             read=read,
             running=running,
             multiple=_multi_abort_for_cast,
+            below_retreat_health=_effective_below_retreat,
             can_act=can_act,
             icy_veins=exec_icy_veins,
             fire_blast=exec_fire_blast,
@@ -3317,6 +3389,25 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             continue
         if action.startswith('break:'):
             outcome = action.split(':', 1)[1]
+            if not state.get('dead') and state.get('target_dead'):
+                outcome = 'target_dead_or_gone'
+                break
+            # If a single-mob cast was interrupted solely because HP just crossed below 30%
+            # before the loop's bounded execute/execute_kite boundary had a chance to evaluate
+            # (ctx.finish_deadline is None, bounded to at most once per fight), loop back once
+            # so Emergency Mana Shield + shielded 2-bolt execute / execute_kite can run!
+            if (outcome in ('cast_cast_interrupted', 'cast_precast_gate')
+                    and ctx.finish_deadline is None
+                    and running()
+                    and not state.get('dead')
+                    and state.get('combat')
+                    and not two_mob_burst_active
+                    and not multiple(state, guid)
+                    and state.get('target_guid') == guid
+                    and not state.get('target_dead')
+                    and _below_retreat(state)):
+                need_loop_read = False
+                continue
             if outcome != 'player_dead':
                 defense_result = outcome
             break
@@ -5582,13 +5673,22 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
             _t_hp_now = int(state.get('target_health') or 0)
             _t_max_now = int(state.get('target_max_health') or 0)
             _p_hp_now = int(state.get('health') or 0)
+            _p_lvl_now = int(state.get('level') or 0)
+            from .execute_kite import estimate_level_shield_absorb
+            _amb_shield = (
+                estimate_level_shield_absorb(_p_lvl_now, kind='ice_barrier')
+                if state.get('ice_barrier')
+                else (estimate_level_shield_absorb(_p_lvl_now, kind='mana_shield') if state.get('mana_shield') else 0)
+            )
+            _p_eff_hp_now = _p_hp_now + _amb_shield
+            _amb_max_pct = 0.30 if _amb_shield > 0 else 0.15
             _ambush_execute_ok = (
                 state.get('power', 0) >= 35
                 and state.get('spell_range') == 1
                 and _t_hp_now > 0
                 and _t_max_now > 0
-                and _p_hp_now > _t_hp_now
-                and _t_hp_now <= max(50, int(_t_max_now * 0.15))
+                and _p_eff_hp_now > _t_hp_now
+                and _t_hp_now <= max(50, int(_t_max_now * _amb_max_pct))
                 and attacker_binding(state) is not None
             )
             if (is_below_retreat_health(state, retreat_low_hp_pct) and not _ambush_execute_ok) or state['power'] < 35:

@@ -2016,5 +2016,77 @@ class TestHR031BridgeDropGuardAndWaterSurfaceEscape(unittest.TestCase):
         self.assertTrue(gate['ok'], gate)
 
 
+class TestHR032RestManaSyncAndExecuteParity(unittest.TestCase):
+    def test_rest_policy_defaults_enforce_sync_both_and_90pct_plus_mana(self):
+        from wowclient.config import RestPolicyConfig
+        from wowclient.targeting import TargetPolicy
+
+        rc = RestPolicyConfig()
+        tp = TargetPolicy()
+        self.assertEqual(rc.rest_sync_mode, 'sync_both')
+        self.assertEqual(tp.rest_sync_mode, 'sync_both')
+        self.assertGreaterEqual(rc.target_mana_pct, 90)
+        self.assertGreaterEqual(rc.target_hp_pct, 90)
+
+    def test_parity_gate_blocks_below_90pct_mana_or_decoupled_rest_mode(self):
+        from wowclient.field_session import load_field_profile
+        from wowclient.parity_gate import validate_field_session_parity
+
+        prof = load_field_profile('duskwood-28-29')
+        ok_gate = validate_field_session_parity(prof, turn_mode='mouse_rmb')
+        self.assertTrue(ok_gate['ok'], ok_gate)
+
+        bad_mp = dict(prof, rest_target_mana_pct=75)
+        g_mp = validate_field_session_parity(bad_mp, turn_mode='mouse_rmb')
+        self.assertFalse(g_mp['ok'])
+        self.assertTrue(any(e['code'] == 'rest_target_mana_below_90' for e in g_mp['errors']))
+
+        bad_mode = dict(prof, rest_sync_mode='decoupled')
+        g_mode = validate_field_session_parity(bad_mode, turn_mode='mouse_rmb')
+        self.assertFalse(g_mode['ok'])
+        self.assertTrue(any(e['code'] == 'rest_sync_mode_not_sync_both' for e in g_mode['errors']))
+
+    def test_rest_until_ready_default_does_not_stand_up_at_70pct_mana_when_triggered_by_low_hp(self):
+        """User repro: sitting at 70% HP & 55% MP must NOT stand up at ~70% MP when HP hits 90%; must drink to >=92% MP."""
+        from wowclient.config import RestPolicyConfig
+        from wowclient.targeting import rest_until_ready
+
+        now = [0.0]
+        cur = dict(
+            sequence=1, game_ms=1000, combat=False, dead=False, speed=0.0, casting=False,
+            chat_open=False, game_menu=False, health=465, max_health=665, power=1150, max_power=2088,
+            drinking=False, eating=False, has_water=True, has_food=True, consumables_telemetry=True,
+            frost_armor=True, armor_active=True, arcane_intellect=True, has_mana_gem=True,
+            bag_items=15, known_spells=[116, 168, 1459], level=30,
+        )
+
+        class _RT:
+            running = True
+            observed_max_power = 2088
+            def clock(self): return now[0]
+            def sleep(self, dt):
+                now[0] += dt
+                # Eating heals HP quickly (reaches 100% while MP is only ~70%); drinking restores MP steadily.
+                if cur['eating']:
+                    cur['health'] = min(cur['max_health'], cur['health'] + int(120 * dt))
+                if cur['drinking']:
+                    cur['power'] = min(cur['max_power'], cur['power'] + int(180 * dt))
+            def read(self):
+                cur['sequence'] += 1
+                cur['game_ms'] += 100
+                return dict(cur)
+            def tap_key(self, vk):
+                if vk == ord('9'):
+                    cur['drinking'] = True
+                elif vk == ord('0'):
+                    cur['eating'] = True
+            def phase(self, *_a, **_kw): pass
+
+        fin = rest_until_ready(_RT(), rest_config=RestPolicyConfig(min_hp_pct=82, min_mana_pct=45), timeout=30.0)
+        # Must NOT stop around 70% MP (~1460); must reach >= 92% MP (>= 1920) AND >= 90% HP!
+        self.assertGreaterEqual(fin['power'] * 100, 92 * fin['max_power'], fin)
+        self.assertGreaterEqual(fin['health'] * 100, 90 * fin['max_health'], fin)
+
+
 if __name__ == '__main__':
     unittest.main()

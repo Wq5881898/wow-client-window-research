@@ -5695,6 +5695,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                         st_vars['casting'] = False
                     elif vk == VK_0 and st_vars['has_food']:
                         st_vars['eating'] = True
+                    elif vk == ord('9') and st_vars['has_water']:
+                        st_vars['drinking'] = True
 
                 def move_mouse_rel(self, dx, dy):
                     pass
@@ -5712,6 +5714,10 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                     st_vars['health'] = min(st_vars['max_health'], st_vars['health'] + 45)
                 if st_vars['health'] >= st_vars['max_health']:
                     st_vars['eating'] = False
+                if st_vars['drinking'] and st_vars['power'] < st_vars['max_power']:
+                    st_vars['power'] = min(st_vars['max_power'], st_vars['power'] + 60)
+                if st_vars['power'] >= st_vars['max_power']:
+                    st_vars['drinking'] = False
                 return make_state(
                     seq=seq[0],
                     health=st_vars['health'],
@@ -5874,6 +5880,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                         )]
                     elif vk == VK_0:
                         st_vars['eating'] = True
+                    elif vk == ord('9'):
+                        st_vars['drinking'] = True
 
                 def move_mouse_rel(self, dx, dy):
                     pass
@@ -5891,6 +5899,10 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                     st_vars['health'] = min(st_vars['max_health'], st_vars['health'] + 60)
                 if st_vars['health'] >= st_vars['max_health']:
                     st_vars['eating'] = False
+                if st_vars.get('drinking') and not st_vars['combat'] and st_vars['power'] < st_vars['max_power']:
+                    st_vars['power'] = min(st_vars['max_power'], st_vars['power'] + 60)
+                if st_vars['power'] >= st_vars['max_power']:
+                    st_vars['drinking'] = False
                 return make_state(
                     seq=seq[0],
                     health=st_vars['health'],
@@ -5903,6 +5915,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                     has_food=st_vars['has_food'],
                     has_water=st_vars['has_water'],
                     eating=st_vars['eating'],
+                    drinking=st_vars.get('drinking', False),
                     pos_x=st_vars['pos_x'],
                     pos_y=st_vars['pos_y'],
                     facing=st_vars['facing'],
@@ -12408,7 +12421,7 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
                     eating=eating[0],
                 )
 
-        after = rest_until_ready(_HpOnlyRT())
+        after = rest_until_ready(_HpOnlyRT(), rest_sync_mode='decoupled', target_hp_pct=87)
         self.assertIn(VK_0, tapped)
         self.assertIn(VK_9, tapped)
         self.assertNotIn(VK_F1, tapped)
