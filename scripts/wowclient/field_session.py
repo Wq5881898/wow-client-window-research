@@ -37,7 +37,7 @@ from .targeting import TargetPolicy
 
 ROUTES = Path(__file__).with_name('routes')
 FIELD_PROFILES = ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21', 'duskwood-21-25', 'duskwood-28-30', 'duskwood-28-30-p28', 'duskwood-28-29',
-                  'wetlands-greenbelt', 'wetlands-25-28', 'wetlands-28-31', 'stv-nesingwary-30-32', 'stv-nesingwary-32-34', 'stv-nesingwary-32-34-new', 'stv-nesingwary-34-36', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
+                  'wetlands-greenbelt', 'wetlands-25-28', 'wetlands-28-31', 'stv-nesingwary-30-32', 'stv-nesingwary-32-34', 'stv-nesingwary-32-34-new', 'stv-nesingwary-34-36', 'stv-nesingwary-34-36-new', 'dustwallow-quagmire', 'tanaris-40-43', 'tanaris-43-46', 'tanaris-47-49',
                   'wpl-sorrowhill2', 'wpl-sorrowhill3', 'wpl-sorrowhill-road', 'wpl-54-56',
                   'wpl-54-56-new2', 'winterspring-fs-1', 'winterspring-fs-58')
 MAX_SLOPE = 44.0

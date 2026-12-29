@@ -2870,6 +2870,39 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
         wf = load_live_wand_finisher_config()
         self.assertTrue(wf.enabled)
         self.assertEqual(wf.wand_key, 'Shift+1')
+        self.assertTrue(wf.auto_repeat_shoot)
+        self.assertGreater(wf.projectile_wait_s, 0.0)
+
+        from wowclient.wand_finisher import should_wait_for_projectile_before_wand
+
+        # Live HR-034 config waits for in-flight Frostbolt when landing could kill or enter 2-wand band,
+        # and strictly skips wait on high-HP mobs, ADD, or low player HP.
+        st_in_band = dict(
+            level=35, health=1020, max_health=1020, combat=True, dead=False,
+            chat_open=False, game_menu=False, target_exists=True, target_dead=False,
+            target_attackable=True, spell_range=1, target_distance=24.0,
+            target_health=310, target_max_health=1403,
+        )
+        ok_w, thresh_w = should_wait_for_projectile_before_wand(
+            st_in_band, wf, observed_bolt_dmg=250.0, fire_blast_ready=False, attacker_count=1
+        )
+        self.assertTrue(ok_w)
+        self.assertGreaterEqual(thresh_w, 380)
+        self.assertFalse(
+            should_wait_for_projectile_before_wand(
+                dict(st_in_band, target_health=950), wf, observed_bolt_dmg=250.0
+            )[0]
+        )
+        self.assertFalse(
+            should_wait_for_projectile_before_wand(
+                st_in_band, wf, observed_bolt_dmg=250.0, attacker_count=2
+            )[0]
+        )
+        self.assertFalse(
+            should_wait_for_projectile_before_wand(
+                dict(st_in_band, health=450), wf, observed_bolt_dmg=250.0
+            )[0]
+        )
 
         # Unverified TaxiFrame (even with close_after=False / --keep-open) must NOT return 'unlocked'
         st_no_taxi = dict(
@@ -2985,6 +3018,12 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
                 'target_levels': [33, 36],
                 'target_hp': 2800,
             },
+            'stv-nesingwary-34-36-new': {
+                'patrol_id': 'c8a32d6951d1d5b95f293f7f06006e61',
+                'n_points': 25,
+                'target_levels': [33, 36],
+                'target_hp': 2800,
+            },
         }
         parser = build_parser()
         for pname, spec in expected.items():
@@ -3005,6 +3044,13 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
             self.assertEqual(len(prof['escape_paths']), 2)
             self.assertGreaterEqual(len(prof['danger_exclusion_boxes_world']), 3)
             self.assertEqual(len(prof['boxes']), len(prof['danger_exclusion_boxes_world']))
+            if pname == 'stv-nesingwary-34-36-new':
+                self.assertTrue(prof['disable_chase'])
+                for mob in ("Sin'Dall", 'Gluggle', 'Elder Saltwater Crocolisk', 'Murkgill Oracle', 'Murkgill Lord'):
+                    self.assertIn(mob, prof.get('excluded_mob_names') or ())
+                world_pts = [list(p) for p in prof['world']]
+                self.assertEqual(prof['escape_paths'][0]['waypoints_world'][:16], list(reversed(world_pts[:16])))
+                self.assertEqual(prof['escape_paths'][1]['waypoints_world'][:25], list(reversed(world_pts)))
 
             ov = {
                 k: (parse_key_spec(v, default=None) if k.endswith('_key') else v)

@@ -185,6 +185,10 @@ class CombatContext:
     multi_harvest_used: bool = False
     two_mob_kite_used: bool = False
     last_fb_oor_primary_casts: int = -999
+    wand_projectile_settle_limit: int = 0
+    projectile_settle_pending: bool = False
+    last_primary_cast_finished_mono: float = 0.0
+    last_primary_cast_spell: str = ''
     cast_timer: object = None
     casts: list = field(default_factory=list)
     facing_turns: list = field(default_factory=list)
@@ -206,6 +210,8 @@ class CombatContext:
         frost_nova_succeeded=0,
         overkill_waits=0,
         overkill_kills_saved=0,
+        wand_projectile_waits=0,
+        wand_projectile_kills_saved=0,
         multi_harvest_attempts=0,
         multi_harvest_kills=0,
         two_mob_kite_attempts=0,
@@ -892,13 +898,14 @@ class PrimaryCastSkill(CombatSkillModule):
                 and t_hp_now > 0
                 and (t_max_now <= 0 or t_hp_now * 2 >= t_max_now)
             )
+            wand_settle_lim = int(getattr(ctx, 'wand_projectile_settle_limit', 0) or 0)
             early_lead_release = (
                 timer is not None
                 and has_v20_rem
                 and saw_casting
                 and t.get('casting')
                 and 0.0 < rem_ms <= timer.lead_ms
-                and not (0 < t_hp_now <= pre_overkill_limit)
+                and not (0 < t_hp_now <= max(pre_overkill_limit, wand_settle_lim))
                 and not fb_instant_pending
                 and not iv_instant_pending
             )
@@ -908,7 +915,9 @@ class PrimaryCastSkill(CombatSkillModule):
                     timer.lead_release_count += 1
                 if timer is not None:
                     timer.record_cast_finish(t, sp.spell_id)
+                cast_finished_mono = clock()
                 hp_at_finish = t.get('target_health', 0)
+                ctx.projectile_settle_pending = False
                 # Dynamic projectile-in-flight overkill settle:
                 # Uses sliding non-crit EMA (`ema_frostbolt_dmg * 0.85`, no 115 HP cap!)
                 # so only guaranteed-kill low-HP targets wait up to 0.22s; mid-low HP targets
@@ -948,6 +957,17 @@ class PrimaryCastSkill(CombatSkillModule):
                                 break
                             if cur.get('target_health', 0) < hp_at_finish:
                                 break
+                if (cast_ended
+                        and sp.name in ('frostbolt', 'fireball')
+                        and cur.get('combat')
+                        and not cur.get('dead')
+                        and not cur.get('target_dead')
+                        and cur.get('target_guid') == ctx.guid
+                        and hp_at_finish > 0
+                        and cur.get('target_health', 0) == hp_at_finish):
+                    ctx.projectile_settle_pending = True
+                    ctx.last_primary_cast_finished_mono = cast_finished_mono
+                    ctx.last_primary_cast_spell = sp.name
                 break
             tight_poll_ms = max(280.0, float(timer.lead_ms) + 120.0) if timer is not None else 260.0
             sleep(0.012 if (timer is not None and rem_ms <= tight_poll_ms) else 0.035)

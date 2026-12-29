@@ -28,6 +28,7 @@ COASTAL_WATER_PROFILES = frozenset({
     'wetlands-greenbelt',
     'stv-nesingwary-32-34-new',
     'stv-nesingwary-34-36',
+    'stv-nesingwary-34-36-new',
     'tanaris-40-43',
     'tanaris-43-46',
     'tanaris-47-49',

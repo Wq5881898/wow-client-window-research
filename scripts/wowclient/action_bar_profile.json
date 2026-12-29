@@ -29,7 +29,8 @@
     "min_player_hp_pct": 50.0,
     "max_attackers": 1,
     "fire_blast_on_cd": true,
-    "max_shots": 2
+    "max_shots": 2,
+    "auto_repeat_shoot": true
   },
   "keys": {
     "fireball_key": "1",

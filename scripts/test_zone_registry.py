@@ -444,6 +444,7 @@ class TestZoneRegistry(unittest.TestCase):
         specs = (
             ('stv-nesingwary-32-34-new', '53aaf0f86cb24c93a95fc2aee114a2ba', 18, [32, 35], 2600, 680.0, 780.0),
             ('stv-nesingwary-34-36', 'ee4156d522052ffd9e31e0c4e14e367a', 31, [33, 36], 2800, 1000.0, 1120.0),
+            ('stv-nesingwary-34-36-new', 'c8a32d6951d1d5b95f293f7f06006e61', 25, [33, 36], 2800, 650.0, 730.0),
         )
         nav = Detour3DNavigator(mmaps_dir=DEFAULT_MMAPS_DIR, exclusions=[], max_slope_deg=44.0, bypass_cache_path=None)
 
@@ -507,6 +508,33 @@ class TestZoneRegistry(unittest.TestCase):
                         self.assertTrue(seg['ok'], f'{pname} escape {ep["name"]} seg {idx} failed: {seg}')
                         self.assertTrue(seg['slope_ok'], f'{pname} escape {ep["name"]} seg {idx} slope fail: {seg}')
                         self.assertEqual(seg['bad_edge_count'], 0, f'{pname} escape {ep["name"]} seg {idx} bad edges: {seg}')
+
+            if pname == 'stv-nesingwary-34-36-new':
+                from wowclient.combat import _plan_escape_paths_3d
+
+                self.assertTrue(prof['disable_chase'])
+                world_pts = [list(p) for p in prof['world']]
+                self.assertEqual(prof['escape_paths'][0]['waypoints_world'][:16], list(reversed(world_pts[:16])))
+                self.assertEqual(prof['escape_paths'][1]['waypoints_world'][:25], list(reversed(world_pts)))
+                # Verify runtime escape planner snaps on-rail and retreats strictly in reverse order
+                for wp_idx, exp_next_idx in ((9, 8), (19, 18), (0, None)):
+                    wx, wy, wz = prof['world'][wp_idx]
+                    nx, ny = world_to_zone_norm(wx, wy, HASH_ZONE_STRANGLETHORN)
+                    _fn, info, _tr = _plan_escape_paths_3d(
+                        {'zone_hash': HASH_ZONE_STRANGLETHORN, 'pos_x': nx, 'pos_y': ny, 'pos_z': wz},
+                        nav3d=nav,
+                        escape_paths=prof['escape_paths'],
+                        max_entry_dist_yd=240.0,
+                    )
+                    self.assertTrue(info and info.get('used'), f'WP#{wp_idx} escape plan failed: {info}')
+                    self.assertEqual(info.get('entry_mode'), 'on_rail', info)
+                    first_target = info['waypoints_world'][0]
+                    if exp_next_idx is not None:
+                        exp_pt = prof['world'][exp_next_idx]
+                        self.assertLess(math.hypot(first_target[0] - exp_pt[0], first_target[1] - exp_pt[1]), 0.5)
+                    else:
+                        # From WP#00, exits straight NE toward Nesingwary rather than looping back
+                        self.assertGreater(first_target[0], wx)
 
 
 if __name__ == '__main__':

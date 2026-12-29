@@ -23,12 +23,20 @@ from typing import Any, Callable
 
 WAND_MAX_RANGE_YD: float = 30.0
 DEFAULT_POLL_INTERVAL_S: float = 0.2
+DEFAULT_PROJECTILE_WAIT_S: float = 0.75
+DEFAULT_PROJECTILE_POLL_S: float = 0.05
 
 
 def estimate_wand_shot_damage(level: int) -> int:
     """Conservative level-scaled single wand shot damage estimate for 2-shot execute gating."""
     lvl = max(1, int(level or 1))
     return max(15, int(round(lvl * 1.9)))
+
+
+def estimate_primary_bolt_damage(level: int) -> int:
+    """Conservative level-scaled non-crit Frostbolt/Fireball damage fallback when unobserved."""
+    lvl = max(1, int(level or 1))
+    return max(25, int(round(lvl * 7.0 - 20)))
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,8 @@ class WandFinisherConfig:
     fire_blast_on_cd: bool = True
     max_shots: int = 2
     shoot_wait_s: float = 1.6
+    auto_repeat_shoot: bool = False
+    projectile_wait_s: float = DEFAULT_PROJECTILE_WAIT_S
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize config to a plain dict for JSON/round-trip persistence."""
@@ -97,6 +107,8 @@ class WandFinisherConfig:
             fire_blast_on_cd=bool(data.get('fire_blast_on_cd', defaults.fire_blast_on_cd)),
             max_shots=max(1, int(data.get('max_shots', defaults.max_shots))),
             shoot_wait_s=max(0.0, float(data.get('shoot_wait_s', defaults.shoot_wait_s))),
+            auto_repeat_shoot=bool(data.get('auto_repeat_shoot', defaults.auto_repeat_shoot)),
+            projectile_wait_s=max(0.0, float(data.get('projectile_wait_s', defaults.projectile_wait_s))),
         )
 
 
@@ -283,6 +295,170 @@ def _check_tick_termination(
     return None, False
 
 
+def estimate_wand_finisher_budget_hp(
+    state: dict[str, Any],
+    cfg: WandFinisherConfig,
+    *,
+    shots_used: int = 0,
+    observed_wand_dmg: float | None = None,
+) -> int:
+    """Return the effective wand-execute HP ceiling for the current target & shot budget."""
+    rem_shots = max(0, int(cfg.max_shots) - int(shots_used))
+    if rem_shots <= 0:
+        return 0
+    t_max = int(state.get('target_max_health') or 0) if isinstance(state, dict) else 0
+    pct_cap_hp = int(round(t_max * float(cfg.target_hp_pct_max) / 100.0)) if t_max > 0 else 0
+    two_shot_hp = 0
+    if cfg.auto_two_shot_threshold:
+        if observed_wand_dmg is not None and float(observed_wand_dmg) > 0:
+            est_shot = max(12.0, float(observed_wand_dmg))
+        else:
+            lvl = int(state.get('level') or 0) if isinstance(state, dict) else 0
+            est_shot = float(estimate_wand_shot_damage(lvl))
+        raw_two_shot = int(round(rem_shots * est_shot))
+        cap_two_shot = int(round(t_max * float(cfg.two_shot_hp_pct_cap) / 100.0)) if t_max > 0 else raw_two_shot
+        two_shot_hp = min(raw_two_shot, cap_two_shot)
+    budget = max(pct_cap_hp, two_shot_hp)
+    if cfg.target_hp_abs_max is not None:
+        budget = min(budget, int(cfg.target_hp_abs_max))
+    return max(0, budget)
+
+
+def should_wait_for_projectile_before_wand(
+    state: dict[str, Any],
+    cfg: WandFinisherConfig,
+    *,
+    observed_bolt_dmg: float | None = None,
+    fire_blast_ready: bool = False,
+    attacker_count: int = 1,
+    shots_used: int = 0,
+    observed_wand_dmg: float | None = None,
+) -> tuple[bool, int]:
+    """Decide whether a just-released Frostbolt/Fireball warrants a bounded impact wait.
+
+    Returns ``(should_wait, hp_threshold)`` where ``hp_threshold`` equals
+    ``est_bolt_dmg + wand_budget_hp`` when safety guards pass, else ``0``.
+    Prevents queueing a wasteful 2.5s Frostbolt while an in-flight bolt is about
+    to kill the mob or drop it directly into 2-wand-shot execute range.
+    """
+    if not cfg.enabled or not cfg.wand_key or not str(cfg.wand_key).strip():
+        return False, 0
+    if float(cfg.projectile_wait_s) <= 0.0:
+        return False, 0
+    if not isinstance(state, dict):
+        return False, 0
+    if state.get('dead') or not state.get('combat'):
+        return False, 0
+    if state.get('chat_open') or state.get('game_menu'):
+        return False, 0
+    if 'target_exists' in state and not state.get('target_exists'):
+        return False, 0
+    if state.get('target_dead'):
+        return False, 0
+    if 'target_attackable' in state and not state.get('target_attackable'):
+        return False, 0
+    if int(cfg.max_shots) <= 0 or int(shots_used) >= int(cfg.max_shots):
+        return False, 0
+    if int(attacker_count) > int(cfg.max_attackers):
+        return False, 0
+    if cfg.fire_blast_on_cd and fire_blast_ready:
+        return False, 0
+    if cfg.require_in_range and not _is_target_in_range(state):
+        return False, 0
+
+    player_hp_pct = _get_player_hp_pct(state)
+    if player_hp_pct is None or player_hp_pct + 1e-9 < float(cfg.min_player_hp_pct):
+        return False, 0
+
+    raw_t_hp = state.get('target_health')
+    if raw_t_hp is None:
+        return False, 0
+    t_hp = int(raw_t_hp)
+    if t_hp <= 0:
+        return False, 0
+
+    if observed_bolt_dmg is not None and float(observed_bolt_dmg) > 0:
+        bolt_dmg = float(observed_bolt_dmg)
+    else:
+        bolt_dmg = float(estimate_primary_bolt_damage(int(state.get('level') or 0)))
+
+    wand_budget = estimate_wand_finisher_budget_hp(
+        state,
+        cfg,
+        shots_used=shots_used,
+        observed_wand_dmg=observed_wand_dmg,
+    )
+    threshold = int(round(bolt_dmg)) + int(wand_budget)
+    return (t_hp <= threshold), threshold
+
+
+def wait_for_projectile_landing(
+    state: dict[str, Any],
+    *,
+    target_guid: Any,
+    read_fn: Callable[[], dict[str, Any]],
+    sleep_fn: Callable[[float], Any],
+    clock_fn: Callable[[], float] = time.monotonic,
+    running_fn: Callable[[], bool] = lambda: True,
+    abort_fn: Callable[[dict[str, Any]], bool] | None = None,
+    max_wait_s: float = DEFAULT_PROJECTILE_WAIT_S,
+    poll_interval_s: float = DEFAULT_PROJECTILE_POLL_S,
+) -> dict[str, Any]:
+    """Bounded poll loop waiting for an in-flight projectile to land before wand/nuke decision.
+
+    Exits immediately on target HP drop, target death/XP gain, combat exit,
+    player death, stop signal, target change, or safety abort (ADD / low HP).
+    """
+    wait_s = max(0.0, float(max_wait_s))
+    step_cap = max(0.01, float(poll_interval_s))
+    hp_before = int(state.get('target_health') or 0) if isinstance(state, dict) else 0
+    start_xp = int(state.get('xp') or 0) if isinstance(state, dict) else 0
+    start_level = int(state.get('level') or 0) if isinstance(state, dict) else 0
+
+    cur = state
+    t0 = float(clock_fn())
+    slept_s = 0.0
+    while True:
+        if not running_fn():
+            return dict(outcome='stopped', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
+        elapsed = max(float(clock_fn()) - t0, slept_s)
+        remaining = wait_s - elapsed
+        if remaining <= 1e-9:
+            break
+        dt = min(step_cap, remaining)
+        sleep_fn(dt)
+        slept_s += dt
+        cur = read_fn()
+        if not isinstance(cur, dict):
+            return dict(outcome='invalid_state', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
+        if cur.get('dead'):
+            return dict(outcome='player_dead', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
+        raw_t_hp = cur.get('target_health')
+        if (
+            cur.get('target_dead')
+            or (start_xp > 0 and int(cur.get('xp') or 0) > start_xp)
+            or (start_level > 0 and int(cur.get('level') or 0) > start_level)
+            or (raw_t_hp is not None and int(raw_t_hp) <= 0 and cur.get('target_exists', True))
+        ):
+            return dict(outcome='target_killed', killed=True, damage_delta=max(0, hp_before), waited_s=slept_s, state=cur)
+        if not cur.get('combat'):
+            return dict(outcome='combat_exited', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
+        if target_guid and cur.get('target_guid') and cur.get('target_guid') != target_guid:
+            return dict(outcome='target_changed', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
+        if abort_fn is not None and abort_fn(cur):
+            return dict(outcome='aborted', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
+        if raw_t_hp is not None and 0 < int(raw_t_hp) < hp_before:
+            return dict(
+                outcome='damage_landed',
+                killed=False,
+                damage_delta=hp_before - int(raw_t_hp),
+                waited_s=slept_s,
+                state=cur,
+            )
+
+    return dict(outcome='timeout', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
+
+
 def try_wand_finish(
     state: dict[str, Any],
     cfg: WandFinisherConfig,
@@ -351,16 +527,63 @@ def try_wand_finish(
                     observed_shot_dmg=observed_shot_dmg,
                 )
 
-        hp_before_shot = int(cur.get('target_health') or 0) if isinstance(cur, dict) and cur.get('target_health') is not None else None
-        tap_key_fn(wand_key)
+        # Wait out any residual GCD (e.g. after Fire Blast early-lead exit) before tapping wand_key,
+        # so WoW never swallows Shot 1 with REASON_NOT_READY and triggers a false wand_no_damage.
+        skip_retap_auto_repeat = bool(
+            shot_idx > 0 and cfg.auto_repeat_shoot and observed_shot_dmg is not None
+        )
+        if not skip_retap_auto_repeat and isinstance(cur, dict) and int(cur.get('gcd_remaining_ms') or 0) > 0:
+            gcd_wait_s = min(1.6, int(cur.get('gcd_remaining_ms') or 0) / 1000.0 + 0.08)
+            gcd_step = min(step_cap, 0.05)
+            gcd_t0 = float(clock_fn())
+            gcd_slept = 0.0
+            while isinstance(cur, dict) and int(cur.get('gcd_remaining_ms') or 0) > 0:
+                gcd_elapsed = max(float(clock_fn()) - gcd_t0, gcd_slept)
+                gcd_rem = gcd_wait_s - gcd_elapsed
+                if gcd_rem <= 1e-9:
+                    break
+                dt_g = min(gcd_step, gcd_rem)
+                sleep_fn(dt_g)
+                gcd_slept += dt_g
+                cur = read_fn()
+                stop_reason, killed = _check_tick_termination(
+                    cur,
+                    cfg,
+                    start_xp=start_xp,
+                    start_level=start_level,
+                    target_guid=target_guid,
+                )
+                if stop_reason is not None:
+                    return dict(
+                        used=shots_fired > 0,
+                        killed=killed,
+                        shots=shots_fired,
+                        reason=stop_reason,
+                        state=cur,
+                        observed_shot_dmg=observed_shot_dmg,
+                    )
+
+        hp_before_shot = (
+            int(cur.get('target_health') or 0)
+            if isinstance(cur, dict) and cur.get('target_health') is not None
+            else None
+        )
+        shot_first_dmg: int | None = None
+        last_hp_seen = hp_before_shot
+        if not skip_retap_auto_repeat:
+            tap_key_fn(wand_key)
         shots_fired += 1
 
         if wait_s <= 0.0:
             cur = read_fn()
-            if hp_before_shot is not None and isinstance(cur, dict) and cur.get('target_health') is not None:
-                delta_hp = hp_before_shot - int(cur.get('target_health') or 0)
+            if last_hp_seen is not None and isinstance(cur, dict) and cur.get('target_health') is not None:
+                cur_hp = int(cur.get('target_health') or 0)
+                delta_hp = last_hp_seen - cur_hp
                 if delta_hp > 0:
-                    observed_shot_dmg = delta_hp
+                    shot_first_dmg = delta_hp
+                    if cur_hp > 0:
+                        observed_shot_dmg = delta_hp
+                    last_hp_seen = cur_hp
             stop_reason, killed = _check_tick_termination(
                 cur,
                 cfg,
@@ -390,10 +613,15 @@ def try_wand_finish(
             sleep_fn(dt)
             slept_s += dt
             cur = read_fn()
-            if hp_before_shot is not None and isinstance(cur, dict) and cur.get('target_health') is not None:
-                delta_hp = hp_before_shot - int(cur.get('target_health') or 0)
+            if last_hp_seen is not None and isinstance(cur, dict) and cur.get('target_health') is not None:
+                cur_hp = int(cur.get('target_health') or 0)
+                delta_hp = last_hp_seen - cur_hp
                 if delta_hp > 0:
-                    observed_shot_dmg = delta_hp
+                    if shot_first_dmg is None:
+                        shot_first_dmg = delta_hp
+                        if cur_hp > 0:
+                            observed_shot_dmg = delta_hp
+                    last_hp_seen = cur_hp
             stop_reason, killed = _check_tick_termination(
                 cur,
                 cfg,
@@ -413,7 +641,7 @@ def try_wand_finish(
 
         # Fail-safe: if first wand shot dealt 0 damage across full shoot_wait_s (e.g. Shoot unbound
         # or no wand equipped), fall back immediately to Frostbolt instead of wasting a 2nd GCD.
-        if shot_idx == 0 and hp_before_shot is not None and observed_shot_dmg is None and wait_s >= 0.8:
+        if shot_idx == 0 and hp_before_shot is not None and shot_first_dmg is None and wait_s >= 0.8:
             if isinstance(cur, dict) and cur.get('target_health') is not None and int(cur.get('target_health') or 0) >= hp_before_shot:
                 return dict(
                     used=True,
@@ -436,9 +664,15 @@ def try_wand_finish(
 
 __all__ = [
     'DEFAULT_POLL_INTERVAL_S',
+    'DEFAULT_PROJECTILE_POLL_S',
+    'DEFAULT_PROJECTILE_WAIT_S',
     'WAND_MAX_RANGE_YD',
     'WandFinisherConfig',
+    'estimate_primary_bolt_damage',
+    'estimate_wand_finisher_budget_hp',
     'estimate_wand_shot_damage',
     'should_use_wand_finisher',
+    'should_wait_for_projectile_before_wand',
     'try_wand_finish',
+    'wait_for_projectile_landing',
 ]

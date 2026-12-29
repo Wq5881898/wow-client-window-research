@@ -620,5 +620,437 @@ class TestWandFinisherLiveConfigAndCombatHook(unittest.TestCase):
         self.assertFalse(res['killed'])
 
 
+class TestProjectileLandingWaitAndWandRegressions(unittest.TestCase):
+    def test_projectile_wait_gate_thresholds_and_safety_guards(self):
+        from wowclient.wand_finisher import should_wait_for_projectile_before_wand
+
+        cfg = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            min_player_hp_pct=50.0,
+            max_shots=2,
+            projectile_wait_s=0.75,
+        )
+        # Lv35 mob 1403 max HP; observed bolt=250, wand budget=max(12%*1403=168, 2*67=134)=168 -> threshold=418
+        st_low = _base_state(level=35, health=1020, max_health=1020, target_health=310, target_max_health=1403)
+        ok, thresh = should_wait_for_projectile_before_wand(
+            st_low, cfg, observed_bolt_dmg=250.0, fire_blast_ready=False, attacker_count=1
+        )
+        self.assertTrue(ok)
+        self.assertEqual(thresh, 418)
+
+        # High HP mob (900 HP >> 418) -> zero wait so DPS loop stays at full speed
+        st_high = _base_state(level=35, health=1020, max_health=1020, target_health=900, target_max_health=1403)
+        ok_hi, thresh_hi = should_wait_for_projectile_before_wand(
+            st_high, cfg, observed_bolt_dmg=250.0, fire_blast_ready=False, attacker_count=1
+        )
+        self.assertFalse(ok_hi)
+        self.assertEqual(thresh_hi, 418)
+
+        # Safety guards: ADD (attacker_count=2), player HP < 50%, Fire Blast ready, or disabled -> never wait
+        self.assertEqual(
+            should_wait_for_projectile_before_wand(st_low, cfg, observed_bolt_dmg=250.0, attacker_count=2),
+            (False, 0),
+        )
+        st_low_player = _base_state(level=35, health=450, max_health=1020, target_health=310, target_max_health=1403)
+        self.assertEqual(
+            should_wait_for_projectile_before_wand(st_low_player, cfg, observed_bolt_dmg=250.0),
+            (False, 0),
+        )
+        self.assertEqual(
+            should_wait_for_projectile_before_wand(st_low, cfg, observed_bolt_dmg=250.0, fire_blast_ready=True),
+            (False, 0),
+        )
+        self.assertEqual(
+            should_wait_for_projectile_before_wand(st_low, WandFinisherConfig(enabled=False, wand_key='Shift+1'), observed_bolt_dmg=250.0),
+            (False, 0),
+        )
+
+    def _run_projectile_flight_fight(self, *, start_hp, bolt_dmg, flight_s, wand_dmg=75, crit_kill=False):
+        import contextlib
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, parse_key_spec
+        from wowclient.rotation import SkillCooldownTracker
+
+        guid = 0xF130000000000099
+        fb_key = parse_key_spec('3')
+        wand_key = parse_key_spec('Shift+1')
+        now = [10.0]
+        cast_start = [None]
+        cast_end = [None]
+        bolts_in_flight = []
+        target_hp = [start_hp]
+        target_dead = [False]
+        combat = [True]
+        xp = [1000]
+        casts_started_keys = []
+        wand_taps = []
+        ev_serial = [1]
+        ev_ring = []
+
+        def read_fn():
+            t = now[0]
+            casting = bool(cast_start[0] is not None and t < cast_end[0])
+            still_flying = []
+            for land_t in bolts_in_flight:
+                if t >= land_t:
+                    if not target_dead[0]:
+                        if crit_kill or target_hp[0] <= bolt_dmg:
+                            target_hp[0] = 0
+                            target_dead[0] = True
+                            combat[0] = False
+                            xp[0] = 1220
+                        else:
+                            target_hp[0] -= bolt_dmg
+                else:
+                    still_flying.append(land_t)
+            bolts_in_flight[:] = still_flying
+            rem_ms = max(0, int(round((cast_end[0] - t) * 1000))) if casting else 0
+            return dict(
+                guid=1, target_guid=guid, health=1020, max_health=1020,
+                power=2000, max_power=2500, level=35, xp=xp[0], xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=casting,
+                cast_remaining_ms=rem_ms, gcd_remaining_ms=0,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=0,
+                target_exists=True, target_dead=target_dead[0],
+                target_attackable=not target_dead[0],
+                target_health=target_hp[0], target_max_health=1403,
+                target_distance=24.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid if combat[0] else 0,
+                game_ms=int(t * 1000), attacker_at=int(t * 1000) - 100,
+                event_serial=ev_serial[0], event_kind=1 if ev_ring else 0,
+                event_spell=116 if ev_ring else 0,
+                events=tuple(ev_ring[-4:]), ui_errors=0,
+                cast_started=len(casts_started_keys), cast_succeeded=0,
+                cast_failed=0, last_error_reason=0, protocol=22,
+            )
+
+        def send_fn(key, down):
+            if not down:
+                return
+            if key == fb_key:
+                casts_started_keys.append(now[0])
+                ev_serial[0] += 1
+                ev_ring.append(dict(serial=ev_serial[0], kind=1, spell=116, reason=0))
+                cast_start[0] = now[0]
+                cast_end[0] = now[0] + 0.30
+                bolts_in_flight.append(cast_end[0] + flight_s)
+            elif key == wand_key:
+                wand_taps.append(now[0])
+                target_hp[0] = max(0, target_hp[0] - wand_dmg)
+                if target_hp[0] <= 0:
+                    target_dead[0] = True
+                    combat[0] = False
+                    xp[0] = 1220
+
+        @contextlib.contextmanager
+        def fake_lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        fb_tr = SkillCooldownTracker(8.0)
+        fb_tr.record_success(now[0])
+        wf_cfg = WandFinisherConfig(
+            enabled=True,
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            min_player_hp_pct=50.0,
+            max_shots=2,
+            shoot_wait_s=1.6,
+            auto_repeat_shoot=True,
+            projectile_wait_s=0.75,
+        )
+        bar = ActionBarConfig(
+            prefer_frostbolt=True,
+            frostbolt_key=fb_key,
+            fire_blast_key=parse_key_spec('8'),
+            icy_veins_key=None,
+            ice_barrier_key=None,
+        )
+        res = engage_single_target(
+            read_fn(),
+            guid,
+            read=read_fn,
+            send=send_fn,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=bar,
+            wand_finisher_config=wf_cfg,
+            session_cooldowns={'fire_blast': fb_tr, 'ema_frostbolt_dmg': 250.0},
+            budget_s=15.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=fake_lease,
+        )
+        return res, casts_started_keys, wand_taps
+
+    def test_projectile_lands_at_50hp_triggers_wand_without_extra_frostbolt(self):
+        # Mob at 300/1403 HP (21.4%); Frostbolt lands 0.4s after cast finish for 250 -> 50 HP (3.6%).
+        # Bounded projectile wait catches landing -> immediately finishes with 0-mana Wand (NO extra Frostbolt!).
+        res, casts, wand_taps = self._run_projectile_flight_fight(
+            start_hp=300, bolt_dmg=250, flight_s=0.40, wand_dmg=75, crit_kill=False
+        )
+        self.assertEqual(res.outcome, 'target_dead_or_gone')
+        self.assertEqual(res.skill_stats.get('frostbolt_started'), 1)
+        self.assertEqual(len(casts), 1)
+        self.assertEqual(res.skill_stats.get('wand_projectile_waits'), 1)
+        self.assertEqual(res.skill_stats.get('wand_finisher_attempts'), 1)
+        self.assertEqual(res.skill_stats.get('wand_finisher_shots'), 1)
+        self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertEqual(len(wand_taps), 1)
+
+    def test_projectile_crit_kill_saves_both_frostbolt_and_wand(self):
+        # Mob at 300/1403 HP; Frostbolt crits 0.35s after cast finish -> dies outright.
+        # Zero extra Frostbolt cast AND zero wand shots wasted!
+        res, casts, wand_taps = self._run_projectile_flight_fight(
+            start_hp=300, bolt_dmg=250, flight_s=0.35, crit_kill=True
+        )
+        self.assertEqual(res.outcome, 'target_dead_or_gone')
+        self.assertEqual(res.skill_stats.get('frostbolt_started'), 1)
+        self.assertEqual(len(casts), 1)
+        self.assertEqual(res.skill_stats.get('wand_projectile_waits'), 1)
+        self.assertEqual(res.skill_stats.get('wand_projectile_kills_saved'), 1)
+        self.assertEqual(res.skill_stats.get('wand_finisher_attempts', 0), 0)
+        self.assertEqual(len(wand_taps), 0)
+
+    def test_high_hp_mob_zero_projectile_wait_continuous_frostbolts(self):
+        # Mob at 950/1403 HP (>> threshold 418): first 2 bolts must NOT pause for projectile wait;
+        # only once HP drops into the execute-landing band (<= 418) does projectile wait engage.
+        res, casts, wand_taps = self._run_projectile_flight_fight(
+            start_hp=950, bolt_dmg=300, flight_s=0.40, wand_dmg=75, crit_kill=False
+        )
+        self.assertEqual(res.outcome, 'target_dead_or_gone')
+        # Bolt 1 starts at 950 (no wait) -> Bolt 2 starts immediately with 0s pause!
+        self.assertGreaterEqual(len(casts), 2)
+        self.assertLess(casts[1] - casts[0], 0.55)
+
+    def test_try_wand_finish_waits_for_residual_gcd_and_avoids_false_no_damage(self):
+        # Regression for w_attempts=2 after Fire Blast early-lead exit (gcd_remaining_ms > 0):
+        # tapping wand while GCD is active is ignored by WoW, previously causing wand_no_damage.
+        cfg = _enabled_cfg(wand_key='Shift+1', max_shots=2, shoot_wait_s=1.6, auto_repeat_shoot=True)
+        now = [0.0]
+        taps = []
+        hp = [95]
+
+        def cur_gcd_ms():
+            return max(0, int(round((0.12 - now[0]) * 1000)))
+
+        def tap(k):
+            taps.append((k, cur_gcd_ms()))
+            if cur_gcd_ms() == 0:
+                hp[0] = 0
+
+        def read():
+            dead = hp[0] <= 0
+            return _base_state(
+                target_health=hp[0],
+                target_dead=dead,
+                combat=not dead,
+                xp=1220 if dead else 1000,
+                gcd_remaining_ms=cur_gcd_ms(),
+            )
+
+        res = try_wand_finish(
+            read(),
+            cfg,
+            tap_key_fn=tap,
+            read_fn=read,
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res['killed'])
+        self.assertEqual(res['shots'], 1)
+        self.assertEqual(len(taps), 1)
+        self.assertEqual(taps[0][1], 0)  # GCD was 0 when wand key was tapped!
+
+    def test_auto_repeat_shoot_completes_two_shots_with_single_tap_and_single_shot_dmg(self):
+        # Regression for raw Shoot on Shift+1: tapping twice would toggle Auto-Shoot OFF!
+        # With auto_repeat_shoot=True, tap once -> Shot 1 hits at 0.4s (110->50), Shot 2 fires
+        # automatically at 2.0s and kills the mob -> 1 tap, 2 shots, killed=True, observed_shot_dmg=60.
+        cfg = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            max_shots=2,
+            shoot_wait_s=1.6,
+            auto_repeat_shoot=True,
+        )
+        now = [0.0]
+        taps = []
+
+        def read():
+            if len(taps) == 1:
+                if now[0] >= 1.99:
+                    return _base_state(target_health=0, target_dead=True, combat=False, xp=1250)
+                if now[0] >= 0.39:
+                    return _base_state(target_health=50, target_max_health=1403)
+            return _base_state(target_health=110, target_max_health=1403)
+
+        res = try_wand_finish(
+            _base_state(target_health=110, target_max_health=1403),
+            cfg,
+            tap_key_fn=taps.append,
+            read_fn=read,
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res['killed'])
+        self.assertEqual(res['shots'], 2)
+        self.assertEqual(taps, ['Shift+1'])  # Only 1 tap — never toggles raw Shoot OFF!
+        self.assertEqual(res['observed_shot_dmg'], 60)
+
+    def test_wand_no_damage_exhausts_fight_budget_and_wand_dmg_preserves_frostbolt_ema(self):
+        import contextlib
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, parse_key_spec
+        from wowclient.rotation import SkillCooldownTracker
+
+        guid = 0xF130000000000077
+        fb_key = parse_key_spec('3')
+        wand_key = parse_key_spec('Shift+1')
+
+        # Sub-case A: wand_no_damage on Shot 1 -> exhausts wand budget so combat NEVER retries wand a 2nd time,
+        # and falls back to Frostbolt cleanly (w_attempts == 1, NOT 2).
+        now = [10.0]
+        target_hp = [90]
+        target_dead = [False]
+        combat = [True]
+        cast_end = [0.0]
+        fb_casts = [0]
+        ev_ring_a = []
+
+        def read_a():
+            casting = now[0] < cast_end[0]
+            return dict(
+                guid=1, target_guid=guid, health=1020, max_health=1020,
+                power=2000, max_power=2500, level=35, xp=1220 if target_dead[0] else 1000, xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=casting,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=0,
+                target_exists=True, target_dead=target_dead[0],
+                target_attackable=not target_dead[0],
+                target_health=target_hp[0], target_max_health=1403,
+                target_distance=25.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid if combat[0] else 0,
+                game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                cast_started=fb_casts[0], cast_succeeded=0, cast_failed=0,
+                last_error_reason=0, event_serial=1 + fb_casts[0],
+                events=tuple(ev_ring_a[-4:]), ui_errors=0,
+            )
+
+        def send_a(key, down):
+            if not down:
+                return
+            if key == fb_key:
+                fb_casts[0] += 1
+                ev_ring_a.append(dict(serial=1 + fb_casts[0], kind=1, spell=116, reason=0))
+                cast_end[0] = now[0] + 0.25
+                target_hp[0] = 0
+                target_dead[0] = True
+                combat[0] = False
+            # key == wand_key intentionally deals 0 damage to simulate wand_no_damage
+
+        @contextlib.contextmanager
+        def fake_lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        # Notice Fire Blast is OFF CD here, but target_distance=25.0 (>20 yd) with fire_blast_in_range=None:
+        # verifies _is_fire_blast_ready_for_wand parity with rotation.py!
+        cooldowns_a = {'ema_frostbolt_dmg': 250.0}
+        res_a = engage_single_target(
+            dict(read_a(), fire_blast_in_range=None),
+            guid,
+            read=lambda: dict(read_a(), fire_blast_in_range=None),
+            send=send_a,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(prefer_frostbolt=True, frostbolt_key=fb_key, fire_blast_key=parse_key_spec('8'), icy_veins_key=None, ice_barrier_key=None),
+            wand_finisher_config=WandFinisherConfig(enabled=True, wand_key='Shift+1', target_hp_pct_max=12.0, max_shots=2, shoot_wait_s=1.0),
+            session_cooldowns=cooldowns_a,
+            budget_s=15.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=fake_lease,
+        )
+        self.assertEqual(res_a.skill_stats.get('wand_finisher_attempts'), 1)
+        self.assertEqual(res_a.skill_stats.get('wand_finisher_shots'), 1)
+        self.assertEqual(res_a.skill_stats.get('frostbolt_started'), 1)
+        self.assertAlmostEqual(cooldowns_a['ema_frostbolt_dmg'], 250.0, places=2)
+
+        # Sub-case B: Wand deals 65 damage (max_shots=1, survives at 55 HP) -> ema_frostbolt_dmg MUST stay 250.0
+        # (never snapped down to 65.0 by top-of-loop damage tracking!).
+        now_b = [10.0]
+        hp_b = [120]
+        dead_b = [False]
+        combat_b = [True]
+        cast_end_b = [0.0]
+        fb_casts_b = [0]
+        ev_ring_b = []
+
+        def read_b():
+            casting = now_b[0] < cast_end_b[0]
+            return dict(
+                guid=1, target_guid=guid, health=1020, max_health=1020,
+                power=2000, max_power=2500, level=35, xp=1220 if dead_b[0] else 1000, xp_max=50000,
+                combat=combat_b[0], dead=False, speed=0.0, casting=casting,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=0,
+                target_exists=True, target_dead=dead_b[0],
+                target_attackable=not dead_b[0],
+                target_health=hp_b[0], target_max_health=1403,
+                target_distance=25.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid if combat_b[0] else 0,
+                game_ms=int(now_b[0] * 1000), attacker_at=int(now_b[0] * 1000) - 100,
+                cast_started=fb_casts_b[0], cast_succeeded=0, cast_failed=0,
+                last_error_reason=0, event_serial=1 + fb_casts_b[0],
+                events=tuple(ev_ring_b[-4:]), ui_errors=0,
+            )
+
+        def send_b(key, down):
+            if not down:
+                return
+            if key == wand_key:
+                hp_b[0] = max(1, hp_b[0] - 65)
+            elif key == fb_key:
+                fb_casts_b[0] += 1
+                ev_ring_b.append(dict(serial=1 + fb_casts_b[0], kind=1, spell=116, reason=0))
+                cast_end_b[0] = now_b[0] + 0.25
+                hp_b[0] = 0
+                dead_b[0] = True
+                combat_b[0] = False
+
+        fb_tr_b = SkillCooldownTracker(8.0)
+        fb_tr_b.record_success(now_b[0])
+        cooldowns_b = {'fire_blast': fb_tr_b, 'ema_frostbolt_dmg': 250.0}
+        res_b = engage_single_target(
+            read_b(),
+            guid,
+            read=read_b,
+            send=send_b,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(prefer_frostbolt=True, frostbolt_key=fb_key, fire_blast_key=parse_key_spec('8'), icy_veins_key=None, ice_barrier_key=None),
+            wand_finisher_config=WandFinisherConfig(enabled=True, wand_key='Shift+1', target_hp_pct_max=12.0, max_shots=1, shoot_wait_s=0.4),
+            session_cooldowns=cooldowns_b,
+            budget_s=15.0,
+            clock=lambda: now_b[0],
+            sleep=lambda dt: now_b.__setitem__(0, now_b[0] + dt),
+            lease_type=fake_lease,
+        )
+        self.assertEqual(res_b.skill_stats.get('wand_finisher_attempts'), 1)
+        self.assertAlmostEqual(cooldowns_b['ema_frostbolt_dmg'], 250.0, places=2)
+
+
 if __name__ == '__main__':
     unittest.main()

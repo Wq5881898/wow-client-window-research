@@ -1699,7 +1699,12 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
 
     from .constants import load_live_wand_finisher_config, parse_key_spec
     from .execute_kite import estimate_level_shield_absorb, resolve_execute_kite_config
-    from .wand_finisher import should_use_wand_finisher, try_wand_finish
+    from .wand_finisher import (
+        should_use_wand_finisher,
+        should_wait_for_projectile_before_wand,
+        try_wand_finish,
+        wait_for_projectile_landing,
+    )
 
     _wand_cfg = load_live_wand_finisher_config() if wand_finisher_config is None else wand_finisher_config
 
@@ -3348,33 +3353,131 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             adjust_facing=exec_adjust_facing,
             step_forward_out_of_range=exec_step_forward_oor,
         )
-        # Optional config-driven Wand Finisher: when single mob is in <=5% execute band,
-        # player HP is healthy, and instant Fire Blast is on cooldown, shoot with wand instead
-        # of committing a full Frostbolt cast.
-        if (
+        def _is_fire_blast_ready_for_wand(cur_s):
+            fb_mod = rot.get('fire_blast') if hasattr(rot, 'get') else None
+            if fb_mod is not None:
+                if not fb_mod.enabled or fb_mod.spec.key is None:
+                    return False
+                return bool(fb_mod.can_trigger(cur_s, ctx, clock()))
+            if bar.fire_blast_key is None:
+                return False
+            if cur_s.get('fire_blast_in_range') == 0:
+                return False
+            dist_fb = cur_s.get('target_distance', 0) or 0
+            if 0 < dist_fb < 1000.0 and dist_fb > 20.0:
+                return False
+            fb_tr = ctx.tracker_for('fire_blast', bar.fire_blast_cooldown_s)
+            return bool(fb_tr.ready(
+                cur_s,
+                clock(),
+                min_mana=bar.fire_blast_min_mana,
+                spell_id=bar.fire_blast_spell,
+                require_known=False,
+            ))
+
+        def _observed_primary_bolt_dmg():
+            if ctx.ema_frostbolt_dmg > 0.0:
+                return float(ctx.ema_frostbolt_dmg)
+            if ctx.observed_hit > 0:
+                return float(ctx.observed_hit)
+            return None
+
+        _obs_wand_dmg = (
+            session_cooldowns.get('observed_wand_dmg')
+            if isinstance(session_cooldowns, dict)
+            else None
+        )
+        _wand_single_mob_eligible = bool(
             _wand_cfg is not None
             and _wand_cfg.enabled
             and _wand_cfg.wand_key
             and not two_mob_burst_active
             and not multiple(state, guid)
             and can_act(state)
-        ):
-            _fb_tr_w = ctx.tracker_for('fire_blast', bar.fire_blast_cooldown_s)
-            _fb_ready_w = (
-                state.get('fire_blast_in_range') != 0
-                and _fb_tr_w.ready(
+        )
+        # Bounded projectile-landing wait: when a Frostbolt/Fireball has just been released
+        # (still in mid-air) and target_health <= est_bolt + wand_budget_hp (likely to die
+        # outright or land in 2-wand-shot execute range), wait up to projectile_wait_s (0.75s,
+        # 0.05s poll) breaking immediately on HP drop / death / OOC / ADD / low HP.
+        if ctx.projectile_settle_pending:
+            ctx.projectile_settle_pending = False
+            if _wand_single_mob_eligible:
+                _fb_ready_pw = _is_fire_blast_ready_for_wand(state)
+                _pw_ok, _pw_thresh = should_wait_for_projectile_before_wand(
                     state,
-                    clock(),
-                    min_mana=bar.fire_blast_min_mana,
-                    spell_id=bar.fire_blast_spell,
-                    require_known=False,
+                    _wand_cfg,
+                    observed_bolt_dmg=_observed_primary_bolt_dmg(),
+                    fire_blast_ready=_fb_ready_pw,
+                    attacker_count=1,
+                    shots_used=wand_shots_used,
+                    observed_wand_dmg=_obs_wand_dmg,
                 )
-            )
-            _obs_wand_dmg = (
-                session_cooldowns.get('observed_wand_dmg')
-                if isinstance(session_cooldowns, dict)
-                else None
-            )
+                if _pw_ok:
+                    _already_flown = (
+                        max(0.0, clock() - float(ctx.last_primary_cast_finished_mono))
+                        if ctx.last_primary_cast_finished_mono > 0.0
+                        else 0.0
+                    )
+                    _rem_pw_s = max(0.0, float(_wand_cfg.projectile_wait_s) - _already_flown)
+                    if _rem_pw_s > 1e-6:
+                        ctx.skill_counts['wand_projectile_waits'] = (
+                            ctx.skill_counts.get('wand_projectile_waits', 0) + 1
+                        )
+
+                        def _pw_abort(cur_s):
+                            if cur_s.get('chat_open') or cur_s.get('game_menu'):
+                                return True
+                            if multiple(cur_s, guid) or _effective_below_retreat(cur_s):
+                                return True
+                            max_hp_p = int(cur_s.get('max_health') or 0)
+                            if max_hp_p > 0 and (int(cur_s.get('health') or 0) * 100.0 / max_hp_p) + 1e-9 < float(_wand_cfg.min_player_hp_pct):
+                                return True
+                            return False
+
+                        _pw_res = wait_for_projectile_landing(
+                            state,
+                            target_guid=guid,
+                            read_fn=read,
+                            sleep_fn=sleep,
+                            clock_fn=clock,
+                            running_fn=running,
+                            abort_fn=_pw_abort,
+                            max_wait_s=_rem_pw_s,
+                            poll_interval_s=0.05,
+                        )
+                        state = _pw_res['state']
+                        if _pw_res['killed'] or (not state.get('dead') and not state.get('combat')):
+                            ctx.skill_counts['wand_projectile_kills_saved'] = (
+                                ctx.skill_counts.get('wand_projectile_kills_saved', 0) + 1
+                            )
+                            outcome = 'target_dead_or_gone'
+                            break
+                        if state.get('dead'):
+                            outcome = 'player_dead'
+                            break
+                        if _pw_res['outcome'] == 'damage_landed' and _pw_res.get('damage_delta', 0) > 0:
+                            ctx.record_damage_sample(_pw_res['damage_delta'])
+                            cooldowns['ema_frostbolt_dmg'] = ctx.ema_frostbolt_dmg
+                            if state.get('target_health') is not None and int(state.get('target_health') or 0) > 0:
+                                ctx.last_target_hp = int(state['target_health'])
+                            ctx.hit_at = clock()
+                        elif _pw_res['outcome'] in ('aborted', 'stopped', 'target_changed'):
+                            need_loop_read = False
+                            continue
+                _wand_single_mob_eligible = bool(
+                    _wand_cfg is not None
+                    and _wand_cfg.enabled
+                    and _wand_cfg.wand_key
+                    and not two_mob_burst_active
+                    and not multiple(state, guid)
+                    and can_act(state)
+                )
+
+        # Optional config-driven Wand Finisher: when single mob is in execute band,
+        # player HP is healthy, and instant Fire Blast is on cooldown (or out of 20yd range),
+        # shoot with wand instead of committing a full Frostbolt cast.
+        if _wand_single_mob_eligible:
+            _fb_ready_w = _is_fire_blast_ready_for_wand(state)
             _wf_ok, _wf_why = should_use_wand_finisher(
                 state,
                 _wand_cfg,
@@ -3405,6 +3508,10 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     observed_wand_dmg=_obs_wand_dmg,
                 )
                 state = _wf_res['state']
+                # Sync last_target_hp after wand damage so the top-of-loop primary-damage tracker
+                # never mistakes a ~65 HP wand hit for a Frostbolt hit and snaps ema_frostbolt_dmg down!
+                if isinstance(state, dict) and state.get('target_health') is not None and int(state.get('target_health') or 0) > 0:
+                    ctx.last_target_hp = min(ctx.last_target_hp, int(state['target_health']))
                 if isinstance(session_cooldowns, dict) and _wf_res.get('observed_shot_dmg'):
                     _new_wdmg = float(_wf_res['observed_shot_dmg'])
                     session_cooldowns['observed_wand_dmg'] = (
@@ -3429,6 +3536,10 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         sleep(0.05)
                         state = read()
                 wand_shots_used += _wf_shots
+                if _wf_reason == 'wand_no_damage':
+                    # Confirmed 0-damage wand fail-safe (unbound/no wand/blocked): exhaust fight budget
+                    # so we immediately fall back to spells instead of wasting a 2nd wand attempt.
+                    wand_shots_used = max(wand_shots_used, int(_wand_cfg.max_shots))
                 ctx.skill_counts['wand_finisher_attempts'] = ctx.skill_counts.get('wand_finisher_attempts', 0) + 1
                 ctx.skill_counts['wand_finisher_shots'] = ctx.skill_counts.get('wand_finisher_shots', 0) + _wf_shots
                 ctx.casts.append(dict(
@@ -3438,7 +3549,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     killed=_wf_killed,
                 ))
                 if _wf_killed:
-                    ctx.skill_counts['wand_finisher_kills'] = ctx.skill_counts.get('wand_finisher_kills', 0) + 1
+                    if _wf_shots > 0:
+                        ctx.skill_counts['wand_finisher_kills'] = ctx.skill_counts.get('wand_finisher_kills', 0) + 1
                     outcome = 'target_dead_or_gone'
                     break
                 if state.get('dead'):
@@ -3448,6 +3560,34 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     ctx.skill_counts['wand_finisher_exited_ooc'] = ctx.skill_counts.get('wand_finisher_exited_ooc', 0) + 1
                     outcome = 'target_dead_or_gone'
                     break
+
+        # Inform PrimaryCastSkill of the active wand-settle HP threshold so early_lead_release
+        # does not preempt a finishing cast with casting=True right before projectile impact.
+        if (
+            _wand_cfg is not None
+            and _wand_cfg.enabled
+            and _wand_cfg.wand_key
+            and not two_mob_burst_active
+            and not multiple(state, guid)
+            and can_act(state)
+            and wand_shots_used < int(_wand_cfg.max_shots)
+        ):
+            _, _next_settle_thresh = should_wait_for_projectile_before_wand(
+                state,
+                _wand_cfg,
+                observed_bolt_dmg=_observed_primary_bolt_dmg(),
+                fire_blast_ready=_is_fire_blast_ready_for_wand(state),
+                attacker_count=1,
+                shots_used=wand_shots_used,
+                observed_wand_dmg=(
+                    session_cooldowns.get('observed_wand_dmg')
+                    if isinstance(session_cooldowns, dict)
+                    else None
+                ),
+            )
+            ctx.wand_projectile_settle_limit = int(_next_settle_thresh)
+        else:
+            ctx.wand_projectile_settle_limit = 0
 
         action, state = rot.step(state, ctx, executors)
         if two_mob_burst_active and _primary_down(state):
