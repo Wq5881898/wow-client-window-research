@@ -89,6 +89,7 @@ FORBIDDEN_CHORDS = frozenset({
 
 # Safe WoW 3.3.5a default keybinding to toggle Friendly Nameplates (Shift+V).
 CHORD_FRIENDLY_NAMEPLATES = KeyChord(VK_V, (VK_SHIFT,))
+CHORD_OPEN_ALL_BAGS = KeyChord(VK_B, (VK_SHIFT,))
 
 
 def is_forbidden_chord(key):

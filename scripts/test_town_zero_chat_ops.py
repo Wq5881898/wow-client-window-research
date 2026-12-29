@@ -2415,5 +2415,259 @@ class TestHR035GoldshireMailboxAndMailEquipZeroChat(unittest.TestCase):
         self.assertEqual(emitted[0]["after_max_hp"], 810)
 
 
+class TestBag1To4ShiftBFallbackAndEquipBags(unittest.TestCase):
+    """Task 2: Bag 1..4 Shift+B zero-chat fallback, BoE popup confirmation, and `wow_cli.py equip-bags`."""
+
+    def test_bag1_shift_b_fallback_equips_4_items_and_closes_all_bags_zero_chat(self):
+        from wowclient.constants import CHORD_OPEN_ALL_BAGS
+        from wowclient.town import _make_zero_chat_bag_toggler
+        from wowclient.town_zero_chat_ops import equip_bags_builtin
+
+        # Simulate Asf's 4 Lv30 blue mage pieces sitting in Bag 1 (7691 head, 7731 neck, 9491 hands, 7709 legs)
+        # while eq_scanner.read_bag_bar_coords() returns {} (empty).
+        slot_by_item = {7691: 1, 7731: 2, 9491: 10, 7709: 7}
+        item_xy_when_open = {
+            7691: (1320, 420),
+            7731: (1360, 420),
+            9491: (1400, 420),
+            7709: (1440, 420),
+        }
+        bag1_items = [
+            {"bag": 1, "slot": 1, "frame_idx": 2, "item_idx": 16, "item_id": 7691, "locked": False},
+            {"bag": 1, "slot": 2, "frame_idx": 2, "item_idx": 15, "item_id": 7731, "locked": False},
+            {"bag": 1, "slot": 3, "frame_idx": 2, "item_idx": 14, "item_id": 9491, "locked": False},
+            {"bag": 1, "slot": 4, "frame_idx": 2, "item_idx": 13, "item_id": 7709, "locked": False},
+        ]
+        state = {
+            "char_shown": False,
+            "open_bags_mask": 0,
+            "worn": {sid: 0 for sid in range(1, 20)},
+            "popup_shown": False,
+            "pending_boe_item": None,
+            "max_health": 662,
+        }
+        keys_sent = []
+        right_clicks = []
+        left_clicks = []
+
+        class _FakeRT:
+            def __init__(self):
+                self.now = 100.0
+
+            def clock(self):
+                return self.now
+
+            def sleep(self, dt):
+                self.now += float(dt)
+
+            def send_key(self, vk, down, require_fresh=True):
+                if down:
+                    keys_sent.append(vk)
+                    if vk == CHORD_OPEN_ALL_BAGS:
+                        # WoW 3.3.5a OpenAllBags toggles all bags 0..4 open/closed.
+                        state["open_bags_mask"] = 0 if state["open_bags_mask"] else 0b00011
+
+        class _EmptyBagBarScanner:
+            def setup(self):
+                return {"ok": True, "mode": "builtin_addon"}
+
+            def read_bag_bar_coords(self):
+                return {}
+
+        class _FakeEquipProbe:
+            def read_status(self, **_kw):
+                return {
+                    "char_shown": state["char_shown"],
+                    "merchant_shown": False,
+                    "mail_shown": False,
+                    "popup_shown": state["popup_shown"],
+                    "popup_xy": (960, 430) if state["popup_shown"] else (0, 0),
+                    "cursor_type": 0,
+                    "cursor_item_id": 0,
+                    "open_bags_mask": state["open_bags_mask"],
+                }
+
+            def read_paperdoll(self, **_kw):
+                return {
+                    sid: {"slot_id": sid, "worn_item_id": wid, "raw_xy": (150 + sid * 10, 400)}
+                    for sid, wid in state["worn"].items()
+                }
+
+            def read_equippable_bag_items(self, **_kw):
+                bag1_open = bool(state["open_bags_mask"] & (1 << 1))
+                out = []
+                for it in bag1_items:
+                    if it["item_id"] in state["worn"].values():
+                        continue
+                    out.append(
+                        dict(
+                            it,
+                            raw_xy=item_xy_when_open[it["item_id"]] if bag1_open else (0, 0),
+                        )
+                    )
+                return out
+
+        rt = _FakeRT()
+        probe = _FakeEquipProbe()
+        toggle_bag = _make_zero_chat_bag_toggler(
+            rt,
+            _EmptyBagBarScanner(),
+            equip_probe=probe,
+            deadline_fn=lambda: rt.clock() + 30.0,
+        )
+
+        def _click_raw(xy_pt, widget):
+            left_clicks.append((xy_pt, widget))
+            if widget == "StaticPopup1Button1" and state["popup_shown"]:
+                iid = state["pending_boe_item"]
+                state["popup_shown"] = False
+                state["pending_boe_item"] = None
+                state["worn"][slot_by_item[iid]] = iid
+                state["max_health"] += 30
+            return True
+
+        def _right_click_raw(xy_pt, item_id):
+            right_clicks.append((xy_pt, item_id))
+            # Make 7691 (head) and 9491 (hands) trigger BoE confirmation popup!
+            if item_id in (7691, 9491):
+                state["popup_shown"] = True
+                state["pending_boe_item"] = item_id
+            else:
+                state["worn"][slot_by_item[item_id]] = item_id
+                state["max_health"] += 25
+            return True
+
+        res = equip_bags_builtin(
+            probe,
+            click_raw_fn=_click_raw,
+            right_click_raw_fn=_right_click_raw,
+            read_state_fn=lambda: {"max_health": state["max_health"]},
+            toggle_char_fn=lambda: state.__setitem__("char_shown", not state["char_shown"]),
+            toggle_bag_fn=toggle_bag,
+            item_ids=[7691, 7731, 9491, 7709],
+            sleep_fn=rt.sleep,
+        )
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["reason"], "equipped_all_bag_items")
+        self.assertEqual([e["item_id"] for e in res["equipped_items"]], [7691, 7731, 9491, 7709])
+        self.assertEqual(res["skipped_items"], [])
+        self.assertEqual(res["paperdoll_after"][1], 7691)
+        self.assertEqual(res["paperdoll_after"][2], 7731)
+        self.assertEqual(res["paperdoll_after"][10], 9491)
+        self.assertEqual(res["paperdoll_after"][7], 7709)
+        self.assertEqual(res["before_max_hp"], 662)
+        self.assertEqual(res["after_max_hp"], 772)
+        # Shift+B was tapped exactly twice: once to open all bags, once to close all bags cleanly!
+        self.assertEqual(keys_sent.count(CHORD_OPEN_ALL_BAGS), 2)
+        self.assertEqual(state["open_bags_mask"], 0)
+        self.assertFalse(state["char_shown"])
+        # Both BoE popups were confirmed via StaticPopup1Button1!
+        popup_clicks = [w for _xy, w in left_clicks if w == "StaticPopup1Button1"]
+        self.assertEqual(len(popup_clicks), 2)
+
+    def test_make_builtin_equip_probe_detects_equip_strip_kinds_for_bag_bar_setup(self):
+        from wowclient.town import make_builtin_equip_probe
+
+        class _RT:
+            def __init__(self):
+                self.running = True
+                self.now = 10.0
+                self.last_image = object()
+
+            def clock(self):
+                return self.now
+
+            def sleep(self, dt):
+                self.now += float(dt)
+
+            def read(self):
+                return {"sequence": 1, "game_ms": 1000}
+
+        # Decode returns KIND_EQUIP_STATUS (12) immediately — setup() MUST succeed zero-chat!
+        rt = _RT()
+        with mock.patch("wowclient.town._read_advancing", return_value={"sequence": 1, "game_ms": 1000}):
+            scanner, _probe = make_builtin_equip_probe(
+                rt,
+                decode_strip=lambda _img: (RO_STRIP_KIND_EQUIP_STATUS, 7, b"\x01" * 20),
+                builtin_detect_timeout=0.5,
+            )
+            setup_res = scanner.setup()
+        self.assertTrue(setup_res["ok"], setup_res)
+        self.assertEqual(setup_res["mode"], "builtin_addon")
+        self.assertTrue(scanner._builtin)
+
+    def test_cli_equip_bags_parser_and_zero_chat_call_chain(self):
+        from wowclient.cli import build_parser, cmd_equip_bags
+        import wowclient.town as town_mod
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "equip-bags",
+            "--enter-first",
+            "--item-ids",
+            "7691,7731,9491,7709",
+            "--budget",
+            "45",
+        ])
+        self.assertTrue(args.enter_first)
+        self.assertEqual(args.item_ids, "7691,7731,9491,7709")
+        self.assertFalse(args.auto_all)
+        self.assertFalse(args.dry_run)
+
+        args_auto = parser.parse_args(["equip-bags", "--auto-all", "--dry-run"])
+        self.assertTrue(args_auto.auto_all)
+        self.assertTrue(args_auto.dry_run)
+        self.assertIsNone(args_auto.item_ids)
+
+        class _FakeRT:
+            def __init__(self):
+                self.report = {}
+                self.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        emitted = []
+        with mock.patch.dict(os.environ, {"WOWCLIENT_NO_CHAT_TYPING": "1"}), \
+             mock.patch("wowclient.cli.ClientRuntime.live", return_value=_FakeRT()), \
+             mock.patch("wowclient.cli._maybe_enter_first", return_value={"result": "entered_world"}), \
+             mock.patch("wowclient.cli.run_equip_bags_zero_chat", return_value={
+                 "ok": True,
+                 "reason": "equipped_all_bag_items",
+                 "paperdoll_before": {1: 0, 2: 0, 7: 0, 10: 0},
+                 "paperdoll_after": {1: 7691, 2: 7731, 7: 7709, 10: 9491},
+                 "before_max_hp": 662,
+                 "after_max_hp": 772,
+                 "equipped_items": [
+                     {"item_id": 7691, "slot_id": 1},
+                     {"item_id": 7731, "slot_id": 2},
+                     {"item_id": 9491, "slot_id": 10},
+                     {"item_id": 7709, "slot_id": 7},
+                 ],
+                 "skipped_items": [],
+             }) as mock_run, \
+             mock.patch("wowclient.cli._run_safe_finish", return_value={"result": "guard_completed"}), \
+             mock.patch("wowclient.cli._emit", side_effect=lambda payload, _out: emitted.append(payload)), \
+             mock.patch.object(town_mod, "send_chat_command") as mock_chat:
+            rc = cmd_equip_bags(args)
+
+        self.assertEqual(rc, 0, emitted)
+        mock_chat.assert_not_called()
+        mock_run.assert_called_once()
+        _, call_kw = mock_run.call_args
+        self.assertEqual(call_kw["item_ids"], [7691, 7731, 9491, 7709])
+        self.assertFalse(call_kw["auto_all"])
+        self.assertFalse(call_kw["dry_run"])
+        self.assertEqual(call_kw["budget_s"], 45.0)
+        self.assertEqual(emitted[0]["before_max_hp"], 662)
+        self.assertEqual(emitted[0]["after_max_hp"], 772)
+        self.assertEqual(len(emitted[0]["equipped_items"]), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

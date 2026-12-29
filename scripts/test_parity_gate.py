@@ -2575,7 +2575,7 @@ class TestSTVDarkshireRebelNesingwaryRoutes(unittest.TestCase):
         from wowclient.constants import HASH_ZONE_STRANGLETHORN, world_to_zone_norm
         from wowclient.town import get_flight_master_profile
 
-        self.assertAlmostEqual(get_flight_master_profile('rebel_camp').face_heading, 4.65, places=2)
+        self.assertIsNone(get_flight_master_profile('rebel_camp').face_heading)
 
         valley_n = world_to_zone_norm(-11555.2, -180.1, HASH_ZONE_STRANGLETHORN)
         args = build_parser().parse_args(['walk', '--route', 'rebel-camp-nesingwary', '--timeout', '60'])
@@ -2858,6 +2858,112 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
             self.assertTrue(res_lv9['ok'])
             self.assertEqual(res_lv9['checks']['milestone_mail']['status'], 'skipped')
             self.assertEqual(res_lv9['checks']['milestone_mail']['reason'], 'below_level_10')
+
+    def test_global_wand_finisher_enabled_and_hr026_unverified_unlock_rejected(self):
+        """HR-034 global wand_finisher enabled in action_bar_profile.json (covers walk/guard/recover)
+        and HR-026 unlock_flight_master strictly requires taxi_frame_verified=True."""
+        from types import SimpleNamespace
+        from unittest import mock
+        from wowclient import town
+        from wowclient.constants import load_live_wand_finisher_config
+
+        wf = load_live_wand_finisher_config()
+        self.assertTrue(wf.enabled)
+        self.assertEqual(wf.wand_key, 'Shift+1')
+
+        # Unverified TaxiFrame (even with close_after=False / --keep-open) must NOT return 'unlocked'
+        st_no_taxi = dict(
+            sequence=10, game_ms=1000, health=662, max_health=662, power=2000,
+            combat=False, dead=False, pos_x=0.3822, pos_y=0.0410, facing=4.7,
+            zone_hash=7960, protocol=22, taxi_telemetry=True,
+            taxi_frame_shown=False, taxi_gossip_shown=False, taxi_node_count=0,
+        )
+        rt = mock.Mock(running=True, latest=st_no_taxi)
+        rt.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+        rt.telemetry = SimpleNamespace(capture=lambda: None)
+        with mock.patch.object(town, 'interact_with_target_npc', return_value=dict(ok=True, reason='interacted', state=st_no_taxi)), \
+             mock.patch.object(town, '_read_advancing', return_value=st_no_taxi):
+            res = town.unlock_flight_master(rt, node='rebel_camp', close_after=False)
+        self.assertEqual(res['result'], 'unlocked_unverified_close')
+        self.assertFalse(res['taxi_frame_verified'])
+
+    def test_hr037_default_flag_preserves_patrol_and_equip_bags_auto_empty_slot_policy(self):
+        """HR-037 defaults to False for patrol grinding; `equip-bags` CLI + auto empty-slot policy."""
+        import inspect
+        from wowclient.cli import build_parser
+        from wowclient.combat import _two_mob_kite_back_heading, engage_single_target, handle_ambush
+        from wowclient.town_zero_chat_ops import equip_bags_builtin
+
+        # HR-037 default MUST stay False so wilderness patrol keeps Winterfall 180° back-off.
+        for fn in (_two_mob_kite_back_heading, engage_single_target, handle_ambush):
+            sig = inspect.signature(fn)
+            self.assertIn('transit_forward_escape', sig.parameters)
+            self.assertIs(sig.parameters['transit_forward_escape'].default, False)
+
+        # CLI `equip-bags` parser sanity check.
+        args = build_parser().parse_args(['equip-bags', '--item-ids', '7691,7731,9491'])
+        self.assertEqual(args.item_ids, '7691,7731,9491')
+
+        # Auto scan without --item-ids: when paperdoll has empty slots, equips compatible items
+        # and isolates incompatible failure without blocking the rest.
+        worn = {sid: (1000 + sid if sid not in (1, 2, 10) else 0) for sid in range(1, 20)}
+        char_shown = [False]
+        open_mask = [0]
+        bag_entries = [
+            {"bag": 1, "slot": 1, "frame_idx": 2, "item_idx": 16, "item_id": 99999, "locked": False},  # incompatible mail
+            {"bag": 1, "slot": 2, "frame_idx": 2, "item_idx": 15, "item_id": 7691, "locked": False},   # head
+            {"bag": 1, "slot": 3, "frame_idx": 2, "item_idx": 14, "item_id": 1005, "locked": False},   # already worn
+        ]
+
+        class _Probe:
+            def read_status(self, **_kw):
+                return {
+                    "char_shown": char_shown[0],
+                    "merchant_shown": False,
+                    "mail_shown": False,
+                    "popup_shown": False,
+                    "popup_xy": (0, 0),
+                    "cursor_type": 0,
+                    "cursor_item_id": 0,
+                    "open_bags_mask": open_mask[0],
+                }
+
+            def read_paperdoll(self, **_kw):
+                return {sid: {"slot_id": sid, "worn_item_id": wid, "raw_xy": (150, 300)} for sid, wid in worn.items()}
+
+            def read_equippable_bag_items(self, **_kw):
+                return [
+                    dict(e, raw_xy=(1350, 420) if (open_mask[0] & (1 << e["bag"])) else (0, 0))
+                    for e in bag_entries
+                    if e["item_id"] not in worn.values() or e["item_id"] == 1005
+                ]
+
+        def _toggle_bag(b):
+            open_mask[0] ^= (1 << int(b))
+            return {"ok": True, "bag": int(b)}
+
+        def _rclick(_xy, iid):
+            if iid == 7691:
+                worn[1] = 7691
+            # 99999 intentionally stays unequipped (class incompatible)
+            return True
+
+        res = equip_bags_builtin(
+            _Probe(),
+            click_raw_fn=lambda *_a: True,
+            right_click_raw_fn=_rclick,
+            read_state_fn=lambda: {"max_health": 662 + (40 if worn[1] == 7691 else 0)},
+            toggle_char_fn=lambda: char_shown.__setitem__(0, not char_shown[0]),
+            toggle_bag_fn=_toggle_bag,
+            item_ids=None,
+            auto_all=False,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual([e["item_id"] for e in res["equipped_items"]], [7691])
+        skipped_map = {s["item_id"]: s["reason"] for s in res["skipped_items"]}
+        self.assertEqual(skipped_map.get(1005), "already_worn")
+        self.assertEqual(skipped_map.get(99999), "equip_unverified_or_class_incompatible")
+        self.assertEqual(open_mask[0], 0)
 
 
 if __name__ == '__main__':

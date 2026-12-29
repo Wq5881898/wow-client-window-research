@@ -224,7 +224,7 @@ def build_default_flight_master_profiles(
             world_xyz=(-11340.5, -219.14, 75.214),
             npc_xy=(0.3824, 0.0404),
             stand_xy=(0.3822, 0.0410),
-            face_heading=4.65,
+            face_heading=None,  # dynamic: bearing stand->NPC (hardcoded 4.65 pointed away from Nizzle)
             scan_points=default_scan_points,
             close_candidates=taxi_close_candidates,
             escape_target_xy=(),

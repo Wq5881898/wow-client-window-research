@@ -21,7 +21,7 @@
   "spell_timing_profile": "mage_frost_lv40",
   "armor_mode": "frost_armor",
   "wand_finisher": {
-    "enabled": false,
+    "enabled": true,
     "wand_key": "Shift+1",
     "target_hp_pct_max": 12.0,
     "auto_two_shot_threshold": true,

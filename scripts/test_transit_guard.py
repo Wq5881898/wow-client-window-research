@@ -640,5 +640,217 @@ class TestResilientReadWrapper(unittest.TestCase):
         self.assertEqual(rt.read_count, 3)
 
 
+class TestHR037TransitForwardEscape(unittest.TestCase):
+    """HR-037: Overland transit danger escapes FORWARD toward destination, never U-turning 180°."""
+
+    def test_two_mob_kite_heading_transit_forward_escape_prefers_destination_over_180_uturn(self):
+        import math
+        from client_forward_escape import angle_error
+        from wowclient.combat import _two_mob_kite_back_heading
+
+        # Player heading south (pi) toward destination also south (pi + 0.15 rad, < 1.57 rad from combat_facing).
+        st = _base_state(pos_x=0.38, pos_y=0.06, facing=math.pi)
+        dest_heading = (math.pi + 0.15) % math.tau
+
+        # Case 1: HR-037 transit_forward_escape=True -> MUST go forward toward destination, NEVER U-turn north (~0 rad).
+        h_fwd, src_fwd, _ = _two_mob_kite_back_heading(
+            st,
+            combat_facing=math.pi,
+            in_bounds=lambda _s: True,
+            prefer_heading_fn=lambda _s: dest_heading,
+            transit_forward_escape=True,
+        )
+        self.assertEqual(src_fwd, 'transit_forward_escape')
+        self.assertLess(abs(angle_error(h_fwd, dest_heading)), 1e-6)
+
+        # Case 2: Straight-ahead hits hard danger (e.g. cliff/water directly south) -> tries small-angle offset (±0.35/±0.70 rad).
+        from wowclient.constants import zone_xy_ratio
+        from wowclient.navigation import heading_to
+        st_ratio = zone_xy_ratio(st.get('zone_hash'))
+
+        def _block_exact_south(probe):
+            return True
+
+        # Attach real hard_danger_fn blocking narrow cone straight south (dest_heading), leaving +0.35 rad open.
+        _block_exact_south.hard_danger_fn = (
+            lambda probe: abs(
+                angle_error(
+                    heading_to((st['pos_x'], st['pos_y']), (probe['pos_x'], probe['pos_y']), xy_ratio=st_ratio),
+                    dest_heading,
+                )
+            ) <= 0.18
+        )
+
+        h_off, src_off, _ = _two_mob_kite_back_heading(
+            st,
+            combat_facing=math.pi,
+            in_bounds=_block_exact_south,
+            prefer_heading_fn=lambda _s: dest_heading,
+            transit_forward_escape=True,
+        )
+        self.assertEqual(src_off, 'transit_forward_escape_offset')
+        self.assertLess(abs(angle_error(h_off, dest_heading)), 0.75)
+
+        # Case 3: Default (transit_forward_escape=False, wilderness patrol grinding) MUST keep Winterfall 180° back-off!
+        h_grind, src_grind, _ = _two_mob_kite_back_heading(
+            st,
+            combat_facing=math.pi,
+            in_bounds=lambda _s: True,
+            prefer_heading_fn=lambda _s: dest_heading,
+        )
+        self.assertEqual(src_grind, 'opposite_clear')
+        self.assertLess(abs(angle_error(h_grind, 0.0)), 1e-6)
+
+    def test_retreat_with_nova_transit_forward_escape_runs_toward_destination_even_when_avoid_forward_enabled(self):
+        import math
+        from client_forward_escape import angle_error
+        from wowclient.combat import retreat_with_nova
+        from wowclient.config import RetreatPolicyConfig
+
+        class _StepLease:
+            def __init__(self, send_down, _duration):
+                self._send_down = send_down
+                self._ticks = 0
+
+                class _Exp:
+                    def wait(_self, _dt):
+                        self._ticks += 1
+                        return self._ticks > 8
+
+                self.expired = _Exp()
+
+            def __enter__(self):
+                self._send_down(True)
+                return self
+
+            def __exit__(self, *_exc):
+                self._send_down(False)
+
+        # Facing south (pi) toward destination also south (pi); avoid_forward_facing=True in RetreatPolicyConfig.
+        # Under HR-037 (transit_forward_escape=True), full retreat (e.g. 3+ ADD / low HP) must STILL escape south!
+        dest_h = math.pi
+        st_start = _base_state(
+            pos_x=0.38,
+            pos_y=0.06,
+            facing=dest_h,
+            combat=True,
+            health=200,
+            max_health=662,
+            speed=0.0,
+        )
+        st_clear = dict(st_start, pos_y=0.08, combat=False, speed=7.0, sequence=20, game_ms=5000)
+        reads = [dict(st_start), dict(st_start, sequence=11, game_ms=1100)]
+        now = [100.0]
+
+        def _read():
+            if reads:
+                return reads.pop(0)
+            now[0] += 0.5
+            return dict(st_clear, sequence=int(now[0] * 10), game_ms=int(now[0] * 1000))
+
+        rec = retreat_with_nova(
+            st_start,
+            read=_read,
+            send=lambda *_a, **_kw: None,
+            running=lambda: True,
+            heading_fn=lambda _s: dest_h,
+            in_bounds=lambda _s: True,
+            allow_nova=False,
+            retreat_config=RetreatPolicyConfig(avoid_forward_facing=True, allow_blink=False, max_run_s=2.0),
+            transit_forward_escape=True,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=_StepLease,
+        )
+        self.assertEqual(rec['retreat_mode'], 'transit_forward_escape', rec)
+        self.assertEqual(rec['retreat_reason'], 'transit_forward_goal')
+        self.assertLess(abs(angle_error(rec['turned']['facing'], dest_h)), 1e-6)
+
+    def test_walk_route_guarded_forwards_hr037_flag_forward_heading_and_retreat_goal_world(self):
+        import math
+        from client_forward_escape import angle_error
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN, zone_norm_to_world, zone_xy_ratio
+        from wowclient.navigation import heading_to
+
+        # Southbound route in Stranglethorn Vale (similar to rebel-camp-nesingwary):
+        # wp0=(0.380, 0.040) -> wp1=(0.380, 0.041) [very close] -> wp2=(0.380, 0.060) [~85yd south] -> wp3=(0.380, 0.090).
+        route = (
+            (0.380, 0.040),
+            (0.380, 0.041),
+            (0.380, 0.060),
+            (0.380, 0.090),
+        )
+        start = _base_state(
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            pos_x=0.380,
+            pos_y=0.040,
+            combat=False,
+            facing=math.pi,
+        )
+        combat_st = _base_state(
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            pos_x=0.380,
+            pos_y=0.0405,
+            combat=True,
+            speed=0.0,
+            facing=math.pi,
+        )
+        cleared_ahead = _base_state(
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            pos_x=0.380,
+            pos_y=0.061,
+            combat=False,
+            speed=0.0,
+            facing=math.pi,
+        )
+        arrived = _base_state(
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            pos_x=0.380,
+            pos_y=0.090,
+            combat=False,
+            speed=0.0,
+            facing=math.pi,
+        )
+        rt = FakeTransitRuntime([cleared_ahead], wait_ready_state=start)
+        ambush_calls = []
+        walks = [0]
+
+        def fake_walk(goal, _st, **_kw):
+            walks[0] += 1
+            if walks[0] == 1:
+                return WalkResult(reached=False, reason='stop_condition', state=dict(combat_st))
+            return WalkResult(reached=True, reason='arrived', state=dict(arrived, pos_x=goal[0], pos_y=goal[1]))
+
+        def fake_ambush(st, origin, **kw):
+            ambush_calls.append((origin, dict(kw), kw['heading_fn'](st)))
+            return dict(state=dict(cleared_ahead), actions=['retreat'], origin=origin)
+
+        with patch('wowclient.recovery.walk_to_waypoint', side_effect=fake_walk), \
+                patch('wowclient.recovery.handle_ambush', side_effect=fake_ambush):
+            rec = walk_route_guarded(
+                rt,
+                route,
+                cast_armor=False,
+                rest_after_ambush=False,
+                trim_start=False,
+                lease_type=InstantLease,
+            )
+
+        self.assertEqual(rec['result'], 'completed', rec)
+        self.assertEqual(len(ambush_calls), 1)
+        origin, kw, computed_h = ambush_calls[0]
+        self.assertEqual(origin, 'walk_route_guarded')
+        self.assertTrue(kw.get('transit_forward_escape'))
+        # Forward heading points south along remaining route (using STV xy_ratio, aiming ahead to wp2 >= 28yd away).
+        stv_ratio = zone_xy_ratio(HASH_ZONE_STRANGLETHORN)
+        expected_south_h = heading_to((0.380, 0.0405), (0.380, 0.060), xy_ratio=stv_ratio)
+        self.assertLess(abs(angle_error(computed_h, expected_south_h)), 0.05)
+        # Auto-resolved retreat_goal_world matches forward lookahead waypoint in world coords!
+        self.assertIsNotNone(kw.get('retreat_goal_world'))
+        exp_wx, exp_wy = zone_norm_to_world(0.380, 0.060, HASH_ZONE_STRANGLETHORN)
+        self.assertAlmostEqual(kw['retreat_goal_world'][0], exp_wx, places=1)
+        self.assertAlmostEqual(kw['retreat_goal_world'][1], exp_wy, places=1)
+
+
 if __name__ == '__main__':
     unittest.main()

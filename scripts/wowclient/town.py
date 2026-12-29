@@ -15,6 +15,7 @@ from client_timed_key import TimedKey
 
 from .constants import (
     CHORD_FRIENDLY_NAMEPLATES,
+    CHORD_OPEN_ALL_BAGS,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_DUSTWALLOW,
     HASH_ZONE_ELWYNN_FOREST,
@@ -1927,13 +1928,27 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
         close_attempts=[],
     )
 
-    inter = rec['interact'] = interact_with_target_npc(
-        runtime,
-        eff_npc,
-        face_heading=eff_heading,
-        scan_points=eff_scan,
-        lease_type=lease_type,
-    )
+    # Bearing from the live position to the NPC when the profile has no fixed heading, then a
+    # +-0.4/0.8/1.2 rad sweep: a stale registry NPC point must not leave the hover scan staring
+    # at empty ground (Rebel Camp 2026-12-29: fixed 4.65 pointed ~60 deg away from Nizzle).
+    base_heading = eff_heading
+    if base_heading is None and profile is not None:
+        st_cur = getattr(runtime, 'latest', None) or _read_advancing(runtime)
+        base_heading = _flight_master_dynamic_heading(st_cur, profile)
+    sweep = [base_heading] if base_heading is None else [
+        (base_heading + d) % (2 * math.pi) for d in (0.0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2)
+    ]
+    inter = None
+    for hd in sweep:
+        inter = rec['interact'] = interact_with_target_npc(
+            runtime,
+            eff_npc,
+            face_heading=hd,
+            scan_points=eff_scan,
+            lease_type=lease_type,
+        )
+        if inter['ok'] or inter.get('reason') != 'npc_hover_not_found':
+            break
     if not inter['ok']:
         rec['result'] = 'interact_' + inter['reason']
         rec['final'] = inter.get('state', runtime.latest)
@@ -2024,7 +2039,7 @@ def unlock_flight_master(runtime, *, node='menethil', spec=None,
         runtime.sleep(0.25)
 
     rec['final'] = _read_advancing(runtime)
-    rec['result'] = 'unlocked' if (rec['taxi_frame_verified'] or not close_after) else 'unlocked_unverified_close'
+    rec['result'] = 'unlocked' if rec['taxi_frame_verified'] else 'unlocked_unverified_close'
     return rec
 
 
@@ -3112,7 +3127,8 @@ class ReadOnlyLuaMerchantScanner:
     VALID_SCANNER_MODES = ('builtin_addon', 'chat_run', 'auto')
 
     def __init__(self, runtime, *, decode_strip=decode_town_strip_image, chunk_size=14,
-                 scanner_mode=None, prefer_builtin=True, builtin_detect_timeout=1.5):
+                 scanner_mode=None, prefer_builtin=True, builtin_detect_timeout=1.5,
+                 builtin_detect_kinds=None):
         if scanner_mode is None:
             mode = 'builtin_addon' if prefer_builtin else 'chat_run'
         else:
@@ -3125,6 +3141,7 @@ class ReadOnlyLuaMerchantScanner:
         self.scanner_mode = mode
         self.prefer_builtin = (mode != 'chat_run')
         self.builtin_detect_timeout = builtin_detect_timeout
+        self.builtin_detect_kinds = tuple(builtin_detect_kinds) if builtin_detect_kinds is not None else None
         self._seq = 0
         self._installed = False
         self._builtin = False
@@ -3160,8 +3177,14 @@ class ReadOnlyLuaMerchantScanner:
     def scan_bag_command(bag_idx, start_slot, seq):
         return f'/run _WSB({int(bag_idx)},{int(start_slot)},{int(seq)})'
 
-    def _detect_builtin_strip(self, accepted_kinds=(RO_STRIP_KIND_MERCHANT_STATUS, RO_STRIP_KIND_BAG_BAR, RO_STRIP_KIND_BAG_PAGE)):
+    def _detect_builtin_strip(self, accepted_kinds=None):
         """Passively detect if built-in `WowProbeTown.lua` is already emitting top micro-strip."""
+        if accepted_kinds is None:
+            accepted_kinds = self.builtin_detect_kinds or (
+                RO_STRIP_KIND_MERCHANT_STATUS,
+                RO_STRIP_KIND_BAG_BAR,
+                RO_STRIP_KIND_BAG_PAGE,
+            )
         deadline = self.runtime.clock() + self.builtin_detect_timeout
         while self.runtime.running and self.runtime.clock() < deadline:
             _read_advancing(self.runtime)
@@ -3526,14 +3549,25 @@ def make_builtin_mailbox_probe(runtime, *, decode_strip=decode_town_strip_image,
     return scanner, BuiltinMailboxProbe(make_builtin_packet_reader(scanner))
 
 
-def make_builtin_equip_probe(runtime, *, decode_strip=decode_town_strip_image, builtin_detect_timeout=1.5):
-    """Create a zero-chat `BuiltinEquipProbe` reading `WowProbeTown.lua` kinds 12..14."""
+def make_builtin_equip_probe(runtime, *, decode_strip=decode_town_strip_image, builtin_detect_timeout=2.5):
+    """Create a zero-chat `BuiltinEquipProbe` reading `WowProbeTown.lua` kinds 12..14 (and kind 3 bag bar)."""
     from .town_probes_client import BuiltinEquipProbe
+    from .town_probes_codec import (
+        RO_STRIP_KIND_EQUIP_BAG_PAGE,
+        RO_STRIP_KIND_EQUIP_STATUS,
+        RO_STRIP_KIND_PAPERDOLL_PAGE,
+    )
     scanner = ReadOnlyLuaMerchantScanner(
         runtime,
         decode_strip=decode_strip,
         scanner_mode='builtin_addon',
         builtin_detect_timeout=builtin_detect_timeout,
+        builtin_detect_kinds=(
+            RO_STRIP_KIND_BAG_BAR,
+            RO_STRIP_KIND_EQUIP_STATUS,
+            RO_STRIP_KIND_PAPERDOLL_PAGE,
+            RO_STRIP_KIND_EQUIP_BAG_PAGE,
+        ),
     )
     return scanner, BuiltinEquipProbe(make_builtin_packet_reader(scanner))
 
@@ -5078,6 +5112,105 @@ def _click_raw_ui_widget_zero_chat(runtime, raw_xy, widget_name, *, button='left
     )
 
 
+def _make_zero_chat_bag_toggler(runtime, eq_scanner, *, equip_probe=None, deadline_fn=None):
+    """Create a reusable zero-chat `toggle_bag_fn(bag_idx)` for bags 0..4.
+
+    Strategy (100% compatible with `WOWCLIENT_NO_CHAT_TYPING=1`):
+      1. Lazily populates `bag_bar_cache` via `eq_scanner.setup()` + `read_bag_bar_coords()`
+         (which passively reads `WowProbeTown.lua` `KIND_BAG_BAR (3)` without chat commands).
+      2. If `bag_bar_cache` has a valid coordinate for `bag_idx` and we are not closing a
+         `Shift+B` all-bags session, toggles that exact bag via `_toggle_bag_via_bar`.
+      3. When `bag_bar_cache` is unavailable or bar-click fails:
+         - For `bag_idx == 0`: falls back to tapping `VK_B` (Backpack toggle).
+         - For `bag_idx in 1..4` (or closing an active `Shift+B` session): falls back to
+           `CHORD_OPEN_ALL_BAGS` (`Shift+B`, WoW 3.3.5a default `OPENALLBAGS` binding),
+           checking `open_bags_mask` via `equip_probe` when available so a pre-opened bag
+           never inverts open/close polarity and cleanup leaves zero bags open on screen.
+    """
+    bag_bar_cache = {}
+    state = {'shift_b_open_active': False}
+
+    def _rem_budget(default_s=4.0):
+        if callable(deadline_fn):
+            return min(float(default_s), max(0.8, float(deadline_fn()) - runtime.clock()))
+        return float(default_s)
+
+    def _read_open_mask():
+        if equip_probe is None:
+            return None
+        try:
+            st = equip_probe.read_status(timeout_s=1.2)
+            if isinstance(st, dict) and 'open_bags_mask' in st:
+                return int(st.get('open_bags_mask', 0) or 0)
+        except Exception:
+            pass
+        return None
+
+    def _toggle_bag(bag_idx):
+        b = int(bag_idx)
+        # If an earlier call opened all bags via Shift+B fallback, close all bags cleanly via Shift+B.
+        if state['shift_b_open_active']:
+            _tap_key_unoccluded(runtime, CHORD_OPEN_ALL_BAGS)
+            runtime.sleep(0.30)
+            mask = _read_open_mask()
+            if mask is not None and mask != 0:
+                _tap_key_unoccluded(runtime, CHORD_OPEN_ALL_BAGS)
+                runtime.sleep(0.28)
+                mask = _read_open_mask()
+            state['shift_b_open_active'] = False
+            return dict(
+                ok=True,
+                reason='shift_b_all_bags_closed',
+                bag=b,
+                opened_all_bags=False,
+                open_bags_mask=(0 if mask is None else mask),
+            )
+
+        if not bag_bar_cache and eq_scanner is not None:
+            try:
+                setup_res = eq_scanner.setup()
+                if setup_res.get('ok'):
+                    coords = eq_scanner.read_bag_bar_coords()
+                    if isinstance(coords, dict):
+                        bag_bar_cache.update(coords)
+            except Exception:
+                pass
+        if b in bag_bar_cache and bag_bar_cache[b] != (0, 0):
+            res = _toggle_bag_via_bar(
+                runtime,
+                b,
+                bag_bar_cache,
+                budget=_rem_budget(4.0),
+            )
+            if res.get('ok'):
+                return res
+        if b == 0:
+            _tap_key_unoccluded(runtime, VK_B)
+            runtime.sleep(0.28)
+            return dict(ok=True, reason='vk_b_fallback', bag=0)
+        if 1 <= b <= 4:
+            _tap_key_unoccluded(runtime, CHORD_OPEN_ALL_BAGS)
+            runtime.sleep(0.30)
+            mask = _read_open_mask()
+            # If another bag (e.g. Backpack) was already open, the first Shift+B closes all bags;
+            # tap Shift+B once more so bags 0..4 open cleanly.
+            if mask is not None and mask == 0:
+                _tap_key_unoccluded(runtime, CHORD_OPEN_ALL_BAGS)
+                runtime.sleep(0.30)
+                mask = _read_open_mask()
+            state['shift_b_open_active'] = True
+            return dict(
+                ok=True,
+                reason='shift_b_all_bags_fallback',
+                bag=b,
+                opened_all_bags=True,
+                open_bags_mask=(0b11111 if mask is None else mask),
+            )
+        return dict(ok=False, reason='invalid_bag_index', bag=b)
+
+    return _toggle_bag
+
+
 def run_mailbox_equip_zero_chat(
     runtime,
     *,
@@ -5115,8 +5248,6 @@ def run_mailbox_equip_zero_chat(
     mb_scanner, mailbox_probe = make_builtin_mailbox_probe(runtime)
     eq_scanner, equip_probe = make_builtin_equip_probe(runtime)
 
-    bag_bar_cache = {}
-
     def _read_state():
         return _read_advancing(runtime)
 
@@ -5124,31 +5255,12 @@ def run_mailbox_equip_zero_chat(
         _tap_key_unoccluded(runtime, VK_C)
         runtime.sleep(0.35)
 
-    def _toggle_bag(bag_idx):
-        b = int(bag_idx)
-        if not bag_bar_cache:
-            try:
-                setup_res = eq_scanner.setup()
-                if setup_res.get('ok'):
-                    coords = eq_scanner.read_bag_bar_coords()
-                    if isinstance(coords, dict):
-                        bag_bar_cache.update(coords)
-            except Exception:
-                pass
-        if b in bag_bar_cache and bag_bar_cache[b] != (0, 0):
-            res = _toggle_bag_via_bar(
-                runtime,
-                b,
-                bag_bar_cache,
-                budget=min(4.0, max(0.8, deadline - runtime.clock())),
-            )
-            if res.get('ok'):
-                return res
-        if b == 0:
-            _tap_key_unoccluded(runtime, VK_B)
-            runtime.sleep(0.28)
-            return dict(ok=True, reason='vk_b_fallback', bag=0)
-        return dict(ok=False, reason='bag_bar_coord_unavailable', bag=b)
+    _toggle_bag = _make_zero_chat_bag_toggler(
+        runtime,
+        eq_scanner,
+        equip_probe=equip_probe,
+        deadline_fn=lambda: deadline,
+    )
 
     def _click_raw(raw_xy, widget_name):
         return _click_raw_ui_widget_zero_chat(
@@ -5254,6 +5366,112 @@ def run_mailbox_equip_zero_chat(
 
     res['mailbox'] = spec.key
     res['last_mail_level_saved'] = persisted
+    res['elapsed_s'] = round(runtime.clock() - started, 2)
+    res['final'] = final_state
+    return res
+
+
+def run_equip_bags_zero_chat(
+    runtime,
+    *,
+    item_ids=None,
+    auto_all=False,
+    dry_run=False,
+    item_slot_map=None,
+    skip_item_ids=None,
+    budget_s=60.0,
+):
+    """Canonical zero-chat in-place bag gear equip workflow (`wow_cli.py equip-bags`).
+
+    Strictly zero chat typing (`WOWCLIENT_NO_CHAT_TYPING=1`): reuses
+    `make_builtin_equip_probe`, `_make_zero_chat_bag_toggler` (supporting bags 0..4
+    with `Shift+B` all-bags fallback and clean close), `_click_raw_ui_widget_zero_chat`,
+    and `equip_bags_builtin`.
+    """
+    from .town_zero_chat_ops import equip_bags_builtin
+
+    runtime.phase('equip_bags')
+    started = runtime.clock()
+    deadline = started + float(budget_s)
+
+    initial_state = _read_advancing(runtime)
+    if initial_state.get('dead') or initial_state.get('combat') or initial_state.get('game_menu'):
+        return dict(
+            ok=False,
+            reason='unsafe_state',
+            dry_run=bool(dry_run),
+            auto_all=bool(auto_all),
+            requested_item_ids=[int(i) for i in (item_ids or ()) if int(i) > 0],
+            candidate_item_ids=[],
+            empty_slots=[],
+            bag_equippable_items=[],
+            equipped_items=[],
+            skipped_items=[],
+            paperdoll_before={},
+            paperdoll_after={},
+            before_max_hp=initial_state.get('max_health'),
+            after_max_hp=initial_state.get('max_health'),
+            max_hp_delta=0,
+            elapsed_s=round(runtime.clock() - started, 2),
+            final=initial_state,
+            mode='builtin_addon',
+        )
+
+    eq_scanner, equip_probe = make_builtin_equip_probe(runtime)
+
+    def _read_state():
+        return _read_advancing(runtime)
+
+    def _toggle_char():
+        _tap_key_unoccluded(runtime, VK_C)
+        runtime.sleep(0.35)
+
+    _toggle_bag = _make_zero_chat_bag_toggler(
+        runtime,
+        eq_scanner,
+        equip_probe=equip_probe,
+        deadline_fn=lambda: deadline,
+    )
+
+    def _click_raw(raw_xy, widget_name):
+        return _click_raw_ui_widget_zero_chat(
+            runtime,
+            raw_xy,
+            widget_name,
+            button='left',
+            budget=min(4.0, max(0.8, deadline - runtime.clock())),
+        )
+
+    def _right_click_raw(raw_xy, _item_id):
+        return _click_raw_ui_widget_zero_chat(
+            runtime,
+            raw_xy,
+            '',
+            button='right',
+            budget=min(4.0, max(0.8, deadline - runtime.clock())),
+        )
+
+    def _escape():
+        _tap_key_unoccluded(runtime, VK_ESCAPE)
+        runtime.sleep(0.25)
+
+    res = equip_bags_builtin(
+        equip_probe,
+        click_raw_fn=_click_raw,
+        right_click_raw_fn=_right_click_raw,
+        read_state_fn=_read_state,
+        toggle_char_fn=_toggle_char,
+        toggle_bag_fn=_toggle_bag,
+        item_ids=item_ids,
+        auto_all=bool(auto_all),
+        dry_run=bool(dry_run),
+        escape_fn=_escape,
+        sleep_fn=runtime.sleep,
+        item_slot_map=item_slot_map,
+        skip_item_ids=skip_item_ids,
+    )
+
+    final_state = _read_advancing(runtime)
     res['elapsed_s'] = round(runtime.clock() - started, 2)
     res['final'] = final_state
     return res

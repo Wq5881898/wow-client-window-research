@@ -201,6 +201,7 @@ from .town import (
     list_mailbox_profiles,
     plan_wpl_to_chillwind_vendor_route,
     repair_and_audit_at_merchant,
+    run_equip_bags_zero_chat,
     run_mailbox_equip_zero_chat,
     train_at_mage_trainer,
     IRONFORGE_TRAINER, IRONFORGE_REPAIR_MERCHANT,
@@ -1510,7 +1511,10 @@ def cmd_unlock_flight_master(args):
                     close_after=not args.keep_open,
                     audit_taxi=bool(getattr(args, 'audit_taxi', False)) and not args.no_audit,
                 )
-                service_ok = rec['service']['result'].startswith('unlocked')
+                service_ok = (
+                    rec['service']['result'] == 'unlocked'
+                    and bool(rec['service'].get('taxi_frame_verified', True))
+                )
                 if not args.skip_walk_out and profile.walk_out:
                     rec['walk_out'] = walk_route_guarded(
                         rt,
@@ -2012,6 +2016,75 @@ def cmd_mail_equip(args):
                 escape_heading_fn=heading_fn,
                 escape_bounds_fn=bounds_fn,
             )
+            rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec.get('ok') else 1
+
+
+def _parse_csv_item_ids(raw):
+    """Parse comma-separated item IDs (e.g. '7691,7731,9491,7709') into list[int] | None."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    out = []
+    for part in text.replace(';', ',').split(','):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            iid = int(tok)
+        except ValueError as exc:
+            raise SystemExit(f'invalid item_id in --item-ids: {tok!r}') from exc
+        if iid <= 0:
+            raise SystemExit(f'item_id must be positive, got {iid}')
+        out.append(iid)
+    return out or None
+
+
+def cmd_equip_bags(args):
+    """Canonical zero-chat in-place bag gear equip subcommand (`wow_cli.py equip-bags`)."""
+    parsed_item_ids = _parse_csv_item_ids(getattr(args, 'item_ids', None))
+
+    with ClientRuntime.live(
+        run_prefix='equip_bags',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(
+            ok=False,
+            result='init',
+            requested_item_ids=list(parsed_item_ids or ()),
+            auto_all=bool(getattr(args, 'auto_all', False)),
+            dry_run=bool(getattr(args, 'dry_run', False)),
+            paperdoll_before={},
+            paperdoll_after={},
+            before_max_hp=None,
+            after_max_hp=None,
+            equipped_items=[],
+            skipped_items=[],
+        )
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+
+            eb_res = run_equip_bags_zero_chat(
+                rt,
+                item_ids=parsed_item_ids,
+                auto_all=bool(getattr(args, 'auto_all', False)),
+                dry_run=bool(getattr(args, 'dry_run', False)),
+                budget_s=float(getattr(args, 'budget', 60.0)),
+            )
+            rec.update(eb_res)
+            rec['result'] = str(eb_res.get('reason', 'equip_bags_done'))
+            rt.report['equip_bags'] = rec
+            rt.io.capture(rt.telemetry.capture, 'equip_bags_final.png')
+        finally:
+            fin = _run_safe_finish(rt, args)
             rec['safe_finish'] = fin
         _emit(rec, args.out)
         return 0 if rec.get('ok') else 1
@@ -3294,6 +3367,29 @@ def build_parser():
     p_mail.add_argument('--walk-timeout', type=float, default=90.0)
     p_mail.add_argument('--budget', type=float, default=75.0)
     p_mail.set_defaults(func=cmd_mail_equip)
+
+    p_equip_bags = sub.add_parser(
+        'equip-bags',
+        help='Zero-chat in-place equip of gear from bags 0..4 (no Hearthstone/mailbox needed)',
+    )
+    p_equip_bags.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_equip_bags.add_argument(
+        '--item-ids',
+        default=None,
+        help='Comma-separated item IDs to equip from bags 0..4 (e.g. 7691,7731,9491,7709)',
+    )
+    p_equip_bags.add_argument(
+        '--auto-all',
+        action='store_true',
+        help='When --item-ids is omitted, attempt all non-worn equippable bag items (even if combat slots are filled)',
+    )
+    p_equip_bags.add_argument(
+        '--dry-run',
+        action='store_true',
+        help='Inspect paperdoll and equippable bag items without equipping anything',
+    )
+    p_equip_bags.add_argument('--budget', type=float, default=60.0)
+    p_equip_bags.set_defaults(func=cmd_equip_bags)
 
     p_bind = sub.add_parser('bind-hearthstone', help='Bind Hearthstone at a registered innkeeper profile')
     p_bind.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

@@ -44,7 +44,10 @@ from .constants import (
     VK_RETURN,
     VK_W,
     ZERO_GUID,
+    ZONE_WORLD_MAP_BOUNDS,
     yards_to_norm_radius,
+    zone_norm_to_world,
+    zone_xy_ratio,
 )
 from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
 from .navigation import (
@@ -1714,6 +1717,92 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
     return rec
 
 
+def _transit_forward_goal_norm(pos, route, cur_idx, *, min_ahead_yd=28.0, xy_ratio=None, zone_hash=None):
+    """Pick a forward lookahead waypoint along `route[cur_idx:]` at least `min_ahead_yd` ahead (HR-037).
+
+    Avoids aiming at an ultra-close or laterally skewed immediate waypoint when fleeing danger
+    during overland route transit; falls back to `route[-1]` (destination) when the remaining
+    route is shorter than `min_ahead_yd`.
+    """
+    if not route:
+        return tuple(pos)
+    start = max(0, min(int(cur_idx), len(route) - 1))
+    use_world_yd = bool(zone_hash in ZONE_WORLD_MAP_BOUNDS)
+    eff_ratio = (
+        xy_ratio
+        if xy_ratio is not None
+        else (zone_xy_ratio(zone_hash) if use_world_yd else ELWYNN_XY_RATIO)
+    )
+    if use_world_yd:
+        px_w, py_w = zone_norm_to_world(float(pos[0]), float(pos[1]), zone_hash)
+        for j in range(start, len(route)):
+            wx, wy = zone_norm_to_world(float(route[j][0]), float(route[j][1]), zone_hash)
+            if math.hypot(wx - px_w, wy - py_w) >= float(min_ahead_yd):
+                return tuple(route[j])
+    else:
+        min_norm = yards_to_norm_radius(float(min_ahead_yd), zone_hash)
+        for j in range(start, len(route)):
+            if world_dist(pos, route[j], eff_ratio) >= min_norm:
+                return tuple(route[j])
+    return tuple(route[-1])
+
+
+def _make_transit_forward_heading_fn(route, get_idx, *, xy_ratio=None, min_ahead_yd=28.0):
+    """Build a dynamic forward-toward-destination heading callback along `route[get_idx():]` (HR-037)."""
+    def _heading(cur_state):
+        pos = xy(cur_state)
+        zh = cur_state.get('zone_hash')
+        eff_ratio = (
+            xy_ratio
+            if xy_ratio is not None
+            else (zone_xy_ratio(zh) if zh in ZONE_WORLD_MAP_BOUNDS else ELWYNN_XY_RATIO)
+        )
+        fwd_wp = _transit_forward_goal_norm(
+            pos,
+            route,
+            get_idx(),
+            min_ahead_yd=min_ahead_yd,
+            xy_ratio=eff_ratio,
+            zone_hash=zh,
+        )
+        if world_dist(pos, fwd_wp, eff_ratio) <= 1e-6 and route:
+            fwd_wp = tuple(route[-1])
+        return heading_to(pos, fwd_wp, xy_ratio=eff_ratio)
+
+    return _heading
+
+
+def _resolve_transit_retreat_goal_world(
+    cur_state,
+    route,
+    cur_idx,
+    *,
+    explicit_retreat_goal_world=None,
+    min_ahead_yd=35.0,
+    xy_ratio=None,
+):
+    """Resolve 3D world destination goal for HR-037 forward transit escape.
+
+    Honors caller-supplied `explicit_retreat_goal_world`; otherwise maps the forward lookahead
+    waypoint/destination along `route[cur_idx:]` into world coordinates when `zone_hash` is known.
+    """
+    if explicit_retreat_goal_world is not None:
+        return explicit_retreat_goal_world
+    zh = cur_state.get('zone_hash')
+    if not route or zh not in ZONE_WORLD_MAP_BOUNDS:
+        return None
+    fwd_wp = _transit_forward_goal_norm(
+        xy(cur_state),
+        route,
+        cur_idx,
+        min_ahead_yd=min_ahead_yd,
+        xy_ratio=xy_ratio,
+        zone_hash=zh,
+    )
+    wx, wy = zone_norm_to_world(float(fwd_wp[0]), float(fwd_wp[1]), zh)
+    return (wx, wy)
+
+
 def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                        arrival_radius=0.00095, timeout=120.0,
                        exit_heading_fn=None, in_bounds=None,
@@ -1793,7 +1882,19 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
             rec.update(result='died_on_route', final=state)
             return rec
         if state.get('combat') and runtime.running:
-            first_goal = waypoints[0] if waypoints else xy(state)
+            step0_route = list(waypoints) if waypoints else [xy(state)]
+            step0_heading_fn = exit_heading_fn or _make_transit_forward_heading_fn(
+                step0_route,
+                lambda: 0,
+                xy_ratio=xy_ratio,
+            )
+            step0_retreat_goal_world = _resolve_transit_retreat_goal_world(
+                state,
+                step0_route,
+                0,
+                explicit_retreat_goal_world=retreat_goal_world,
+                xy_ratio=xy_ratio,
+            )
             init_out = handle_ambush(
                 state,
                 'walk_route_guarded_step0',
@@ -1805,10 +1906,11 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 attacker_count=getattr(runtime, 'attacker_count', None),
                 recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
                 enable_two_mob_kite=True,
+                transit_forward_escape=True,
                 nova_tracker=nova,
                 blink_tracker=blink,
                 session_cooldowns=session_cooldowns,
-                heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), first_goal)),
+                heading_fn=step0_heading_fn,
                 in_bounds=in_bounds,
                 action_bar=bar,
                 combat_config=combat_config,
@@ -1824,7 +1926,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     else None
                 ),
                 nav3d=nav3d,
-                retreat_goal_world=retreat_goal_world,
+                retreat_goal_world=step0_retreat_goal_world,
                 escape_paths=escape_paths,
                 clock=runtime.clock,
                 sleep=runtime.sleep,
@@ -1925,6 +2027,18 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     continue
                 if not runtime.running:
                     break
+                route_forward_heading_fn = exit_heading_fn or _make_transit_forward_heading_fn(
+                    route,
+                    lambda _i=idx: _i,
+                    xy_ratio=xy_ratio,
+                )
+                eff_retreat_goal_world = _resolve_transit_retreat_goal_world(
+                    state,
+                    route,
+                    idx,
+                    explicit_retreat_goal_world=retreat_goal_world,
+                    xy_ratio=xy_ratio,
+                )
                 out = handle_ambush(
                     state,
                     'walk_route_guarded',
@@ -1936,10 +2050,11 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                     attacker_count=getattr(runtime, 'attacker_count', None),
                     recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
                     enable_two_mob_kite=True,
+                    transit_forward_escape=True,
                     nova_tracker=nova,
                     blink_tracker=blink,
                     session_cooldowns=session_cooldowns,
-                    heading_fn=exit_heading_fn or (lambda s: heading_to(xy(s), goal)),
+                    heading_fn=route_forward_heading_fn,
                     in_bounds=in_bounds,
                     action_bar=bar,
                     combat_config=combat_config,
@@ -1955,7 +2070,7 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                         else None
                     ),
                     nav3d=nav3d,
-                    retreat_goal_world=retreat_goal_world,
+                    retreat_goal_world=eff_retreat_goal_world,
                     escape_paths=escape_paths,
                     clock=runtime.clock,
                     sleep=runtime.sleep,
@@ -1973,14 +2088,24 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                 if (rest_after_ambush
                         and not (allow_water_transit and is_in_water(state))
                         and runtime.running and runtime.clock() < deadline):
-                    state = rest_until_ready(
-                        runtime,
-                        min_hp_pct=85,
-                        min_mana=220,
-                        evocation_tracker=evocation_tracker,
-                        action_bar=bar,
-                        timeout=min(25.0, max(1.0, deadline - runtime.clock())),
-                    )
+                    # Post-ambush rest must actually reach the HP floor before walking on:
+                    # a single 25s slice let Asf resume at 314/662 and die on ambush #5
+                    # (2026-12-29 rebel-camp-nesingwary). Repeat bounded slices up to 150s.
+                    rest_started = runtime.clock()
+                    while True:
+                        state = rest_until_ready(
+                            runtime,
+                            min_hp_pct=85,
+                            min_mana=220,
+                            evocation_tracker=evocation_tracker,
+                            action_bar=bar,
+                            timeout=min(25.0, max(1.0, deadline - runtime.clock())),
+                        )
+                        hp_ok = (state.get('health') or 0) >= 0.85 * max(1, state.get('max_health') or 1)
+                        if (state['dead'] or state['combat'] or hp_ok or not runtime.running
+                                or runtime.clock() - rest_started >= 150.0
+                                or runtime.clock() >= deadline):
+                            break
                     if state['dead']:
                         rec.update(result='died_on_route', final=state)
                         return rec
@@ -1992,7 +2117,12 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                         ambush.recheck_player = None
                     runtime.phase('walk_route_guarded')
                 if not state['combat'] and idx < len(route):
-                    eff_ratio = xy_ratio if xy_ratio is not None else ELWYNN_XY_RATIO
+                    zh_cur = state.get('zone_hash')
+                    eff_ratio = (
+                        xy_ratio
+                        if xy_ratio is not None
+                        else (zone_xy_ratio(zh_cur) if zh_cur in ZONE_WORLD_MAP_BOUNDS else ELWYNN_XY_RATIO)
+                    )
                     new_idx = reanchor_transit_waypoint_monotonic(
                         xy(state),
                         route,

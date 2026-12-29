@@ -997,13 +997,21 @@ def _has_multiple_live_attackers(state, guid, multiple, attacker_count=None, *, 
 
 
 def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_bounds=None,
-                               prefer_heading_fn=None):
+                               prefer_heading_fn=None, transit_forward_escape=False):
     """Select the safe retreat/cleared-trail heading for 2/3-mob Nova + turn + Blink kiting.
 
-    Enforces Winterfall ~180° back-off discipline: when `prefer_heading_fn` (`escape_paths`)
-    points within `< 1.57 rad` (90°) of `combat_facing` (charging through or flanking the frozen
-    mobs), prefer truly opposite `cleared_trail` or `(combat_facing + pi)` first, falling back
-    to `pref_h` ONLY if all backward rays hit hard danger.
+    Default (`transit_forward_escape=False`, wilderness grinding):
+      Enforces Winterfall ~180° back-off discipline: when `prefer_heading_fn` (`escape_paths`)
+      points within `< 1.57 rad` (90°) of `combat_facing` (charging through or flanking the frozen
+      mobs), prefer truly opposite `cleared_trail` or `(combat_facing + pi)` first, falling back
+      to `pref_h` ONLY if all backward rays hit hard danger.
+
+    HR-037 (`transit_forward_escape=True`, overland route transit):
+      When running a route (`walk_route_guarded`) and encountering danger, prefer escaping
+      FORWARD toward the destination (`prefer_heading_fn`) whenever the ray is clear of hard
+      danger (never forcing a 180° U-turn back toward origin/cliff walls), trying small-angle
+      fan offsets (`±0.35 / ±0.70 rad`) if straight-ahead hits hard danger before falling back
+      to backward retreat.
     """
     xy_ratio = zone_xy_ratio(state.get('zone_hash'))
     combat_f = float(combat_facing) % math.tau
@@ -1014,7 +1022,14 @@ def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_b
         if raw_pref is not None:
             pref_h = float(raw_pref) % math.tau
             pref_safe = not _ray_hits_hard_danger(state, pref_h, in_bounds, xy_ratio=xy_ratio)
-            if pref_safe and abs(angle_error(pref_h, combat_f)) >= 1.57:
+            if transit_forward_escape:
+                if pref_safe:
+                    return pref_h, 'transit_forward_escape', None
+                for delta in (0.35, -0.35, 0.70, -0.70):
+                    cand_h = (pref_h + delta) % math.tau
+                    if not _ray_hits_hard_danger(state, cand_h, in_bounds, xy_ratio=xy_ratio):
+                        return cand_h, 'transit_forward_escape_offset', None
+            elif pref_safe and abs(angle_error(pref_h, combat_f)) >= 1.57:
                 return pref_h, 'prefer_retreat_anchor', None
     if cleared_trail is not None and hasattr(cleared_trail, 'backtrack_candidate'):
         cand = cleared_trail.backtrack_candidate(
@@ -1184,6 +1199,7 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
                        nova_tracker, blink_tracker=None,
                        cleared_trail=None, in_bounds=None,
                        prefer_heading_fn=None,
+                       transit_forward_escape=False,
                        action_bar=None, kite_run_s=0.55,
                        fallback_run_s=1.35, use_blink=True,
                        require_nova=True, primary_guid=None,
@@ -1288,6 +1304,7 @@ def _execute_kite_step(state, combat_facing, *, read, send, running,
         cleared_trail=cleared_trail,
         in_bounds=in_bounds,
         prefer_heading_fn=prefer_heading_fn,
+        transit_forward_escape=transit_forward_escape,
     )
     rec['kite_heading'] = kite_h
     rec['kite_source'] = kite_src
@@ -1558,6 +1575,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                          in_bounds=None,
                          kite_heading_fn=None,
                          enable_two_mob_kite=False,
+                         transit_forward_escape=False,
                          kite_mode=False,
                          combat_config=None,
                          retreat_config=None,
@@ -1929,6 +1947,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                         cleared_trail=cleared_trail,
                         in_bounds=in_bounds,
                         prefer_heading_fn=kite_heading_fn,
+                        transit_forward_escape=transit_forward_escape,
                         action_bar=bar,
                         kite_run_s=c_cfg.kite_run_s,
                         fallback_run_s=c_cfg.kite_fallback_run_s,
@@ -2054,6 +2073,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     cleared_trail=cleared_trail,
                     in_bounds=in_bounds,
                     prefer_heading_fn=kite_heading_fn,
+                        transit_forward_escape=transit_forward_escape,
                     action_bar=bar,
                     kite_run_s=c_cfg.kite_run_s,
                     fallback_run_s=c_cfg.kite_fallback_run_s,
@@ -2737,7 +2757,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                                 read=read, send=send, running=running,
                                 nova_tracker=combat_nova_tracker, blink_tracker=combat_blink_tracker,
                                 cleared_trail=cleared_trail, in_bounds=in_bounds,
-                                prefer_heading_fn=kite_heading_fn, action_bar=bar,
+                                prefer_heading_fn=kite_heading_fn,
+                        transit_forward_escape=transit_forward_escape, action_bar=bar,
                                 kite_run_s=0.45, fallback_run_s=0.85,
                                 use_blink=c_cfg.kite_blink_enabled, require_nova=False,
                                 primary_guid=guid, post_blink_run_range_s=(0.25, 0.45),
@@ -3085,6 +3106,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     cleared_trail=cleared_trail,
                     in_bounds=in_bounds,
                     prefer_heading_fn=kite_heading_fn,
+                        transit_forward_escape=transit_forward_escape,
                     action_bar=bar,
                     kite_run_s=(c_cfg.kite_run_s if nova_can_kite else 0.0),
                     fallback_run_s=(c_cfg.kite_fallback_run_s if nova_can_kite else 0.0),
@@ -3338,12 +3360,15 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             and can_act(state)
         ):
             _fb_tr_w = ctx.tracker_for('fire_blast', bar.fire_blast_cooldown_s)
-            _fb_ready_w = _fb_tr_w.ready(
-                state,
-                clock(),
-                min_mana=bar.fire_blast_min_mana,
-                spell_id=bar.fire_blast_spell,
-                require_known=False,
+            _fb_ready_w = (
+                state.get('fire_blast_in_range') != 0
+                and _fb_tr_w.ready(
+                    state,
+                    clock(),
+                    min_mana=bar.fire_blast_min_mana,
+                    spell_id=bar.fire_blast_spell,
+                    require_known=False,
+                )
             )
             _obs_wand_dmg = (
                 session_cooldowns.get('observed_wand_dmg')
@@ -4626,6 +4651,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
                       retreat_config=None,
                       nav3d=None, retreat_goal_world=None,
                       escape_paths=None,
+                      transit_forward_escape=False,
                       retreat_nav_timeout_s=0.30,
                       retreat_nav_waypoint_reach_yd=7.0,
                       clock=time.monotonic, sleep=time.sleep,
@@ -4682,6 +4708,7 @@ def retreat_with_nova(state, *, read, send, running, nova_tracker=None,
             nav3d=nav3d,
             retreat_goal_world=retreat_goal_world,
             escape_paths=escape_paths,
+            transit_forward_escape=transit_forward_escape,
             retreat_nav_timeout_s=retreat_nav_timeout_s,
             retreat_nav_waypoint_reach_yd=retreat_nav_waypoint_reach_yd,
             clock=clock,
@@ -4710,6 +4737,7 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
                             retreat_config=None,
                             nav3d=None, retreat_goal_world=None,
                             escape_paths=None,
+                            transit_forward_escape=False,
                             retreat_nav_timeout_s=0.30,
                             retreat_nav_waypoint_reach_yd=7.0,
                             clock=time.monotonic, sleep=time.sleep,
@@ -4929,7 +4957,8 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
     plan = ForwardEscape(state['facing'], clock(), budget=max_run_s)
     before_facing = float(state.get('facing', 0.0) or 0.0) % math.tau
     eff_retreat_goal_world = retreat_goal_world
-    if (not r_cfg.prefer_explicit_escape_anchor
+    if (not transit_forward_escape
+            and not r_cfg.prefer_explicit_escape_anchor
             and not escape_paths
             and cleared_trail is not None
             and hasattr(cleared_trail, 'backtrack_candidate')
@@ -4972,6 +5001,19 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
             prev_escape_heading = _last_h
     use_smart_retreat = (cleared_trail is not None) or (avoid_forward_facing is True) or (retreat_config is not None and r_cfg.avoid_forward_facing)
     nav3d_directed = nav3d_heading_fn(state) if nav3d_heading_fn is not None else None
+    transit_fwd_directed = None
+    transit_fwd_reason = None
+    if transit_forward_escape and (nav3d_heading_fn is None or nav3d_directed is None) and eff_heading_fn is not None:
+        raw_fwd = eff_heading_fn(state)
+        if raw_fwd is not None:
+            fwd_h = float(raw_fwd) % math.tau
+            xy_r = zone_xy_ratio(state.get('zone_hash'))
+            for delta in (0.0, 0.35, -0.35, 0.70, -0.70):
+                cand_h = (fwd_h + delta) % math.tau
+                if not _ray_hits_hard_danger(state, cand_h, in_bounds, xy_ratio=xy_r):
+                    transit_fwd_directed = cand_h
+                    transit_fwd_reason = 'transit_forward_goal' if delta == 0.0 else 'transit_forward_offset'
+                    break
     if nav3d_heading_fn is not None and nav3d_directed is not None:
         # C1-10: Once 3D Detour produces a verified wall/slope-avoiding retreat path,
         # NEVER allow legacy 2D `choose_safe_retreat_decision` (`safe_rear_turn`) to
@@ -4984,6 +5026,14 @@ def _retreat_with_nova_impl(state, *, read, send, running, nova_tracker=None,
             if isinstance(nav3d_info, dict) and nav3d_info.get('escape_path_name')
             else 'nav3d_path'
         )
+        rec['retreat_anchor'] = None
+        rec['retreat_river_bank'] = None
+    elif transit_fwd_directed is not None:
+        # HR-037: Overland transit danger escapes FORWARD toward destination instead of U-turning 180°.
+        directed = transit_fwd_directed
+        plan.target = directed
+        rec['retreat_mode'] = 'transit_forward_escape'
+        rec['retreat_reason'] = transit_fwd_reason
         rec['retreat_anchor'] = None
         rec['retreat_river_bank'] = None
     elif use_smart_retreat:
@@ -5920,6 +5970,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   recently_killed_guids=None,
                   nav3d=None, retreat_goal_world=None,
                   escape_paths=None,
+                  transit_forward_escape=False,
                   wand_finisher_config=None,
                   budget_s=None,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
@@ -6044,6 +6095,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             in_bounds=in_bounds,
             kite_heading_fn=eff_kite_heading_fn,
             enable_two_mob_kite=enable_two_mob_kite,
+            transit_forward_escape=transit_forward_escape,
             kite_mode=kite_mode,
             combat_config=c_cfg,
             retreat_config=r_cfg,
@@ -6085,6 +6137,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             nav3d=nav3d,
             retreat_goal_world=retreat_goal_world,
             escape_paths=escape_paths,
+            transit_forward_escape=transit_forward_escape,
             clock=clock,
             sleep=sleep,
             lease_type=lease_type,

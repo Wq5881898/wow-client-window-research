@@ -5573,6 +5573,8 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
                 xp=100 if not dead_t else 220,
             )
 
+        from wowclient.wand_finisher import WandFinisherConfig
+
         res = engage_single_target(
             read(),
             '0xF1300000DD000001',
@@ -5581,6 +5583,7 @@ class PatrolPolygonAndResilienceTests(unittest.TestCase):
             running=lambda: True,
             multiple=lambda _s, _g: False,
             action_bar=ActionBarConfig(prefer_frostbolt=True),
+            wand_finisher_config=WandFinisherConfig(enabled=False),
             clock=lambda: now[0],
             sleep=lambda dt: now.__setitem__(0, now[0] + dt),
             lease_type=InstantLease,

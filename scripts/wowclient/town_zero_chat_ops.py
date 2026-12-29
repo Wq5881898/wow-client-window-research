@@ -409,21 +409,26 @@ def _handle_popup_and_cursor(
     sleep_fn: Callable[[float], Any] | None,
     settle_s: float,
 ) -> dict[str, Any] | None:
-    """Confirm optional BoE popup and return stuck cursor item back to bag slot."""
+    """Confirm optional BoE popup (bounded 2-attempt retry) and return stuck cursor item back to bag slot."""
     post = equip_probe.read_status()
     if post is None:
         return None
-    if post.get("popup_shown"):
+    for _popup_try in range(2):
+        if not post.get("popup_shown"):
+            break
         popup_xy = _xy(post.get("popup_xy"))
-        if _is_valid_xy(popup_xy):
-            if confirm_popup_fn is not None:
-                confirm_popup_fn(popup_xy)
-            else:
-                click_raw_fn(popup_xy, "StaticPopup1Button1")
-            _sleep(sleep_fn, settle_s)
-            refreshed = equip_probe.read_status()
-            if refreshed is not None:
-                post = refreshed
+        if not _is_valid_xy(popup_xy):
+            break
+        if confirm_popup_fn is not None:
+            confirm_popup_fn(popup_xy)
+        else:
+            click_raw_fn(popup_xy, "StaticPopup1Button1")
+        _sleep(sleep_fn, settle_s)
+        refreshed = equip_probe.read_status()
+        if refreshed is not None:
+            post = refreshed
+        else:
+            break
     if int(post.get("cursor_type", 0) or 0) == CURSOR_TYPE_ITEM and _is_valid_xy(bag_raw_xy):
         click_raw_fn(bag_raw_xy, bag_widget_label)
         _sleep(sleep_fn, settle_s)
@@ -651,136 +656,160 @@ def batch_equip_items_builtin(
     failed_during_equip: list[tuple[int, int | None]] = []
     open_bags_mask = int(status.get("open_bags_mask", 0) or 0)
     retries = max(1, int(lock_retry_attempts))
+    opened_all_bags_fallback_bag: int | None = None
 
-    for bag_idx in sorted(bags_to_equip):
-        bag_requests = bags_to_equip[bag_idx]
-        already_open = bool(open_bags_mask & (1 << bag_idx))
-        opened_this_bag = False
-        try:
-            if not already_open:
-                toggle_bag_fn(bag_idx)
-                opened_this_bag = True
-                _sleep(sleep_fn, settle_s)
+    try:
+        for bag_idx in sorted(bags_to_equip):
+            bag_requests = bags_to_equip[bag_idx]
+            already_open = bool(open_bags_mask & (1 << bag_idx))
+            opened_this_bag = False
+            try:
+                if not already_open:
+                    toggle_res = toggle_bag_fn(bag_idx)
+                    if isinstance(toggle_res, dict) and toggle_res.get("opened_all_bags"):
+                        opened_all_bags_fallback_bag = bag_idx
+                        opened_this_bag = False
+                        _sleep(sleep_fn, settle_s)
+                        refreshed_st = equip_probe.read_status()
+                        if refreshed_st is not None:
+                            status = refreshed_st
+                            open_bags_mask = int(refreshed_st.get("open_bags_mask", 0) or 0)
+                        if not (open_bags_mask & (1 << bag_idx)):
+                            res_mask = int(toggle_res.get("open_bags_mask", 0) or 0)
+                            open_bags_mask = res_mask if res_mask > 0 else (open_bags_mask | 0b11111)
+                    elif isinstance(toggle_res, dict) and toggle_res.get("ok") is False:
+                        opened_this_bag = False
+                        _sleep(sleep_fn, settle_s)
+                    else:
+                        opened_this_bag = True
+                        _sleep(sleep_fn, settle_s)
 
-            bag_items = equip_probe.read_equippable_bag_items() or []
-            used_slots_in_bag: set[int] = set()
+                bag_items = equip_probe.read_equippable_bag_items() or []
+                used_slots_in_bag: set[int] = set()
 
-            for item_id, target_slot in bag_requests:
-                # Re-verify safety before any bag click if latest status changed.
-                if _is_unsafe_ui(status):
-                    return _abort(
-                        "unsafe_ui_open",
-                        skipped=skipped,
-                        missing=missing,
-                        unverified=failed_during_equip,
-                    )
+                for item_id, target_slot in bag_requests:
+                    # Re-verify safety before any bag click if latest status changed.
+                    if _is_unsafe_ui(status):
+                        return _abort(
+                            "unsafe_ui_open",
+                            skipped=skipped,
+                            missing=missing,
+                            unverified=failed_during_equip,
+                        )
 
-                matched_entry: dict[str, Any] | None = None
-                for retry in range(retries):
-                    candidates = [
-                        entry
-                        for entry in bag_items
-                        if int(entry["bag"]) == bag_idx
-                        and int(entry["item_id"]) == item_id
-                        and int(entry["slot"]) not in used_slots_in_bag
-                    ]
-                    unlocked = [
-                        entry
-                        for entry in candidates
-                        if not entry.get("locked") and _is_valid_xy(_xy(entry.get("raw_xy")))
-                    ]
-                    if unlocked:
-                        matched_entry = unlocked[0]
-                        break
-                    if not candidates or retry + 1 >= retries:
-                        break
-                    _sleep(sleep_fn, settle_s)
-                    bag_items = equip_probe.read_equippable_bag_items() or []
+                    matched_entry: dict[str, Any] | None = None
+                    for retry in range(retries):
+                        candidates = [
+                            entry
+                            for entry in bag_items
+                            if int(entry["bag"]) == bag_idx
+                            and int(entry["item_id"]) == item_id
+                            and int(entry["slot"]) not in used_slots_in_bag
+                        ]
+                        unlocked = [
+                            entry
+                            for entry in candidates
+                            if not entry.get("locked") and _is_valid_xy(_xy(entry.get("raw_xy")))
+                        ]
+                        if unlocked:
+                            matched_entry = unlocked[0]
+                            break
+                        if not candidates or retry + 1 >= retries:
+                            break
+                        _sleep(sleep_fn, settle_s)
+                        bag_items = equip_probe.read_equippable_bag_items() or []
 
-                if matched_entry is None:
-                    failed_during_equip.append((item_id, target_slot))
-                    continue
-
-                used_slots_in_bag.add(int(matched_entry["slot"]))
-                bag_raw_xy = _xy(matched_entry.get("raw_xy"))
-                frame_idx = int(matched_entry.get("frame_idx", 0) or 0)
-                item_idx = int(matched_entry.get("item_idx", 0) or 0)
-                bag_widget_label = (
-                    f"ContainerFrame{frame_idx}Item{item_idx}"
-                    if frame_idx > 0 and item_idx > 0
-                    else f"Bag{bag_idx}Slot{matched_entry['slot']}"
-                )
-
-                if target_slot is None:
-                    if not _click_succeeded(right_click_raw_fn(bag_raw_xy, item_id)):
-                        failed_during_equip.append((item_id, None))
-                        continue
-                    _sleep(sleep_fn, settle_s)
-                    post = _handle_popup_and_cursor(
-                        equip_probe,
-                        bag_raw_xy=bag_raw_xy,
-                        bag_widget_label=bag_widget_label,
-                        click_raw_fn=click_raw_fn,
-                        confirm_popup_fn=confirm_popup_fn,
-                        sleep_fn=sleep_fn,
-                        settle_s=settle_s,
-                    )
-                    if post is not None:
-                        status = post
-                    attempted.append((item_id, None))
-                else:
-                    slot_info = paperdoll.get(target_slot) or {}
-                    slot_xy = _xy(slot_info.get("raw_xy"))
-                    if not _is_valid_xy(slot_xy):
+                    if matched_entry is None:
                         failed_during_equip.append((item_id, target_slot))
                         continue
-                    if not _click_succeeded(click_raw_fn(bag_raw_xy, bag_widget_label)):
-                        failed_during_equip.append((item_id, target_slot))
-                        continue
-                    _sleep(sleep_fn, settle_s)
-                    pickup_status = equip_probe.read_status()
-                    if pickup_status is not None:
-                        status = pickup_status
-                        if _is_unsafe_ui(status):
-                            return _abort(
-                                "unsafe_ui_open",
-                                skipped=skipped,
-                                missing=missing,
-                                unverified=failed_during_equip,
-                            )
-                        cursor_type = int(pickup_status.get("cursor_type", 0) or 0)
-                        cursor_iid = int(pickup_status.get("cursor_item_id", 0) or 0)
-                        if cursor_type != CURSOR_TYPE_ITEM or (
-                            cursor_iid != 0 and cursor_iid != item_id
-                        ):
+
+                    used_slots_in_bag.add(int(matched_entry["slot"]))
+                    bag_raw_xy = _xy(matched_entry.get("raw_xy"))
+                    frame_idx = int(matched_entry.get("frame_idx", 0) or 0)
+                    item_idx = int(matched_entry.get("item_idx", 0) or 0)
+                    bag_widget_label = (
+                        f"ContainerFrame{frame_idx}Item{item_idx}"
+                        if frame_idx > 0 and item_idx > 0
+                        else f"Bag{bag_idx}Slot{matched_entry['slot']}"
+                    )
+
+                    if target_slot is None:
+                        if not _click_succeeded(right_click_raw_fn(bag_raw_xy, item_id)):
+                            failed_during_equip.append((item_id, None))
+                            continue
+                        _sleep(sleep_fn, settle_s)
+                        post = _handle_popup_and_cursor(
+                            equip_probe,
+                            bag_raw_xy=bag_raw_xy,
+                            bag_widget_label=bag_widget_label,
+                            click_raw_fn=click_raw_fn,
+                            confirm_popup_fn=confirm_popup_fn,
+                            sleep_fn=sleep_fn,
+                            settle_s=settle_s,
+                        )
+                        if post is not None:
+                            status = post
+                            open_bags_mask = int(post.get("open_bags_mask", open_bags_mask) or 0)
+                        attempted.append((item_id, None))
+                    else:
+                        slot_info = paperdoll.get(target_slot) or {}
+                        slot_xy = _xy(slot_info.get("raw_xy"))
+                        if not _is_valid_xy(slot_xy):
                             failed_during_equip.append((item_id, target_slot))
                             continue
-                    slot_widget = str(
-                        slot_info.get("widget_name")
-                        or PAPERDOLL_SLOT_WIDGETS.get(target_slot, f"PaperDollSlot{target_slot}")
-                    )
-                    if not _click_succeeded(click_raw_fn(slot_xy, slot_widget)):
-                        # Attempt to return cursor item to original bag slot on click failure.
-                        click_raw_fn(bag_raw_xy, bag_widget_label)
-                        failed_during_equip.append((item_id, target_slot))
-                        continue
+                        if not _click_succeeded(click_raw_fn(bag_raw_xy, bag_widget_label)):
+                            failed_during_equip.append((item_id, target_slot))
+                            continue
+                        _sleep(sleep_fn, settle_s)
+                        pickup_status = equip_probe.read_status()
+                        if pickup_status is not None:
+                            status = pickup_status
+                            open_bags_mask = int(pickup_status.get("open_bags_mask", open_bags_mask) or 0)
+                            if _is_unsafe_ui(status):
+                                return _abort(
+                                    "unsafe_ui_open",
+                                    skipped=skipped,
+                                    missing=missing,
+                                    unverified=failed_during_equip,
+                                )
+                            cursor_type = int(pickup_status.get("cursor_type", 0) or 0)
+                            cursor_iid = int(pickup_status.get("cursor_item_id", 0) or 0)
+                            if cursor_type != CURSOR_TYPE_ITEM or (
+                                cursor_iid != 0 and cursor_iid != item_id
+                            ):
+                                failed_during_equip.append((item_id, target_slot))
+                                continue
+                        slot_widget = str(
+                            slot_info.get("widget_name")
+                            or PAPERDOLL_SLOT_WIDGETS.get(target_slot, f"PaperDollSlot{target_slot}")
+                        )
+                        if not _click_succeeded(click_raw_fn(slot_xy, slot_widget)):
+                            # Attempt to return cursor item to original bag slot on click failure.
+                            click_raw_fn(bag_raw_xy, bag_widget_label)
+                            failed_during_equip.append((item_id, target_slot))
+                            continue
+                        _sleep(sleep_fn, settle_s)
+                        post = _handle_popup_and_cursor(
+                            equip_probe,
+                            bag_raw_xy=bag_raw_xy,
+                            bag_widget_label=bag_widget_label,
+                            click_raw_fn=click_raw_fn,
+                            confirm_popup_fn=confirm_popup_fn,
+                            sleep_fn=sleep_fn,
+                            settle_s=settle_s,
+                        )
+                        if post is not None:
+                            status = post
+                            open_bags_mask = int(post.get("open_bags_mask", open_bags_mask) or 0)
+                        attempted.append((item_id, target_slot))
+            finally:
+                if opened_this_bag:
+                    toggle_bag_fn(bag_idx)
                     _sleep(sleep_fn, settle_s)
-                    post = _handle_popup_and_cursor(
-                        equip_probe,
-                        bag_raw_xy=bag_raw_xy,
-                        bag_widget_label=bag_widget_label,
-                        click_raw_fn=click_raw_fn,
-                        confirm_popup_fn=confirm_popup_fn,
-                        sleep_fn=sleep_fn,
-                        settle_s=settle_s,
-                    )
-                    if post is not None:
-                        status = post
-                    attempted.append((item_id, target_slot))
-        finally:
-            if opened_this_bag:
-                toggle_bag_fn(bag_idx)
-                _sleep(sleep_fn, settle_s)
+    finally:
+        if opened_all_bags_fallback_bag is not None:
+            toggle_bag_fn(opened_all_bags_fallback_bag)
+            _sleep(sleep_fn, settle_s)
 
     # Re-read paperdoll while CharacterFrame is still open to verify equipped items.
     final_paperdoll = equip_probe.read_paperdoll() or {}
@@ -1665,7 +1694,267 @@ def mail_equip_milestone_builtin(
     }
 
 
+COMBAT_PAPERDOLL_SLOTS: tuple[int, ...] = (1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+
+
+def equip_bags_builtin(
+    equip_probe: BuiltinEquipProbe,
+    *,
+    click_raw_fn: Callable[[tuple[int, int], str], Any],
+    right_click_raw_fn: Callable[[tuple[int, int], int], Any],
+    read_state_fn: Callable[[], dict[str, Any]],
+    toggle_char_fn: Callable[[], Any],
+    toggle_bag_fn: Callable[[int], Any],
+    item_ids: Iterable[int] | None = None,
+    auto_all: bool = False,
+    dry_run: bool = False,
+    confirm_popup_fn: Callable[[tuple[int, int]], Any] | None = None,
+    escape_fn: Callable[[], Any] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+    settle_s: float = 0.25,
+    lock_retry_attempts: int = 3,
+    item_slot_map: dict[int, int] | None = None,
+    skip_item_ids: Iterable[int] | None = None,
+    convert_uiparent_to_screen: bool | None = None,
+    ui_width: float | None = None,
+    ui_height: float | None = None,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+    ui_size_fn: Callable[[], tuple[float, float] | dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """Zero-chat in-place bag gear equip workflow (`wow_cli.py equip-bags`).
+
+    Works anywhere safe (field or town) with ZERO chat typing (`WOWCLIENT_NO_CHAT_TYPING=1`):
+      - Opens `CharacterFrame` once to inspect paperdoll (slots 1..19) and all equippable
+        items across bags 0..4 (`read_equippable_bag_items()`).
+      - When `item_ids` is specified, equips those exact item IDs (supporting bags 0..4,
+        BoE `StaticPopup1Button1` confirmation, and dual-slot ring/trinket placement).
+      - When `item_ids` is omitted: scans bags 0..4 and filters candidate equippable items
+        not already worn (excluding `skip_item_ids`), prioritizing items targeting empty
+        paperdoll slots first. If all combat slots are already filled and `auto_all=False`,
+        refuses blind swaps unless `--auto-all` or `--item-ids` is explicitly passed.
+      - When `dry_run=True`, returns the full audit snapshot without right-clicking anything.
+    """
+    before_max_hp = _read_max_hp(read_state_fn)
+    skip_set = {int(iid) for iid in (skip_item_ids or ()) if int(iid) > 0}
+    slot_hints = {int(k): int(v) for k, v in (item_slot_map or {}).items()}
+    explicit_ids: list[int] = [int(iid) for iid in (item_ids or ()) if int(iid) > 0]
+
+    opened_char_outer = False
+    paperdoll_before: dict[int, int] = {}
+    bag_equippable_items: list[dict[str, Any]] = []
+    aborted_reason: str | None = None
+
+    try:
+        status = equip_probe.read_status()
+        if _is_unsafe_ui(status):
+            if escape_fn is not None:
+                escape_fn()
+                _sleep(sleep_fn, settle_s)
+                status = equip_probe.read_status()
+            if _is_unsafe_ui(status):
+                aborted_reason = "unsafe_ui_open"
+
+        if aborted_reason is None:
+            if status is None or not status.get("char_shown"):
+                toggle_char_fn()
+                opened_char_outer = True
+                _sleep(sleep_fn, settle_s)
+                status = equip_probe.read_status()
+                if _is_unsafe_ui(status):
+                    aborted_reason = "unsafe_ui_open"
+                elif status is None or not status.get("char_shown"):
+                    aborted_reason = "char_frame_not_open"
+
+        if aborted_reason is not None:
+            after_max_hp = _read_max_hp(read_state_fn)
+            return {
+                "ok": False,
+                "reason": aborted_reason,
+                "dry_run": bool(dry_run),
+                "auto_all": bool(auto_all),
+                "requested_item_ids": explicit_ids,
+                "candidate_item_ids": [],
+                "empty_slots": [],
+                "bag_equippable_items": [],
+                "equipped_items": [],
+                "skipped_items": [],
+                "paperdoll_before": {},
+                "paperdoll_after": {},
+                "before_max_hp": before_max_hp,
+                "after_max_hp": after_max_hp,
+                "max_hp_delta": 0,
+                "mode": "builtin_addon",
+            }
+
+        paperdoll_before = _extract_worn_map(equip_probe.read_paperdoll())
+        bag_equippable_items = equip_probe.read_equippable_bag_items() or []
+        empty_slots = [sid for sid in COMBAT_PAPERDOLL_SLOTS if paperdoll_before.get(sid, 0) == 0]
+        worn_ids = {wid for wid in paperdoll_before.values() if wid > 0}
+        empty_dual_partners = {
+            primary
+            for primary, partner in ((11, 12), (12, 11), (13, 14), (14, 13))
+            if paperdoll_before.get(primary, 0) > 0 and paperdoll_before.get(partner, 0) == 0
+        }
+        empty_dual_item_ids = {paperdoll_before[sid] for sid in empty_dual_partners}
+
+        skipped_items: list[dict[str, Any]] = []
+        if explicit_ids:
+            candidate_ids = list(explicit_ids)
+        else:
+            empty_slot_set = set(empty_slots)
+            empty_slot_first: list[int] = []
+            other_candidates: list[int] = []
+            for entry in bag_equippable_items:
+                iid = int(entry.get("item_id", 0) or 0)
+                if iid <= 0:
+                    continue
+                if iid in skip_set:
+                    skipped_items.append({"item_id": iid, "reason": "proactively_skipped"})
+                    continue
+                if iid in worn_ids and iid not in empty_dual_item_ids:
+                    skipped_items.append({"item_id": iid, "reason": "already_worn"})
+                    continue
+                hint_slot = slot_hints.get(iid)
+                if hint_slot is not None and hint_slot in empty_slot_set:
+                    empty_slot_first.append(iid)
+                else:
+                    other_candidates.append(iid)
+
+            if auto_all:
+                candidate_ids = empty_slot_first + other_candidates
+            elif empty_slot_first:
+                candidate_ids = empty_slot_first
+            elif empty_slots:
+                candidate_ids = other_candidates
+            else:
+                candidate_ids = []
+
+        bag_summary = [
+            {
+                "bag": int(e.get("bag", 0)),
+                "slot": int(e.get("slot", 0)),
+                "item_id": int(e.get("item_id", 0)),
+                "locked": bool(e.get("locked", False)),
+            }
+            for e in bag_equippable_items
+        ]
+
+        if dry_run:
+            after_max_hp = _read_max_hp(read_state_fn)
+            return {
+                "ok": True,
+                "reason": "dry_run",
+                "dry_run": True,
+                "auto_all": bool(auto_all),
+                "requested_item_ids": explicit_ids,
+                "candidate_item_ids": list(candidate_ids),
+                "empty_slots": empty_slots,
+                "bag_equippable_items": bag_summary,
+                "equipped_items": [],
+                "skipped_items": skipped_items,
+                "paperdoll_before": paperdoll_before,
+                "paperdoll_after": dict(paperdoll_before),
+                "before_max_hp": before_max_hp,
+                "after_max_hp": after_max_hp,
+                "max_hp_delta": 0,
+                "mode": "builtin_addon",
+            }
+
+        if not candidate_ids:
+            after_max_hp = _read_max_hp(read_state_fn)
+            no_cand_reason = (
+                "no_empty_slots_use_auto_all_or_item_ids"
+                if (not explicit_ids and not auto_all and not empty_slots and bag_equippable_items)
+                else "no_equippable_items"
+            )
+            return {
+                "ok": True,
+                "reason": no_cand_reason,
+                "dry_run": False,
+                "auto_all": bool(auto_all),
+                "requested_item_ids": explicit_ids,
+                "candidate_item_ids": [],
+                "empty_slots": empty_slots,
+                "bag_equippable_items": bag_summary,
+                "equipped_items": [],
+                "skipped_items": skipped_items,
+                "paperdoll_before": paperdoll_before,
+                "paperdoll_after": dict(paperdoll_before),
+                "before_max_hp": before_max_hp,
+                "after_max_hp": after_max_hp,
+                "max_hp_delta": 0,
+                "mode": "builtin_addon",
+            }
+
+        equip_res = equip_newly_looted_items_builtin(
+            equip_probe,
+            candidate_ids,
+            click_raw_fn=click_raw_fn,
+            right_click_raw_fn=right_click_raw_fn,
+            toggle_char_fn=toggle_char_fn,
+            toggle_bag_fn=toggle_bag_fn,
+            read_state_fn=read_state_fn,
+            confirm_popup_fn=confirm_popup_fn,
+            close_ui_first=True,
+            escape_fn=escape_fn,
+            sleep_fn=sleep_fn,
+            settle_s=settle_s,
+            lock_retry_attempts=lock_retry_attempts,
+            item_slot_map=item_slot_map,
+            skip_item_ids=skip_item_ids,
+            convert_uiparent_to_screen=convert_uiparent_to_screen,
+            ui_width=ui_width,
+            ui_height=ui_height,
+            screen_width=screen_width,
+            screen_height=screen_height,
+            ui_size_fn=ui_size_fn,
+        )
+    finally:
+        if opened_char_outer:
+            toggle_char_fn()
+            _sleep(sleep_fn, settle_s)
+
+    after_max_hp = _read_max_hp(read_state_fn)
+    if after_max_hp is None:
+        after_max_hp = equip_res.get("after_max_hp")
+
+    combined_skipped = list(skipped_items) + list(equip_res.get("skipped_items") or [])
+    equipped_items = list(equip_res.get("equipped_items") or [])
+    ok = bool(equip_res.get("ok"))
+    reason = str(equip_res.get("reason", "equip_failed"))
+    if ok and not combined_skipped:
+        reason = "equipped_all_bag_items"
+    elif ok:
+        reason = "equipped_bag_items_with_skips"
+
+    return {
+        "ok": ok,
+        "reason": reason,
+        "dry_run": False,
+        "auto_all": bool(auto_all),
+        "requested_item_ids": explicit_ids,
+        "candidate_item_ids": list(candidate_ids),
+        "empty_slots": empty_slots,
+        "bag_equippable_items": bag_summary,
+        "equipped_items": equipped_items,
+        "skipped_items": combined_skipped,
+        "paperdoll_before": equip_res.get("paperdoll_before") or paperdoll_before,
+        "paperdoll_after": equip_res.get("paperdoll_after") or {},
+        "before_max_hp": before_max_hp,
+        "after_max_hp": after_max_hp,
+        "max_hp_delta": (
+            (after_max_hp - before_max_hp)
+            if (before_max_hp is not None and after_max_hp is not None)
+            else 0
+        ),
+        "equip": equip_res,
+        "mode": "builtin_addon",
+    }
+
+
 __all__ = [
+    "COMBAT_PAPERDOLL_SLOTS",
     "DUAL_SLOT_PARTNERS",
     "uiparent_to_screen_xy",
     "make_screen_click_adapter",
@@ -1675,4 +1964,5 @@ __all__ = [
     "batch_equip_items_builtin",
     "equip_newly_looted_items_builtin",
     "mail_equip_milestone_builtin",
+    "equip_bags_builtin",
 ]
