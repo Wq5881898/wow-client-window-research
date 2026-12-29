@@ -204,6 +204,24 @@ class WindowsInputBackend:
         self._d.type_text2(text, delay=delay, hwnd=hwnd)
 
 
+def has_active_or_pending_combat(state):
+    """True when player is alive and either in combat, under attack, or mid-cast on a live hostile target.
+
+    Prevents graceful `/stop` from aborting an opening Frostbolt cast right before the projectile
+    lands and aggros the mob (HR-005).
+    """
+    if not state or state.get('dead'):
+        return False
+    if state.get('combat') or state.get('target_attacking_player'):
+        return True
+    if (state.get('casting')
+            and state.get('target_exists')
+            and state.get('target_attackable')
+            and not state.get('target_dead')):
+        return True
+    return False
+
+
 class ControlServer:
     """Local HTTP control surface (/status, /run, /pause, /stop) compatible with existing watchers."""
 
@@ -405,15 +423,14 @@ class ClientRuntime:
 
     @property
     def running_for_combat(self):
-        """Stay True during graceful `/stop` while still in combat so current mob is finished cleanly.
+        """Stay True during graceful `/stop` while in combat OR mid-opener cast so current mob is finished cleanly.
 
         Only `/force_stop`, `/pause`, or death aborts an active fight mid-cast.
         """
         if self.command == 'run':
             return True
         if self.command == 'stop':
-            st = self.latest
-            return bool(st and st.get('combat') and not st.get('dead'))
+            return has_active_or_pending_combat(self.latest)
         return False
 
     @property

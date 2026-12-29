@@ -7,7 +7,7 @@ commands and zero dependency on `town.py` or live Win32 runtime I/O.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Callable, Iterable
 
 from .town_probes_client import (
@@ -846,9 +846,833 @@ def batch_equip_items_builtin(
     }
 
 
+DUAL_SLOT_PARTNERS: dict[int, int] = {11: 12, 12: 11, 13: 14, 14: 13}
+
+
+def build_milestone_mail_subject_filters(
+    level: int | None = None,
+    *,
+    subject_filter: str | Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    """Build strict inbox subject filter substrings for a milestone gear tier (HR-035).
+
+    When `subject_filter` is explicitly supplied, it overrides `--level` (a comma-
+    separated string is split into individual non-empty filter substrings).
+    When `level` is supplied (e.g. `30`), generates tier-specific terms matching
+    `Level 30 Armor` / `Level 30 Weapons` / `Lv30` / `30级` while NEVER matching
+    other milestone tiers such as Level 10/20/40/50.
+    """
+    if subject_filter is not None:
+        if isinstance(subject_filter, str):
+            terms = [part.strip() for part in subject_filter.split(",") if part.strip()]
+        else:
+            terms = [str(part).strip() for part in subject_filter if str(part).strip()]
+        return tuple(dict.fromkeys(terms))
+    if level is None:
+        return ()
+    lvl = int(level)
+    if lvl <= 0:
+        raise ValueError(f"level must be positive, got {level!r}")
+    return (
+        f"Level {lvl}",
+        f"level {lvl}",
+        f"Lv{lvl}",
+        f"Lv {lvl}",
+        f"lv{lvl}",
+        f"lv {lvl}",
+        f"{lvl}级",
+        f"{lvl} Armor",
+        f"{lvl} Weapons",
+    )
+
+
+def diff_equippable_bag_items(
+    before_items: Iterable[dict[str, Any]] | None,
+    after_items: Iterable[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Identify newly looted equippable bag items by comparing pre/post snapshots.
+
+    Pairs exact `(bag, slot, item_id)` entries first and subtracts remaining
+    pre-existing `item_id` multiplicities so duplicate items (such as two
+    identical rings) are preserved accurately while pre-existing bag gear is
+    never re-equipped.
+    """
+    before_list = [dict(it) for it in (before_items or ()) if int(it.get("item_id", 0) or 0) > 0]
+    after_list = [dict(it) for it in (after_items or ()) if int(it.get("item_id", 0) or 0) > 0]
+
+    before_exact: Counter[tuple[int, int, int]] = Counter(
+        (int(it.get("bag", 0)), int(it.get("slot", 0)), int(it["item_id"]))
+        for it in before_list
+    )
+    unmatched_after: list[dict[str, Any]] = []
+    for it in after_list:
+        key = (int(it.get("bag", 0)), int(it.get("slot", 0)), int(it["item_id"]))
+        if before_exact[key] > 0:
+            before_exact[key] -= 1
+        else:
+            unmatched_after.append(it)
+
+    remaining_before_ids: Counter[int] = Counter()
+    for (_bag, _slot, iid), cnt in before_exact.items():
+        if cnt > 0:
+            remaining_before_ids[iid] += cnt
+
+    delta: list[dict[str, Any]] = []
+    for it in unmatched_after:
+        iid = int(it["item_id"])
+        if remaining_before_ids[iid] > 0:
+            remaining_before_ids[iid] -= 1
+        else:
+            delta.append(it)
+
+    delta.sort(key=lambda it: (int(it.get("bag", 0)), int(it.get("slot", 0)), int(it["item_id"])))
+    return delta
+
+
+def _read_max_hp(read_state_fn: Callable[[], dict[str, Any]] | None) -> int | None:
+    if read_state_fn is None:
+        return None
+    st = read_state_fn() or {}
+    raw = st.get("max_health")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
+        return int(raw)
+    return None
+
+
+def _open_char_frame_for_snapshot(
+    equip_probe: BuiltinEquipProbe,
+    *,
+    toggle_char_fn: Callable[[], Any],
+    sleep_fn: Callable[[float], Any] | None,
+    settle_s: float,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Ensure `CharacterFrame` is open so `WowProbeTown.lua` emits kinds 12/13/14."""
+    status = equip_probe.read_status()
+    if status is not None and status.get("char_shown"):
+        return False, status
+    toggle_char_fn()
+    _sleep(sleep_fn, settle_s)
+    status = equip_probe.read_status()
+    return True, status
+
+
+def equip_newly_looted_items_builtin(
+    equip_probe: BuiltinEquipProbe,
+    looted_items: Iterable[dict[str, Any] | int],
+    *,
+    click_raw_fn: Callable[[tuple[int, int], str], Any],
+    right_click_raw_fn: Callable[[tuple[int, int], int], Any],
+    toggle_char_fn: Callable[[], Any],
+    toggle_bag_fn: Callable[[int], Any],
+    read_state_fn: Callable[[], dict[str, Any]] | None = None,
+    confirm_popup_fn: Callable[[tuple[int, int]], Any] | None = None,
+    close_ui_first: bool = True,
+    escape_fn: Callable[[], Any] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+    settle_s: float = 0.25,
+    lock_retry_attempts: int = 3,
+    item_slot_map: dict[int, int] | None = None,
+    skip_item_ids: Iterable[int] | None = None,
+    convert_uiparent_to_screen: bool | None = None,
+    ui_width: float | None = None,
+    ui_height: float | None = None,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+    ui_size_fn: Callable[[], tuple[float, float] | dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """Zero-chat incremental equip flow with dual-slot (ring/trinket) recovery and fault isolation.
+
+    - Handles single-slot armor, dual rings (`11`/`12`), dual trinkets (`13`/`14`),
+      and main-hand/off-hand/wand (`16`/`17`/`18`) via `batch_equip_items_builtin`.
+    - When right-clicking two rings or two trinkets causes the second item to displace
+      the first from slot `11`/`13`, automatically runs a Pass-2 explicit slot equip
+      into partner slot `12`/`14` (and does the same for duplicate identical item IDs).
+    - Class-incompatible items (e.g. Leather/Mail on a Mage) or single-item equip
+      failures are recorded in `skipped_items` without blocking remaining gear.
+    """
+    before_max_hp = _read_max_hp(read_state_fn)
+    skip_set = {int(iid) for iid in (skip_item_ids or ()) if int(iid) > 0}
+    slot_hints = {int(k): int(v) for k, v in (item_slot_map or {}).items()}
+
+    raw_ids: list[int] = []
+    for entry in looted_items:
+        iid = int(entry) if isinstance(entry, int) else int(entry.get("item_id", 0) or 0)
+        if iid > 0:
+            raw_ids.append(iid)
+
+    skipped_items: list[dict[str, Any]] = []
+    candidates: list[int] = []
+    for iid in raw_ids:
+        if iid in skip_set:
+            skipped_items.append({"item_id": iid, "reason": "proactively_skipped"})
+        else:
+            candidates.append(iid)
+
+    if not candidates:
+        after_max_hp = _read_max_hp(read_state_fn)
+        return {
+            "ok": True,
+            "reason": "no_equippable_items",
+            "looted_items": list(raw_ids),
+            "equipped_items": [],
+            "skipped_items": skipped_items,
+            "paperdoll_before": {},
+            "paperdoll_after": {},
+            "before_max_hp": before_max_hp,
+            "after_max_hp": after_max_hp,
+            "max_hp_delta": (
+                (after_max_hp - before_max_hp)
+                if (before_max_hp is not None and after_max_hp is not None)
+                else 0
+            ),
+            "passes": [],
+            "mode": "builtin_addon",
+        }
+
+    # Build Pass-1 plan (deduplicating identical item IDs into deferred_duplicates
+    # so Pass 2 can place the second copy cleanly into its dual partner slot 12/14).
+    pass1_plan: list[tuple[int, int | None]] = []
+    deferred_duplicates: list[int] = []
+    seen_pass1: Counter[int] = Counter()
+    for iid in candidates:
+        seen_pass1[iid] += 1
+        hint_slot = slot_hints.get(iid)
+        if hint_slot is not None:
+            if seen_pass1[iid] == 1:
+                pass1_plan.append((iid, hint_slot))
+            elif hint_slot in DUAL_SLOT_PARTNERS:
+                pass1_plan.append((iid, DUAL_SLOT_PARTNERS[hint_slot]))
+            else:
+                deferred_duplicates.append(iid)
+        elif seen_pass1[iid] == 1:
+            pass1_plan.append((iid, None))
+        else:
+            deferred_duplicates.append(iid)
+
+    common_kwargs = dict(
+        click_raw_fn=click_raw_fn,
+        right_click_raw_fn=right_click_raw_fn,
+        toggle_char_fn=toggle_char_fn,
+        toggle_bag_fn=toggle_bag_fn,
+        confirm_popup_fn=confirm_popup_fn,
+        close_ui_first=close_ui_first,
+        escape_fn=escape_fn,
+        sleep_fn=sleep_fn,
+        settle_s=settle_s,
+        lock_retry_attempts=lock_retry_attempts,
+        convert_uiparent_to_screen=convert_uiparent_to_screen,
+        ui_width=ui_width,
+        ui_height=ui_height,
+        screen_width=screen_width,
+        screen_height=screen_height,
+        ui_size_fn=ui_size_fn,
+    )
+
+    opened_char_outer = False
+    passes: list[dict[str, Any]] = []
+    paperdoll_before: dict[int, int] = {}
+    paperdoll_after: dict[int, int] = {}
+    aborted_reason: str | None = None
+
+    try:
+        status = equip_probe.read_status()
+        if _is_unsafe_ui(status):
+            if close_ui_first and escape_fn is not None:
+                escape_fn()
+                _sleep(sleep_fn, settle_s)
+                status = equip_probe.read_status()
+            if _is_unsafe_ui(status):
+                aborted_reason = "unsafe_ui_open"
+
+        if aborted_reason is None:
+            if status is None or not status.get("char_shown"):
+                toggle_char_fn()
+                opened_char_outer = True
+                _sleep(sleep_fn, settle_s)
+                status = equip_probe.read_status()
+                if _is_unsafe_ui(status):
+                    aborted_reason = "unsafe_ui_open"
+                elif status is None or not status.get("char_shown"):
+                    aborted_reason = "char_frame_not_open"
+
+        if aborted_reason is not None:
+            after_max_hp = _read_max_hp(read_state_fn)
+            return {
+                "ok": False,
+                "reason": aborted_reason,
+                "looted_items": list(raw_ids),
+                "equipped_items": [],
+                "skipped_items": skipped_items,
+                "paperdoll_before": {},
+                "paperdoll_after": {},
+                "before_max_hp": before_max_hp,
+                "after_max_hp": after_max_hp,
+                "max_hp_delta": 0,
+                "passes": passes,
+                "mode": "builtin_addon",
+            }
+
+        paperdoll_before = _extract_worn_map(equip_probe.read_paperdoll())
+        pass1_res = batch_equip_items_builtin(equip_probe, pass1_plan, **common_kwargs)
+        passes.append(pass1_res)
+
+        if pass1_res.get("reason") in ("unsafe_ui_open", "char_frame_not_open"):
+            aborted_reason = str(pass1_res["reason"])
+        else:
+            worn_mid = _extract_worn_map(equip_probe.read_paperdoll())
+            candidate_set = set(candidates)
+            newly_filled_slots: set[int] = {
+                sid
+                for sid, wid in worn_mid.items()
+                if wid in candidate_set and wid != paperdoll_before.get(sid)
+            }
+
+            # Pass 2A: Place deferred identical copies (e.g. second copy of same ring/trinket)
+            # into the partner dual slot (11->12, 13->14).
+            dup_plan: list[tuple[int, int | None]] = []
+            reserved_partner_slots: set[int] = set()
+            for dup_id in deferred_duplicates:
+                placed_slot = next(
+                    (
+                        sid
+                        for sid in (11, 13, 12, 14)
+                        if worn_mid.get(sid) == dup_id
+                        and DUAL_SLOT_PARTNERS[sid] not in newly_filled_slots
+                        and DUAL_SLOT_PARTNERS[sid] not in reserved_partner_slots
+                    ),
+                    None,
+                )
+                if placed_slot is not None:
+                    partner = DUAL_SLOT_PARTNERS[placed_slot]
+                    reserved_partner_slots.add(partner)
+                    dup_plan.append((dup_id, partner))
+                else:
+                    dup_plan.append((dup_id, None))
+
+            if dup_plan:
+                dup_res = batch_equip_items_builtin(equip_probe, dup_plan, **common_kwargs)
+                passes.append(dup_res)
+                worn_mid = _extract_worn_map(equip_probe.read_paperdoll())
+                newly_filled_slots = {
+                    sid
+                    for sid, wid in worn_mid.items()
+                    if wid in candidate_set and wid != paperdoll_before.get(sid)
+                }
+
+            # Pass 2B: Recover distinct dual-slot items displaced in Pass 1
+            # (e.g. Ring B overwrote Ring A in slot 11 while slot 12 still holds old ring).
+            open_dual_partners = [
+                partner
+                for primary, partner in ((11, 12), (13, 14))
+                if primary in newly_filled_slots and partner not in newly_filled_slots
+            ]
+            unverified_auto = [
+                iid
+                for iid, tslot in pass1_res.get("unverified", ())
+                if tslot is None
+            ]
+            if open_dual_partners and unverified_auto:
+                cur_bag_ids = {
+                    int(e["item_id"])
+                    for e in (equip_probe.read_equippable_bag_items() or ())
+                    if int(e.get("item_id", 0) or 0) > 0
+                }
+                remaining_partners = list(open_dual_partners)
+                for unv_id in unverified_auto:
+                    if not remaining_partners or unv_id not in cur_bag_ids:
+                        continue
+                    for partner_slot in list(remaining_partners):
+                        rec_res = batch_equip_items_builtin(
+                            equip_probe,
+                            [(unv_id, partner_slot)],
+                            **common_kwargs,
+                        )
+                        passes.append(rec_res)
+                        if rec_res.get("equipped"):
+                            remaining_partners.remove(partner_slot)
+                            break
+
+            paperdoll_after = _extract_worn_map(equip_probe.read_paperdoll())
+    finally:
+        if opened_char_outer:
+            toggle_char_fn()
+            _sleep(sleep_fn, settle_s)
+
+    after_max_hp = _read_max_hp(read_state_fn)
+    if aborted_reason is not None:
+        return {
+            "ok": False,
+            "reason": aborted_reason,
+            "looted_items": list(raw_ids),
+            "equipped_items": [],
+            "skipped_items": skipped_items,
+            "paperdoll_before": paperdoll_before,
+            "paperdoll_after": paperdoll_after,
+            "before_max_hp": before_max_hp,
+            "after_max_hp": after_max_hp,
+            "max_hp_delta": (
+                (after_max_hp - before_max_hp)
+                if (before_max_hp is not None and after_max_hp is not None)
+                else 0
+            ),
+            "passes": passes,
+            "mode": "builtin_addon",
+        }
+
+    # Match every candidate against final verified paperdoll slots 1..19.
+    equipped_items: list[dict[str, Any]] = []
+    claimed_slots: set[int] = set()
+    missing_ids = {iid for iid, _s in passes[0].get("missing", ())} if passes else set()
+
+    # Prefer slots that changed during this equip flow first, then already-worn matches.
+    changed_slots = [
+        sid
+        for sid in sorted(paperdoll_after)
+        if paperdoll_after.get(sid, 0) > 0
+        and paperdoll_after.get(sid) != paperdoll_before.get(sid)
+    ]
+    unchanged_slots = [
+        sid
+        for sid in sorted(paperdoll_after)
+        if paperdoll_after.get(sid, 0) > 0 and sid not in changed_slots
+    ]
+    ordered_slots = changed_slots + unchanged_slots
+
+    for iid in candidates:
+        matched_slot = next(
+            (
+                sid
+                for sid in ordered_slots
+                if sid not in claimed_slots and paperdoll_after.get(sid) == iid
+            ),
+            None,
+        )
+        if matched_slot is not None:
+            claimed_slots.add(matched_slot)
+            equipped_items.append(
+                {
+                    "item_id": iid,
+                    "slot_id": matched_slot,
+                    "widget_name": PAPERDOLL_SLOT_WIDGETS.get(
+                        matched_slot, f"PaperDollSlot{matched_slot}"
+                    ),
+                }
+            )
+        else:
+            reason_tag = (
+                "missing_from_bags"
+                if iid in missing_ids
+                else "equip_unverified_or_class_incompatible"
+            )
+            skipped_items.append({"item_id": iid, "reason": reason_tag})
+
+    ok = len(equipped_items) > 0
+    if ok and not skipped_items:
+        reason = "equipped_all_looted_items"
+    elif ok:
+        reason = "equipped_with_skipped_items"
+    else:
+        reason = "no_looted_items_equipped"
+
+    return {
+        "ok": ok,
+        "reason": reason,
+        "looted_items": list(raw_ids),
+        "equipped_items": equipped_items,
+        "skipped_items": skipped_items,
+        "paperdoll_before": paperdoll_before,
+        "paperdoll_after": paperdoll_after,
+        "before_max_hp": before_max_hp,
+        "after_max_hp": after_max_hp,
+        "max_hp_delta": (
+            (after_max_hp - before_max_hp)
+            if (before_max_hp is not None and after_max_hp is not None)
+            else 0
+        ),
+        "passes": passes,
+        "mode": "builtin_addon",
+    }
+
+
+def mail_equip_milestone_builtin(
+    mailbox_probe: BuiltinMailboxProbe,
+    equip_probe: BuiltinEquipProbe,
+    *,
+    open_mailbox_fn: Callable[[], dict[str, Any] | bool] | None = None,
+    click_raw_fn: Callable[[tuple[int, int], str], Any],
+    right_click_raw_fn: Callable[[tuple[int, int], int], Any],
+    read_state_fn: Callable[[], dict[str, Any]],
+    toggle_char_fn: Callable[[], Any],
+    toggle_bag_fn: Callable[[int], Any],
+    level: int | None = None,
+    subject_filter: str | Iterable[str] | None = None,
+    dry_run_audit: bool = False,
+    confirm_popup_fn: Callable[[tuple[int, int]], Any] | None = None,
+    escape_fn: Callable[[], Any] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+    max_mail_passes: int = 5,
+    settle_s: float = 0.25,
+    attach_settle_s: float = 0.30,
+    page_settle_s: float = 0.35,
+    open_mail_poll_attempts: int = 6,
+    open_mail_poll_interval_s: float = 0.15,
+    lock_retry_attempts: int = 3,
+    item_slot_map: dict[int, int] | None = None,
+    skip_item_ids: Iterable[int] | None = None,
+    convert_uiparent_to_screen: bool | None = None,
+    ui_width: float | None = None,
+    ui_height: float | None = None,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+    ui_size_fn: Callable[[], tuple[float, float] | dict[str, Any] | None] | None = None,
+) -> dict[str, Any]:
+    """End-to-end zero-chat milestone mailbox loot + incremental auto-equip workflow (HR-035).
+
+    Flow:
+      1. Snapshot pre-loot equippable bag items via `BuiltinEquipProbe` (unless `dry_run_audit`).
+      2. Open mailbox (`open_mailbox_fn`), read visible inbox rows via `BuiltinMailboxProbe`,
+         and classify rows matching `level` / `subject_filter` vs ignored rows (e.g. Lv40/50).
+      3. In `dry_run_audit=True`: close MailFrame, snapshot paperdoll + equippable bags,
+         and return without looting or equipping.
+      4. In live mode: refuse unfiltered looting (requires `level` or `subject_filter`),
+         loot strictly matching mails via `loot_mailbox_attachments_builtin`, close MailFrame,
+         snapshot post-loot equippable bag items, compute incremental delta, and equip via
+         `equip_newly_looted_items_builtin`.
+    """
+    filters = build_milestone_mail_subject_filters(level, subject_filter=subject_filter)
+    before_max_hp = _read_max_hp(read_state_fn)
+
+    # Step 1: Pre-loot bag snapshot (while MailFrame is closed) so we know exact delta.
+    bag_items_before: list[dict[str, Any]] = []
+    paperdoll_before_loot: dict[int, int] = {}
+    if not dry_run_audit:
+        opened_pre, pre_status = _open_char_frame_for_snapshot(
+            equip_probe,
+            toggle_char_fn=toggle_char_fn,
+            sleep_fn=sleep_fn,
+            settle_s=settle_s,
+        )
+        try:
+            if pre_status is not None and pre_status.get("char_shown"):
+                paperdoll_before_loot = _extract_worn_map(equip_probe.read_paperdoll())
+                bag_items_before = equip_probe.read_equippable_bag_items() or []
+        finally:
+            if opened_pre:
+                toggle_char_fn()
+                _sleep(sleep_fn, settle_s)
+
+    # Step 2: Open mailbox if opener callback supplied.
+    mailbox_open_res: Any = None
+    if open_mailbox_fn is not None:
+        mailbox_open_res = open_mailbox_fn()
+        open_ok = (
+            bool(mailbox_open_res.get("ok", False))
+            if isinstance(mailbox_open_res, dict)
+            else bool(mailbox_open_res)
+        )
+        if not open_ok:
+            return {
+                "ok": False,
+                "reason": (
+                    str(mailbox_open_res.get("reason", "mailbox_open_failed"))
+                    if isinstance(mailbox_open_res, dict)
+                    else "mailbox_open_failed"
+                ),
+                "level": level,
+                "filters": filters,
+                "dry_run_audit": dry_run_audit,
+                "mailbox_open": mailbox_open_res,
+                "inbox_rows": [],
+                "matched_rows": [],
+                "ignored_rows": [],
+                "loot": None,
+                "looted_items": [],
+                "equipped_items": [],
+                "skipped_items": [],
+                "before_max_hp": before_max_hp,
+                "after_max_hp": _read_max_hp(read_state_fn),
+                "mode": "builtin_addon",
+            }
+
+    # Step 3: Audit inbox rows via BuiltinMailboxProbe.
+    mail_status = mailbox_probe.read_status()
+    if mail_status is None or not mail_status.get("mail_open"):
+        return {
+            "ok": False,
+            "reason": "mail_not_open",
+            "level": level,
+            "filters": filters,
+            "dry_run_audit": dry_run_audit,
+            "mailbox_open": mailbox_open_res,
+            "inbox_rows": [],
+            "matched_rows": [],
+            "ignored_rows": [],
+            "loot": None,
+            "looted_items": [],
+            "equipped_items": [],
+            "skipped_items": [],
+            "before_max_hp": before_max_hp,
+            "after_max_hp": _read_max_hp(read_state_fn),
+            "mode": "builtin_addon",
+        }
+
+    rows = mailbox_probe.read_visible_rows(mail_status) or []
+    matched = (
+        BuiltinMailboxProbe.find_matching_rows(rows, subject_filter=filters)
+        if filters
+        else []
+    )
+    matched_ids = {int(r.get("mail_idx", 0)) for r in matched}
+    inbox_summary = [
+        {
+            "mail_idx": int(r.get("mail_idx", 0)),
+            "row_idx": int(r.get("row_idx", 0)),
+            "subject": str(r.get("subject") or ""),
+            "has_item": int(r.get("has_item", 0) or 0),
+            "cod": int(r.get("cod", 0) or 0),
+            "matched": int(r.get("mail_idx", 0)) in matched_ids,
+        }
+        for r in rows
+    ]
+    matched_summary = [r for r in inbox_summary if r["matched"]]
+    ignored_summary = [r for r in inbox_summary if not r["matched"]]
+
+    def _close_mail_frame() -> None:
+        close_xy = _xy(mail_status.get("close_xy"))
+        closed = False
+        if _is_valid_xy(close_xy):
+            eff_click = click_raw_fn
+            if _should_convert_uiparent(convert_uiparent_to_screen, ui_width, ui_height, ui_size_fn=ui_size_fn):
+                eff_click = make_screen_click_adapter(
+                    click_raw_fn,
+                    ui_width=ui_width,
+                    ui_height=ui_height,
+                    ui_size_fn=ui_size_fn,
+                    screen_width=screen_width,
+                    screen_height=screen_height,
+                )
+            closed = _click_succeeded(eff_click(close_xy, "InboxCloseButton"))
+        if not closed and escape_fn is not None:
+            escape_fn()
+        _sleep(sleep_fn, settle_s)
+
+    if dry_run_audit:
+        _close_mail_frame()
+        opened_aud, aud_status = _open_char_frame_for_snapshot(
+            equip_probe,
+            toggle_char_fn=toggle_char_fn,
+            sleep_fn=sleep_fn,
+            settle_s=settle_s,
+        )
+        audit_paperdoll: dict[int, int] = {}
+        audit_bags: list[dict[str, Any]] = []
+        try:
+            if aud_status is not None and aud_status.get("char_shown"):
+                audit_paperdoll = _extract_worn_map(equip_probe.read_paperdoll())
+                audit_bags = equip_probe.read_equippable_bag_items() or []
+        finally:
+            if opened_aud:
+                toggle_char_fn()
+                _sleep(sleep_fn, settle_s)
+        return {
+            "ok": True,
+            "reason": "dry_run_audit",
+            "level": level,
+            "filters": filters,
+            "dry_run_audit": True,
+            "mailbox_open": mailbox_open_res,
+            "inbox_rows": inbox_summary,
+            "matched_rows": matched_summary,
+            "ignored_rows": ignored_summary,
+            "loot": None,
+            "looted_items": [],
+            "equipped_items": [],
+            "skipped_items": [],
+            "bag_equippable_items": audit_bags,
+            "paperdoll_before": audit_paperdoll,
+            "paperdoll_after": audit_paperdoll,
+            "before_max_hp": before_max_hp,
+            "after_max_hp": _read_max_hp(read_state_fn),
+            "max_hp_delta": 0,
+            "mode": "builtin_addon",
+        }
+
+    if not filters:
+        _close_mail_frame()
+        return {
+            "ok": False,
+            "reason": "missing_level_or_subject_filter",
+            "level": level,
+            "filters": filters,
+            "dry_run_audit": False,
+            "mailbox_open": mailbox_open_res,
+            "inbox_rows": inbox_summary,
+            "matched_rows": [],
+            "ignored_rows": ignored_summary,
+            "loot": None,
+            "looted_items": [],
+            "equipped_items": [],
+            "skipped_items": [],
+            "before_max_hp": before_max_hp,
+            "after_max_hp": _read_max_hp(read_state_fn),
+            "max_hp_delta": 0,
+            "mode": "builtin_addon",
+        }
+
+    # Step 4: Loot strictly matching mails (NEVER opens non-matching Lv40/50 rows).
+    loot_res = loot_mailbox_attachments_builtin(
+        mailbox_probe,
+        click_raw_fn=click_raw_fn,
+        read_state_fn=read_state_fn,
+        subject_filter=filters,
+        close_mail_after=True,
+        escape_fn=escape_fn,
+        max_passes=max_mail_passes,
+        sleep_fn=sleep_fn,
+        attach_settle_s=attach_settle_s,
+        page_settle_s=page_settle_s,
+        open_mail_poll_attempts=open_mail_poll_attempts,
+        open_mail_poll_interval_s=open_mail_poll_interval_s,
+        convert_uiparent_to_screen=convert_uiparent_to_screen,
+        ui_width=ui_width,
+        ui_height=ui_height,
+        screen_width=screen_width,
+        screen_height=screen_height,
+    )
+
+    if not loot_res.get("ok") and int(loot_res.get("items_looted", 0) or 0) <= 0:
+        return {
+            "ok": False,
+            "reason": str(loot_res.get("reason", "no_mail_items_looted")),
+            "level": level,
+            "filters": filters,
+            "dry_run_audit": False,
+            "mailbox_open": mailbox_open_res,
+            "inbox_rows": inbox_summary,
+            "matched_rows": matched_summary,
+            "ignored_rows": ignored_summary,
+            "loot": loot_res,
+            "looted_items": [],
+            "equipped_items": [],
+            "skipped_items": [],
+            "paperdoll_before": paperdoll_before_loot,
+            "paperdoll_after": paperdoll_before_loot,
+            "before_max_hp": before_max_hp,
+            "after_max_hp": _read_max_hp(read_state_fn),
+            "max_hp_delta": 0,
+            "mode": "builtin_addon",
+        }
+
+    # Step 5: Post-loot bag snapshot & incremental delta identification.
+    opened_post, post_status = _open_char_frame_for_snapshot(
+        equip_probe,
+        toggle_char_fn=toggle_char_fn,
+        sleep_fn=sleep_fn,
+        settle_s=settle_s,
+    )
+    bag_items_after: list[dict[str, Any]] = []
+    try:
+        if post_status is not None and post_status.get("char_shown"):
+            bag_items_after = equip_probe.read_equippable_bag_items() or []
+        delta_items = diff_equippable_bag_items(bag_items_before, bag_items_after)
+
+        if not delta_items:
+            after_max_hp = _read_max_hp(read_state_fn)
+            return {
+                "ok": True,
+                "reason": "looted_no_equippable_delta",
+                "level": level,
+                "filters": filters,
+                "dry_run_audit": False,
+                "mailbox_open": mailbox_open_res,
+                "inbox_rows": inbox_summary,
+                "matched_rows": matched_summary,
+                "ignored_rows": ignored_summary,
+                "loot": loot_res,
+                "looted_items": [],
+                "equipped_items": [],
+                "skipped_items": [],
+                "paperdoll_before": paperdoll_before_loot,
+                "paperdoll_after": paperdoll_before_loot,
+                "before_max_hp": before_max_hp,
+                "after_max_hp": after_max_hp,
+                "max_hp_delta": (
+                    (after_max_hp - before_max_hp)
+                    if (before_max_hp is not None and after_max_hp is not None)
+                    else 0
+                ),
+                "mode": "builtin_addon",
+            }
+
+        # Step 6: Equip newly looted items (CharacterFrame is already open so no extra toggle).
+        equip_res = equip_newly_looted_items_builtin(
+            equip_probe,
+            delta_items,
+            click_raw_fn=click_raw_fn,
+            right_click_raw_fn=right_click_raw_fn,
+            toggle_char_fn=toggle_char_fn,
+            toggle_bag_fn=toggle_bag_fn,
+            read_state_fn=read_state_fn,
+            confirm_popup_fn=confirm_popup_fn,
+            close_ui_first=True,
+            escape_fn=escape_fn,
+            sleep_fn=sleep_fn,
+            settle_s=settle_s,
+            lock_retry_attempts=lock_retry_attempts,
+            item_slot_map=item_slot_map,
+            skip_item_ids=skip_item_ids,
+            convert_uiparent_to_screen=convert_uiparent_to_screen,
+            ui_width=ui_width,
+            ui_height=ui_height,
+            screen_width=screen_width,
+            screen_height=screen_height,
+            ui_size_fn=ui_size_fn,
+        )
+    finally:
+        if opened_post:
+            toggle_char_fn()
+            _sleep(sleep_fn, settle_s)
+
+    after_max_hp = _read_max_hp(read_state_fn)
+    if after_max_hp is None:
+        after_max_hp = equip_res.get("after_max_hp")
+
+    return {
+        "ok": bool(equip_res.get("ok")),
+        "reason": str(equip_res.get("reason", "equip_failed")),
+        "level": level,
+        "filters": filters,
+        "dry_run_audit": False,
+        "mailbox_open": mailbox_open_res,
+        "inbox_rows": inbox_summary,
+        "matched_rows": matched_summary,
+        "ignored_rows": ignored_summary,
+        "loot": loot_res,
+        "looted_items": list(equip_res.get("looted_items") or []),
+        "equipped_items": list(equip_res.get("equipped_items") or []),
+        "skipped_items": list(equip_res.get("skipped_items") or []),
+        "paperdoll_before": equip_res.get("paperdoll_before") or paperdoll_before_loot,
+        "paperdoll_after": equip_res.get("paperdoll_after") or {},
+        "before_max_hp": before_max_hp,
+        "after_max_hp": after_max_hp,
+        "max_hp_delta": (
+            (after_max_hp - before_max_hp)
+            if (before_max_hp is not None and after_max_hp is not None)
+            else 0
+        ),
+        "equip": equip_res,
+        "mode": "builtin_addon",
+    }
+
+
 __all__ = [
+    "DUAL_SLOT_PARTNERS",
     "uiparent_to_screen_xy",
     "make_screen_click_adapter",
+    "build_milestone_mail_subject_filters",
+    "diff_equippable_bag_items",
     "loot_mailbox_attachments_builtin",
     "batch_equip_items_builtin",
+    "equip_newly_looted_items_builtin",
+    "mail_equip_milestone_builtin",
 ]

@@ -66,6 +66,7 @@ from .constants import (
     WETLANDS_XY_RATIO,
     HASH_ZONE_ALTERAC_MOUNTAINS,
     HASH_ZONE_WESTERN_PLAGUELANDS,
+    ZONE_WORLD_MAP_BOUNDS,
     parse_key_spec,
     world_to_zone_norm,
     yards_to_norm_radius,
@@ -194,10 +195,13 @@ from .town import (
     bind_hearthstone_at_innkeeper,
     get_flight_master_profile,
     get_innkeeper_profile,
+    get_mailbox_profile,
     list_flight_master_profiles,
     list_innkeeper_profiles,
+    list_mailbox_profiles,
     plan_wpl_to_chillwind_vendor_route,
     repair_and_audit_at_merchant,
+    run_mailbox_equip_zero_chat,
     train_at_mage_trainer,
     IRONFORGE_TRAINER, IRONFORGE_REPAIR_MERCHANT,
     unlock_flight_master,
@@ -1800,6 +1804,219 @@ def cmd_sell_junk(args):
         return 0 if rec and rec['result'] in ok_results else 1
 
 
+def _walk_to_mailbox_if_needed(rt, spec, *, walk_timeout=90.0):
+    """Walk to `spec.stand_world_xy` when further than 3.5 yd away.
+
+    If standing inside Goldshire Lion's Pride Inn, first exits via the verified
+    indoor doorway/staircase route before approaching the front-door mailbox.
+    Uses `Detour3DNavigator` when available, executed via `walk_route_guarded`.
+    """
+    cur = rt.wait_ready()
+    zone_hash = spec.zone_hash or cur.get('zone_hash')
+    if not zone_hash or zone_hash not in ZONE_WORLD_MAP_BOUNDS:
+        return dict(ok=True, result='skipped_unknown_zone_bounds', dist_yd=None)
+    if spec.zone_hash and cur.get('zone_hash') != spec.zone_hash:
+        return dict(
+            ok=False,
+            result='wrong_zone_for_mailbox',
+            expected_zone_hash=spec.zone_hash,
+            actual_zone_hash=cur.get('zone_hash'),
+        )
+
+    cur_w = zone_norm_to_world(*xy(cur), zone_hash)
+    dist_yd = math.dist(cur_w, spec.stand_world_xy)
+    if dist_yd <= 3.5:
+        return dict(ok=True, result='already_near_mailbox', dist_yd=round(dist_yd, 2))
+
+    bounds_fn = (
+        elwynn_open_road_bounds
+        if zone_hash == HASH_ZONE_ELWYNN_FOREST
+        else (lambda s, _zh=zone_hash: s.get('zone_hash') == _zh)
+    )
+    xy_ratio = zone_xy_ratio(zone_hash)
+    inn_exit_rec = None
+
+    # Inside Goldshire Lion's Pride Inn (ground floor lobby, hearthstone spawn ~0.6578, or upstairs trainer) -> exit door first!
+    if (
+        spec.key == 'goldshire'
+        and zone_hash == HASH_ZONE_ELWYNN_FOREST
+        and 0.4322 <= cur['pos_x'] <= 0.4398
+        and 0.6565 <= cur['pos_y'] <= 0.6650
+    ):
+        if cur['pos_y'] > 0.6610:
+            exit_route = GOLDSHIRE_INN_TRAINER_TO_ROAD[:12]
+            inn_trim = True
+        else:
+            # 3D-Detour verified Lion's Pride Inn ground-floor doorway exit -> front porch -> mailbox.
+            # NEVER trim_start past the doorway (0.43270, 0.65977) -> (0.43216, 0.65953), or the player
+            # walks straight into the north-west interior wall!
+            door_chain = (
+                (0.43270, 0.65977),
+                (0.43216, 0.65953),
+                (0.43154, 0.65758),
+                (0.43008, 0.65667),
+                (0.42899, 0.65600),
+            )
+            exit_route = ((0.4348, 0.6598),) + door_chain if cur['pos_x'] > 0.4345 else door_chain
+            inn_trim = False
+        inn_exit_rec = walk_route_guarded(
+            rt,
+            exit_route,
+            cast_armor=False,
+            arrival_radius=0.00042,
+            max_step_s=0.42,
+            detour_strafe=False,
+            trim_start=inn_trim,
+            timeout=min(float(walk_timeout), 60.0),
+            in_bounds=bounds_fn,
+            xy_ratio=xy_ratio,
+        )
+        if inn_exit_rec.get('result') != 'completed':
+            return dict(
+                ok=False,
+                result='inn_exit_' + str(inn_exit_rec.get('result')),
+                inn_exit=inn_exit_rec,
+            )
+        cur = inn_exit_rec.get('final') or rt.wait_ready()
+        cur_w = zone_norm_to_world(*xy(cur), zone_hash)
+        dist_yd = math.dist(cur_w, spec.stand_world_xy)
+        if dist_yd <= 3.5:
+            return dict(
+                ok=True,
+                result='reached_after_inn_exit',
+                dist_yd=round(dist_yd, 2),
+                inn_exit=inn_exit_rec,
+            )
+
+    stand_norm = world_to_zone_norm(spec.stand_world_xy[0], spec.stand_world_xy[1], zone_hash)
+    waypoints = (stand_norm,)
+    nav3d = None
+    nav_plan = None
+    try:
+        from .nav3d import Detour3DNavigator
+        cand_nav = Detour3DNavigator()
+        if cand_nav.available():
+            nav3d = cand_nav
+            nav_plan = cand_nav.plan_path_norm(xy(cur), stand_norm, zone_hash)
+            if nav_plan.get('ok') and nav_plan.get('waypoints_norm'):
+                waypoints = tuple(nav_plan['waypoints_norm']) + (stand_norm,)
+    except Exception:
+        nav3d = None
+
+    walk_rec = walk_route_guarded(
+        rt,
+        waypoints,
+        cast_armor=False,
+        arrival_radius=yards_to_norm_radius(1.8, zone_hash),
+        max_step_s=0.55,
+        detour_strafe=False,
+        trim_start=True,
+        timeout=float(walk_timeout),
+        in_bounds=bounds_fn,
+        xy_ratio=xy_ratio,
+        nav3d=nav3d,
+    )
+    after_st = walk_rec.get('final') or rt.wait_ready()
+    after_w = zone_norm_to_world(*xy(after_st), zone_hash)
+    after_dist = math.dist(after_w, spec.stand_world_xy)
+    ok = walk_rec.get('result') == 'completed' or after_dist <= 3.5
+    return dict(
+        ok=ok,
+        result='completed' if ok else ('walk_' + str(walk_rec.get('result'))),
+        dist_before_yd=round(dist_yd, 2),
+        dist_after_yd=round(after_dist, 2),
+        inn_exit=inn_exit_rec,
+        nav3d_used=bool(nav_plan and nav_plan.get('ok')),
+        walk=walk_rec,
+    )
+
+
+def cmd_mail_equip(args):
+    """Canonical zero-chat milestone mailbox loot + auto-equip subcommand (HR-035)."""
+    spec = get_mailbox_profile(args.mailbox)
+    zone_hash = spec.zone_hash or None
+    bounds_fn = (
+        elwynn_open_road_bounds
+        if zone_hash == HASH_ZONE_ELWYNN_FOREST
+        else ((lambda s, _zh=zone_hash: s.get('zone_hash') == _zh) if zone_hash else None)
+    )
+    stand_norm = (
+        world_to_zone_norm(spec.stand_world_xy[0], spec.stand_world_xy[1], zone_hash)
+        if zone_hash and zone_hash in ZONE_WORLD_MAP_BOUNDS
+        else None
+    )
+    xy_ratio = zone_xy_ratio(zone_hash) if zone_hash and zone_hash in ZONE_WORLD_MAP_BOUNDS else None
+    heading_fn = (
+        (lambda s: heading_to(xy(s), stand_norm, xy_ratio=xy_ratio) if xy_ratio else heading_to(xy(s), stand_norm))
+        if stand_norm is not None
+        else None
+    )
+
+    with ClientRuntime.live(
+        run_prefix='mail_equip_' + spec.key,
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(
+            ok=False,
+            result='init',
+            mailbox=spec.key,
+            level=args.level,
+            subject_filter=args.subject_filter,
+            dry_run_audit=bool(args.dry_run_audit),
+            walk_to_mailbox=None,
+            looted_items=[],
+            equipped_items=[],
+            skipped_items=[],
+            before_max_hp=None,
+            after_max_hp=None,
+            last_mail_level_saved=False,
+        )
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+
+            walk_ok = True
+            if bool(getattr(args, 'walk_to_mailbox', True)):
+                walk_rec = _walk_to_mailbox_if_needed(
+                    rt,
+                    spec,
+                    walk_timeout=float(getattr(args, 'walk_timeout', 90.0)),
+                )
+                rec['walk_to_mailbox'] = walk_rec
+                walk_ok = bool(walk_rec.get('ok'))
+                if not walk_ok:
+                    rec['result'] = str(walk_rec.get('result', 'walk_to_mailbox_failed'))
+                    rt.report['mail_equip'] = rec
+
+            if walk_ok:
+                me_res = run_mailbox_equip_zero_chat(
+                    rt,
+                    spec=spec,
+                    level=args.level,
+                    subject_filter=args.subject_filter,
+                    dry_run_audit=bool(args.dry_run_audit),
+                    budget_s=float(getattr(args, 'budget', 75.0)),
+                )
+                rec.update(me_res)
+                rec['result'] = str(me_res.get('reason', 'mail_equip_done'))
+                rt.report['mail_equip'] = rec
+                rt.io.capture(rt.telemetry.capture, 'mail_equip_final.png')
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec.get('ok') else 1
+
+
 def _digit_vk(digit):
     if digit is None:
         return None
@@ -3033,6 +3250,50 @@ def build_parser():
     p_town.add_argument('--max-trains', type=int, default=10)
     p_town.add_argument('--ironforge', action='store_true', help='Train at Juli in the Hall of Mysteries')
     p_town.set_defaults(func=cmd_town)
+
+    p_mail = sub.add_parser(
+        'mail-equip',
+        help='Zero-chat milestone mailbox loot & incremental auto-equip (HR-035)',
+    )
+    p_mail.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_mail.add_argument(
+        '--mailbox',
+        choices=list_mailbox_profiles(),
+        default='goldshire',
+        help='Registered mailbox profile key (default: goldshire)',
+    )
+    p_mail.add_argument(
+        '--level',
+        type=int,
+        default=None,
+        help='Milestone level tier to loot (e.g. 10/20/30/40/50); strictly ignores other tiers',
+    )
+    p_mail.add_argument(
+        '--subject-filter',
+        default=None,
+        help='Optional subject substring filter override (comma-separated)',
+    )
+    p_mail.add_argument(
+        '--walk-to-mailbox',
+        dest='walk_to_mailbox',
+        action='store_true',
+        default=True,
+        help='Walk to mailbox stand_world_xy when > 3.5 yd away (default: enabled)',
+    )
+    p_mail.add_argument(
+        '--no-walk-to-mailbox',
+        dest='walk_to_mailbox',
+        action='store_false',
+        help='Skip walking to mailbox before interacting',
+    )
+    p_mail.add_argument(
+        '--dry-run-audit',
+        action='store_true',
+        help='Only open mailbox & inspect inbox rows + bag/paperdoll without looting or equipping',
+    )
+    p_mail.add_argument('--walk-timeout', type=float, default=90.0)
+    p_mail.add_argument('--budget', type=float, default=75.0)
+    p_mail.set_defaults(func=cmd_mail_equip)
 
     p_bind = sub.add_parser('bind-hearthstone', help='Bind Hearthstone at a registered innkeeper profile')
     p_bind.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

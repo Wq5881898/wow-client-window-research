@@ -17,6 +17,7 @@ from .constants import (
     CHORD_FRIENDLY_NAMEPLATES,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_DUSTWALLOW,
+    HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_IRONFORGE,
     HASH_ZONE_STORMWIND,
     HASH_ZONE_STRANGLETHORN,
@@ -27,6 +28,7 @@ from .constants import (
     UI_BASE_HEIGHT,
     UI_BASE_WIDTH_16_9,
     VK_B,
+    VK_C,
     VK_ESCAPE,
     VK_RETURN,
     VK_SHIFT,
@@ -4224,6 +4226,15 @@ class MailboxSpec:
 
 
 MAILBOX_PROFILES = {
+    'goldshire': MailboxSpec(
+        key='goldshire',
+        world_xy=(-9456.0, 45.8),
+        stand_world_xy=(-9457.95, 46.46),
+        zone_hash=HASH_ZONE_ELWYNN_FOREST,
+        scan_points=((960, 480), (960, 440), (920, 460), (1000, 460), (960, 520), (880, 480), (1040, 480)),
+        max_interact_yd=MAILBOX_INTERACT_MAX_YD,
+        description="Goldshire Lion's Pride Inn front door mailbox",
+    ),
     'stormwind_mage_quarter': MailboxSpec(
         key='stormwind_mage_quarter',
         world_xy=(-9003.50, 860.55),
@@ -4631,7 +4642,6 @@ def interact_with_mailbox(
                     tolerance=min(0.06, float(face_tolerance)),
                     lease_type=lease_type,
                     clock=runtime.clock,
-                    sleep=runtime.sleep,
                 )
             state = _read_advancing(runtime)
         facing_report = dict(
@@ -5010,6 +5020,243 @@ def loot_mail_and_equip_items(
         equip=equip_res,
         elapsed_s=round(runtime.clock() - started, 2),
     )
+
+
+def _click_raw_ui_widget_zero_chat(runtime, raw_xy, widget_name, *, button='left', budget=4.0):
+    """Click a `WowProbeTown.lua` raw UI coordinate zero-chat via relative cursor servo.
+
+    Tries `click_named_button(..., coord_space='raw')` when `widget_name` looks like a
+    real WoW frame name; falls back to coordinate-gated `aim_and_click` with
+    `raw_cursor_near_point` when clicking bag slots (right-click) or child textures.
+    """
+    rx, ry = float(raw_xy[0]), float(raw_xy[1])
+    if rx <= 0.0 and ry <= 0.0:
+        return dict(ok=False, reason='invalid_raw_xy')
+    wname = str(widget_name or '')
+    is_real_widget = bool(
+        wname
+        and not wname.startswith('Bag')
+        and not wname.startswith('PaperDollSlot')
+    )
+    if button == 'left' and is_real_widget:
+        res = click_named_button(
+            runtime,
+            (rx, ry),
+            wname,
+            button='left',
+            coord_space='raw',
+            budget=min(float(budget), 3.2),
+            tolerance=5.0,
+        )
+        if res.get('ok'):
+            return res
+        st = res.get('state') or {}
+        if st.get('dead') or st.get('combat'):
+            return res
+    click_res = aim_and_click(
+        (rx, ry),
+        read=lambda: _read_advancing(runtime),
+        move_rel=runtime.move_mouse_rel,
+        click=lambda: runtime.click_mouse(button, hold_s=0.06),
+        active=_active_ui(runtime),
+        focus_check=raw_cursor_near_point((rx, ry), 6.0),
+        tolerance=6.0,
+        max_steps=36,
+        budget=float(budget),
+        strip_nudge=_strip_nudge(runtime),
+        clock=runtime.clock,
+        sleep=runtime.sleep,
+    )
+    return dict(
+        ok=bool(click_res.ok),
+        reason=click_res.reason,
+        widget_name=wname,
+        target_raw=[rx, ry],
+        steps=click_res.steps,
+        clicked=click_res.clicked,
+        state=click_res.state,
+    )
+
+
+def run_mailbox_equip_zero_chat(
+    runtime,
+    *,
+    mailbox='goldshire',
+    spec=None,
+    level=None,
+    subject_filter=None,
+    dry_run_audit=False,
+    item_slot_map=None,
+    skip_item_ids=None,
+    max_mail_passes=5,
+    budget_s=75.0,
+    baseline_store_path=None,
+    persist_mail_level=True,
+    lease_type=TimedKey,
+):
+    """Canonical zero-chat milestone mailbox loot + incremental auto-equip workflow (HR-035).
+
+    Strictly zero chat typing (100% compatible with `WOWCLIENT_NO_CHAT_TYPING=1`):
+    reuses `interact_with_mailbox`, `BuiltinMailboxProbe`, `loot_mailbox_attachments_builtin`,
+    `BuiltinEquipProbe`, `batch_equip_items_builtin`, and `mail_equip_milestone_builtin`.
+    On live success (non-dry-run with `level` specified), persists `last_mail_level` to
+    `.cache/wowclient/char_baselines.json` keyed by normalized `player_guid`.
+    """
+    from .field_session import DEFAULT_CHAR_BASELINES_PATH, save_char_mail_level
+    from .town_zero_chat_ops import mail_equip_milestone_builtin
+
+    runtime.phase('town_mail_equip')
+    started = runtime.clock()
+    deadline = started + float(budget_s)
+
+    if spec is None:
+        spec = get_mailbox_profile(mailbox)
+
+    mb_scanner, mailbox_probe = make_builtin_mailbox_probe(runtime)
+    eq_scanner, equip_probe = make_builtin_equip_probe(runtime)
+
+    bag_bar_cache = {}
+
+    def _read_state():
+        return _read_advancing(runtime)
+
+    def _toggle_char():
+        _tap_key_unoccluded(runtime, VK_C)
+        runtime.sleep(0.35)
+
+    def _toggle_bag(bag_idx):
+        b = int(bag_idx)
+        if not bag_bar_cache:
+            try:
+                setup_res = eq_scanner.setup()
+                if setup_res.get('ok'):
+                    coords = eq_scanner.read_bag_bar_coords()
+                    if isinstance(coords, dict):
+                        bag_bar_cache.update(coords)
+            except Exception:
+                pass
+        if b in bag_bar_cache and bag_bar_cache[b] != (0, 0):
+            res = _toggle_bag_via_bar(
+                runtime,
+                b,
+                bag_bar_cache,
+                budget=min(4.0, max(0.8, deadline - runtime.clock())),
+            )
+            if res.get('ok'):
+                return res
+        if b == 0:
+            _tap_key_unoccluded(runtime, VK_B)
+            runtime.sleep(0.28)
+            return dict(ok=True, reason='vk_b_fallback', bag=0)
+        return dict(ok=False, reason='bag_bar_coord_unavailable', bag=b)
+
+    def _click_raw(raw_xy, widget_name):
+        return _click_raw_ui_widget_zero_chat(
+            runtime,
+            raw_xy,
+            widget_name,
+            button='left',
+            budget=min(4.0, max(0.8, deadline - runtime.clock())),
+        )
+
+    def _right_click_raw(raw_xy, _item_id):
+        return _click_raw_ui_widget_zero_chat(
+            runtime,
+            raw_xy,
+            '',
+            button='right',
+            budget=min(4.0, max(0.8, deadline - runtime.clock())),
+        )
+
+    def _escape():
+        _tap_key_unoccluded(runtime, VK_ESCAPE)
+        runtime.sleep(0.25)
+
+    zone_hash = spec.zone_hash or None
+    world_xy_fn = None
+    stand_norm_xy = None
+    xy_ratio = 1.0
+    if zone_hash and zone_hash in ZONE_WORLD_MAP_BOUNDS:
+        world_xy_fn = lambda s, _zh=zone_hash: zone_norm_to_world(*xy(s), _zh)
+        stand_norm_xy = world_to_zone_norm(spec.stand_world_xy[0], spec.stand_world_xy[1], zone_hash)
+        xy_ratio = zone_xy_ratio(zone_hash)
+
+    def _verify_mail_open(_state):
+        try:
+            mb_scanner.setup()
+        except Exception:
+            pass
+        st = mailbox_probe.read_status(timeout_s=2.0)
+        if st is not None and st.get('mail_open'):
+            return dict(ok=True, reason='mail_open_verified', mail_status=st)
+        return dict(ok=False, reason='mail_not_open', mail_status=st)
+
+    def _open_mailbox():
+        try:
+            mb_scanner.setup()
+        except Exception:
+            pass
+        pre = mailbox_probe.read_status(timeout_s=0.6)
+        if pre is not None and pre.get('mail_open'):
+            return dict(ok=True, reason='mail_already_open', mail_status=pre)
+        return interact_with_mailbox(
+            runtime,
+            spec=spec,
+            world_xy_fn=world_xy_fn,
+            stand_norm_xy=stand_norm_xy,
+            xy_ratio=xy_ratio,
+            zone_hash=zone_hash,
+            close_backpack_after_click=True,
+            verify_open_fn=_verify_mail_open,
+            budget_s=min(28.0, max(8.0, deadline - runtime.clock())),
+            lease_type=lease_type,
+        )
+
+    res = mail_equip_milestone_builtin(
+        mailbox_probe,
+        equip_probe,
+        open_mailbox_fn=_open_mailbox,
+        click_raw_fn=_click_raw,
+        right_click_raw_fn=_right_click_raw,
+        read_state_fn=_read_state,
+        toggle_char_fn=_toggle_char,
+        toggle_bag_fn=_toggle_bag,
+        level=level,
+        subject_filter=subject_filter,
+        dry_run_audit=bool(dry_run_audit),
+        escape_fn=_escape,
+        sleep_fn=runtime.sleep,
+        max_mail_passes=max_mail_passes,
+        item_slot_map=item_slot_map,
+        skip_item_ids=skip_item_ids,
+    )
+
+    final_state = _read_advancing(runtime)
+    eff_store = (
+        baseline_store_path
+        if baseline_store_path is not None
+        else (
+            DEFAULT_CHAR_BASELINES_PATH
+            if getattr(runtime, 'allow_live_window_ops', False) is True
+            else None
+        )
+    )
+    persisted = False
+    if (
+        persist_mail_level
+        and not dry_run_audit
+        and res.get('ok')
+        and level is not None
+        and eff_store is not None
+    ):
+        eff_guid = final_state.get('player_guid') or getattr(runtime, 'expected_player_guid', None)
+        persisted = bool(save_char_mail_level(eff_guid, int(level), baseline_store_path=eff_store))
+
+    res['mailbox'] = spec.key
+    res['last_mail_level_saved'] = persisted
+    res['elapsed_s'] = round(runtime.clock() - started, 2)
+    res['final'] = final_state
+    return res
 
 
 def free_bag_slot_destroy_grey(

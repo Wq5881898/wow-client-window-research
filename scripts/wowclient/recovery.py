@@ -3107,6 +3107,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
                   recently_killed_guids=None,
                   nav3d=None, retreat_goal_world=None,
                   escape_paths=None,
+                  guard_on_stop=False,
                   poll_s=0.10, lease_type=TimedKey):
     """Active wilderness guardian: never leave the character idle and undefended.
 
@@ -3115,6 +3116,9 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
     to hotkey Frost Nova + escape only on multi-add / <30% HP / high-level mob),
     loots on kill, rests back to healthy, and resumes guarding. Responds to HTTP
     `POST /logout` or `duration_s` expiry with ambush-guarded `logout_via_menu`.
+    When `guard_on_stop=True` (entered via `ensure_safe_finish(..., after='guard')`
+    after a graceful `/stop`), remains on active defensive counterattack standby
+    until `duration_s` elapses, `/logout`, `/force_stop`, or handoff.
     """
     if action_bar is not None:
         bar = action_bar
@@ -3128,7 +3132,17 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
     deadline = (started + duration_s) if duration_s is not None else None
     rec = dict(result='running', ambushes=[], gains=[], armor=None, logout=None)
 
-    state = runtime.wait_ready(allow_ui_open=True, running=lambda: not runtime.handed_off and runtime.command != 'stop')
+    def guard_active():
+        if runtime.handed_off or runtime.command == 'force_stop':
+            return False
+        if not guard_on_stop and runtime.command == 'stop':
+            return False
+        return True
+
+    def combat_active():
+        return not runtime.handed_off and runtime.command != 'force_stop'
+
+    state = runtime.wait_ready(allow_ui_open=True, running=guard_active)
     if state['dead']:
         rec.update(result='player_dead', final=state)
         return rec
@@ -3138,7 +3152,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
             state,
             read=runtime.read,
             send=runtime.send_key,
-            allowed=lambda s: runtime.running and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
+            allowed=lambda s: guard_active() and not s['dead'] and not s['combat'] and not s['chat_open'] and not s['game_menu'],
             action_bar=bar,
             clock=runtime.clock,
             sleep=runtime.sleep,
@@ -3150,13 +3164,13 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
     while True:
         if deadline is not None and runtime.clock() >= deadline:
             break
-        if runtime.command == 'logout':
+        if runtime.command in ('logout', 'force_stop') or runtime.handed_off:
             break
         state = _read_fresh_for_safety(
             runtime,
             allow_ui_open=True,
             timeout=2.0,
-            active_fn=lambda: not runtime.handed_off and runtime.command != 'stop',
+            active_fn=combat_active,
         )
         if state['dead']:
             rec.update(result='player_dead', final=state)
@@ -3179,7 +3193,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
                 nav3d=nav3d,
                 retreat_goal_world=retreat_goal_world,
                 escape_paths=escape_paths,
-                active_fn=lambda: not runtime.handed_off and runtime.command != 'stop',
+                active_fn=combat_active,
                 lease_type=lease_type,
             )
             rec['ambushes'].extend(fought)
@@ -3188,7 +3202,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
                 if item.get('xp_gain', 0) > 0:
                     entry = dict(xp=item['xp_gain'], at_mono=runtime.clock(), origin=item.get('origin'))
                     guid = state.get('attacker_guid')
-                    if enable_loot and guid and not state['combat'] and not state['dead'] and runtime.command != 'stop':
+                    if enable_loot and guid and not state['combat'] and not state['dead'] and guard_active():
                         loot_rec = loot_corpse_by_guid(runtime, guid, auto_loot=auto_loot)
                         entry['loot'] = loot_rec.get('result')
                         state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5)
@@ -3196,7 +3210,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
             if state['dead']:
                 rec.update(result='player_dead', final=state)
                 return rec
-            if not state['combat'] and runtime.command == 'run':
+            if not state['combat'] and (runtime.command == 'run' or guard_on_stop):
                 state = rest_until_ready(
                     runtime,
                     min_hp_pct=95,
@@ -3210,7 +3224,7 @@ def guard_standby(runtime, *, duration_s=None, action_bar=None,
 
         ambush.observe_clear(state)
         runtime.persist()
-        if runtime.command == 'stop':
+        if not guard_active():
             rec.update(result='stopped_by_command', final=state)
             return rec
         runtime.sleep(poll_s)
@@ -3283,12 +3297,17 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
     def is_drain_active():
         return not runtime.handed_off and runtime.command != 'force_stop'
 
+    from .owner import has_active_or_pending_combat
+
     if runtime.handed_off or runtime.command == 'force_stop':
         rec['result'] = 'skipped_stopped_or_handed_off'
         return rec
     if runtime.command == 'stop':
         latest_chk = runtime.latest
-        if not (latest_chk and not latest_chk.get('dead') and latest_chk.get('combat')):
+        # HR-005: NEVER skip safety drain/guard on graceful `/stop` when:
+        #   1) in combat, under attack, or mid-opener cast (`casting=True` on live hostile target), OR
+        #   2) caller requested `after == 'guard'` (post-stop counterattack defense must stay live!).
+        if after != 'guard' and not has_active_or_pending_combat(latest_chk):
             rec['result'] = 'skipped_stopped_or_handed_off'
             return rec
 
@@ -3504,16 +3523,36 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
             return cur_state, 'stopped_during_combat_drain'
         return cur_state, 'combat_unresolved_timeout'
 
+    # Step 0.5 (HR-005): If an opening cast/projectile is in flight (`casting=True` on a live hostile
+    # target or `target_attacking_player`), wait up to 3.2s for projectile impact so we never exit
+    # right before the Frostbolt lands and aggros the mob!
+    if (not state['combat'] and not state['dead']
+            and is_drain_active()
+            and has_active_or_pending_combat(state)):
+        pull_grace_end = runtime.clock() + 3.2
+        init_hp = int(state.get('health', 0) or 0)
+        while is_drain_active() and runtime.clock() < pull_grace_end:
+            runtime.sleep(0.15)
+            try:
+                state = _read_fresh_for_safety(runtime, allow_ui_open=True, timeout=1.5, active_fn=is_drain_active)
+            except (RuntimeError, ValueError):
+                break
+            if state['dead']:
+                rec.update(result='player_dead', final=state)
+                return rec
+            if state['combat'] or int(state.get('health', 0) or 0) < init_hp:
+                break
+
     # Step 1 (ALWAYS): never exit while alive in combat — actively drain until out of combat or dead!
     if state['combat']:
         state, status = drain_until_safe(state)
         if status != 'cleared':
             rec.update(result=status, final=state)
             return rec
-        if runtime.command == 'stop':
+        if runtime.command == 'stop' and after != 'guard':
             rec.update(result='stopped_after_combat_drain', final=state)
             return rec
-    elif runtime.command == 'stop':
+    elif runtime.command == 'stop' and after != 'guard':
         rec.update(result='skipped_stopped_or_handed_off', final=state)
         return rec
 
@@ -3721,6 +3760,7 @@ def ensure_safe_finish(runtime, *, after='logout', selection_reference=None,
             nav3d=nav3d,
             retreat_goal_world=retreat_goal_world,
             escape_paths=escape_paths,
+            guard_on_stop=(runtime.command == 'stop'),
             lease_type=lease_type,
         )
         rec['result'] = rec['guard']['result']

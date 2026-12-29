@@ -216,10 +216,12 @@ from .field_session import (
     _find_graveyard_exit_3d_path,
     is_safe_live_exit_path,
     load_char_baseline,
+    load_char_mail_level,
     plan_entry_path_transit,
     plan_reverse_entry_return_route,
     plan_wpl_54_56_new2_return_to_chillwind,
     save_char_baseline,
+    save_char_mail_level,
 )
 from . import parity_gate
 from .parity_gate import (
@@ -656,7 +658,9 @@ __all__ = [
     '_find_graveyard_exit_3d_path',
     'is_safe_live_exit_path',
     'load_char_baseline',
+    'load_char_mail_level',
     'save_char_baseline',
+    'save_char_mail_level',
     'parity_gate',
     'COASTAL_WATER_PROFILES',
     'is_coastal_water_profile',

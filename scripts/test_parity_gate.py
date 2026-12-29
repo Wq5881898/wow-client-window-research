@@ -2744,5 +2744,121 @@ class TestSTVDarkshireRebelNesingwaryRoutes(unittest.TestCase):
         self.assertIn((VK_D, True), sent)
 
 
+class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
+    """HR-035: last_mail_level persistence in char_baselines.json & parity_gate warning."""
+
+    def test_last_mail_level_persistence_preserves_baseline_and_blocks_mock_guids(self):
+        import tempfile
+        from pathlib import Path
+        from wowclient.field_session import (
+            load_char_baseline,
+            load_char_mail_level,
+            save_char_baseline,
+            save_char_mail_level,
+        )
+
+        guid = '0x0000000000000077'
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / 'char_baselines.json'
+            self.assertIsNone(load_char_mail_level(guid, baseline_store_path=store))
+
+            # Persist baseline_max_health first, then last_mail_level -> both preserved!
+            self.assertTrue(save_char_baseline(guid, 680, baseline_store_path=store, updated_at=100.0))
+            self.assertTrue(save_char_mail_level(guid, 30, baseline_store_path=store, updated_at=120.0))
+            self.assertEqual(load_char_baseline(guid, baseline_store_path=store), 680)
+            self.assertEqual(load_char_mail_level(guid, baseline_store_path=store), 30)
+
+            # Updating baseline_max_health later MUST NOT erase last_mail_level!
+            self.assertTrue(save_char_baseline(guid, 860, baseline_store_path=store, updated_at=200.0))
+            self.assertEqual(load_char_baseline(guid, baseline_store_path=store), 860)
+            self.assertEqual(load_char_mail_level(guid, baseline_store_path=store), 30)
+
+            # Reject mock / invalid GUIDs to prevent polluting char_baselines.json.
+            for bad_guid in (None, False, 0, '0', '0x0', '0x0000000000000000', '<MagicMock id="1">'):
+                self.assertFalse(save_char_mail_level(bad_guid, 30, baseline_store_path=store))
+
+    def test_validate_live_character_parity_emits_milestone_mail_unclaimed_lv30_and_clears_after_claim(self):
+        import tempfile
+        from pathlib import Path
+        from wowclient.field_session import save_char_mail_level
+        from wowclient.parity_gate import validate_live_character_parity
+
+        guid = '0x0000000000000030'
+        base_state = {
+            'player_guid': guid,
+            'level': 32,
+            'max_health': 720,
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': True,
+            'extra_buff_telemetry': True,
+            'has_unspent_talents': False,
+            'known_spells': (7302, 1459, 1463, 12472),
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / 'char_baselines.json'
+
+            # 1) No persisted last_mail_level at Lv32 -> non-blocking warning milestone_mail_unclaimed_lv30!
+            res_unclaimed = validate_live_character_parity(
+                base_state,
+                profile_name='stv-32-34',
+                expected_max_health=720,
+                baseline_store_path=store,
+            )
+            self.assertTrue(res_unclaimed['ok'], 'HR-035 mail warning must not hard-block emergency rescue')
+            warn_codes = [w['code'] for w in res_unclaimed['warnings']]
+            self.assertIn('milestone_mail_unclaimed_lv30', warn_codes)
+            self.assertEqual(res_unclaimed['checks']['milestone_mail']['status'], 'warning')
+            self.assertEqual(res_unclaimed['checks']['milestone_mail']['due_milestone'], 30)
+            self.assertEqual(res_unclaimed['checks']['milestone_mail']['last_mail_level'], 0)
+
+            # 2) Persisted last_mail_level=20 (< 30) still warns milestone_mail_unclaimed_lv30!
+            self.assertTrue(save_char_mail_level(guid, 20, baseline_store_path=store))
+            res_lv20 = validate_live_character_parity(
+                base_state,
+                profile_name='stv-32-34',
+                expected_max_health=720,
+                baseline_store_path=store,
+            )
+            self.assertTrue(res_lv20['ok'])
+            self.assertIn('milestone_mail_unclaimed_lv30', [w['code'] for w in res_lv20['warnings']])
+            self.assertEqual(res_lv20['checks']['milestone_mail']['last_mail_level'], 20)
+
+            # 3) After claiming Lv30 gear mail -> warning clears cleanly!
+            self.assertTrue(save_char_mail_level(guid, 30, baseline_store_path=store))
+            res_claimed = validate_live_character_parity(
+                base_state,
+                profile_name='stv-32-34',
+                expected_max_health=720,
+                baseline_store_path=store,
+            )
+            self.assertTrue(res_claimed['ok'])
+            self.assertEqual(res_claimed['warnings'], [])
+            self.assertEqual(res_claimed['checks']['milestone_mail']['status'], 'ok')
+            self.assertEqual(res_claimed['checks']['milestone_mail']['last_mail_level'], 30)
+
+            # 4) Upon reaching Lv40 with last_mail_level=30 -> warns milestone_mail_unclaimed_lv40!
+            lv40_state = dict(base_state, level=40)
+            res_lv40 = validate_live_character_parity(
+                lv40_state,
+                profile_name='tanaris-40-43',
+                expected_max_health=720,
+                baseline_store_path=store,
+            )
+            self.assertTrue(res_lv40['ok'])
+            self.assertIn('milestone_mail_unclaimed_lv40', [w['code'] for w in res_lv40['warnings']])
+
+            # 5) Below Lv10 -> skipped with zero warnings!
+            lv9_state = dict(base_state, level=9)
+            res_lv9 = validate_live_character_parity(
+                lv9_state,
+                expected_max_health=720,
+                baseline_store_path=store,
+            )
+            self.assertTrue(res_lv9['ok'])
+            self.assertEqual(res_lv9['checks']['milestone_mail']['status'], 'skipped')
+            self.assertEqual(res_lv9['checks']['milestone_mail']['reason'], 'below_level_10')
+
+
 if __name__ == '__main__':
     unittest.main()

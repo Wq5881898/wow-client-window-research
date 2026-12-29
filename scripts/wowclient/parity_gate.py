@@ -356,6 +356,8 @@ def validate_field_session_parity(
 
 HR028_LIVE_MAX_HEALTH_DROP_RATIO = 0.18
 HR028_LIVE_WARN_HEALTH_DROP_RATIO = 0.10
+HR035_MAIL_MILESTONE_LEVELS = (10, 20, 30, 40, 50)
+_DEFAULT_BASELINE_STORE = object()
 
 # Core Mage buff & survival spell families (base + higher ranks)
 CORE_ARMOR_SPELL_IDS = frozenset({
@@ -382,6 +384,8 @@ def validate_live_character_parity(
     profile_name: str | None = None,
     expected_max_health: int | float | None = None,
     action_bar: Any = None,
+    last_mail_level: int | None = None,
+    baseline_store_path: Any = _DEFAULT_BASELINE_STORE,
 ) -> dict[str, Any]:
     """Pure live-character parity audit against the Probehuman operational baseline.
 
@@ -396,6 +400,10 @@ def validate_live_character_parity(
       (e) Core Mage buffs / survival spells learned (Frost/Ice/Mage Armor at Lv1+,
           Arcane Intellect/Brilliance at Lv4+, Mana Shield `1463` at Lv20+ when full
           spellbook telemetry is available rather than the 15-bit `spell_bits` subset).
+      (f) Iron Law #2: Live learned milestone spells vs resolved ActionBarConfig alignment.
+      (g) HR-035 milestone gear mail check: when `level >= 10` and persisted
+          `last_mail_level < (level // 10) * 10` (capped at Lv50), emits explicit
+          non-blocking warning `milestone_mail_unclaimed_lvXX`.
 
     Returns ``{ok, profile, level, warnings, errors, checks}``.
     """
@@ -667,6 +675,76 @@ def validate_live_character_parity(
             reason=('no_action_bar' if action_bar is None else 'spell_telemetry_unavailable'),
         )
 
+    # (g) HR-035 Milestone Gear Mail Check (Lv10/20/30/40/50)
+    if level >= 10:
+        due_milestone = min((level // 10) * 10, max(HR035_MAIL_MILESTONE_LEVELS))
+        from .field_session import (
+            DEFAULT_CHAR_BASELINES_PATH,
+            _normalize_player_guid,
+            load_char_mail_level,
+        )
+        norm_guid = _normalize_player_guid(st.get('player_guid'))
+        eff_store = (
+            DEFAULT_CHAR_BASELINES_PATH
+            if baseline_store_path is _DEFAULT_BASELINE_STORE
+            else baseline_store_path
+        )
+        eff_mail_level: int | None = None
+        if last_mail_level is not None and not isinstance(last_mail_level, bool):
+            try:
+                eff_mail_level = max(0, int(last_mail_level))
+            except (TypeError, ValueError):
+                eff_mail_level = 0
+        elif norm_guid is not None and eff_store is not None:
+            loaded_mail = load_char_mail_level(norm_guid, baseline_store_path=eff_store)
+            eff_mail_level = int(loaded_mail) if loaded_mail is not None else 0
+
+        if eff_mail_level is None:
+            checks['milestone_mail'] = dict(
+                ok=True,
+                status='skipped',
+                due_milestone=due_milestone,
+                reason=('baseline_store_disabled' if norm_guid is not None else 'no_player_guid_or_mail_state'),
+            )
+        elif eff_mail_level < due_milestone:
+            warn_code = f'milestone_mail_unclaimed_lv{due_milestone}'
+            checks['milestone_mail'] = dict(
+                ok=True,
+                status='warning',
+                code=warn_code,
+                due_milestone=due_milestone,
+                last_mail_level=eff_mail_level,
+                player_guid=norm_guid,
+            )
+            warnings.append(dict(
+                code=warn_code,
+                rule='HR-035',
+                level=level,
+                due_milestone=due_milestone,
+                last_mail_level=eff_mail_level,
+                player_guid=norm_guid,
+                message=(
+                    f'HR-035 warning: Lv{level} character has unclaimed Lv{due_milestone} '
+                    f'milestone gear mail (last_mail_level={eff_mail_level} < {due_milestone}; '
+                    f'run `python scripts/wow_cli.py mail-equip --enter-first --mailbox goldshire '
+                    f'--level {due_milestone}`)'
+                ),
+            ))
+        else:
+            checks['milestone_mail'] = dict(
+                ok=True,
+                status='ok',
+                due_milestone=due_milestone,
+                last_mail_level=eff_mail_level,
+                player_guid=norm_guid,
+            )
+    else:
+        checks['milestone_mail'] = dict(
+            ok=True,
+            status='skipped',
+            reason='below_level_10',
+        )
+
     return dict(
         ok=(len(errors) == 0),
         profile=profile_name,
@@ -683,6 +761,7 @@ __all__ = [
     'CORE_ARMOR_SPELL_IDS',
     'HR028_LIVE_MAX_HEALTH_DROP_RATIO',
     'HR028_LIVE_WARN_HEALTH_DROP_RATIO',
+    'HR035_MAIL_MILESTONE_LEVELS',
     'MANA_SHIELD_SPELL_IDS',
     'is_coastal_water_profile',
     'is_lv20_plus_profile',

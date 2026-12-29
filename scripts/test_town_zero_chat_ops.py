@@ -1898,5 +1898,522 @@ class ZeroChatInteractWithTargetNpcTests(unittest.TestCase):
         self.assertEqual(clicks, ["left"])
 
 
+class TestHR035GoldshireMailboxAndMailEquipZeroChat(unittest.TestCase):
+    """HR-035: Goldshire mailbox registration, mail-equip CLI, strict level filter, and dual-slot equip."""
+
+    def test_goldshire_mailbox_profile_and_hub_registration(self):
+        from wowclient.constants import HASH_ZONE_ELWYNN_FOREST
+        from wowclient.town import MAILBOX_PROFILES, get_mailbox_profile, list_mailbox_profiles
+        from wowclient.town_registry import get_town_hub
+
+        self.assertIn("goldshire", MAILBOX_PROFILES)
+        self.assertIn("goldshire", list_mailbox_profiles())
+        spec = get_mailbox_profile("goldshire")
+        self.assertEqual(spec.key, "goldshire")
+        self.assertEqual(spec.world_xy, (-9456.0, 45.8))
+        self.assertEqual(spec.stand_world_xy, (-9457.95, 46.46))
+        self.assertEqual(spec.zone_hash, HASH_ZONE_ELWYNN_FOREST)
+        self.assertEqual(
+            spec.scan_points,
+            ((960, 480), (960, 440), (920, 460), (1000, 460), (960, 520), (880, 480), (1040, 480)),
+        )
+        self.assertTrue(all(sy <= 600 for _sx, sy in spec.scan_points))
+        self.assertIn("Goldshire Lion's Pride Inn front door mailbox", spec.description)
+        self.assertEqual(get_town_hub("goldshire").mailbox_key, "goldshire")
+
+    def test_mail_equip_cli_parser_defaults_and_flags(self):
+        from wowclient.cli import build_parser, cmd_mail_equip
+
+        parser = build_parser()
+        args = parser.parse_args(["mail-equip", "--enter-first", "--mailbox", "goldshire", "--level", "30"])
+        self.assertIs(args.func, cmd_mail_equip)
+        self.assertTrue(args.enter_first)
+        self.assertEqual(args.mailbox, "goldshire")
+        self.assertEqual(args.level, 30)
+        self.assertIsNone(args.subject_filter)
+        self.assertTrue(args.walk_to_mailbox)
+        self.assertFalse(args.dry_run_audit)
+
+        args2 = parser.parse_args([
+            "mail-equip",
+            "--mailbox", "stormwind_mage_quarter",
+            "--subject-filter", "Level 30 Armor,Level 30 Weapons",
+            "--no-walk-to-mailbox",
+            "--dry-run-audit",
+        ])
+        self.assertEqual(args2.mailbox, "stormwind_mage_quarter")
+        self.assertEqual(args2.subject_filter, "Level 30 Armor,Level 30 Weapons")
+        self.assertFalse(args2.walk_to_mailbox)
+        self.assertTrue(args2.dry_run_audit)
+
+        args3 = parser.parse_args(["mail-equip", "--mailbox", "gadgetzan", "--level", "40"])
+        self.assertEqual(args3.mailbox, "gadgetzan")
+        self.assertEqual(args3.level, 40)
+
+    def test_milestone_mail_filter_strictly_matches_target_level_and_never_touches_lv40_lv50(self):
+        from wowclient.town_probes_client import BuiltinMailboxProbe
+        from wowclient.town_zero_chat_ops import build_milestone_mail_subject_filters
+
+        filters_30 = build_milestone_mail_subject_filters(30)
+        rows = [
+            {"mail_idx": 1, "row_idx": 1, "has_item": 6, "cod": 0, "subject": "Level 30 Armor"},
+            {"mail_idx": 2, "row_idx": 2, "has_item": 3, "cod": 0, "subject": "Level 30 Weapons"},
+            {"mail_idx": 3, "row_idx": 3, "has_item": 6, "cod": 0, "subject": "Level 40 Armor"},
+            {"mail_idx": 4, "row_idx": 4, "has_item": 3, "cod": 0, "subject": "Level 50 Weapons"},
+            {"mail_idx": 5, "row_idx": 5, "has_item": 6, "cod": 0, "subject": "Level 20 Armor"},
+            {"mail_idx": 6, "row_idx": 6, "has_item": 1, "cod": 0, "subject": "130 Silver Refund"},
+        ]
+        matched = BuiltinMailboxProbe.find_matching_rows(rows, subject_filter=filters_30)
+        self.assertEqual([r["subject"] for r in matched], ["Level 30 Armor", "Level 30 Weapons"])
+
+        override = build_milestone_mail_subject_filters(30, subject_filter="Level 30 Weapons")
+        matched_ov = BuiltinMailboxProbe.find_matching_rows(rows, subject_filter=override)
+        self.assertEqual([r["subject"] for r in matched_ov], ["Level 30 Weapons"])
+
+    def test_mail_equip_milestone_builtin_loots_only_lv30_and_equips_dual_rings_trinkets_wand_skipping_unusable(self):
+        from wowclient.town_zero_chat_ops import (
+            diff_equippable_bag_items,
+            mail_equip_milestone_builtin,
+        )
+
+        # Verify pure incremental diff preserves duplicate item IDs and ignores pre-existing bag items.
+        pre_bags = [{"bag": 0, "slot": 1, "item_id": 1001, "raw_xy": (100, 100), "locked": False}]
+        post_bags = [
+            {"bag": 0, "slot": 1, "item_id": 1001, "raw_xy": (100, 100), "locked": False},
+            {"bag": 0, "slot": 2, "item_id": 3005, "raw_xy": (120, 100), "locked": False},
+            {"bag": 0, "slot": 3, "item_id": 3011, "raw_xy": (140, 100), "locked": False},
+            {"bag": 0, "slot": 4, "item_id": 3012, "raw_xy": (160, 100), "locked": False},
+            {"bag": 1, "slot": 1, "item_id": 3013, "raw_xy": (200, 100), "locked": False},
+            {"bag": 1, "slot": 2, "item_id": 3013, "raw_xy": (220, 100), "locked": False},
+            {"bag": 1, "slot": 3, "item_id": 3018, "raw_xy": (240, 100), "locked": False},
+            {"bag": 1, "slot": 4, "item_id": 9991, "raw_xy": (260, 100), "locked": False},
+        ]
+        delta = diff_equippable_bag_items(pre_bags, post_bags)
+        self.assertEqual([d["item_id"] for d in delta], [3005, 3011, 3012, 3013, 3013, 3018, 9991])
+
+        # Full stateful zero-chat simulation:
+        # - Inbox has Level 30 Armor, Level 30 Weapons, Level 40 Armor, Level 50 Weapons.
+        # - Slots 11 & 12 already hold old Lv20 rings (2011, 2012), so right-clicking Ring B (3012)
+        #   displaces Ring A (3011) from slot 11 back into bag -> Pass 2 equips Ring A into slot 12!
+        # - Two identical trinkets (3013, 3013) -> Pass 1 equips slot 13, Pass 2 equips slot 14!
+        # - Wand (3018) equips into slot 18; Leather item (9991) fails to equip -> skipped without blocking!
+        sim = {
+            "mail_open": False,
+            "open_mail_id": 0,
+            "char_shown": False,
+            "open_bags_mask": 0,
+            "popup_shown": False,
+            "pending_equip": None,  # (slot_id, item_id, bag, bag_slot)
+            "cursor_type": 0,
+            "cursor_item_id": 0,
+            "cursor_origin": None,
+            "max_health": 680,
+            "bag_items_count": 10,
+            "rows": {
+                1: {"mail_idx": 1, "row_idx": 1, "has_item": 4, "cod": 0, "btn_xy": (100, 500), "subject": "Level 30 Armor", "attachments": [3005, 3011, 3012, 9991]},
+                2: {"mail_idx": 2, "row_idx": 2, "has_item": 3, "cod": 0, "btn_xy": (100, 450), "subject": "Level 30 Weapons", "attachments": [3013, 3013, 3018]},
+                3: {"mail_idx": 3, "row_idx": 3, "has_item": 6, "cod": 0, "btn_xy": (100, 400), "subject": "Level 40 Armor", "attachments": [4001]},
+                4: {"mail_idx": 4, "row_idx": 4, "has_item": 3, "cod": 0, "btn_xy": (100, 350), "subject": "Level 50 Weapons", "attachments": [5001]},
+            },
+            "bags": [
+                {"bag": 0, "slot": 1, "frame_idx": 1, "item_idx": 16, "raw_xy": (800, 200), "item_id": 1001, "locked": False},
+            ],
+            "worn": {
+                5: 2005,   # old Lv20 chest
+                11: 2011,  # old Lv20 ring 1
+                12: 2012,  # old Lv20 ring 2
+                13: 2013,  # old Lv20 trinket 1
+                14: 2014,  # old Lv20 trinket 2
+                18: 2018,  # old Lv20 wand
+            },
+            "clicked_mail_rows": [],
+            "popup_confirmed": 0,
+        }
+        # Item -> (allowed_slots, hp_bonus, needs_boe_popup)
+        item_meta = {
+            3005: ((5,), 60, True),
+            3011: ((11, 12), 25, True),
+            3012: ((11, 12), 25, False),
+            3013: ((13, 14), 15, False),
+            3018: ((18,), 20, True),
+            9991: ((), 0, False),  # Unusable leather item for Mage!
+        }
+
+        def _next_free_bag_slot():
+            used = {(e["bag"], e["slot"]) for e in sim["bags"]}
+            for b in (0, 1):
+                for s in range(1, 17):
+                    if (b, s) not in used:
+                        return b, s
+            raise AssertionError("bag full")
+
+        def _recompute_max_hp():
+            bonus = sum(item_meta.get(iid, ((), 0, False))[1] for iid in sim["worn"].values())
+            sim["max_health"] = 680 + bonus
+
+        class _FakeMailProbe:
+            def read_status(self, *, timeout_s=2.5):
+                return {
+                    "mail_open": sim["mail_open"],
+                    "open_mail_shown": sim["open_mail_id"] > 0,
+                    "open_mail_id": sim["open_mail_id"],
+                    "visible_rows": len(sim["rows"]),
+                    "page_num": 1,
+                    "prev_xy": (0, 0),
+                    "next_xy": (0, 0),
+                    "close_xy": (350, 700),
+                    "open_close_xy": (650, 700),
+                }
+
+            def read_visible_rows(self, status=None, **_kw):
+                return [dict(r) for _, r in sorted(sim["rows"].items())]
+
+            def read_open_mail_attachments(self, **_kw):
+                mid = sim["open_mail_id"]
+                if mid <= 0:
+                    return None
+                atts = sim["rows"][mid]["attachments"]
+                return {
+                    "open_mail_id": mid,
+                    "cod": 0,
+                    "attachments": [
+                        {"attach_slot": idx + 1, "raw_xy": (450 + idx * 30, 500)}
+                        for idx in range(len(atts))
+                    ],
+                }
+
+        class _FakeEquipProbe:
+            def read_status(self, **_kw):
+                return {
+                    "char_shown": sim["char_shown"],
+                    "paperdoll_shown": sim["char_shown"],
+                    "merchant_shown": False,
+                    "mail_shown": sim["mail_open"],
+                    "popup_shown": sim["popup_shown"],
+                    "popup_xy": (500, 400) if sim["popup_shown"] else (0, 0),
+                    "cursor_type": sim["cursor_type"],
+                    "cursor_item_id": sim["cursor_item_id"],
+                    "open_bags_mask": sim["open_bags_mask"],
+                }
+
+            def read_paperdoll(self, **_kw):
+                out = {}
+                for sid in range(1, 20):
+                    out[sid] = {
+                        "slot_id": sid,
+                        "worn_item_id": sim["worn"].get(sid, 0),
+                        "raw_xy": (200 + sid * 10, 600),
+                        "widget_name": f"CharacterSlot{sid}",
+                    }
+                return out
+
+            def read_equippable_bag_items(self, **_kw):
+                out = []
+                for e in sim["bags"]:
+                    is_open = bool(sim["open_bags_mask"] & (1 << e["bag"]))
+                    out.append({
+                        "bag": e["bag"],
+                        "slot": e["slot"],
+                        "frame_idx": (e["bag"] + 1) if is_open else 0,
+                        "item_idx": (17 - e["slot"]) if is_open else 0,
+                        "raw_xy": e["raw_xy"] if is_open else (0, 0),
+                        "item_id": e["item_id"],
+                        "locked": False,
+                    })
+                return out
+
+        def _commit_equip(slot_id, item_id, bag_entry):
+            old_id = sim["worn"].get(slot_id, 0)
+            sim["worn"][slot_id] = item_id
+            sim["bags"].remove(bag_entry)
+            if old_id > 0:
+                b, s = _next_free_bag_slot()
+                sim["bags"].append({
+                    "bag": b,
+                    "slot": s,
+                    "frame_idx": b + 1,
+                    "item_idx": 17 - s,
+                    "raw_xy": (800 + b * 100 + s * 10, 200 + s * 5),
+                    "item_id": old_id,
+                    "locked": False,
+                })
+            _recompute_max_hp()
+
+        def click_raw(xy_pt, widget_name):
+            if widget_name.startswith("MailItem"):
+                row_idx = int(widget_name.replace("MailItem", "").replace("Button", ""))
+                sim["clicked_mail_rows"].append(row_idx)
+                sim["open_mail_id"] = sim["rows"][row_idx]["mail_idx"]
+                return True
+            if widget_name.startswith("OpenMailAttachmentButton"):
+                mid = sim["open_mail_id"]
+                atts = sim["rows"][mid]["attachments"]
+                if atts:
+                    iid = atts.pop(0)
+                    b, s = _next_free_bag_slot()
+                    sim["bags"].append({
+                        "bag": b,
+                        "slot": s,
+                        "frame_idx": b + 1,
+                        "item_idx": 17 - s,
+                        "raw_xy": (800 + b * 100 + s * 10, 200 + s * 5),
+                        "item_id": iid,
+                        "locked": False,
+                    })
+                    sim["bag_items_count"] += 1
+                    sim["rows"][mid]["has_item"] = len(atts)
+                    if not atts:
+                        sim["open_mail_id"] = 0
+                return True
+            if widget_name == "OpenMailCloseButton":
+                sim["open_mail_id"] = 0
+                return True
+            if widget_name == "InboxCloseButton":
+                sim["mail_open"] = False
+                sim["open_mail_id"] = 0
+                return True
+            if widget_name == "StaticPopup1Button1" and sim["popup_shown"]:
+                sim["popup_shown"] = False
+                sim["popup_confirmed"] += 1
+                if sim["pending_equip"] is not None:
+                    slot_id, iid, bag_entry = sim["pending_equip"]
+                    sim["pending_equip"] = None
+                    _commit_equip(slot_id, iid, bag_entry)
+                return True
+            if widget_name.startswith("ContainerFrame"):
+                # Pick up item onto cursor (or return stuck item to bag)
+                if sim["cursor_type"] == 1:
+                    sim["cursor_type"] = 0
+                    sim["cursor_item_id"] = 0
+                    sim["cursor_origin"] = None
+                    return True
+                for e in sim["bags"]:
+                    if e["raw_xy"] == tuple(xy_pt):
+                        sim["cursor_type"] = 1
+                        sim["cursor_item_id"] = e["item_id"]
+                        sim["cursor_origin"] = e
+                        return True
+                return False
+            if widget_name.startswith("CharacterSlot"):
+                target_slot = int(widget_name.replace("CharacterSlot", ""))
+                if sim["cursor_type"] == 1 and sim["cursor_origin"] is not None:
+                    iid = sim["cursor_item_id"]
+                    bag_entry = sim["cursor_origin"]
+                    allowed_slots, _hp, needs_boe = item_meta.get(iid, ((), 0, False))
+                    if target_slot in allowed_slots:
+                        sim["cursor_type"] = 0
+                        sim["cursor_item_id"] = 0
+                        sim["cursor_origin"] = None
+                        if needs_boe:
+                            sim["popup_shown"] = True
+                            sim["pending_equip"] = (target_slot, iid, bag_entry)
+                        else:
+                            _commit_equip(target_slot, iid, bag_entry)
+                    # Unusable item stays on cursor so _handle_popup_and_cursor returns it cleanly!
+                return True
+            return True
+
+        def right_click_raw(xy_pt, item_id):
+            bag_entry = next((e for e in sim["bags"] if e["raw_xy"] == tuple(xy_pt) and e["item_id"] == item_id), None)
+            if bag_entry is None:
+                return False
+            allowed_slots, _hp, needs_boe = item_meta.get(item_id, ((), 0, False))
+            if not allowed_slots:
+                return True  # WoW prints "You can't wear that" and leaves item in bag
+            # WoW right-click always targets the PRIMARY slot (allowed_slots[0]: 11 for rings, 13 for trinkets)!
+            primary_slot = allowed_slots[0]
+            if needs_boe:
+                sim["popup_shown"] = True
+                sim["pending_equip"] = (primary_slot, item_id, bag_entry)
+            else:
+                _commit_equip(primary_slot, item_id, bag_entry)
+            return True
+
+        def open_mailbox():
+            sim["mail_open"] = True
+            return {"ok": True, "reason": "mailbox_opened_and_verified"}
+
+        def toggle_char():
+            sim["char_shown"] = not sim["char_shown"]
+
+        def toggle_bag(bag_idx):
+            sim["open_bags_mask"] ^= (1 << int(bag_idx))
+
+        res = mail_equip_milestone_builtin(
+            _FakeMailProbe(),
+            _FakeEquipProbe(),
+            open_mailbox_fn=open_mailbox,
+            click_raw_fn=click_raw,
+            right_click_raw_fn=right_click_raw,
+            read_state_fn=lambda: {"bag_items": sim["bag_items_count"], "max_health": sim["max_health"]},
+            toggle_char_fn=toggle_char,
+            toggle_bag_fn=toggle_bag,
+            level=30,
+        )
+
+        self.assertTrue(res["ok"], res)
+        # Strictly ONLY Level 30 rows (1 & 2) were clicked; Level 40 (row 3) & Level 50 (row 4) NEVER touched!
+        self.assertEqual(sim["clicked_mail_rows"], [1, 2])
+        self.assertEqual([r["subject"] for r in res["ignored_rows"]], ["Level 40 Armor", "Level 50 Weapons"])
+        self.assertEqual(sim["rows"][3]["attachments"], [4001])
+        self.assertEqual(sim["rows"][4]["attachments"], [5001])
+        # All 7 newly looted items detected in bag-slot order (pre-existing 1001 excluded).
+        self.assertEqual(res["looted_items"], [3005, 3011, 3012, 9991, 3013, 3013, 3018])
+        # Chest (5), BOTH rings (11 & 12), BOTH identical trinkets (13 & 14), and Wand (18) verified!
+        self.assertEqual(sim["worn"][5], 3005)
+        self.assertEqual({sim["worn"][11], sim["worn"][12]}, {3011, 3012})
+        self.assertEqual((sim["worn"][13], sim["worn"][14]), (3013, 3013))
+        self.assertEqual(sim["worn"][18], 3018)
+        self.assertEqual(len(res["equipped_items"]), 6)
+        # Unusable leather item (9991) skipped cleanly without blocking remaining gear!
+        self.assertEqual([s["item_id"] for s in res["skipped_items"]], [9991])
+        self.assertGreaterEqual(sim["popup_confirmed"], 3)
+        self.assertEqual(res["before_max_hp"], 680)
+        self.assertEqual(res["after_max_hp"], 680 + 60 + 25 + 25 + 15 + 15 + 20)
+        self.assertEqual(res["max_hp_delta"], 160)
+        self.assertFalse(sim["char_shown"])
+        self.assertEqual(sim["open_bags_mask"], 0)
+
+    def test_mail_equip_milestone_builtin_dry_run_audit_and_missing_filter_guard(self):
+        from wowclient.town_zero_chat_ops import mail_equip_milestone_builtin
+
+        clicks = []
+        mail_open = [True]
+        char_shown = [False]
+
+        class _AuditMailProbe:
+            def read_status(self, **_kw):
+                return {"mail_open": mail_open[0], "open_mail_shown": False, "visible_rows": 2, "close_xy": (350, 700)}
+
+            def read_visible_rows(self, *_a, **_kw):
+                return [
+                    {"mail_idx": 1, "row_idx": 1, "has_item": 4, "cod": 0, "btn_xy": (100, 500), "subject": "Level 30 Armor"},
+                    {"mail_idx": 2, "row_idx": 2, "has_item": 4, "cod": 0, "btn_xy": (100, 450), "subject": "Level 40 Armor"},
+                ]
+
+        class _AuditEquipProbe:
+            def read_status(self, **_kw):
+                return {"char_shown": char_shown[0], "mail_shown": mail_open[0], "merchant_shown": False, "open_bags_mask": 0}
+
+            def read_paperdoll(self, **_kw):
+                return {18: {"slot_id": 18, "worn_item_id": 2018, "raw_xy": (300, 600)}}
+
+            def read_equippable_bag_items(self, **_kw):
+                return [{"bag": 0, "slot": 1, "item_id": 1001, "raw_xy": (0, 0), "locked": False}]
+
+        def _click(xy_pt, widget):
+            clicks.append(widget)
+            if widget == "InboxCloseButton":
+                mail_open[0] = False
+            return True
+
+        res_dry = mail_equip_milestone_builtin(
+            _AuditMailProbe(),
+            _AuditEquipProbe(),
+            click_raw_fn=_click,
+            right_click_raw_fn=lambda *_a: self.fail("dry_run_audit must never right-click"),
+            read_state_fn=lambda: {"bag_items": 10, "max_health": 700},
+            toggle_char_fn=lambda: char_shown.__setitem__(0, not char_shown[0]),
+            toggle_bag_fn=lambda _b: self.fail("dry_run_audit must never open bags"),
+            level=30,
+            dry_run_audit=True,
+        )
+        self.assertTrue(res_dry["ok"])
+        self.assertEqual(res_dry["reason"], "dry_run_audit")
+        self.assertEqual([r["subject"] for r in res_dry["matched_rows"]], ["Level 30 Armor"])
+        self.assertEqual([r["subject"] for r in res_dry["ignored_rows"]], ["Level 40 Armor"])
+        self.assertEqual(clicks, ["InboxCloseButton"])
+        self.assertEqual(res_dry["paperdoll_after"][18], 2018)
+
+        # Live mode with neither --level nor --subject-filter MUST refuse to loot unfiltered!
+        mail_open[0] = True
+        clicks.clear()
+        res_unfiltered = mail_equip_milestone_builtin(
+            _AuditMailProbe(),
+            _AuditEquipProbe(),
+            click_raw_fn=_click,
+            right_click_raw_fn=lambda *_a: self.fail("unfiltered mode must never equip"),
+            read_state_fn=lambda: {"bag_items": 10, "max_health": 700},
+            toggle_char_fn=lambda: char_shown.__setitem__(0, not char_shown[0]),
+            toggle_bag_fn=lambda _b: None,
+            level=None,
+            subject_filter=None,
+            dry_run_audit=False,
+        )
+        self.assertFalse(res_unfiltered["ok"])
+        self.assertEqual(res_unfiltered["reason"], "missing_level_or_subject_filter")
+        self.assertEqual(clicks, ["InboxCloseButton"])
+
+    def test_cmd_mail_equip_exits_goldshire_inn_and_runs_zero_chat_under_no_chat_env(self):
+        from wowclient.cli import build_parser, cmd_mail_equip
+        from wowclient.constants import HASH_ZONE_ELWYNN_FOREST, world_to_zone_norm
+        import wowclient.town as town_mod
+
+        stand_norm = world_to_zone_norm(-9457.95, 46.46, HASH_ZONE_ELWYNN_FOREST)
+        # Start inside Goldshire Lion's Pride Inn lobby near Innkeeper Farley.
+        cur_state = {
+            "zone_hash": HASH_ZONE_ELWYNN_FOREST,
+            "pos_x": 0.4363,
+            "pos_y": 0.6595,
+            "player_guid": "0x000000000000002A",
+            "max_health": 700,
+        }
+
+        class _FakeRT:
+            def __init__(self):
+                self.report = {}
+                self.io = SimpleNamespace(capture=lambda *_a, **_k: None)
+                self.telemetry = SimpleNamespace(capture=lambda: None)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def wait_ready(self, **_kw):
+                return dict(cur_state)
+
+        walk_calls = []
+
+        def fake_walk(_rt, wps, **kw):
+            walk_calls.append(tuple(wps))
+            last = wps[-1]
+            cur_state["pos_x"], cur_state["pos_y"] = last
+            return {"result": "completed", "final": dict(cur_state)}
+
+        emitted = []
+        args = build_parser().parse_args(["mail-equip", "--mailbox", "goldshire", "--level", "30"])
+        with mock.patch.dict(os.environ, {"WOWCLIENT_NO_CHAT_TYPING": "1"}), \
+             mock.patch("wowclient.cli.ClientRuntime.live", return_value=_FakeRT()), \
+             mock.patch("wowclient.cli.walk_route_guarded", side_effect=fake_walk), \
+             mock.patch("wowclient.nav3d.Detour3DNavigator.available", return_value=False), \
+             mock.patch("wowclient.cli.run_mailbox_equip_zero_chat", return_value={
+                 "ok": True,
+                 "reason": "equipped_all_looted_items",
+                 "looted_items": [3005, 3018],
+                 "equipped_items": [{"item_id": 3005, "slot_id": 5}, {"item_id": 3018, "slot_id": 18}],
+                 "skipped_items": [],
+                 "before_max_hp": 700,
+                 "after_max_hp": 810,
+                 "last_mail_level_saved": True,
+             }) as mock_run, \
+             mock.patch("wowclient.cli._run_safe_finish", return_value={"result": "guard_completed"}), \
+             mock.patch("wowclient.cli._emit", side_effect=lambda payload, _out: emitted.append(payload)), \
+             mock.patch.object(town_mod, "send_chat_command") as mock_chat:
+            rc = cmd_mail_equip(args)
+
+        self.assertEqual(rc, 0, emitted)
+        mock_chat.assert_not_called()
+        mock_run.assert_called_once()
+        # Doorway exit chain walks cleanly out Goldshire Inn front door straight to mailbox stand_norm.
+        self.assertGreaterEqual(len(walk_calls), 1)
+        self.assertAlmostEqual(walk_calls[-1][-1][0], stand_norm[0], places=4)
+        self.assertAlmostEqual(walk_calls[-1][-1][1], stand_norm[1], places=4)
+        self.assertTrue(emitted[0]["last_mail_level_saved"])
+        self.assertEqual(emitted[0]["before_max_hp"], 700)
+        self.assertEqual(emitted[0]["after_max_hp"], 810)
+
+
 if __name__ == "__main__":
     unittest.main()

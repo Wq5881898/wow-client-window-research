@@ -110,10 +110,66 @@ def save_char_baseline(player_guid, max_health, *, baseline_store_path=DEFAULT_C
                         data['characters'] = {}
             except Exception:
                 pass
-        data['characters'][guid_key] = {
-            'baseline_max_health': int(max_health),
-            'updated_at': round(float(time.time() if updated_at is None else updated_at), 2),
-        }
+        existing = data['characters'].get(guid_key)
+        entry = dict(existing) if isinstance(existing, dict) else {}
+        entry['baseline_max_health'] = int(max_health)
+        entry['updated_at'] = round(float(time.time() if updated_at is None else updated_at), 2)
+        data['characters'][guid_key] = entry
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        return True
+    except Exception:
+        return False
+
+
+def load_char_mail_level(player_guid, *, baseline_store_path=DEFAULT_CHAR_BASELINES_PATH):
+    """Load persisted ``last_mail_level`` (HR-035) for ``player_guid``; returns ``int`` or ``None``."""
+    guid_key = _normalize_player_guid(player_guid)
+    if not guid_key or baseline_store_path is None:
+        return None
+    try:
+        path = Path(baseline_store_path)
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding='utf-8'))
+        chars = data.get('characters') if isinstance(data, dict) else None
+        entry = chars.get(guid_key) if isinstance(chars, dict) else None
+        raw = entry.get('last_mail_level') if isinstance(entry, dict) else None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
+            return int(raw)
+    except Exception:
+        return None
+    return None
+
+
+def save_char_mail_level(player_guid, mail_level, *, baseline_store_path=DEFAULT_CHAR_BASELINES_PATH, updated_at=None):
+    """Persist claimed milestone ``last_mail_level`` (HR-035) for ``player_guid`` in ``char_baselines.json``.
+
+    Preserves any existing fields (such as ``baseline_max_health``) and rejects mock/invalid
+    GUIDs via ``_normalize_player_guid``.
+    """
+    guid_key = _normalize_player_guid(player_guid)
+    if not guid_key or baseline_store_path is None:
+        return False
+    if not isinstance(mail_level, (int, float)) or isinstance(mail_level, bool) or int(mail_level) <= 0:
+        return False
+    try:
+        path = Path(baseline_store_path)
+        data = {'schema_version': 1, 'characters': {}}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    data.update(loaded)
+                    if not isinstance(data.get('characters'), dict):
+                        data['characters'] = {}
+            except Exception:
+                pass
+        existing = data['characters'].get(guid_key)
+        entry = dict(existing) if isinstance(existing, dict) else {}
+        entry['last_mail_level'] = int(mail_level)
+        entry['last_mail_updated_at'] = round(float(time.time() if updated_at is None else updated_at), 2)
+        data['characters'][guid_key] = entry
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         return True
@@ -2461,6 +2517,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 profile_name=profile['name'],
                 expected_max_health=eff_expected_hp,
                 action_bar=bar,
+                baseline_store_path=durability_guard.baseline_store_path,
             )
             if not initial_state.get('dead') and is_under_attack(initial_state, prev_hp=initial_prev_hp):
                 guard_rec = finish('guard', transition=True)

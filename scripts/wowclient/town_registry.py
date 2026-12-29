@@ -549,7 +549,7 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             flight_master_key=None,
             vendor_keys=('kurran', 'tharynn'),
             trainer_keys=('zaldimar',),
-            mailbox_key=None,
+            mailbox_key='goldshire',
             description='Starter Alliance hub in Elwynn Forest',
         ),
         'stormwind': TownHubSpec(
