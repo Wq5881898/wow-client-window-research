@@ -736,11 +736,13 @@ def cmd_hearth(args):
             rt.report['hearth'] = rec
             rt.io.capture(rt.telemetry.capture, 'hearth_final.png')
         finally:
+            fin_heading = None if rec.get('ok') else heading_fn
+            fin_bounds = None if rec.get('ok') else bounds_fn
             fin = _run_safe_finish(
                 rt,
                 args,
-                escape_heading_fn=heading_fn,
-                escape_bounds_fn=bounds_fn,
+                escape_heading_fn=fin_heading,
+                escape_bounds_fn=fin_bounds,
             )
             rec['safe_finish'] = fin
         _emit(rec, args.out)
@@ -822,6 +824,45 @@ def cmd_town(args):
                     walk_in_ok = rec['walk_in']['result'] == 'completed'
                     if not walk_in_ok:
                         rec['result'] = 'walk_in_' + rec['walk_in']['result']
+                elif (args.action == 'train-mage'
+                        and 0.4395 < cur['pos_x'] <= 0.4465
+                        and 0.6580 <= cur['pos_y'] <= 0.6675):
+                    # Retrace NW from Lion's Pride Inn east dining alcove back to Farley hall -> stairs.
+                    inn_alcove_out = (
+                        (0.4425, 0.6588),
+                        (0.4395, 0.6580),
+                        (0.4369, 0.6579),
+                        (0.4363, 0.6595),
+                    )
+                    rec['walk_in_outdoor'] = walk_route_guarded(
+                        rt,
+                        inn_alcove_out,
+                        cast_armor=False,
+                        arrival_radius=0.00055,
+                        max_step_s=0.45,
+                        detour_strafe=True,
+                        trim_start=False,
+                        timeout=args.walk_timeout,
+                        in_bounds=bounds_fn,
+                    )
+                    if rec['walk_in_outdoor']['result'] == 'completed':
+                        rec['walk_in'] = walk_route_guarded(
+                            rt,
+                            GOLDSHIRE_INN_STAIRS_UP[2:],
+                            cast_armor=False,
+                            arrival_radius=0.00042,
+                            max_step_s=0.42,
+                            detour_strafe=False,
+                            trim_start=False,
+                            timeout=args.walk_timeout,
+                            in_bounds=bounds_fn,
+                        )
+                        walk_in_ok = rec['walk_in']['result'] == 'completed'
+                        if not walk_in_ok:
+                            rec['result'] = 'walk_in_' + rec['walk_in']['result']
+                    else:
+                        walk_in_ok = False
+                        rec['result'] = 'walk_in_outdoor_' + rec['walk_in_outdoor']['result']
                 elif (args.action == 'train-mage'
                         and 0.4335 <= cur['pos_x'] <= 0.4355
                         and 0.6595 <= cur['pos_y'] <= 0.6620):
