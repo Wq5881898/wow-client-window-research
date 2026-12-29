@@ -2965,6 +2965,72 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
         self.assertEqual(skipped_map.get(99999), "equip_unverified_or_class_incompatible")
         self.assertEqual(open_mask[0], 0)
 
+    def test_stv_nesingwary_32_34_new_and_34_36_registration_and_parity_gate(self):
+        """New STV 32-34 new & 34-36 profiles pass CLI, HR-030, HR-031, HR-033, wand & parity gate."""
+        from wowclient.cli import build_parser
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN
+        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+        from wowclient.parity_gate import COASTAL_WATER_PROFILES, validate_field_session_parity
+
+        expected = {
+            'stv-nesingwary-32-34-new': {
+                'patrol_id': '53aaf0f86cb24c93a95fc2aee114a2ba',
+                'n_points': 18,
+                'target_levels': [32, 35],
+                'target_hp': 2600,
+            },
+            'stv-nesingwary-34-36': {
+                'patrol_id': 'ee4156d522052ffd9e31e0c4e14e367a',
+                'n_points': 31,
+                'target_levels': [33, 36],
+                'target_hp': 2800,
+            },
+        }
+        parser = build_parser()
+        for pname, spec in expected.items():
+            self.assertIn(pname, FIELD_PROFILES)
+            self.assertIn(pname, COASTAL_WATER_PROFILES)
+            cli_args = parser.parse_args(['field-session', '--profile', pname])
+            self.assertEqual(cli_args.profile, pname)
+
+            prof = load_field_profile(pname)
+            self.assertEqual(prof['zone_hash'], HASH_ZONE_STRANGLETHORN)
+            self.assertEqual(prof['route'], 'stv_nesingwary_30_36_v1.json')
+            self.assertEqual(prof['patrol_id'], spec['patrol_id'])
+            self.assertEqual(len(prof['world']), spec['n_points'])
+            self.assertEqual(prof['target_levels'], spec['target_levels'])
+            self.assertEqual(prof['target_hp'], spec['target_hp'])
+            self.assertTrue(prof['wand_finisher_enabled'])
+            self.assertEqual(prof['safe_anchor_world_xy'], [-11609.3, -52.95])
+            self.assertEqual(len(prof['escape_paths']), 2)
+            self.assertGreaterEqual(len(prof['danger_exclusion_boxes_world']), 3)
+            self.assertEqual(len(prof['boxes']), len(prof['danger_exclusion_boxes_world']))
+
+            ov = {
+                k: (parse_key_spec(v, default=None) if k.endswith('_key') else v)
+                for k, v in (prof.get('action_bar_overrides') or {}).items()
+            }
+            bar = load_live_action_bar_config(**ov)
+            gate = validate_field_session_parity(prof, action_bar=bar, turn_mode='mouse_rmb')
+            self.assertTrue(gate['ok'], f'{pname} failed parity gate: {gate}')
+
+            # HR-031 regression guard: clearing coastal/cliff exclusion boxes must fail parity gate
+            bad_ex = copy.deepcopy(prof)
+            bad_ex['boxes'] = ()
+            bad_ex['danger_exclusion_boxes_world'] = []
+            r_ex = validate_field_session_parity(bad_ex, action_bar=bar, turn_mode='mouse_rmb')
+            self.assertFalse(r_ex['ok'])
+            self.assertIn('coastal_profile_missing_exclusions', [e['code'] for e in r_ex['errors']])
+
+            # HR-030 regression guard: reversing an escape_path away from Nesingwary safe anchor must fail
+            bad_ep = copy.deepcopy(prof)
+            ep0 = dict(bad_ep['escape_paths'][0])
+            ep0['waypoints_world'] = list(reversed(ep0['waypoints_world']))
+            bad_ep['escape_paths'] = (ep0,)
+            r_ep = validate_field_session_parity(bad_ep, action_bar=bar, turn_mode='mouse_rmb')
+            self.assertFalse(r_ep['ok'])
+            self.assertIn('escape_path_away_from_safe_anchor', [e['code'] for e in r_ep['errors']])
+
 
 if __name__ == '__main__':
     unittest.main()

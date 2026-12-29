@@ -1790,6 +1790,314 @@
         -11609.3,
         -52.95
       ]
+    },
+    "stv-nesingwary-32-34-new": {
+      "route": "stv_nesingwary_30_36_v1.json",
+      "patrol_id": "53aaf0f86cb24c93a95fc2aee114a2ba",
+      "zone": "stranglethorn",
+      "max_slope_deg": 44.0,
+      "coastal_water_adjacent": true,
+      "escape_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "escape_continue_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "prefer_explicit_escape_anchor": false,
+      "escape_path_max_entry_dist_yd": 240.0,
+      "escape_paths": [
+        {
+          "name": "撤退路线 东侧回奈辛瓦利",
+          "waypoints_world": [
+            [
+              -11704.037,
+              408.899,
+              46.9
+            ],
+            [
+              -11562.67,
+              277.33,
+              39.69
+            ],
+            [
+              -11525.0,
+              265.0,
+              30.57
+            ],
+            [
+              -11562.67,
+              85.33,
+              13.29
+            ],
+            [
+              -11612.53,
+              -7.47,
+              10.84
+            ],
+            [
+              -11609.3,
+              -52.95,
+              10.94
+            ]
+          ]
+        },
+        {
+          "name": "撤退路线 西南回奈辛瓦利",
+          "waypoints_world": [
+            [
+              -11853.844,
+              346.814,
+              34.79
+            ],
+            [
+              -11840.0,
+              320.0,
+              18.28
+            ],
+            [
+              -11776.0,
+              234.67,
+              16.68
+            ],
+            [
+              -11648.0,
+              42.67,
+              18.89
+            ],
+            [
+              -11609.3,
+              -52.95,
+              10.94
+            ]
+          ]
+        }
+      ],
+      "danger_exclusion_boxes_world": [
+        [
+          -12080.0,
+          -11680.0,
+          595.0,
+          740.0
+        ],
+        [
+          -12100.0,
+          -11950.0,
+          340.0,
+          620.0
+        ],
+        [
+          -11670.0,
+          -11540.0,
+          615.0,
+          750.0
+        ]
+      ],
+      "disable_chase": false,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "skip_arrival_settle": true,
+      "cruise_heading_tolerance": 0.35,
+      "target_levels": [
+        32,
+        35
+      ],
+      "target_hp": 2600,
+      "pull_delta": 2,
+      "ambush_delta": 3,
+      "ambush_hp": 2900,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 75,
+      "rest_mana_pct": 40,
+      "rest_min_mana": 220,
+      "fight_budget_s": 34,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "ice_barrier_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": true,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": true,
+      "safe_anchor_world_xy": [
+        -11609.3,
+        -52.95
+      ]
+    },
+    "stv-nesingwary-34-36": {
+      "route": "stv_nesingwary_30_36_v1.json",
+      "patrol_id": "ee4156d522052ffd9e31e0c4e14e367a",
+      "zone": "stranglethorn",
+      "max_slope_deg": 44.0,
+      "coastal_water_adjacent": true,
+      "escape_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "escape_continue_world_xy": [
+        -11609.3,
+        -52.95
+      ],
+      "prefer_explicit_escape_anchor": false,
+      "escape_path_max_entry_dist_yd": 240.0,
+      "replace_points": {
+        "20": [
+          -12102.304,
+          251.339,
+          12.51
+        ]
+      },
+      "escape_paths": [
+        {
+          "name": "撤退路线 东北回奈辛瓦利",
+          "waypoints_world": [
+            [
+              -11881.613,
+              218.087,
+              16.213
+            ],
+            [
+              -11785.6,
+              126.13,
+              16.42
+            ],
+            [
+              -11609.3,
+              -52.95,
+              10.94
+            ]
+          ]
+        },
+        {
+          "name": "撤退路线 南段经东北回奈辛瓦利",
+          "waypoints_world": [
+            [
+              -12146.741,
+              152.278,
+              16.923
+            ],
+            [
+              -12090.67,
+              150.4,
+              20.95
+            ],
+            [
+              -12010.67,
+              170.67,
+              16.95
+            ],
+            [
+              -11971.84,
+              171.36,
+              16.35
+            ],
+            [
+              -11904.0,
+              106.67,
+              17.75
+            ],
+            [
+              -11858.13,
+              93.6,
+              21.48
+            ],
+            [
+              -11849.07,
+              82.4,
+              18.28
+            ],
+            [
+              -11810.93,
+              52.8,
+              16.15
+            ],
+            [
+              -11717.07,
+              -12.27,
+              18.31
+            ],
+            [
+              -11648.0,
+              -32.0,
+              18.84
+            ],
+            [
+              -11624.0,
+              -49.6,
+              11.11
+            ],
+            [
+              -11609.3,
+              -52.95,
+              10.94
+            ]
+          ]
+        }
+      ],
+      "danger_exclusion_boxes_world": [
+        [
+          -12320.0,
+          -11940.0,
+          302.0,
+          480.0
+        ],
+        [
+          -12185.0,
+          -12020.0,
+          -10.0,
+          82.0
+        ],
+        [
+          -12460.0,
+          -12285.0,
+          80.0,
+          280.0
+        ]
+      ],
+      "disable_chase": false,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "skip_arrival_settle": true,
+      "cruise_heading_tolerance": 0.35,
+      "target_levels": [
+        33,
+        36
+      ],
+      "target_hp": 2800,
+      "excluded_mob_names": [
+        "Sin'Dall",
+        "Gluggle",
+        "Elder Saltwater Crocolisk"
+      ],
+      "pull_delta": 2,
+      "ambush_delta": 3,
+      "ambush_hp": 3100,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 75,
+      "rest_mana_pct": 40,
+      "rest_min_mana": 240,
+      "fight_budget_s": 36,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "ice_barrier_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": true,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": true,
+      "safe_anchor_world_xy": [
+        -11609.3,
+        -52.95
+      ]
     }
   }
 }

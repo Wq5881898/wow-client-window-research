@@ -26,6 +26,8 @@ from .turning import get_active_turn_controller
 
 COASTAL_WATER_PROFILES = frozenset({
     'wetlands-greenbelt',
+    'stv-nesingwary-32-34-new',
+    'stv-nesingwary-34-36',
     'tanaris-40-43',
     'tanaris-43-46',
     'tanaris-47-49',

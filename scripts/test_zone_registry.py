@@ -433,6 +433,81 @@ class TestZoneRegistry(unittest.TestCase):
                 self.assertTrue(seg['slope_ok'], f'wl28 approach seg {idx} slope fail: {seg}')
                 self.assertEqual(seg['bad_edge_count'], 0, f'wl28 approach seg {idx} bad edges: {seg}')
 
+    def test_stv_nesingwary_32_34_new_and_34_36_field_profile_validation(self):
+        import math
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN, world_to_zone_norm
+        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+        from wowclient.nav3d import DEFAULT_MMAPS_DIR, Detour3DNavigator
+        from wowclient.parity_gate import validate_field_session_parity
+        from wowclient.patrol import _segment_hits_exclusion_boxes
+
+        specs = (
+            ('stv-nesingwary-32-34-new', '53aaf0f86cb24c93a95fc2aee114a2ba', 18, [32, 35], 2600, 680.0, 780.0),
+            ('stv-nesingwary-34-36', 'ee4156d522052ffd9e31e0c4e14e367a', 31, [33, 36], 2800, 1000.0, 1120.0),
+        )
+        nav = Detour3DNavigator(mmaps_dir=DEFAULT_MMAPS_DIR, exclusions=[], max_slope_deg=44.0, bypass_cache_path=None)
+
+        for pname, pid, n_wps, levels, hp, min_len, max_len in specs:
+            self.assertIn(pname, FIELD_PROFILES)
+            prof = load_field_profile(pname)
+            self.assertEqual(prof['zone_hash'], HASH_ZONE_STRANGLETHORN)
+            self.assertEqual(prof['route'], 'stv_nesingwary_30_36_v1.json')
+            self.assertEqual(prof['patrol_id'], pid)
+            self.assertEqual(len(prof['world']), n_wps)
+            self.assertEqual(prof['target_levels'], levels)
+            self.assertEqual(prof['target_hp'], hp)
+            self.assertEqual(prof['max_slope_deg'], 44.0)
+            self.assertTrue(prof['wand_finisher_enabled'])
+            self.assertEqual(prof['safe_anchor_world_xy'], [-11609.3, -52.95])
+            self.assertEqual(len(prof['escape_paths']), 2)
+            self.assertGreaterEqual(len(prof['boxes']), 3)
+            self.assertTrue(prof['validation']['ok'], prof['validation'])
+            self.assertEqual(prof['validation']['bad_edge_count'], 0)
+            self.assertEqual(prof['validation']['exclusion_hits'], 0)
+            self.assertGreaterEqual(prof['validation']['length_yd'], min_len)
+            self.assertLessEqual(prof['validation']['length_yd'], max_len)
+
+            gate = validate_field_session_parity(prof, turn_mode='mouse_rmb')
+            self.assertTrue(gate['ok'], f'{pname} parity gate failed: {gate}')
+
+            # Verify every patrol waypoint is within escape_path_max_entry_dist_yd of an escape entry
+            max_entry_d = float(prof.get('escape_path_max_entry_dist_yd', 240.0))
+            ep_starts = [ep['waypoints_world'][0] for ep in prof['escape_paths']]
+            for wp in prof['world']:
+                nearest_d = min(math.hypot(wp[0] - s[0], wp[1] - s[1]) for s in ep_starts)
+                self.assertLessEqual(nearest_d, max_entry_d, f'{pname} wp {wp} too far from escape entry ({nearest_d:.1f}yd)')
+
+            # Verify escape paths stay outside danger exclusion boxes and terminate at Nesingwary safe anchor
+            sa = prof['safe_anchor_world_xy']
+            for ep in prof['escape_paths']:
+                pts = ep['waypoints_world']
+                self.assertGreaterEqual(len(pts), 2)
+                self.assertLess(math.hypot(pts[-1][0] - sa[0], pts[-1][1] - sa[1]), 1.0)
+                enorm = [world_to_zone_norm(p[0], p[1], HASH_ZONE_STRANGLETHORN) for p in pts]
+                for a, b in zip(enorm, enorm[1:]):
+                    self.assertFalse(_segment_hits_exclusion_boxes(a, b, prof['boxes']), f'{pname} escape {ep["name"]} hit exclusion box')
+
+            if nav.available():
+                wps = prof['world']
+                for idx in range(len(wps)):
+                    seg = nav.plan_path_world(
+                        wps[idx], wps[(idx + 1) % len(wps)],
+                        map_id=0, max_slope_deg=44.0, allow_lateral_bypass=False,
+                    )
+                    self.assertTrue(seg['ok'], f'{pname} edge {idx} failed: {seg}')
+                    self.assertTrue(seg['slope_ok'], f'{pname} edge {idx} slope fail: {seg}')
+                    self.assertEqual(seg['bad_edge_count'], 0, f'{pname} edge {idx} bad edges: {seg}')
+                for ep in prof['escape_paths']:
+                    pts = ep['waypoints_world']
+                    for idx in range(len(pts) - 1):
+                        seg = nav.plan_path_world(
+                            pts[idx], pts[idx + 1],
+                            map_id=0, max_slope_deg=44.0, allow_lateral_bypass=False,
+                        )
+                        self.assertTrue(seg['ok'], f'{pname} escape {ep["name"]} seg {idx} failed: {seg}')
+                        self.assertTrue(seg['slope_ok'], f'{pname} escape {ep["name"]} seg {idx} slope fail: {seg}')
+                        self.assertEqual(seg['bad_edge_count'], 0, f'{pname} escape {ep["name"]} seg {idx} bad edges: {seg}')
+
 
 if __name__ == '__main__':
     unittest.main()
