@@ -359,6 +359,49 @@ class Detour3DNavigator:
             self._z_thorough_miss.add(key)
         return None
 
+    def _probe_alt_ground_z(self, wx, wy, *, map_id=0, ref_z=None, avoid_z=None):
+        """Probe an alternate ground layer at `(wx, wy)` when `estimate_ground_z` snapped to a
+        disconnected upper layer (e.g. a giant tree canopy polygon in `.mmap`).
+
+        Bypasses `_z_cache` for reading and returns the first walkable Z at least 2.5 yd away
+        from `avoid_z` (preferring layers closer to `ref_z`, or lower than `avoid_z`), or None.
+        """
+        if self._query_fn is None and not self.available():
+            return None
+        avoid_f = float(avoid_z) if (avoid_z is not None and math.isfinite(float(avoid_z))) else None
+        ref_f = float(ref_z) if (ref_z is not None and math.isfinite(float(ref_z))) else None
+        raw_hints = []
+        if ref_f is not None:
+            raw_hints.extend((ref_f, ref_f - 10.0))
+        raw_hints.extend((10.0, 20.0, 0.0))
+        hints = []
+        for h in raw_hints:
+            hf = float(h)
+            if avoid_f is not None and abs(hf - avoid_f) < 4.0:
+                continue
+            if any(abs(hf - prev) < 3.0 for prev in hints):
+                continue
+            hints.append(hf)
+        if not hints:
+            return None
+        best_z = None
+        for dx, dy in ((4.0, 4.0), (-4.0, -4.0)):
+            for zh in hints:
+                wps = self.query_raw((wx, wy, zh), (wx + dx, wy + dy, zh), map_id=map_id)
+                if not wps:
+                    continue
+                z_val = float(wps[0][2])
+                if avoid_f is not None and abs(z_val - avoid_f) < 2.5:
+                    continue
+                if ref_f is not None:
+                    if avoid_f is None or abs(z_val - ref_f) < abs(avoid_f - ref_f):
+                        return z_val
+                elif avoid_f is None or z_val < avoid_f:
+                    return z_val
+                if best_z is None:
+                    best_z = z_val
+        return best_z
+
     def _detour_around_exclusions(self, raw_path, *, map_id, slope_limit, exclusions=None):
         """Locally push segments that clip .vmap trees/obstacles or dynamic hazard circles.
 
@@ -717,6 +760,40 @@ class Detour3DNavigator:
             allow_lateral_bypass=allow_lateral_bypass,
             extra_exclusions=extra_exclusions,
         )
+        if not res.get('ok'):
+            # Guard against multi-layer .mmap canopy/root traps (e.g. giant tree canopy polygon
+            # above ground) where DEFAULT_Z_HINTS snapped an endpoint to a disconnected upper
+            # layer. Retry using an alternate ground layer guided by the opposite endpoint's Z
+            # and repair `_z_cache` only when the alternate path succeeds.
+            alt_sz = self._probe_alt_ground_z(sx, sy, map_id=mid, ref_z=gz, avoid_z=sz)
+            if alt_sz is not None:
+                alt_res = self.plan_path_world(
+                    (sx, sy, alt_sz),
+                    (gx, gy, gz),
+                    map_id=mid,
+                    max_slope_deg=max_slope_deg,
+                    epsilon_yd=epsilon_yd,
+                    allow_lateral_bypass=allow_lateral_bypass,
+                    extra_exclusions=extra_exclusions,
+                )
+                if alt_res.get('ok'):
+                    self._z_cache[(int(mid), int(round(sx / 5.0)), int(round(sy / 5.0)))] = alt_sz
+                    res = alt_res
+            if not res.get('ok'):
+                alt_gz = self._probe_alt_ground_z(gx, gy, map_id=mid, ref_z=sz, avoid_z=gz)
+                if alt_gz is not None:
+                    alt_res = self.plan_path_world(
+                        (sx, sy, sz),
+                        (gx, gy, alt_gz),
+                        map_id=mid,
+                        max_slope_deg=max_slope_deg,
+                        epsilon_yd=epsilon_yd,
+                        allow_lateral_bypass=allow_lateral_bypass,
+                        extra_exclusions=extra_exclusions,
+                    )
+                    if alt_res.get('ok'):
+                        self._z_cache[(int(mid), int(round(gx / 5.0)), int(round(gy / 5.0)))] = alt_gz
+                        res = alt_res
         res['waypoints_norm'] = [
             world_to_zone_norm(wx, wy, zone_hash)
             for wx, wy, _wz in res.get('waypoints_world', ())
@@ -925,9 +1002,32 @@ class Detour3DNavigator:
         if len(start_xyz) >= 3 and start_xyz[2] is not None and math.isfinite(float(start_xyz[2])):
             sz = float(start_xyz[2])
         else:
-            sz = self.estimate_ground_z(sx, sy, map_id=map_id, thorough=True)
+            goal_ref_z = None
+            best_gd = None
+            for raw_g in (goal_candidates_world or ()):
+                if isinstance(raw_g, (tuple, list)) and len(raw_g) >= 3 and raw_g[2] is not None:
+                    try:
+                        gx0, gy0, gz0 = float(raw_g[0]), float(raw_g[1]), float(raw_g[2])
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(gx0) and math.isfinite(gy0) and math.isfinite(gz0):
+                        gd = math.hypot(gx0 - sx, gy0 - sy)
+                        if best_gd is None or gd < best_gd:
+                            best_gd = gd
+                            goal_ref_z = gz0
+            z_hints_start = (
+                ((goal_ref_z,) + self.DEFAULT_Z_HINTS)
+                if goal_ref_z is not None
+                else self.DEFAULT_Z_HINTS
+            )
+            sz = self.estimate_ground_z(sx, sy, map_id=map_id, z_hints=z_hints_start, thorough=True)
             if sz is None or not math.isfinite(sz):
                 return _fail('ground_z_unavailable')
+            if goal_ref_z is not None and abs(sz - goal_ref_z) >= 10.0:
+                alt_sz = self._probe_alt_ground_z(sx, sy, map_id=map_id, ref_z=goal_ref_z, avoid_z=sz)
+                if alt_sz is not None and abs(alt_sz - goal_ref_z) < abs(sz - goal_ref_z):
+                    self._z_cache[(int(map_id), int(round(sx / 5.0)), int(round(sy / 5.0)))] = alt_sz
+                    sz = alt_sz
         start_pt = (sx, sy, sz)
 
         if _point_in_boxes_world(sx, sy, boxes_world):

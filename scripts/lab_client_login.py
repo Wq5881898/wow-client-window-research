@@ -63,6 +63,12 @@ def main():
         focus(hwnd)
         evidence.capture('01-login-screen')
 
+        if '--dismiss-popup' in sys.argv:
+            # Dismiss "You have been disconnected from the server." modal cleanly.
+            d.press(win32con.VK_RETURN)
+            time.sleep(0.8)
+            evidence.capture('01b-popup-dismissed')
+
         # Fill the account form: the client shows it on a fresh start.
         d.click_si(*picture_to_screen(hwnd, *ACCOUNT_FIELD))
         time.sleep(0.4)
@@ -79,6 +85,10 @@ def main():
         d.press(win32con.VK_RETURN)
         time.sleep(8.0)
         evidence.capture('03-character-select')
+
+        if '--char-select-only' in sys.argv:
+            result['status'] = 'CHARACTER_SELECT'
+            return 0
 
         # A character may be requested by name: the probe character can be
         # stuck in the ghost state, and another character of the account

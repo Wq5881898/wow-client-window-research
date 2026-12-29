@@ -17728,5 +17728,377 @@ class WalkRouteGuardedDunAlgazFixesTests(unittest.TestCase):
             self.assertEqual(captured[0]['steer_while_running'], exp_steer)
 
 
+class StvStallAndCanopyGroundZRecoveryTests(unittest.TestCase):
+    def test_nav3d_plan_path_norm_recovers_from_canopy_z_trap_and_repairs_cache(self):
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN, world_to_zone_norm
+        from wowclient.nav3d import Detour3DNavigator
+
+        zone = HASH_ZONE_STRANGLETHORN
+        s_w = (-12095.987, 225.883)
+        g_w = (-12066.513, 277.960)
+        s_n = world_to_zone_norm(*s_w, zone)
+        g_n = world_to_zone_norm(*g_w, zone)
+
+        def fake_query(p1, p2, _map_id):
+            d_start = math.hypot(p1[0] - s_w[0], p1[1] - s_w[1])
+            d_goal = math.hypot(p1[0] - g_w[0], p1[1] - g_w[1])
+            d_self = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+            # Local Z probes (4, 4) or (-4, -4)
+            if d_self <= 7.0:
+                if d_start < 5.0:
+                    # Two-layer navmesh: high tree canopy at Z=47.08 vs real ground at Z=18.24
+                    if p1[2] >= 25.0:
+                        return [(p1[0], p1[1], 47.08), (p2[0], p2[1], 47.08)]
+                    return [(p1[0], p1[1], 18.24), (p2[0], p2[1], 17.30)]
+                if d_goal < 5.0:
+                    return [(p1[0], p1[1], 3.62), (p2[0], p2[1], 3.62)]
+                return [(p1[0], p1[1], 12.0), (p2[0], p2[1], 12.0)]
+            # Long path query: canopy island at Z>=40 has no path to ground; ground Z~18 succeeds
+            if p1[2] >= 40.0 or p2[2] >= 40.0:
+                return None
+            if d_start < 5.0 and math.hypot(p2[0] - g_w[0], p2[1] - g_w[1]) < 5.0:
+                return [
+                    (s_w[0], s_w[1], 18.24),
+                    (-12092.53, 224.53, 18.02),
+                    (-12087.47, 228.80, 16.42),
+                    (g_w[0], g_w[1], 3.62),
+                ]
+            return [(p1[0], p1[1], p1[2]), (p2[0], p2[1], p2[2])]
+
+        nav = Detour3DNavigator(exclusions=[], max_slope_deg=44.0, bypass_cache_path=None, query_fn=fake_query)
+        res = nav.plan_path_norm(s_n, g_n, zone, allow_lateral_bypass=False)
+        self.assertTrue(res['ok'], res)
+        self.assertTrue(res['slope_ok'], res)
+        self.assertGreaterEqual(len(res['waypoints_world']), 3)
+        # Cache should now be repaired to ground Z (18.24), NOT canopy Z (47.08)
+        repaired_z = nav.estimate_ground_z(s_w[0], s_w[1], map_id=0, thorough=False)
+        self.assertAlmostEqual(repaired_z, 18.24, places=2)
+
+        # Also verify plan_multihop_rejoin_world escapes a pre-poisoned canopy cache entry
+        nav2 = Detour3DNavigator(exclusions=[], max_slope_deg=44.0, bypass_cache_path=None, query_fn=fake_query)
+        nav2._z_cache[(0, int(round(s_w[0] / 5.0)), int(round(s_w[1] / 5.0)))] = 47.08
+        mh = nav2.plan_multihop_rejoin_world(
+            s_w,
+            [(g_w[0], g_w[1], 3.62)],
+            map_id=0,
+            max_slope_deg=44.0,
+        )
+        self.assertTrue(mh['ok'], mh)
+        self.assertTrue(mh['slope_ok'], mh)
+        self.assertAlmostEqual(mh['waypoints_world'][0][2], 18.24, places=1)
+
+    def test_nav3d_real_stv_stall2_recovers_around_stranglethorntree01(self):
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN
+        from wowclient.nav3d import DEFAULT_MMAPS_DIR, Detour3DNavigator
+
+        nav = Detour3DNavigator(mmaps_dir=DEFAULT_MMAPS_DIR, exclusions=[], max_slope_deg=44.0, bypass_cache_path=None)
+        if not nav.available():
+            self.skipTest('real mmaps/nav_exe unavailable')
+        stall2 = (0.312626841, 0.217959869)
+        goal_c26 = (0.304465953, 0.211031492)
+        res = nav.plan_path_norm(stall2, goal_c26, HASH_ZONE_STRANGLETHORN, allow_lateral_bypass=True)
+        self.assertTrue(res['ok'], res)
+        self.assertTrue(res['slope_ok'], res)
+        self.assertLessEqual(res['max_slope_deg'], 44.0)
+        self.assertGreaterEqual(len(res['waypoints_world']), 3)
+
+    def test_patrol_long_leg_distinct_stalls_and_in_patrol_3d_replan_recovery(self):
+        from unittest.mock import Mock, patch
+        from wowclient.constants import (
+            HASH_ZONE_STRANGLETHORN, world_to_zone_norm, yards_to_norm_radius, zone_map_id, zone_xy_ratio,
+        )
+        from wowclient.navigation import heading_to, world_dist
+        from wowclient.patrol import PatrolConfig, make_box_bounds, run_patrol
+        from wowclient.targeting import TargetPolicy
+
+        zone = HASH_ZONE_STRANGLETHORN
+        map_id = zone_map_id(zone)
+        ratio = zone_xy_ratio(zone)
+        p_start = world_to_zone_norm(-12112.93, 165.71, zone)
+        p_stall1 = world_to_zone_norm(-12108.71, 185.67, zone)
+        p_after1 = world_to_zone_norm(-12106.76, 191.51, zone)
+        p_stall2 = world_to_zone_norm(-12095.99, 225.88, zone)
+        p_detour = world_to_zone_norm(-12087.47, 228.80, zone)
+        c0 = world_to_zone_norm(-12066.51, 277.96, zone)
+        c1 = world_to_zone_norm(-12050.29, 269.77, zone)
+        c2 = world_to_zone_norm(-12031.72, 258.87, zone)
+        box = (0.28, 0.35, 0.19, 0.25)
+
+        def _run_case(mode):
+            clk = [100.0]
+            seq = [1]
+            pos = [p_start]
+            facing = [heading_to(p_start, c0, ratio)]
+            w_legs = [0]
+            unstuck_calls = []
+            replan_calls = []
+
+            def _cur_state(**_kw):
+                seq[0] += 1
+                return make_state(
+                    seq=seq[0],
+                    game_ms=int(clk[0] * 1000),
+                    map_id=map_id,
+                    zone_hash=zone,
+                    subzone_hash=5381,
+                    level=34,
+                    pos_x=pos[0][0],
+                    pos_y=pos[0][1],
+                    facing=facing[0],
+                    health=993,
+                    max_health=993,
+                    power=2000,
+                    max_power=2000,
+                    combat=False,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    has_water=True,
+                    has_food=True,
+                )
+
+            class _StepLease:
+                def __init__(self, fn, duration_s=0.1, **_kw):
+                    self.fn = fn
+                    self._ticks = 0
+
+                    class _Exp:
+                        def wait(_self, _dt=0.0):
+                            self._ticks += 1
+                            clk[0] += 0.25
+                            if w_legs[0] == 1 and self._ticks == 1:
+                                pos[0] = p_stall1
+                            elif w_legs[0] == 2 and self._ticks == 1:
+                                # Substantial ~36 yd forward move to distinct obstacle #2
+                                pos[0] = p_stall2
+                            elif w_legs[0] == 3 and self._ticks == 1:
+                                pos[0] = c2 if mode == 'skip_corner' else p_detour
+                            elif w_legs[0] == 4 and self._ticks == 1:
+                                pos[0] = c0 if mode == 'skip_corner' else c1
+                            elif w_legs[0] == 5 and self._ticks == 1:
+                                pos[0] = c1 if mode == 'skip_corner' else c2
+                            elif w_legs[0] == 6 and self._ticks == 1:
+                                pos[0] = c2 if mode == 'skip_corner' else c0
+                            elif w_legs[0] >= 7 and self._ticks == 1:
+                                pos[0] = c0 if mode == 'skip_corner' else c1
+                            return self._ticks > 8
+
+                    self.expired = _Exp()
+
+                def __enter__(self):
+                    self.fn(True)
+                    w_legs[0] += 1
+                    return self
+
+                def __exit__(self, *_exc):
+                    self.fn(False)
+
+            rt = Mock(
+                running=True,
+                running_for_combat=True,
+                observed_max_power=2000,
+                bag_slot_recovery_events=[],
+                report={},
+                telemetry=None,
+            )
+            rt.clock = lambda: clk[0]
+            rt.sleep = lambda dt: clk.__setitem__(0, clk[0] + dt)
+            rt.phase = lambda *_a, **_kw: None
+            rt.persist = lambda **_kw: None
+            rt.send_key = lambda *_a, **_kw: None
+            rt.multiple_attackers = lambda *_a, **_kw: False
+            rt.read = _cur_state
+            rt.read_fast = _cur_state
+            rt.wait_ready = _cur_state
+            rt.latest = _cur_state()
+
+            def fake_unstuck(st, **kw):
+                unstuck_calls.append(dict(pos=pos[0], kw=kw))
+                if len(unstuck_calls) == 1:
+                    pos[0] = p_after1
+                    return dict(
+                        ok=True, stage='layer1_jump', method='jump_forward', side=None,
+                        moved=round(world_dist(p_stall1, p_after1, ratio), 6),
+                        jump_moved=round(world_dist(p_stall1, p_after1, ratio), 6),
+                        origin=list(p_stall1), after_pos=list(p_after1), state=_cur_state(), attempts=[],
+                    )
+                # 2nd obstacle fails local unstuck -> must trigger in-patrol 3D Detour recovery!
+                return dict(
+                    ok=False, stage='layer1_failed', method='strafe_right', side='right',
+                    moved=0.0, jump_moved=0.0, origin=list(pos[0]), after_pos=list(pos[0]),
+                    state=_cur_state(), attempts=[],
+                )
+
+            def fake_replan(a, b):
+                replan_calls.append((a, b))
+                # Off-route pre-check from p_start/p_after1 fails (simulating active hazard),
+                # then from p_stall2 succeeds with 3D detour around tree (to active corner c1,
+                # or skipping forward to c2).
+                if world_dist(a, p_stall2, ratio) <= yards_to_norm_radius(3.0, zone):
+                    if mode == 'detour_same_corner' and world_dist(b, c1, ratio) <= yards_to_norm_radius(2.0, zone):
+                        return (p_detour, c1)
+                    if mode == 'skip_corner' and world_dist(b, c2, ratio) <= yards_to_norm_radius(2.0, zone):
+                        return (c2,)
+                return ()
+
+            cfg = PatrolConfig(
+                waypoints=(c0, c1, c2),
+                zone_hash=zone,
+                bounds_box=box,
+                allowed_subzones=None,
+                max_laps=1,
+                time_budget_s=25.0,
+                arrival_radius=yards_to_norm_radius(4.0, zone),
+                steer_while_running=False,
+                enable_nameplate_scan=False,
+                enable_cautious_scan=False,
+                use_consumables=False,
+                route_leg_allowed=lambda _a, _b: True,
+                route_leg_replan=fake_replan,
+                target_policy=TargetPolicy(min_level=33, max_level=36),
+            )
+            with patch('wowclient.patrol.attempt_detour_unstuck', side_effect=fake_unstuck), \
+                    patch('wowclient.patrol.turn_to', side_effect=lambda h, s, **_kw: (dict(s, facing=h), [])), \
+                    patch('wowclient.patrol.ensure_mage_ready', side_effect=lambda _rt, s, **_kw: dict(after=s)), \
+                    patch('wowclient.patrol.rest_until_ready', side_effect=lambda _rt, **_kw: _cur_state()):
+                summary = run_patrol(
+                    rt, cfg,
+                    escape_heading_fn=lambda _s: 0.0,
+                    escape_bounds_fn=make_box_bounds(box, zone_hash=zone, allowed_subzones=None),
+                    lease_type=_StepLease,
+                )
+            return summary, unstuck_calls, replan_calls
+
+        # A: Distinct obstacle #2 gets a fresh unstuck attempt, then in-patrol 3D detour recovers c1!
+        sum_a, unstuck_a, _ = _run_case('detour_same_corner')
+        self.assertEqual(sum_a['result'], 'max_laps_complete', sum_a)
+        self.assertEqual(len(unstuck_a), 2, 'Distinct obstacle 36yd later must get its own unstuck attempt')
+        rec_a = [i for i in sum_a['incidents'] if i.get('kind') == 'stall_3d_replan_recovered']
+        self.assertEqual(len(rec_a), 1, sum_a['incidents'])
+        self.assertEqual(rec_a[0]['mode'], 'nav3d_current_corner')
+        self.assertEqual(rec_a[0]['from_corner'], 1)
+        self.assertEqual(rec_a[0]['to_corner'], 1)
+        self.assertEqual([i for i in sum_a['incidents'] if i.get('kind') == 'route_stalled'], [])
+
+        # B: When current corner c1 has no 3D path, in-patrol 3D recovery skips cleanly to c2!
+        sum_b, unstuck_b, _ = _run_case('skip_corner')
+        self.assertEqual(sum_b['result'], 'max_laps_complete', sum_b)
+        self.assertEqual(len(unstuck_b), 2)
+        rec_b = [i for i in sum_b['incidents'] if i.get('kind') == 'stall_3d_replan_recovered']
+        self.assertEqual(len(rec_b), 1, sum_b['incidents'])
+        self.assertEqual(rec_b[0]['mode'], 'nav3d_skip_corner')
+        self.assertEqual(rec_b[0]['from_corner'], 1)
+        self.assertEqual(rec_b[0]['to_corner'], 2)
+
+    def test_patrol_rejoin_avoids_duplicate_nav3d_call_and_retries_after_hazard_expiry(self):
+        from unittest.mock import Mock, patch
+        from wowclient.constants import HASH_ZONE_STRANGLETHORN, world_to_zone_norm, yards_to_norm_radius, zone_map_id
+        from wowclient.patrol import PatrolConfig, make_box_bounds, run_patrol
+        from wowclient.targeting import TargetPolicy
+
+        zone = HASH_ZONE_STRANGLETHORN
+        map_id = zone_map_id(zone)
+        p_off = world_to_zone_norm(-12112.93, 165.71, zone)
+        p_mid = world_to_zone_norm(-12138.67, 256.00, zone)
+        c0 = world_to_zone_norm(-12139.63, 256.71, zone)
+        c1 = world_to_zone_norm(-12066.51, 277.96, zone)
+        c2 = world_to_zone_norm(-12050.29, 269.77, zone)
+        box = (0.28, 0.35, 0.19, 0.25)
+
+        clk = [100.0]
+        seq = [1]
+        replan_calls = [0]
+        nav3d_calls = [0]
+
+        class _FakeNav3D:
+            def available(self):
+                return True
+
+            def plan_path_norm(self, *args, **kwargs):
+                nav3d_calls[0] += 1
+                return dict(ok=False, slope_ok=False, waypoints_norm=[])
+
+        def fake_replan(_a, _b):
+            replan_calls[0] += 1
+            return ()
+
+        def _cur_state(**_kw):
+            seq[0] += 1
+            clk[0] += 0.05
+            return make_state(
+                seq=seq[0],
+                game_ms=int(clk[0] * 1000),
+                map_id=map_id,
+                zone_hash=zone,
+                subzone_hash=5381,
+                level=34,
+                pos_x=p_off[0],
+                pos_y=p_off[1],
+                facing=0.0,
+                health=993,
+                max_health=993,
+                power=2000,
+                max_power=2000,
+                combat=False,
+                frost_armor=True,
+                arcane_intellect=True,
+                has_water=True,
+                has_food=True,
+            )
+
+        rt = Mock(
+            running=True,
+            running_for_combat=True,
+            observed_max_power=2000,
+            bag_slot_recovery_events=[],
+            report={},
+        )
+        rt.clock = lambda: clk[0]
+        rt.sleep = lambda dt: clk.__setitem__(0, clk[0] + dt)
+        rt.phase = lambda *_a, **_kw: None
+        rt.persist = lambda **_kw: None
+
+        def _stop_on_key(*_a, **_kw):
+            rt.running = False
+
+        rt.send_key = _stop_on_key
+        rt.multiple_attackers = lambda *_a, **_kw: False
+        rt.read = _cur_state
+        rt.read_fast = _cur_state
+        rt.wait_ready = _cur_state
+        rt.latest = _cur_state()
+
+        cfg = PatrolConfig(
+            waypoints=(c0, c1, c2),
+            zone_hash=zone,
+            bounds_box=box,
+            allowed_subzones=None,
+            max_laps=1,
+            time_budget_s=5.0,
+            arrival_radius=yards_to_norm_radius(4.0, zone),
+            enable_nameplate_scan=False,
+            enable_cautious_scan=False,
+            use_consumables=False,
+            nav3d=_FakeNav3D(),
+            route_leg_replan=fake_replan,
+            target_policy=TargetPolicy(min_level=33, max_level=36),
+        )
+        with patch('wowclient.patrol.turn_to', side_effect=lambda h, s, **_kw: (dict(s, facing=h), [])), \
+                patch('wowclient.patrol.ensure_mage_ready', side_effect=lambda _rt, s, **_kw: dict(after=s)), \
+                patch('wowclient.patrol.rest_until_ready', side_effect=lambda _rt, **_kw: _cur_state()):
+            summary = run_patrol(
+                rt, cfg,
+                escape_heading_fn=lambda _s: 0.0,
+                escape_bounds_fn=make_box_bounds(box, zone_hash=zone, allowed_subzones=None),
+                lease_type=InstantLease,
+            )
+        # route_leg_replan ran once, and nav3d.plan_path_norm was NOT redundantly called again!
+        self.assertEqual(replan_calls[0], 1, summary)
+        self.assertEqual(nav3d_calls[0], 0, 'Must not double-invoke nav3d.plan_path_norm after route_leg_replan fails')
+        # Off-route key tracks hazard state cleanly
+        off_keys = list((summary.get('offroute_replan_attempts') or {}).keys())
+        self.assertEqual(len(off_keys), 1, off_keys)
+        self.assertTrue(off_keys[0].startswith('0:0:'), off_keys)
+
+
 if __name__ == '__main__':
     unittest.main()
