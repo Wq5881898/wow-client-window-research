@@ -14,6 +14,7 @@ from .config import BotPolicyConfig, CombatKiteConfig, RestPolicyConfig, Retreat
 from .constants import (
     HASH_ZONE_DUSKWOOD, HASH_ZONE_DUSTWALLOW, HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_TANARIS, HASH_ZONE_WESTERN_PLAGUELANDS, HASH_ZONE_WESTFALL, HASH_ZONE_WETLANDS, HASH_ZONE_WINTERSPRING,
     load_live_action_bar_config, load_live_wand_finisher_config, parse_key_spec,
+    reconcile_action_bar_with_live_known_spells,
     world_to_zone_norm, yards_to_norm_radius, zone_map_id, zone_norm_to_world, zone_xy_ratio,
 )
 from .nav3d import (
@@ -2412,7 +2413,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         return result
 
     def task():
-        nonlocal active_bounds, marched
+        nonlocal bar, active_bounds, marched
         if enforce_parity_gate and not parity_result['ok']:
             return 'parity_gate_failed'
         entry_info = (runtime.report.get('enter') if isinstance(getattr(runtime, 'report', None), dict) else None)
@@ -2425,6 +2426,10 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             if not initial_state.get('dead'):
                 durability_guard.observe_alive_state(initial_state, runtime.clock())
                 report['durability_guard'] = durability_guard.snapshot()
+            bar, _activated_spells = reconcile_action_bar_with_live_known_spells(
+                bar, initial_state, profile=profile,
+            )
+            report['live_ability_reconcile'] = dict(activated=list(_activated_spells))
             eff_expected_hp = (
                 expected_max_health
                 if expected_max_health is not None
@@ -2434,6 +2439,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 initial_state,
                 profile_name=profile['name'],
                 expected_max_health=eff_expected_hp,
+                action_bar=bar,
             )
             if not initial_state.get('dead') and is_under_attack(initial_state, prev_hp=initial_prev_hp):
                 guard_rec = finish('guard', transition=True)

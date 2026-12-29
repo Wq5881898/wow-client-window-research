@@ -2173,5 +2173,100 @@ class TestHR032RestManaSyncAndExecuteParity(unittest.TestCase):
         self.assertTrue(res.get('ok'), res)
 
 
+class TestFourIronLawsAntiRegression(unittest.TestCase):
+    """Iron Laws #1-#4: universal safe_anchor_world_xy, known_spells auto-activation,
+    Fail-Fast parity gate Check #7, and Git-tracked 3D bypass seed inheritance."""
+
+    def test_all_22_production_profiles_declare_safe_anchor_and_pass_parity_gate(self):
+        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+        from wowclient.parity_gate import validate_field_session_parity
+
+        self.assertGreaterEqual(len(FIELD_PROFILES), 22)
+        for name in FIELD_PROFILES:
+            prof = load_field_profile(name)
+            sa = prof.get('safe_anchor_world_xy')
+            self.assertIsNotNone(sa, f'{name} missing safe_anchor_world_xy')
+            self.assertEqual(len(sa), 2, f'{name} invalid safe_anchor_world_xy: {sa!r}')
+            gate = validate_field_session_parity(prof, turn_mode='mouse_rmb')
+            self.assertTrue(gate['ok'], f'{name} failed parity gate: {gate}')
+
+    def test_parity_gate_check7_rejects_missing_safe_anchor_world_xy(self):
+        from wowclient.field_session import load_field_profile
+        from wowclient.parity_gate import validate_field_session_parity
+
+        prof = copy.deepcopy(load_field_profile('tanaris-40-43'))
+        prof.pop('safe_anchor_world_xy', None)
+        gate = validate_field_session_parity(prof, turn_mode='mouse_rmb')
+        self.assertFalse(gate['ok'])
+        codes = [e['code'] for e in gate['errors']]
+        self.assertIn('missing_safe_anchor_world_xy', codes)
+
+    def test_iron_law2_reconcile_action_bar_auto_activates_known_spells_and_guards_unsynced_gem(self):
+        from wowclient.constants import (
+            load_live_action_bar_config,
+            parse_key_spec,
+            reconcile_action_bar_with_live_known_spells,
+        )
+        from wowclient.field_session import load_field_profile
+        from wowclient.parity_gate import validate_live_character_parity
+
+        prof = load_field_profile('duskwood-28-29')
+        ov = {
+            k: (parse_key_spec(v, default=None) if k.endswith('_key') else v)
+            for k, v in (prof.get('action_bar_overrides') or {}).items()
+        }
+        bar = load_live_action_bar_config(**ov)
+        self.assertIsNone(bar.cone_of_cold_key)
+        self.assertIsNone(bar.ice_barrier_key)
+        self.assertFalse(bar.mana_gem_enabled)
+
+        # Case A: Lv31 Asf knows Cone of Cold (120) & Conjure Mana Agate (759), but slot 6 not synced yet
+        st_unsynced = dict(
+            level=31, max_health=688, enemy_nameplates_on=True, nameplate_cvar_telemetry=True,
+            has_unspent_talents=False, has_mana_gem=False, gem_known_mask=32, gem_stock_mask=0,
+            known_spells=[116, 120, 122, 133, 168, 759, 1459, 1953, 2136, 6143, 12051, 12472],
+        )
+        bar2, activated = reconcile_action_bar_with_live_known_spells(bar, st_unsynced, profile=prof)
+        self.assertIn('cone_of_cold_key', activated)
+        self.assertIsNotNone(bar2.cone_of_cold_key)
+        self.assertIsNone(bar2.ice_barrier_key)  # Not learned yet at Lv31
+        self.assertFalse(bar2.mana_gem_enabled)  # Safely guarded until slot 6 synced / gem stocked
+        # Parity check must surface explicit warning that Mana Gem (759) is learned but unsynced
+        live_p = validate_live_character_parity(st_unsynced, profile_name='duskwood-28-29', action_bar=bar2)
+        self.assertTrue(live_p['ok'])
+        warn_codes = [w['code'] for w in live_p['warnings']]
+        self.assertIn('learned_spell_disabled_on_action_bar', warn_codes)
+
+        # Case B: Lv40 character knows Ice Barrier (11426) AND has Mana Gem stocked -> both auto-activated!
+        st_lv40 = dict(
+            st_unsynced, level=40, has_mana_gem=True, gem_stock_mask=32,
+            known_spells=st_unsynced['known_spells'] + [11426],
+        )
+        bar3, activated3 = reconcile_action_bar_with_live_known_spells(bar, st_lv40, profile=prof)
+        self.assertIn('cone_of_cold_key', activated3)
+        self.assertIn('ice_barrier_key', activated3)
+        self.assertIn('mana_gem_enabled', activated3)
+        self.assertIn('mana_gem_key', activated3)
+        self.assertIn('conjure_mana_gem_key', activated3)
+        self.assertIsNotNone(bar3.ice_barrier_key)
+        self.assertTrue(bar3.mana_gem_enabled)
+        live_p3 = validate_live_character_parity(st_lv40, profile_name='duskwood-28-29', action_bar=bar3)
+        self.assertEqual(live_p3['checks']['action_bar_known_spells']['status'], 'ok')
+
+    def test_iron_law4_nav3d_loads_versioned_bypass_seed_when_cache_enabled_and_isolates_when_none(self):
+        import tempfile
+        from pathlib import Path
+        from wowclient.nav3d import DEFAULT_BYPASS_SEED, Detour3DNavigator
+
+        self.assertTrue(DEFAULT_BYPASS_SEED.is_file(), f'missing {DEFAULT_BYPASS_SEED}')
+        nav_isolated = Detour3DNavigator(bypass_cache_path=None)
+        self.assertEqual(nav_isolated._learned, {})
+
+        with tempfile.TemporaryDirectory() as td:
+            fresh_cache = Path(td) / 'empty_new_machine_cache.json'
+            nav_seeded = Detour3DNavigator(bypass_cache_path=fresh_cache)
+            self.assertGreaterEqual(len(nav_seeded._learned), 100)
+
+
 if __name__ == '__main__':
     unittest.main()

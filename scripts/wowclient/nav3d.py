@@ -38,6 +38,7 @@ DEFAULT_MMAPS_DIR = Path(
     r'C:\Azerothcore\azerothcore-wotlk\build\bin\Debug\data\mmaps'
 )
 DEFAULT_BYPASS_CACHE = Path(__file__).resolve().parents[2] / '.cache' / 'nav3d_learned_bypasses.json'
+DEFAULT_BYPASS_SEED = Path(__file__).resolve().parent / 'routes' / 'nav3d_learned_bypasses_seed.json'
 DEFAULT_EXCLUSIONS_PATH = Path(__file__).resolve().parent / 'routes' / 'nav3d_exclusions.json'
 DEFAULT_MAX_SLOPE_DEG = 44.0
 
@@ -236,6 +237,7 @@ class Detour3DNavigator:
         mmaps_dir=DEFAULT_MMAPS_DIR,
         max_slope_deg=DEFAULT_MAX_SLOPE_DEG,
         bypass_cache_path=DEFAULT_BYPASS_CACHE,
+        seed_bypass_path=DEFAULT_BYPASS_SEED,
         exclusions_path=DEFAULT_EXCLUSIONS_PATH,
         exclusions=None,
         query_fn=None,
@@ -244,6 +246,7 @@ class Detour3DNavigator:
         self.mmaps_dir = Path(mmaps_dir)
         self.max_slope_deg = float(max_slope_deg)
         self.bypass_cache_path = Path(bypass_cache_path) if bypass_cache_path else None
+        self.seed_bypass_path = Path(seed_bypass_path) if seed_bypass_path else None
         self.exclusions_path = Path(exclusions_path) if exclusions_path else None
         self._query_fn = query_fn
         self._z_cache = {}
@@ -267,14 +270,18 @@ class Detour3DNavigator:
         return self.nav_exe.is_file() and self.mmaps_dir.is_dir()
 
     def _load_cache(self):
-        if self.bypass_cache_path and self.bypass_cache_path.is_file():
-            try:
-                data = json.loads(self.bypass_cache_path.read_text(encoding='utf-8'))
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
-        return {}
+        if not self.bypass_cache_path:
+            return {}
+        merged = {}
+        for path in (self.seed_bypass_path, self.bypass_cache_path):
+            if path and path.is_file():
+                try:
+                    data = json.loads(path.read_text(encoding='utf-8'))
+                    if isinstance(data, dict):
+                        merged.update(data)
+                except Exception:
+                    pass
+        return merged
 
     def _save_cache(self):
         if not self.bypass_cache_path:

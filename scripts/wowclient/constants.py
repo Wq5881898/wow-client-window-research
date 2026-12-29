@@ -712,3 +712,79 @@ def load_live_wand_finisher_config(profile_path=None, **overrides):
     if not section:
         return WandFinisherConfig()
     return WandFinisherConfig.from_dict(section)
+
+
+_KNOWN_SPELL_BAR_FIELDS = (
+    (SPELL_BLINK, 'blink_key'),
+    (SPELL_ICY_VEINS, 'icy_veins_key'),
+    (SPELL_EVOCATION, 'evocation_key'),
+    (SPELL_CONE_OF_COLD, 'cone_of_cold_key'),
+    (SPELL_ICE_BARRIER, 'ice_barrier_key'),
+    (SPELL_MAGE_ARMOR, 'mage_armor_key'),
+)
+
+
+def reconcile_action_bar_with_live_known_spells(bar, state, *, profile=None, baseline_bar=None):
+    """Iron Law #2: auto-activate baseline action-bar spells confirmed in live `known_spells`.
+
+    Prevents copy-pasted lower-level `action_bar_overrides` (e.g. `cone_of_cold_key: "none"`
+    or `ice_barrier_key: "none"`) from silently suppressing abilities a character has already
+    learned in live Protocol v22 telemetry.
+
+    Mana Gem (`759` / `gem_known_mask`) is auto-enabled ONLY when stock or explicit
+    `sync_mana_gem` confirms slot `6` / `F7` has been synced, avoiding accidental presses
+    of an unsynced slot `6`.
+
+    Returns `(updated_bar, activated_fields)`.
+    """
+    from dataclasses import replace
+
+    if bar is None or not isinstance(state, dict):
+        return bar, []
+
+    raw_known = state.get('known_spells')
+    known_set = set()
+    if isinstance(raw_known, (list, tuple, set, frozenset)):
+        for sid in raw_known:
+            try:
+                if not isinstance(sid, bool):
+                    known_set.add(int(sid))
+            except (TypeError, ValueError):
+                pass
+    gem_known = (
+        SPELL_CONJURE_MANA_GEM in known_set
+        or int(state.get('gem_known_mask') or 0) > 0
+    )
+    if not known_set and not gem_known:
+        return bar, []
+
+    base = baseline_bar if baseline_bar is not None else load_live_action_bar_config()
+    updates = {}
+    activated = []
+
+    for spell_id, field_name in _KNOWN_SPELL_BAR_FIELDS:
+        if spell_id in known_set and getattr(bar, field_name, None) is None:
+            base_val = getattr(base, field_name, None)
+            if base_val is not None:
+                updates[field_name] = base_val
+                activated.append(field_name)
+
+    gem_synced_or_stocked = bool(
+        state.get('has_mana_gem')
+        or int(state.get('gem_stock_mask') or 0) > 0
+        or (isinstance(profile, dict) and profile.get('sync_mana_gem'))
+    )
+    if gem_known and gem_synced_or_stocked:
+        if not getattr(bar, 'mana_gem_enabled', False):
+            updates['mana_gem_enabled'] = True
+            activated.append('mana_gem_enabled')
+        for field_name in ('mana_gem_key', 'conjure_mana_gem_key'):
+            if getattr(bar, field_name, None) is None:
+                base_val = getattr(base, field_name, None)
+                if base_val is not None:
+                    updates[field_name] = base_val
+                    activated.append(field_name)
+
+    if not updates:
+        return bar, []
+    return replace(bar, **updates), activated

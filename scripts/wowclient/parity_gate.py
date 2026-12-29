@@ -316,6 +316,29 @@ def validate_field_session_parity(
                 ),
             ))
 
+    # 7. HR-030 Universal Safe Anchor Mandate (Iron Law #3: every routed profile MUST declare safe_anchor_world_xy)
+    if isinstance(profile, dict) and (
+        profile.get('route') or profile.get('points') or profile.get('world')
+    ):
+        raw_sa = profile.get('safe_anchor_world_xy')
+        sa_valid = (
+            isinstance(raw_sa, (list, tuple))
+            and len(raw_sa) >= 2
+            and not isinstance(raw_sa[0], bool)
+            and not isinstance(raw_sa[1], bool)
+            and math.isfinite(float(raw_sa[0]))
+            and math.isfinite(float(raw_sa[1]))
+        )
+        if not sa_valid:
+            errors.append(dict(
+                code='missing_safe_anchor_world_xy',
+                profile=profile_name,
+                message=(
+                    f'HR-030 violation: routed profile {profile_name!r} is missing a valid '
+                    f'safe_anchor_world_xy [wx, wy]'
+                ),
+            ))
+
     result = dict(
         ok=(len(errors) == 0),
         profile=profile_name,
@@ -358,6 +381,7 @@ def validate_live_character_parity(
     *,
     profile_name: str | None = None,
     expected_max_health: int | float | None = None,
+    action_bar: Any = None,
 ) -> dict[str, Any]:
     """Pure live-character parity audit against the Probehuman operational baseline.
 
@@ -594,6 +618,53 @@ def validate_live_character_parity(
             missing_errors=missing_errors,
             missing_warnings=missing_warnings,
             spells=spell_details,
+        )
+
+    # (f) Iron Law #2: Live learned milestone spells vs resolved ActionBarConfig alignment
+    if action_bar is not None and (spell_telemetry_available or int(st.get('gem_known_mask') or 0) > 0):
+        disabled_learned: list[str] = []
+        milestone_checks = (
+            (12472, 'icy_veins_key', 'Icy Veins'),
+            (1953, 'blink_key', 'Blink'),
+            (12051, 'evocation_key', 'Evocation'),
+            (120, 'cone_of_cold_key', 'Cone of Cold'),
+            (11426, 'ice_barrier_key', 'Ice Barrier'),
+        )
+        for sid, key_attr, label in milestone_checks:
+            if sid in known_set and getattr(action_bar, key_attr, None) is None:
+                disabled_learned.append(f'{label}({sid}):{key_attr}=None')
+        gem_known_live = (759 in known_set) or (int(st.get('gem_known_mask') or 0) > 0)
+        if gem_known_live and (
+            not getattr(action_bar, 'mana_gem_enabled', False)
+            or getattr(action_bar, 'mana_gem_key', None) is None
+            or getattr(action_bar, 'conjure_mana_gem_key', None) is None
+        ):
+            disabled_learned.append('Mana Gem(759):unsynced_or_disabled')
+        if disabled_learned:
+            checks['action_bar_known_spells'] = dict(
+                ok=True,
+                status='warning',
+                disabled_learned=disabled_learned,
+            )
+            warnings.append(dict(
+                code='learned_spell_disabled_on_action_bar',
+                disabled_learned=disabled_learned,
+                message=(
+                    f'Learned milestone spell(s) disabled or unsynced on action_bar: '
+                    f'{", ".join(disabled_learned)}'
+                ),
+            ))
+        else:
+            checks['action_bar_known_spells'] = dict(
+                ok=True,
+                status='ok',
+                disabled_learned=[],
+            )
+    else:
+        checks['action_bar_known_spells'] = dict(
+            ok=True,
+            status='skipped',
+            reason=('no_action_bar' if action_bar is None else 'spell_telemetry_unavailable'),
         )
 
     return dict(

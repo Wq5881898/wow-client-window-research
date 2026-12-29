@@ -439,7 +439,11 @@
           ]
         ],
         "reverse_exit": true
-      }
+      },
+      "safe_anchor_world_xy": [
+        931.32,
+        -1430.11
+      ]
     },
     "wpl-sorrowhill2": {
       "route": "wpl_sorrowhill2_v1.json",
@@ -662,7 +666,11 @@
           ]
         ],
         "route_index": 8
-      }
+      },
+      "safe_anchor_world_xy": [
+        931.32,
+        -1430.11
+      ]
     },
     "wpl-sorrowhill3": {
       "route": "wpl_sorrowhill3_v1.json",
@@ -856,7 +864,11 @@
           ]
         ],
         "route_index": 0
-      }
+      },
+      "safe_anchor_world_xy": [
+        900.0,
+        -1600.0
+      ]
     },
     "wpl-54-56": {
       "route": "wpl_54_56_v1.json",
@@ -969,7 +981,11 @@
           ]
         ],
         "route_index": 0
-      }
+      },
+      "safe_anchor_world_xy": [
+        931.32,
+        -1430.11
+      ]
     },
     "wpl-54-56-new2": {
       "route": "wpl_54_56_new2_v1.json",
@@ -1040,7 +1056,11 @@
       "retreat_reattach_dist_yd": 30.0,
       "fight_budget_s": 30,
       "point_retreat": false,
-      "sync_mana_gem": true
+      "sync_mana_gem": true,
+      "safe_anchor_world_xy": [
+        931.32,
+        -1430.11
+      ]
     },
     "dustwallow-quagmire": {
       "route": "dustwallow_37_42_quagmire_v7.json",
@@ -1057,7 +1077,11 @@
       "pull_delta": 2,
       "ambush_delta": 2,
       "ambush_hp": 2800,
-      "loot_budget_s": 2.2
+      "loot_budget_s": 2.2,
+      "safe_anchor_world_xy": [
+        -3828.88,
+        -4517.51
+      ]
     },
     "tanaris-40-43": {
       "route": "tanaris_40_43_loop_v1.json",
@@ -1077,7 +1101,11 @@
       "pull_delta": 3,
       "ambush_delta": 4,
       "ambush_hp": 3200,
-      "loot_budget_s": 1.4
+      "loot_budget_s": 1.4,
+      "safe_anchor_world_xy": [
+        -7224.87,
+        -3738.21
+      ]
     },
     "tanaris-43-46": {
       "route": "tanaris_43_46_user_new_v1.json",
@@ -1090,7 +1118,11 @@
       "pull_delta": 2,
       "ambush_delta": 4,
       "ambush_hp": 3200,
-      "loot_budget_s": 1.4
+      "loot_budget_s": 1.4,
+      "safe_anchor_world_xy": [
+        -7224.87,
+        -3738.21
+      ]
     },
     "tanaris-47-49": {
       "route": "tanaris_46_50_loop_v1.json",
@@ -1104,7 +1136,11 @@
       "pull_delta": 4,
       "ambush_delta": 4,
       "ambush_hp": 3600,
-      "loot_budget_s": 1.4
+      "loot_budget_s": 1.4,
+      "safe_anchor_world_xy": [
+        -7224.87,
+        -3738.21
+      ]
     },
     "winterspring-fs-1": {
       "route": "winterspring_fs_patrol1_draft_v1.json",
@@ -1165,7 +1201,11 @@
       "retreat_reattach_dist_yd": 30.0,
       "fight_budget_s": 32,
       "point_retreat": false,
-      "sync_mana_gem": true
+      "sync_mana_gem": true,
+      "safe_anchor_world_xy": [
+        6802.8,
+        -4744.2
+      ]
     },
     "winterspring-fs-58": {
       "route": "winterspring_fs_patrol58_draft_v1.json",
@@ -1226,7 +1266,11 @@
       "retreat_reattach_dist_yd": 30.0,
       "fight_budget_s": 32,
       "point_retreat": false,
-      "sync_mana_gem": true
+      "sync_mana_gem": true,
+      "safe_anchor_world_xy": [
+        6802.8,
+        -4744.2
+      ]
     },
     "wetlands-greenbelt": {
       "route": "wetlands_greenbelt_lv24_26_v1.json",
