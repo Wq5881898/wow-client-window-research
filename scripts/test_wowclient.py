@@ -18099,6 +18099,204 @@ class StvStallAndCanopyGroundZRecoveryTests(unittest.TestCase):
         self.assertEqual(len(off_keys), 1, off_keys)
         self.assertTrue(off_keys[0].startswith('0:0:'), off_keys)
 
+    def test_nav3d_long_range_multihop_rejoin_avoids_forbidden_box_hr031(self):
+        """Long-range (300-700 yd) plan_multihop_rejoin_world must strictly reject box-crossing
+        direct/lateral paths (HR-031) and weave cleanly around forbidden boxes via macro-step A*."""
+        from wowclient.nav3d import (
+            Detour3DNavigator,
+            path_forbidden_box_hits,
+            validate_execution_path,
+        )
+
+        def _flat_query(p1, p2, map_id):
+            steps = 5
+            return [
+                (
+                    round(p1[0] + (p2[0] - p1[0]) * i / steps, 2),
+                    round(p1[1] + (p2[1] - p1[1]) * i / steps, 2),
+                    10.0,
+                )
+                for i in range(steps + 1)
+            ]
+
+        nav = Detour3DNavigator(query_fn=_flat_query, exclusions=[], bypass_cache_path=None)
+        boxes = [(150.0, 350.0, -140.0, 140.0)]
+        res = nav.plan_multihop_rejoin_world(
+            (0.0, 0.0, 10.0),
+            [(550.0, 0.0, 10.0)],
+            map_id=0,
+            max_slope_deg=44.0,
+            forbidden_boxes_world=boxes,
+        )
+        self.assertTrue(res['ok'], res)
+        self.assertTrue(res['slope_ok'], res)
+        self.assertEqual(res['box_hits'], 0, res)
+        self.assertEqual(res['exclusion_hits'], 0, res)
+        self.assertLessEqual(res['max_slope_deg'], 44.0, res)
+        self.assertEqual(path_forbidden_box_hits(res['waypoints_world'], boxes), [])
+        chk = validate_execution_path(res['waypoints_world'], 0, [], 44.0)
+        self.assertTrue(chk['ok'], chk)
+
+        # HR-031 hard rejection: start inside forbidden box must still fail immediately
+        res_in = nav.plan_multihop_rejoin_world(
+            (250.0, 0.0, 10.0),
+            [(550.0, 0.0, 10.0)],
+            map_id=0,
+            forbidden_boxes_world=boxes,
+        )
+        self.assertFalse(res_in['ok'])
+        self.assertEqual(res_in['reason'], 'start_in_forbidden_box')
+
+    def test_field_session_stv_34_36_real_mmap_long_range_rejoin_from_revive_spot(self):
+        """Regression for stv-nesingwary-34-36 at (-11927.1, -57.7) / norm (0.35706, 0.17827):
+        nearest corner WP#5 sits under a canopy/steep-edge trap >180 yd away, so run_field_session
+        must autonomously plan a valid HR-031-clean 3D Detour rejoin instead of failing
+        approach_path_unavailable (no_path)."""
+        from unittest.mock import Mock, patch
+        from wowclient.constants import (
+            HASH_ZONE_STRANGLETHORN,
+            yards_to_norm_radius,
+            zone_map_id,
+            zone_norm_to_world,
+            zone_xy_ratio,
+        )
+        from wowclient.field_session import load_field_profile, run_field_session
+        from wowclient.nav3d import (
+            DEFAULT_MMAPS_DIR,
+            Detour3DNavigator,
+            path_exclusion_hits,
+            path_forbidden_box_hits,
+            validate_execution_path,
+        )
+        from wowclient.navigation import world_dist
+        from wowclient.patrol import _segment_hits_exclusion_boxes
+
+        prof = load_field_profile('stv-nesingwary-34-36')
+        zone = HASH_ZONE_STRANGLETHORN
+        map_id = zone_map_id(zone)
+        ratio = zone_xy_ratio(zone)
+        nav = Detour3DNavigator(
+            mmaps_dir=DEFAULT_MMAPS_DIR,
+            exclusions=prof['exclusions'],
+            bypass_cache_path=None,
+        )
+        if not nav.available():
+            self.skipTest('Detour3DNavigator real mmaps unavailable on this host')
+
+        start_n = (0.3570611123826963, 0.1782711528191043)
+        start_w = zone_norm_to_world(*start_n, zone)
+        fboxes = tuple(
+            (min(wa[0], wb[0]), max(wa[0], wb[0]), min(wa[1], wb[1]), max(wa[1], wb[1]))
+            for bx0, bx1, by0, by1 in prof['boxes']
+            for wa, wb in ((zone_norm_to_world(bx0, by0, zone), zone_norm_to_world(bx1, by1, zone)),)
+        )
+
+        # Part A: Direct plan_multihop_rejoin_world on real .mmap
+        sorted_idx = sorted(range(len(prof['points'])), key=lambda i: world_dist(start_n, prof['points'][i], ratio))
+        cands_w = [tuple(prof['world'][i]) for i in sorted_idx[:5]] + [tuple(prof['world'][0])]
+        mh = nav.plan_multihop_rejoin_world(
+            start_w,
+            cands_w,
+            map_id=map_id,
+            max_slope_deg=float(prof.get('max_slope_deg', 44.0)),
+            epsilon_yd=2.0,
+            forbidden_boxes_world=fboxes,
+            time_budget_s=14.0,
+        )
+        self.assertTrue(mh['ok'], mh)
+        self.assertTrue(mh['slope_ok'], mh)
+        self.assertLessEqual(mh['max_slope_deg'], float(prof.get('max_slope_deg', 44.0)), mh)
+        self.assertEqual(mh['box_hits'], 0, mh)
+        self.assertEqual(path_forbidden_box_hits(mh['waypoints_world'], fboxes), [])
+        chk = validate_execution_path(
+            mh['waypoints_world'], map_id, prof['exclusions'], float(prof.get('max_slope_deg', 44.0)),
+        )
+        self.assertTrue(chk['ok'], chk)
+
+        # Part B: Full run_field_session (start_at_origin=False) with real Detour3DNavigator
+        st = dict(
+            zone_hash=zone,
+            map_id=map_id,
+            pos_x=start_n[0],
+            pos_y=start_n[1],
+            dead=False,
+            combat=False,
+            health=993,
+            max_health=993,
+            power=2367,
+            max_power=2367,
+            level=34,
+            known_spells=[116, 120, 122, 133, 168, 759, 1459, 1953, 2136, 6143, 12051, 12472],
+            enemy_nameplates_on=True,
+            nameplate_cvar_telemetry=True,
+            has_unspent_talents=False,
+            player_guid='0x000000000000000F',
+        )
+        rt = Mock(clock=lambda: 100.0, running=True, report={}, latest=st)
+        rt.wait_ready.return_value = st
+        approach_wps = []
+        patrol_starts = []
+
+        def _fake_patrol(_rt, cfg, **_kw):
+            if cfg.max_laps == 1:
+                approach_wps.extend(cfg.waypoints)
+                return dict(result='max_laps_complete', final=st)
+            patrol_starts.append(cfg.waypoints[0])
+            return dict(result='time_budget_complete', final=st)
+
+        with patch('wowclient.field_session.run_patrol', side_effect=_fake_patrol), \
+                patch('wowclient.field_session.ensure_safe_finish',
+                      return_value=dict(result='character_selection_confirmed')):
+            rep = run_field_session(rt, prof, budget_s=120.0, navigator=nav, start_at_origin=False)
+
+        self.assertEqual(rep['task_result'], 'time_budget_complete', rep)
+        self.assertTrue(rep.get('multihop_rejoins'), rep)
+        self.assertGreaterEqual(len(approach_wps), 1)
+        self.assertEqual(len(patrol_starts), 1)
+        self.assertLessEqual(
+            world_dist(approach_wps[-1], patrol_starts[0], ratio),
+            yards_to_norm_radius(4.0, zone),
+        )
+        chain_n = [start_n] + approach_wps
+        for a_n, b_n in zip(chain_n[:-1], chain_n[1:]):
+            self.assertFalse(_segment_hits_exclusion_boxes(a_n, b_n, prof['boxes']))
+        chain_w = [zone_norm_to_world(*p, zone) for p in chain_n]
+        self.assertEqual(path_exclusion_hits(chain_w, map_id, prof['exclusions']), [])
+
+        # Part C: Even without plan_multihop_rejoin_world, open-field fallback reaches a valid corner
+        class _NoMultihopNav:
+            def available(self):
+                return nav.available()
+
+            def plan_path_norm(self, *args, **kwargs):
+                return nav.plan_path_norm(*args, **kwargs)
+
+        rt_fb = Mock(clock=lambda: 100.0, running=True, report={}, latest=st)
+        rt_fb.wait_ready.return_value = st
+        fb_approach = []
+        fb_patrol = []
+
+        def _fake_patrol_fb(_rt, cfg, **_kw):
+            if cfg.max_laps == 1:
+                fb_approach.extend(cfg.waypoints)
+                return dict(result='max_laps_complete', final=st)
+            fb_patrol.append(cfg.waypoints[0])
+            return dict(result='time_budget_complete', final=st)
+
+        with patch('wowclient.field_session.run_patrol', side_effect=_fake_patrol_fb), \
+                patch('wowclient.field_session.ensure_safe_finish',
+                      return_value=dict(result='character_selection_confirmed')):
+            rep_fb = run_field_session(
+                rt_fb, prof, budget_s=120.0, navigator=_NoMultihopNav(), start_at_origin=False,
+            )
+
+        self.assertEqual(rep_fb['task_result'], 'time_budget_complete', rep_fb)
+        self.assertGreaterEqual(len(fb_approach), 1)
+        self.assertEqual(len(fb_patrol), 1)
+        chain_fb = [start_n] + fb_approach
+        for a_n, b_n in zip(chain_fb[:-1], chain_fb[1:]):
+            self.assertFalse(_segment_hits_exclusion_boxes(a_n, b_n, prof['boxes']))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1902,6 +1902,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         now = runtime.clock()
         prune_dynamic_hazards(hazards, now)
         extra_ex = ([] if corpse else dynamic_hazards_to_nav3d_exclusions(hazards, zone)) + _active_stall_exclusions(now)
+        eff_slope = float(profile.get('max_slope_deg', MAX_SLOPE))
         start_w = zone_norm_to_world(*start, zone)
         route_world = profile.get('world') or ()
         if prefer_goal and not corpse:
@@ -1917,15 +1918,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                     if len(goal_w_pt) >= 3 and goal_w_pt[2] is not None and math.isfinite(float(goal_w_pt[2]))
                     else (wx_g, wy_g)
                 )
-                mh_goal = plan_mh(
-                    start_w,
-                    [goal_cand],
+                mh_goal_kw = dict(
                     map_id=map_id,
-                    max_slope_deg=MAX_SLOPE,
+                    max_slope_deg=eff_slope,
                     epsilon_yd=0.55 if anchors else 2.0,
                     extra_exclusions=extra_ex,
                     forbidden_boxes_world=forbidden_boxes_world,
                 )
+                if math.hypot(wx_g - start_w[0], wy_g - start_w[1]) > 170.0:
+                    mh_goal_kw['time_budget_s'] = 14.0
+                mh_goal = plan_mh(start_w, [goal_cand], **mh_goal_kw)
                 if isinstance(mh_goal, dict) and mh_goal.get('ok') is True and mh_goal.get('slope_ok') is True:
                     wps_w_g = mh_goal.get('waypoints_world') or ()
                     if (
@@ -1976,11 +1978,17 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 r_pt = route_world[r_idx] if r_idx < len(route_world) else zone_norm_to_world(*route[r_idx], zone)
                 _add_candidate(r_pt, 'corpse_near_route', r_idx)
         else:
-            near_route_indices = sorted(
+            sorted_route_indices = sorted(
                 range(len(route)),
                 key=lambda i: world_dist(start, route[i], ratio),
-            )[:5]
-            for r_idx in near_route_indices:
+            )
+            chosen_route_indices = list(sorted_route_indices[:5])
+            for r_idx in sorted_route_indices[5:]:
+                if len(chosen_route_indices) >= 8:
+                    break
+                if all(world_dist(route[r_idx], route[prev], ratio) >= yards_to_norm_radius(35.0, zone) for prev in chosen_route_indices):
+                    chosen_route_indices.append(r_idx)
+            for r_idx in chosen_route_indices:
                 r_pt = route_world[r_idx] if r_idx < len(route_world) else zone_norm_to_world(*route[r_idx], zone)
                 _add_candidate(r_pt, 'route', r_idx)
             if route:
@@ -1995,6 +2003,14 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 ) > 25.0
             ):
                 _add_candidate(escape_world_goal, 'escape', None)
+            if (
+                safe_anchor_world is not None
+                and math.hypot(
+                    float(safe_anchor_world[0]) - start_w[0],
+                    float(safe_anchor_world[1]) - start_w[1],
+                ) > 25.0
+            ):
+                _add_candidate(safe_anchor_world, 'escape', None)
             for a_idx, anc in enumerate(anchors):
                 _add_candidate(zone_norm_to_world(*anc, zone), 'anchor', a_idx)
             cand_entries.sort(
@@ -2004,15 +2020,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         if not cand_entries:
             return (), fallback_why
 
-        mh = plan_mh(
-            start_w,
-            [c[0] for c in cand_entries],
+        mh_kw = dict(
             map_id=map_id,
-            max_slope_deg=MAX_SLOPE,
+            max_slope_deg=eff_slope,
             epsilon_yd=0.55 if anchors else 2.0,
             extra_exclusions=extra_ex,
             forbidden_boxes_world=forbidden_boxes_world,
         )
+        if math.hypot(cand_entries[0][0][0] - start_w[0], cand_entries[0][0][1] - start_w[1]) > 170.0:
+            mh_kw['time_budget_s'] = 14.0
+        mh = plan_mh(start_w, [c[0] for c in cand_entries], **mh_kw)
         if not isinstance(mh, dict) or mh.get('ok') is not True or mh.get('slope_ok') is not True:
             return (), fallback_why
         wps_w = mh.get('waypoints_world') or ()
@@ -3170,14 +3187,37 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 if (not points and route
                         and segment_allowed(xy(state), xy(state))
                         and why in ('unsafe_path', 'unsafe_path_connector', 'no_path', 'no_low_slope_3d_path', 'hazard_corridor_blocked')):
-                    near_fallback_r = yards_to_norm_radius(150, zone)
-                    for cand_idx in sorted(range(len(route)), key=lambda i: world_dist(xy(state), route[i], ratio))[:5]:
-                        if world_dist(xy(state), route[cand_idx], ratio) > near_fallback_r:
+                    near_fallback_r = yards_to_norm_radius(150 if anchors else 750, zone)
+                    fallback_indices = []
+                    for ci in sorted(range(len(route)), key=lambda i: world_dist(xy(state), route[i], ratio)):
+                        if world_dist(xy(state), route[ci], ratio) > near_fallback_r:
                             break
+                        if len(fallback_indices) < 5:
+                            fallback_indices.append(ci)
+                        elif not anchors and len(fallback_indices) < 8:
+                            if all(
+                                world_dist(route[ci], route[prev], ratio) >= yards_to_norm_radius(35, zone)
+                                for prev in fallback_indices
+                            ):
+                                fallback_indices.append(ci)
+                        if len(fallback_indices) >= (5 if anchors else 8):
+                            break
+                    if not anchors and 0 not in fallback_indices and world_dist(xy(state), route[0], ratio) <= near_fallback_r:
+                        fallback_indices.append(0)
+                    for cand_idx in fallback_indices:
                         if hazards and point_in_any_hazard(route[cand_idx], hazards, ratio):
                             continue
                         cand_pts, cand_why = planned_leg(xy(state), route[cand_idx], bypass=True)
                         if cand_pts:
+                            if not origin_reached and cand_idx != 0 and len(route) >= 4:
+                                arc = (
+                                    route[cand_idx + 1:] + (route[0],)
+                                    if cand_idx >= len(route) // 2
+                                    else tuple(reversed(route[:cand_idx]))
+                                )
+                                if arc and all(segment_allowed(a, b) for a, b in zip((cand_pts[-1],) + arc[:-1], arc)):
+                                    cand_pts = cand_pts + arc
+                                    cand_idx = 0
                             idx = cand_idx
                             goal = route[cand_idx]
                             points, why = cand_pts, cand_why

@@ -1088,7 +1088,18 @@ class Detour3DNavigator:
         def _heuristic(wx, wy):
             return min(math.hypot(gx - wx, gy - wy) for _, gx, gy, _ in goals)
 
-        cell_yd = max(8.0, step_main * 0.55)
+        min_goal_dist = min(math.hypot(gx - sx, gy - sy) for _, gx, gy, _ in goals)
+        is_long_range = min_goal_dist > max(160.0, step_main * max_hops_i * 0.85)
+        if is_long_range:
+            eff_step_main = min(110.0, max(step_main, float(math.ceil((min_goal_dist * 1.35) / max_hops_i))))
+            eff_max_hops = max(max_hops_i, min(14, int(math.ceil((min_goal_dist * 1.6) / eff_step_main))))
+            eff_finish_r = max(finish_r, eff_step_main * 1.5)
+        else:
+            eff_step_main = step_main
+            eff_max_hops = max_hops_i
+            eff_finish_r = finish_r
+
+        cell_yd = max(8.0, eff_step_main * 0.55)
 
         def _cell_key(wx, wy):
             return (int(round(wx / cell_yd)), int(round(wy / cell_yd)))
@@ -1162,11 +1173,11 @@ class Detour3DNavigator:
                 return None
             if math.hypot(wps[0][0] - cur_xyz[0], wps[0][1] - cur_xyz[1]) > snap_tol:
                 return None
-            end_tol = snap_tol if is_goal else max(snap_tol, 4.0)
+            end_tol = snap_tol if is_goal else max(snap_tol, min(12.0, eff_step_main * 0.16))
             if math.hypot(wps[-1][0] - dst_x, wps[-1][1] - dst_y) > end_tol:
                 return None
             if not is_goal:
-                min_prog = max(4.0, step_main * 0.25)
+                min_prog = max(4.0, eff_step_main * 0.25)
                 if math.hypot(wps[-1][0] - cur_xyz[0], wps[-1][1] - cur_xyz[1]) < min_prog:
                     return None
                 if _point_in_boxes_world(wps[-1][0], wps[-1][1], boxes_world):
@@ -1179,7 +1190,7 @@ class Detour3DNavigator:
         nodes = [(start_pt, -1, [start_pt], 0.0, 0)]
         best_g = {_cell_key(sx, sy): 0.0}
 
-        def _finalize_path(node_id, close_wps, orig_idx, gx, gy):
+        def _finalize_path(node_id, close_wps, orig_idx, gx, gy, *, bypass_label='multihop_rejoin', hops_override=None):
             chain = []
             cur_id = node_id
             while cur_id > 0:
@@ -1203,11 +1214,11 @@ class Detour3DNavigator:
             simp_check = validate_execution_path(simplified, map_id, eff_exclusions, slope_limit)
             if simp_check['ok'] and not path_forbidden_box_hits(simplified, boxes_world):
                 final_pts, final_check = simplified, simp_check
-            hops_total = nodes[node_id][4] + 1
+            hops_total = (nodes[node_id][4] + 1) if hops_override is None else int(hops_override)
             return dict(
                 final_check,
                 waypoints_world=final_pts,
-                bypass_used='multihop_rejoin',
+                bypass_used=bypass_label,
                 reason='ok',
                 hops=hops_total,
                 expansions=expansions,
@@ -1217,12 +1228,13 @@ class Detour3DNavigator:
                 box_hits=0,
             )
 
-        def _try_close_to_goals(node_id):
+        def _try_close_to_goals(node_id, *, max_radius=None):
             node_xyz = nodes[node_id][0]
+            close_r = eff_finish_r if max_radius is None else float(max_radius)
             close_list = []
             for orig_idx, gx, gy, gz in goals:
                 d = math.hypot(gx - node_xyz[0], gy - node_xyz[1])
-                if d <= finish_r:
+                if d <= close_r:
                     close_list.append((d, orig_idx, gx, gy, gz))
             close_list.sort(key=lambda item: item[0])
             for _d, orig_idx, gx, gy, gz in close_list:
@@ -1240,9 +1252,105 @@ class Detour3DNavigator:
             return None
 
         # Step 0: if start is already within finish radius of any goal, try direct close first.
-        direct_res = _try_close_to_goals(0)
+        direct_res = _try_close_to_goals(0, max_radius=finish_r)
         if direct_res is not None:
             return direct_res
+
+        # Step 0b: Long-range off-route rejoin (> 160 yd & beyond local hop reach): try direct /
+        # 1-level lateral-bypass 3D Detour on candidate goals with strict HR-031 box & exclusion
+        # verification before falling back to macro-step A* (which handles forbidden-box detours).
+        if is_long_range:
+            lr_frac = 0.65 if boxes_world else 0.75
+            stage1_deadline = min(deadline, t_start + max(2.5, (deadline - t_start) * lr_frac))
+            sorted_goals = sorted(
+                ((math.hypot(gx - sx, gy - sy), orig_idx, gx, gy, gz) for orig_idx, gx, gy, gz in goals),
+                key=lambda item: item[0],
+            )
+            failed_lr_xy = []
+            best_lr = None
+            extra_probes_after_hit = 0
+            for d_g, orig_idx, gx, gy, gz in sorted_goals:
+                if time.monotonic() >= stage1_deadline or expansions >= max_exp_i:
+                    break
+                if best_lr is not None and extra_probes_after_hit >= 2:
+                    break
+                if any(math.hypot(gx - fx, gy - fy) <= 8.0 for fx, fy in failed_lr_xy):
+                    continue
+                eff_gz = gz if gz is not None else goal_z_resolved.get((gx, gy))
+                if eff_gz is None:
+                    eff_gz = self.estimate_ground_z(
+                        gx, gy, map_id=map_id, z_hints=(sz,) + self.DEFAULT_Z_HINTS, thorough=True
+                    )
+                    goal_z_resolved[(gx, gy)] = eff_gz
+                if eff_gz is None:
+                    failed_lr_xy.append((gx, gy))
+                    continue
+                rem_t = max(0.5, min(4.0, stage1_deadline - time.monotonic()))
+                expansions += 1
+                leg = self.plan_path_world(
+                    start_pt,
+                    (gx, gy, eff_gz),
+                    map_id=map_id,
+                    max_slope_deg=slope_limit,
+                    epsilon_yd=epsilon_yd,
+                    allow_lateral_bypass=True,
+                    extra_exclusions=extra_exclusions,
+                    query_timeout=rem_t,
+                    _max_depth=0,
+                )
+                if (
+                    not leg.get('ok')
+                    and gz is None
+                    and time.monotonic() < stage1_deadline
+                    and expansions < max_exp_i
+                ):
+                    alt_gz = self._probe_alt_ground_z(gx, gy, map_id=map_id, ref_z=sz, avoid_z=eff_gz)
+                    if alt_gz is not None:
+                        rem_t = max(0.5, min(4.0, stage1_deadline - time.monotonic()))
+                        expansions += 1
+                        alt_leg = self.plan_path_world(
+                            start_pt,
+                            (gx, gy, alt_gz),
+                            map_id=map_id,
+                            max_slope_deg=slope_limit,
+                            epsilon_yd=epsilon_yd,
+                            allow_lateral_bypass=True,
+                            extra_exclusions=extra_exclusions,
+                            query_timeout=rem_t,
+                            _max_depth=0,
+                        )
+                        if alt_leg.get('ok'):
+                            goal_z_resolved[(gx, gy)] = alt_gz
+                            leg = alt_leg
+                wps_lr = leg.get('waypoints_world') or ()
+                solved_lr = None
+                if (
+                    leg.get('ok') is True
+                    and leg.get('slope_ok') is True
+                    and leg.get('exclusion_hits', 0) == 0
+                    and len(wps_lr) >= 2
+                    and not path_forbidden_box_hits(wps_lr, boxes_world)
+                ):
+                    solved_lr = _finalize_path(
+                        0,
+                        wps_lr,
+                        orig_idx,
+                        gx,
+                        gy,
+                        bypass_label=(leg.get('bypass_used') or 'multihop_rejoin_long_range'),
+                        hops_override=(2 if leg.get('bypass_used') else 1),
+                    )
+                if solved_lr is None:
+                    failed_lr_xy.append((gx, gy))
+                    continue
+                len_yd = float(solved_lr.get('length_yd', path_length_2d(solved_lr['waypoints_world'])))
+                if best_lr is None or len_yd < best_lr[0]:
+                    best_lr = (len_yd, solved_lr)
+                if len_yd <= max(d_g * 1.65, d_g + 100.0):
+                    return best_lr[1]
+                extra_probes_after_hit += 1
+            if best_lr is not None:
+                return best_lr[1]
 
         heap = []
         seq = 0
@@ -1250,7 +1358,7 @@ class Detour3DNavigator:
         def _push_neighbors(node_id):
             nonlocal seq
             node_xyz, _pid, _wps, g_cost, hops = nodes[node_id]
-            if hops >= max_hops_i:
+            if hops >= eff_max_hops:
                 return
             nx, ny = node_xyz[0], node_xyz[1]
             _, nearest_gx, nearest_gy, _ = min(
@@ -1258,10 +1366,10 @@ class Detour3DNavigator:
             )
             base_ang = math.atan2(nearest_gy - ny, nearest_gx - nx)
             rings = [
-                (step_main, tuple(k * (math.tau / 12.0) for k in range(12)), 0.0),
+                (eff_step_main, tuple(k * (math.tau / 12.0) for k in range(12)), 0.0),
             ]
-            if step_main >= 18.0:
-                short_step = max(10.0, round(step_main * 0.65, 2))
+            if eff_step_main >= 18.0:
+                short_step = max(10.0, round(eff_step_main * 0.65, 2))
                 rings.append((
                     short_step,
                     (0.0, math.radians(30.0), math.radians(-30.0),
@@ -1297,7 +1405,7 @@ class Detour3DNavigator:
                 budget_reason = 'multihop_max_expansions'
                 break
             _f, next_hops, _seq, g_est, parent_id, cx, cy = heapq.heappop(heap)
-            if next_hops > max_hops_i:
+            if next_hops > eff_max_hops:
                 continue
             ck_cand = _cell_key(cx, cy)
             prev_cand_g = best_g.get(ck_cand)
@@ -1322,7 +1430,7 @@ class Detour3DNavigator:
             solved = _try_close_to_goals(node_id)
             if solved is not None:
                 return solved
-            if next_hops < max_hops_i:
+            if next_hops < eff_max_hops:
                 _push_neighbors(node_id)
 
         return _fail(budget_reason, expansions=expansions)
