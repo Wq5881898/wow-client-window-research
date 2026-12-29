@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "name": "menethil_theramore_boat_v1",
+  "description": "3D .mmap verified Menethil Harbor (Wetlands, map 0) <-> Theramore Isle (Dustwallow Marsh, map 1) Alliance boat transit ('The Lady Mehley', entry=176231, TaxiPath=292).",
+  "transport": {
+    "entry": 176231,
+    "name": "The Lady Mehley",
+    "taxi_path_id": 292,
+    "dock_dwell_s": 60,
+    "round_trip_estimate_s": 300
+  },
+  "docks": {
+    "menethil": {
+      "key": "menethil",
+      "display_name": "Menethil Harbor South Pier",
+      "map_id": 0,
+      "zone": "wetlands",
+      "zone_hash": 27655,
+      "flight_master_key": "menethil",
+      "flight_master_world": [-3793.2, -782.05, 9.29],
+      "boat_stop_world": [-3905.22, -585.81, 0.0],
+      "pier_wait_world": [-3904.06, -605.16, 5.24],
+      "board_step_world": [-3904.8, -591.0, 5.2],
+      "fm_to_pier_max_slope_deg": 8.7,
+      "fm_to_pier_world": [
+        [-3793.2, -782.05, 9.29],
+        [-3807.22, -768.0, 8.23],
+        [-3816.52, -758.69, 8.23],
+        [-3825.65, -746.67, 8.51],
+        [-3840.0, -725.33, 8.76],
+        [-3852.8, -704.0, 8.23],
+        [-3861.33, -689.78, 8.0],
+        [-3878.4, -661.33, 8.23],
+        [-3891.2, -640.0, 7.01],
+        [-3897.65, -629.25, 5.09],
+        [-3904.0, -618.67, 5.03],
+        [-3904.06, -605.16, 5.24]
+      ]
+    },
+    "theramore": {
+      "key": "theramore",
+      "display_name": "Theramore Isle Pier",
+      "map_id": 1,
+      "zone": "dustwallow",
+      "zone_hash": 2294,
+      "flight_master_key": "theramore",
+      "flight_master_world": [-3828.88, -4517.51, 10.93],
+      "boat_stop_world": [-4016.39, -4740.59, 0.0],
+      "pier_wait_world": [-3998.66, -4735.98, 5.36],
+      "board_step_world": [-4011.0, -4739.0, 5.2],
+      "pier_to_fm_max_slope_deg": 8.2,
+      "pier_to_fm_world": [
+        [-3998.66, -4735.98, 5.36],
+        [-3989.33, -4725.13, 4.86],
+        [-3980.34, -4714.67, 4.47],
+        [-3968.0, -4700.31, 4.55],
+        [-3946.67, -4675.49, 9.27],
+        [-3925.33, -4650.67, 9.27],
+        [-3909.33, -4629.33, 9.8],
+        [-3898.9, -4615.42, 9.99],
+        [-3888.37, -4601.38, 9.54],
+        [-3877.33, -4586.67, 9.27],
+        [-3861.33, -4565.33, 8.2],
+        [-3851.24, -4550.46, 9.15],
+        [-3840.0, -4533.9, 9.92],
+        [-3832.38, -4522.67, 11.14],
+        [-3828.88, -4517.51, 10.93]
+      ]
+    }
+  }
+}

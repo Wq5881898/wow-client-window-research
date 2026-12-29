@@ -1748,6 +1748,66 @@ UIPARENT_TAXI_CLOSE_CANDIDATES = (
     (346, 138),
 )
 
+# Theramore Isle 3D `.mmap`-verified town service approaches (Dustwallow Marsh, map 1, zone_hash=2294).
+THERAMORE_FM_TO_INN_DOOR = (
+    (0.67476, 0.51301),
+    (0.67375, 0.50400),
+    (0.67306, 0.49790),
+    (0.67240, 0.49204),
+    (0.67168, 0.48571),
+    (0.67028, 0.48150),
+    (0.66762, 0.47352),
+    (0.66488, 0.46743),
+    (0.66356, 0.46447),
+    (0.66215, 0.46133),
+    (0.66061, 0.45790),
+)
+THERAMORE_INN_DOOR_TO_JANENE = (
+    (0.66061, 0.45790),
+    (0.65995, 0.45318),
+    (0.66223, 0.45364),
+    (0.66450, 0.45198),
+    (0.66520, 0.45210),
+)
+THERAMORE_INN_JANENE_TO_PLAZA = (
+    (0.66450, 0.45198),
+    (0.66223, 0.45364),
+    (0.65995, 0.45318),
+    (0.66061, 0.45790),
+    (0.66215, 0.46133),
+    (0.66488, 0.46743),
+)
+THERAMORE_FM_TO_PITER = (
+    (0.67476, 0.51301),
+    (0.67384, 0.50400),
+    (0.67321, 0.49790),
+    (0.67261, 0.49211),
+    (0.67196, 0.48575),
+    (0.67139, 0.48024),
+    (0.67168, 0.47352),
+    (0.67468, 0.47131),
+    (0.67719, 0.47610),
+    (0.67834, 0.47962),
+    (0.67641, 0.48175),
+    (0.67428, 0.47962),
+)
+THERAMORE_FM_TO_TOWER = (
+    (0.67476, 0.51301),
+    (0.67345, 0.50400),
+    (0.67257, 0.49790),
+    (0.67168, 0.49181),
+    (0.67024, 0.48571),
+    (0.66853, 0.47962),
+    (0.66609, 0.47688),
+    (0.66356, 0.47582),
+    (0.65949, 0.47488),
+    (0.65624, 0.47428),
+    (0.65477, 0.47756),
+    (0.65345, 0.47937),
+)
+THERAMORE_JANENE_NPC_XY = (0.66587, 0.45223)
+THERAMORE_PITER_NPC_XY = (0.67393, 0.47864)
+
 INNKEEPER_PROFILES = {
     'goldshire': InnkeeperSpec(
         key='goldshire',
@@ -1780,6 +1840,22 @@ INNKEEPER_PROFILES = {
         gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
         popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
         escape_target_xy=(0.1010, 0.5962),
+    ),
+    'theramore': InnkeeperSpec(
+        key='theramore',
+        npc_name='Innkeeper Janene',
+        inn_name='Theramore Inn',
+        zone='dustwallow',
+        stand_xy=(0.66520, 0.45210),
+        face_heading=None,
+        scan_points=INNKEEPER_HELBREK_SCAN_POINTS,
+        outdoor_approach=THERAMORE_FM_TO_INN_DOOR,
+        indoor_approach=THERAMORE_INN_DOOR_TO_JANENE,
+        walk_out=THERAMORE_INN_JANENE_TO_PLAZA,
+        gossip_candidates=DEFAULT_INNKEEPER_GOSSIP_CANDIDATES,
+        gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
+        popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
+        escape_target_xy=(0.67476, 0.51301),
     ),
 }
 

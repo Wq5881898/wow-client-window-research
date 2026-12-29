@@ -536,6 +536,94 @@ class TestZoneRegistry(unittest.TestCase):
                         # From WP#00, exits straight NE toward Nesingwary rather than looping back
                         self.assertGreater(first_target[0], wx)
 
+    def test_dustwallow_36_38_and_39_41_ooze_routes_escape_and_boat_transit(self):
+        import math
+        from wowclient.boat_transit import (
+            MENETHIL_THERAMORE_TAXI_PATH_ID,
+            MENETHIL_THERAMORE_TRANSPORT_ENTRY,
+            build_boat_transit_plan,
+            run_boat_transit,
+            validate_boat_route_data,
+        )
+        from wowclient.cli import _load_canonical_walk_route
+        from wowclient.combat import _plan_escape_paths_3d
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW, HASH_ZONE_WETLANDS, world_to_zone_norm
+        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+        from wowclient.nav3d import Detour3DNavigator, validate_execution_path
+        from wowclient.patrol import _segment_hits_exclusion_boxes
+
+        nav = Detour3DNavigator()
+        for pname, exp_wps in (('dustwallow-36-38', 32), ('dustwallow-39-41-ooze', 42)):
+            self.assertIn(pname, FIELD_PROFILES)
+            prof = load_field_profile(pname)
+            self.assertEqual(prof['zone_hash'], HASH_ZONE_DUSTWALLOW)
+            self.assertEqual(len(prof['world']), exp_wps)
+            self.assertTrue(prof['validation']['ok'], prof['validation'])
+            self.assertEqual(prof['validation']['bad_edge_count'], 0)
+            self.assertEqual(prof['validation']['exclusion_hits'], 0)
+            self.assertLessEqual(prof['validation']['max_slope_deg'], 44.0)
+
+            # Verify reverse loop slope & exclusion safety too
+            rev_val = validate_execution_path(
+                list(reversed(prof['world'])) + [prof['world'][-1]],
+                1,
+                prof['exclusions'],
+                44.0,
+            )
+            self.assertTrue(rev_val['ok'], f'{pname} reverse validation failed: {rev_val}')
+            self.assertEqual(rev_val['bad_edge_count'], 0)
+            self.assertEqual(rev_val['exclusion_hits'], 0)
+
+            # Verify every escape path passes 3D validation and clears danger boxes
+            self.assertEqual(len(prof['escape_paths']), 2)
+            for ep in prof['escape_paths']:
+                pts = ep['waypoints_world']
+                ep_val = validate_execution_path(pts, 1, prof['exclusions'], 44.0)
+                self.assertTrue(ep_val['ok'], f'{pname} escape {ep["name"]} invalid: {ep_val}')
+                self.assertEqual(ep_val['bad_edge_count'], 0)
+                self.assertEqual(ep_val['exclusion_hits'], 0)
+                enorm = [world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in pts]
+                for a, b in zip(enorm, enorm[1:]):
+                    self.assertFalse(
+                        _segment_hits_exclusion_boxes(a, b, prof['boxes']),
+                        f'{pname} escape {ep["name"]} hit exclusion box',
+                    )
+
+            # Verify 100% on-rail snap across representative patrol waypoints
+            for wp_idx in (0, len(prof['world']) // 3, (2 * len(prof['world'])) // 3, len(prof['world']) - 1):
+                wx, wy, wz = prof['world'][wp_idx]
+                nx, ny = world_to_zone_norm(wx, wy, HASH_ZONE_DUSTWALLOW)
+                _fn, info, _tr = _plan_escape_paths_3d(
+                    {'zone_hash': HASH_ZONE_DUSTWALLOW, 'pos_x': nx, 'pos_y': ny, 'pos_z': wz},
+                    nav3d=nav,
+                    escape_paths=prof['escape_paths'],
+                    max_entry_dist_yd=240.0,
+                )
+                self.assertTrue(info and info.get('used'), f'{pname} WP#{wp_idx} escape plan failed: {info}')
+                self.assertEqual(info.get('entry_mode'), 'on_rail', info)
+
+        # Verify Theramore -> Dustwallow 3D walk routes load cleanly
+        for rname, min_len in (
+            ('theramore-dustwallow-36-38', 100),
+            ('dustwallow-36-38-to-39-41-ooze', 25),
+            ('theramore-dustwallow-39-41-ooze', 140),
+        ):
+            rpts = _load_canonical_walk_route(rname)
+            self.assertGreaterEqual(len(rpts), min_len, rname)
+
+        # Verify Menethil <-> Theramore boat transit module & 3D pier routes
+        plan = build_boat_transit_plan('menethil_to_theramore')
+        self.assertEqual(plan.transport_entry, MENETHIL_THERAMORE_TRANSPORT_ENTRY)
+        self.assertEqual(plan.origin_dock.zone_hash, HASH_ZONE_WETLANDS)
+        self.assertEqual(plan.dest_dock.zone_hash, HASH_ZONE_DUSTWALLOW)
+        self.assertGreaterEqual(len(plan.origin_fm_to_pier_world), 10)
+        self.assertGreaterEqual(len(plan.dest_pier_to_fm_world), 12)
+        bval = validate_boat_route_data()
+        self.assertTrue(bval['ok'], bval)
+        self.assertEqual(bval['taxi_path_id'], MENETHIL_THERAMORE_TAXI_PATH_ID)
+        dry = run_boat_transit(None, direction='menethil_to_theramore', dry_run=True)
+        self.assertEqual(dry['result'], 'dry_run_ok')
+
 
 if __name__ == '__main__':
     unittest.main()

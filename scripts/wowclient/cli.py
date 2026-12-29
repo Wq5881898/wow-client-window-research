@@ -52,7 +52,9 @@ from .constants import (
     HASH_SUBZONE_TOWER_OF_AZORA,
     HASH_VULTROS,
     HASH_WILD_TURKEY,
+    DUSTWALLOW_XY_RATIO,
     HASH_ZONE_DUSKWOOD,
+    HASH_ZONE_DUSTWALLOW,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_STRANGLETHORN,
     HASH_ZONE_WESTFALL,
@@ -184,13 +186,29 @@ from .talents import (
     TalentTreePlan,
     apply_talents,
 )
+from .boat_transit import (
+    VALID_BOAT_DIRECTIONS,
+    build_boat_transit_plan,
+    run_boat_transit,
+    validate_boat_route_data,
+)
+from .narrow_route import (
+    follow_indoor_route,
+    get_indoor_route,
+    resolve_step_constraints,
+)
 from .town import (
     CHILLWIND_CAMP_REPAIR_MERCHANT,
     CHILLWIND_CAMP_VENDOR_SPEC,
+    DEFAULT_FLIGHT_MASTER_SCAN_POINTS,
     KURRAN_SCAN_POINTS,
     QUARTERMASTER_LEWIS_SCAN_POINTS,
     SELL_PROFILES,
     THARYNN_SCAN_POINTS,
+    THERAMORE_FM_TO_PITER,
+    THERAMORE_FM_TO_TOWER,
+    THERAMORE_JANENE_NPC_XY,
+    THERAMORE_PITER_NPC_XY,
     WILLIAM_MACGREGOR_SCAN_POINTS,
     bind_hearthstone_at_innkeeper,
     get_flight_master_profile,
@@ -526,6 +544,17 @@ def _load_canonical_walk_route(route_name):
                 if not merged or merged[-1] != pt:
                     merged.append(pt)
         return tuple(merged)
+    if route_name == 'theramore-dustwallow-36-38':
+        doc = json.loads((routes_dir / 'theramore_to_dustwallow_36_38_v1.json').read_text(encoding='utf-8'))
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in doc['waypoints_world'])
+    if route_name == 'dustwallow-36-38-to-39-41-ooze':
+        doc = json.loads((routes_dir / 'dustwallow_36_38_to_39_41_ooze_v1.json').read_text(encoding='utf-8'))
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in doc['waypoints_world'])
+    if route_name == 'theramore-dustwallow-39-41-ooze':
+        hwy_doc = json.loads((routes_dir / 'theramore_to_dustwallow_36_38_v1.json').read_text(encoding='utf-8'))
+        conn_doc = json.loads((routes_dir / 'dustwallow_36_38_to_39_41_ooze_v1.json').read_text(encoding='utf-8'))
+        merged_w = list(hwy_doc['waypoints_world']) + list(conn_doc['waypoints_world'])[1:]
+        return tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in merged_w)
     raise KeyError(route_name)
 
 
@@ -683,6 +712,9 @@ def cmd_walk(args):
         'menethil-raptor-ridge',
         'darkshire-rebel-camp',
         'rebel-camp-nesingwary',
+        'theramore-dustwallow-36-38',
+        'dustwallow-36-38-to-39-41-ooze',
+        'theramore-dustwallow-39-41-ooze',
     }
     stv_multi_routes = {
         'darkshire-rebel-camp',
@@ -728,6 +760,17 @@ def cmd_walk(args):
         stv_ratio = zone_xy_ratio(HASH_ZONE_STRANGLETHORN)
         bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_STRANGLETHORN
         heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=stv_ratio)
+    dustwallow_transit = (
+        (not args.waypoints and args.route in (
+            'theramore-dustwallow-36-38',
+            'dustwallow-36-38-to-39-41-ooze',
+            'theramore-dustwallow-39-41-ooze',
+        ))
+        or getattr(args, 'zone', '') == 'dustwallow'
+    )
+    if dustwallow_transit:
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
+        heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=DUSTWALLOW_XY_RATIO)
     if stv_multi:
         if args.route == 'darkshire-rebel-camp':
             dw_goal = stv_segments[0]['waypoints_norm'][-1]
@@ -979,6 +1022,7 @@ def cmd_walk(args):
                     **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STORMWIND)) if stormwind_transit else {}),
                     **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_DUSKWOOD)) if duskwood_to_darkshire else {}),
                     **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STRANGLETHORN)) if getattr(args, 'zone', '') == 'stranglethorn' else {}),
+                    **(dict(xy_ratio=DUSTWALLOW_XY_RATIO) if dustwallow_transit else {}),
                     **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or wetlands_highway or getattr(args, 'zone', '') == 'wetlands') else {}),
                     allow_water_transit=eff_allow_water,
                     nav3d=nav_walk,
@@ -1014,6 +1058,8 @@ def cmd_hearth(args):
         'wetlands': HASH_ZONE_WETLANDS,
         'stormwind': HASH_ZONE_STORMWIND,
         'ironforge': HASH_ZONE_IRONFORGE,
+        'dustwallow': HASH_ZONE_DUSTWALLOW,
+        'theramore': HASH_ZONE_DUSTWALLOW,
     }
     dest_hash = args.dest_zone_hash
     if dest_hash is None and args.dest_zone:
@@ -1029,6 +1075,14 @@ def cmd_hearth(args):
     elif esc_zone == 'duskwood':
         heading_fn = duskwood_nw_escape_heading
         bounds_fn = duskwood_nw_escape_bounds
+    elif esc_zone == 'dustwallow':
+        heading_fn = lambda s: heading_to(xy(s), (0.67476, 0.51301), xy_ratio=DUSTWALLOW_XY_RATIO)
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
+    elif esc_zone == 'stranglethorn':
+        stv_ratio = zone_xy_ratio(HASH_ZONE_STRANGLETHORN)
+        stv_camp = world_to_zone_norm(-11609.3, -52.95, HASH_ZONE_STRANGLETHORN)
+        heading_fn = lambda s: heading_to(xy(s), stv_camp, xy_ratio=stv_ratio)
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_STRANGLETHORN
     else:
         heading_fn = lambda s: heading_to(xy(s), (0.430, 0.650))
         bounds_fn = elwynn_open_road_bounds
@@ -1089,6 +1143,126 @@ def cmd_hearth(args):
 
 
 def cmd_town(args):
+    if getattr(args, 'theramore', False):
+        if args.action != 'train-mage':
+            raise SystemExit('--theramore currently supports --action train-mage (use sell-junk --merchant piter for repair/sell)')
+        tower_route = get_indoor_route('theramore_mage_tower')
+        dw_bounds = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
+        dw_heading = lambda s: heading_to(xy(s), (0.67476, 0.51301), xy_ratio=DUSTWALLOW_XY_RATIO)
+        with ClientRuntime.live(
+            run_prefix='theramore_training',
+            expected_player_guid=args.player_guid,
+            port=args.port,
+            restore_foreground=args.restore_foreground,
+        ) as rt:
+            rec = dict(
+                hub='theramore',
+                action=args.action,
+                npc_name='Horace Alder',
+                result='init',
+                walk_to_tower=None,
+                climb_tower=None,
+                service=None,
+                descend_tower=None,
+            )
+            try:
+                entry = _maybe_enter_first(rt, args, expect_ghost=False)
+                if entry is not None and not entry['result'].startswith('entered_'):
+                    _emit(entry, args.out)
+                    return 1
+                cur = rt.wait_ready()
+                if cur.get('zone_hash') != HASH_ZONE_DUSTWALLOW:
+                    rec['result'] = 'wrong_zone_for_theramore_training'
+                    rec['final'] = cur
+                    rt.report['training'] = rec
+                    _emit(rec, args.out)
+                    return 1
+                walk_ok = True
+                if not args.skip_walk_in:
+                    cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
+                    tower_base_w = tower_route.waypoints_world[0]
+                    near_tower = math.hypot(cur_w[0] - tower_base_w[0], cur_w[1] - tower_base_w[1]) <= 65.0
+                    if not near_tower:
+                        rec['walk_to_tower'] = walk_route_guarded(
+                            rt,
+                            THERAMORE_FM_TO_TOWER,
+                            cast_armor=False,
+                            arrival_radius=0.0010,
+                            max_step_s=0.55,
+                            detour_strafe=True,
+                            trim_start=True,
+                            xy_ratio=DUSTWALLOW_XY_RATIO,
+                            timeout=args.walk_timeout,
+                            in_bounds=dw_bounds,
+                        )
+                        walk_ok = rec['walk_to_tower'].get('result') == 'completed'
+                        if not walk_ok:
+                            rec['result'] = 'walk_to_tower_' + str(rec['walk_to_tower'].get('result'))
+                    if walk_ok:
+                        def _tower_step(step_info):
+                            wp = step_info['target_world']
+                            tgt_norm = world_to_zone_norm(wp[0], wp[1], HASH_ZONE_DUSTWALLOW)
+                            arr_norm = yards_to_norm_radius(float(step_info['arrival_radius_yd']), HASH_ZONE_DUSTWALLOW)
+                            step_rec = walk_route_guarded(
+                                rt,
+                                (tgt_norm,),
+                                cast_armor=False,
+                                arrival_radius=arr_norm,
+                                max_step_s=0.40,
+                                detour_strafe=bool(step_info['detour_strafe']),
+                                trim_start=False,
+                                xy_ratio=DUSTWALLOW_XY_RATIO,
+                                timeout=min(25.0, float(args.walk_timeout)),
+                                in_bounds=dw_bounds,
+                            )
+                            return {'ok': step_rec.get('result') == 'completed', 'detail': step_rec}
+                        rec['climb_tower'] = follow_indoor_route(tower_route, _tower_step, direction='forward')
+                        walk_ok = bool(rec['climb_tower'].get('ok'))
+                        if not walk_ok:
+                            rec['result'] = 'climb_tower_failed'
+                if walk_ok:
+                    rec['service'] = train_at_mage_trainer(
+                        rt,
+                        npc_name='Horace Alder',
+                        patrolling=True,
+                        max_trains=args.max_trains,
+                    )
+                    svc_ok = rec['service'].get('result') in ('trained', 'no_available_spells')
+                    desc_ok = True
+                    if not args.skip_walk_out:
+                        def _tower_step_rev(step_info):
+                            wp = step_info['target_world']
+                            tgt_norm = world_to_zone_norm(wp[0], wp[1], HASH_ZONE_DUSTWALLOW)
+                            arr_norm = yards_to_norm_radius(float(step_info['arrival_radius_yd']), HASH_ZONE_DUSTWALLOW)
+                            step_rec = walk_route_guarded(
+                                rt,
+                                (tgt_norm,),
+                                cast_armor=False,
+                                arrival_radius=arr_norm,
+                                max_step_s=0.40,
+                                detour_strafe=bool(step_info['detour_strafe']),
+                                trim_start=False,
+                                xy_ratio=DUSTWALLOW_XY_RATIO,
+                                timeout=min(25.0, float(args.walk_timeout)),
+                                in_bounds=dw_bounds,
+                            )
+                            return {'ok': step_rec.get('result') == 'completed', 'detail': step_rec}
+                        rec['descend_tower'] = follow_indoor_route(tower_route, _tower_step_rev, direction='reverse')
+                        desc_ok = bool(rec['descend_tower'].get('ok'))
+                    rec['result'] = (
+                        rec['service']['result'] if (svc_ok and desc_ok)
+                        else (rec['service']['result'] if not svc_ok else 'descend_tower_failed')
+                    )
+            finally:
+                rec['safe_finish'] = _run_safe_finish(
+                    rt,
+                    args,
+                    escape_heading_fn=dw_heading,
+                    escape_bounds_fn=dw_bounds,
+                )
+                rt.report['training'] = rec
+            _emit(rec, args.out)
+            return 0 if rec['result'] in ('trained', 'no_available_spells') else 1
     if args.ironforge:
         with ClientRuntime.live(run_prefix='ironforge_training', expected_player_guid=args.player_guid,
                                 port=args.port, restore_foreground=args.restore_foreground) as rt:
@@ -1308,12 +1482,19 @@ def cmd_town(args):
 def cmd_bind_hearthstone(args):
     profile = get_innkeeper_profile(args.inn)
     zone_mode = profile.zone or 'elwynn'
-    bounds_fn = (
-        wetlands_menethil_bounds if zone_mode == 'wetlands'
-        else (westfall_open_bounds if zone_mode == 'westfall' else elwynn_open_road_bounds)
-    )
+    if zone_mode == 'wetlands':
+        bounds_fn = wetlands_menethil_bounds
+        xy_ratio = WETLANDS_XY_RATIO
+    elif zone_mode == 'dustwallow':
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
+        xy_ratio = DUSTWALLOW_XY_RATIO
+    elif zone_mode == 'westfall':
+        bounds_fn = westfall_open_bounds
+        xy_ratio = None
+    else:
+        bounds_fn = elwynn_open_road_bounds
+        xy_ratio = None
     escape_xy = profile.escape_target_xy or (0.430, 0.650)
-    xy_ratio = WETLANDS_XY_RATIO if zone_mode == 'wetlands' else None
     heading_fn = (
         westfall_plains_escape_heading
         if zone_mode == 'westfall'
@@ -1354,18 +1535,24 @@ def cmd_bind_hearthstone(args):
                         and 0.1045 <= cur['pos_x'] <= 0.1095
                         and 0.5990 <= cur['pos_y'] <= 0.6140
                     )
+                    or (
+                        profile.key == 'theramore'
+                        and 0.6590 <= cur['pos_x'] <= 0.6675
+                        and 0.4500 <= cur['pos_y'] <= 0.4570
+                    )
                 )
                 if profile.outdoor_approach and not already_inside_inn:
                     rec['walk_in_outdoor'] = walk_route_guarded(
                         rt,
                         profile.outdoor_approach,
                         cast_armor=False,
-                        arrival_radius=0.00050,
+                        arrival_radius=0.0010 if zone_mode == 'dustwallow' else 0.00050,
                         max_step_s=0.55,
-                        detour_strafe=False,
+                        detour_strafe=(zone_mode == 'dustwallow'),
                         trim_start=True,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
+                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
                     )
                     if rec['walk_in_outdoor']['result'] != 'completed':
                         walk_in_ok = False
@@ -1375,12 +1562,13 @@ def cmd_bind_hearthstone(args):
                         rt,
                         profile.indoor_approach,
                         cast_armor=False,
-                        arrival_radius=0.00042,
+                        arrival_radius=0.00060 if zone_mode == 'dustwallow' else 0.00042,
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=already_inside_inn,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
+                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
                     )
                     walk_in_ok = rec['walk_in']['result'] == 'completed'
                     if not walk_in_ok:
@@ -1390,11 +1578,16 @@ def cmd_bind_hearthstone(args):
                 rt.io.capture(rt.telemetry.capture, 'bind_walk_in_stopped.png')
                 rt.report['bind_hearthstone'] = rec
             else:
+                eff_face_heading = args.face_heading
+                if eff_face_heading is None and profile.key == 'theramore':
+                    st_bind = rt.wait_ready()
+                    if st_bind.get('zone_hash') == HASH_ZONE_DUSTWALLOW:
+                        eff_face_heading = heading_to(xy(st_bind), THERAMORE_JANENE_NPC_XY, xy_ratio=DUSTWALLOW_XY_RATIO)
                 rec['service'] = bind_hearthstone_at_innkeeper(
                     rt,
                     spec=profile,
                     npc_name=args.npc or None,
-                    face_heading=args.face_heading,
+                    face_heading=eff_face_heading,
                     close_after=not args.keep_open,
                     audit_bind_location=args.audit,
                 )
@@ -1404,12 +1597,13 @@ def cmd_bind_hearthstone(args):
                         rt,
                         profile.walk_out,
                         cast_armor=False,
-                        arrival_radius=0.00042,
+                        arrival_radius=0.00065 if zone_mode == 'dustwallow' else 0.00042,
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=False,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
+                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
                     )
                 walk_out_ok = args.skip_walk_out or not profile.walk_out or (
                     rec['walk_out'] and rec['walk_out']['result'] == 'completed'
@@ -1563,6 +1757,57 @@ def cmd_fly(args):
         return 0 if rec['result'] in ('takeoff_confirmed', 'arrival_confirmed') else 1
 
 
+def cmd_boat(args):
+    direction = str(args.direction or 'menethil-to-theramore').replace('-', '_')
+    if getattr(args, 'validate_only', False):
+        val = validate_boat_route_data()
+        _emit(val, args.out)
+        return 0 if val.get('ok') else 1
+    if getattr(args, 'dry_run', False):
+        rec = run_boat_transit(None, direction=direction, dry_run=True)
+        _emit(rec, args.out)
+        return 0 if rec.get('result') == 'dry_run_ok' else 1
+    plan = build_boat_transit_plan(direction)
+    dest_zh = plan.dest_dock.zone_hash
+    dest_ratio = zone_xy_ratio(dest_zh)
+    dest_fm_norm = plan.dest_pier_to_fm_norm[-1]
+    bounds_fn = lambda s, _z=dest_zh: s.get('zone_hash') == _z
+    heading_fn = lambda s: heading_to(xy(s), dest_fm_norm, xy_ratio=dest_ratio)
+    with ClientRuntime.live(
+        run_prefix='boat_' + direction,
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = None
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            rec = run_boat_transit(
+                rt,
+                direction=direction,
+                walk_to_pier=not getattr(args, 'skip_walk_to_pier', False),
+                walk_to_dest_fm=not getattr(args, 'skip_walk_to_fm', False),
+                walk_timeout_s=float(getattr(args, 'walk_timeout', 120.0)),
+                board_timeout_s=float(getattr(args, 'board_timeout', 360.0)),
+                sail_timeout_s=float(getattr(args, 'sail_timeout', 240.0)),
+            )
+            rt.report['boat'] = rec
+        finally:
+            fin = _run_safe_finish(
+                rt,
+                args,
+                escape_heading_fn=heading_fn,
+                escape_bounds_fn=bounds_fn,
+            )
+            if rec is not None:
+                rec['safe_finish'] = fin
+        _emit(rec, args.out)
+        return 0 if rec and rec.get('result') == 'completed' else 1
+
+
 def cmd_apply_talents(args):
     plan = TalentTreePlan.load_from_file(args.plan_file) if args.plan_file else FROST_LEVELING_TALENT_TREE
     if args.dump_plan:
@@ -1661,6 +1906,8 @@ def cmd_sell_junk(args):
             ),
             'wetlands',
         ),
+        'piter': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
+        'theramore': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
     }
     npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
     if args.npc:
@@ -1673,6 +1920,9 @@ def cmd_sell_junk(args):
     elif zone_mode == 'wetlands':
         bounds_fn = wetlands_menethil_bounds
         heading_fn = lambda s: heading_to(xy(s), (0.1010, 0.5962), xy_ratio=WETLANDS_XY_RATIO)
+    elif zone_mode == 'dustwallow':
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
+        heading_fn = lambda s: heading_to(xy(s), (0.67476, 0.51301), xy_ratio=DUSTWALLOW_XY_RATIO)
     elif zone_mode == 'western-plaguelands':
         wpl_ratio = zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS)
         chillwind_anchor = CHILLWIND_CAMP_VENDOR_SPEC['stand_xy']
@@ -1766,6 +2016,35 @@ def cmd_sell_junk(args):
                     rt.report['sell_junk'] = rec
                     _emit(rec, args.out)
                     return 1
+            if getattr(args, 'walk_to_vendor', False) and not args.already_open and args.merchant in ('piter', 'theramore'):
+                cur_st = rt.wait_ready()
+                if cur_st.get('zone_hash') != HASH_ZONE_DUSTWALLOW:
+                    rec = dict(result='wrong_zone_for_theramore_vendor_walk', final=cur_st)
+                    rt.report['sell_junk'] = rec
+                    _emit(rec, args.out)
+                    return 1
+                walk_rec = walk_route_guarded(
+                    rt,
+                    THERAMORE_FM_TO_PITER,
+                    cast_armor=False,
+                    arrival_radius=0.00080,
+                    max_step_s=0.50,
+                    detour_strafe=True,
+                    trim_start=True,
+                    timeout=min(120.0, float(args.budget)),
+                    exit_heading_fn=heading_fn,
+                    in_bounds=bounds_fn,
+                    xy_ratio=DUSTWALLOW_XY_RATIO,
+                )
+                if walk_rec.get('result') != 'completed':
+                    rec = dict(result='walk_to_vendor_' + str(walk_rec.get('result')), walk=walk_rec, final=walk_rec.get('final'))
+                    rt.report['sell_junk'] = rec
+                    _emit(rec, args.out)
+                    return 1
+            if args.face_heading is None and args.merchant in ('piter', 'theramore') and not args.already_open:
+                st_face = rt.wait_ready()
+                if st_face.get('zone_hash') == HASH_ZONE_DUSTWALLOW:
+                    face_heading = heading_to(xy(st_face), THERAMORE_PITER_NPC_XY, xy_ratio=DUSTWALLOW_XY_RATIO)
             if args.face_heading is None and args.merchant in ('chillwind', 'leonard') and not args.already_open:
                 st_face = rt.wait_ready()
                 if st_face.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS:
@@ -3282,6 +3561,9 @@ def build_parser():
             'menethil-greenbelt',
             'menethil-greenbelt-east-approach',
             'menethil-raptor-ridge',
+            'theramore-dustwallow-36-38',
+            'dustwallow-36-38-to-39-41-ooze',
+            'theramore-dustwallow-39-41-ooze',
         ),
         default='',
     )
@@ -3289,7 +3571,7 @@ def build_parser():
     p_walk.add_argument('--stop-zone', type=int, default=None, help='Stop cleanly as soon as zone_hash equals this value')
     p_walk.add_argument('--snap-every', type=int, default=0, help='Capture wp_NN.png every N reached waypoints')
     p_walk.add_argument('--no-trim', action='store_true', help='Do not trim prefix waypoints')
-    p_walk.add_argument('--zone', choices=('', 'wetlands', 'stranglethorn'), default='', help='Optional zone context for custom waypoints')
+    p_walk.add_argument('--zone', choices=('', 'wetlands', 'stranglethorn', 'dustwallow'), default='', help='Optional zone context for custom waypoints')
     p_walk.add_argument('--allow-water', action='store_true', help='Allow shallow water crossing during guarded walk')
     p_walk.add_argument('--timeout', type=float, default=120.0)
     p_walk.set_defaults(func=cmd_walk)
@@ -3298,14 +3580,14 @@ def build_parser():
     p_hearth.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_hearth.add_argument(
         '--dest-zone',
-        choices=('elwynn', 'goldshire', 'westfall', 'duskwood', 'wetlands', 'stormwind', 'ironforge'),
+        choices=('elwynn', 'goldshire', 'westfall', 'duskwood', 'wetlands', 'stormwind', 'ironforge', 'dustwallow', 'theramore'),
         default='',
         help='Expected destination zone name after Hearthstone completes',
     )
     p_hearth.add_argument('--dest-zone-hash', type=int, default=None, help='Explicit expected destination zone_hash')
     p_hearth.add_argument(
         '--escape-zone',
-        choices=('', 'elwynn', 'westfall', 'duskwood', 'wetlands'),
+        choices=('', 'elwynn', 'westfall', 'duskwood', 'wetlands', 'stranglethorn', 'dustwallow'),
         default='wetlands',
         help='Current field zone context for HR-005 combat-guard defense during cast',
     )
@@ -3314,14 +3596,15 @@ def build_parser():
     p_hearth.add_argument('--load-wait', type=float, default=25.0)
     p_hearth.set_defaults(func=cmd_hearth)
 
-    p_town = sub.add_parser('town', help='Goldshire town services: repair+bag audit or Mage spell training')
+    p_town = sub.add_parser('town', help='Town services: Goldshire repair/train, Ironforge train, or Theramore Mage Tower train')
     p_town.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_town.add_argument('--action', choices=('repair-audit', 'train-mage'), required=True)
     p_town.add_argument('--skip-walk-in', action='store_true')
     p_town.add_argument('--skip-walk-out', action='store_true')
     p_town.add_argument('--walk-timeout', type=float, default=120.0)
-    p_town.add_argument('--max-trains', type=int, default=10)
+    p_town.add_argument('--max-trains', type=int, default=12)
     p_town.add_argument('--ironforge', action='store_true', help='Train at Juli in the Hall of Mysteries')
+    p_town.add_argument('--theramore', action='store_true', help='Climb Theramore Mage Tower and train at Horace Alder (patrolling)')
     p_town.set_defaults(func=cmd_town)
 
     p_mail = sub.add_parser(
@@ -3427,6 +3710,29 @@ def build_parser():
                        help='Allow fallback to legacy chat_run _TaxiControlProbe if v21/map_ui_xy unavailable')
     p_fly.set_defaults(func=cmd_fly)
 
+    p_boat = sub.add_parser('boat', help='Cross-continent Alliance boat transit (Menethil Harbor <-> Theramore Isle)')
+    p_boat.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_boat.add_argument(
+        '--route',
+        choices=('menethil-theramore',),
+        default='menethil-theramore',
+        help='Boat crossing route (default: menethil-theramore)',
+    )
+    p_boat.add_argument(
+        '--direction',
+        choices=('menethil-to-theramore', 'theramore-to-menethil'),
+        default='menethil-to-theramore',
+        help='Crossing direction (default: menethil-to-theramore)',
+    )
+    p_boat.add_argument('--validate-only', action='store_true', help='Offline 3D validation of boat pier routes and exit')
+    p_boat.add_argument('--dry-run', action='store_true', help='Print transit plan & validation without live client input')
+    p_boat.add_argument('--skip-walk-to-pier', action='store_true', help='Skip walking from origin FM to pier wait point')
+    p_boat.add_argument('--skip-walk-to-fm', action='store_true', help='Skip walking from destination pier to destination FM')
+    p_boat.add_argument('--walk-timeout', type=float, default=120.0)
+    p_boat.add_argument('--board-timeout', type=float, default=360.0)
+    p_boat.add_argument('--sail-timeout', type=float, default=240.0)
+    p_boat.set_defaults(func=cmd_boat)
+
     p_tal = sub.add_parser('apply-talents', help='Apply Frost leveling talent tree points via external Talent UI clicks')
     p_tal.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_tal.add_argument('--plan-file', default=None, help='Optional JSON TalentTreePlan file (default: FROST_LEVELING_TALENT_TREE)')
@@ -3443,10 +3749,10 @@ def build_parser():
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard', 'edwina'), default='kurran')
+    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard', 'edwina', 'piter', 'theramore'), default='kurran')
     p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
     p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
-    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands', 'wetlands'), default='', help='Zone context for safe finish')
+    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands', 'wetlands', 'dustwallow'), default='', help='Zone context for safe finish')
     p_sell.add_argument('--walk-to-vendor', action='store_true', help='Walk 3D guarded route from WPL field to Chillwind Camp merchant before selling')
     p_sell.add_argument('--return-via-entry', action='store_true', help='Force reverse-entry return route (patrol -> entry end -> reversed entry with water transit -> Chillwind Camp)')
     p_sell.add_argument('--already-open', action='store_true', help='Skip NPC interact if MerchantFrame is already open')

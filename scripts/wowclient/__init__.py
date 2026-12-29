@@ -679,6 +679,18 @@ from .campaign import (
     resolve_duskwood_field_profile,
     run_campaign_step,
 )
+from .boat_transit import (
+    MENETHIL_THERAMORE_TAXI_PATH_ID,
+    MENETHIL_THERAMORE_TRANSPORT_ENTRY,
+    VALID_BOAT_DIRECTIONS,
+    BoatDockSpec,
+    BoatRouteData,
+    BoatTransitPlan,
+    build_boat_transit_plan,
+    load_boat_route_data,
+    run_boat_transit,
+    validate_boat_route_data,
+)
 from .deeprun_tram import (
     DEEPRUN_TRAM_MAP_ID,
     IF_TRENCH_RAMP_RECOVERY_WORLD,

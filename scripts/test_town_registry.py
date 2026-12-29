@@ -58,6 +58,60 @@ class TestTownRegistry(unittest.TestCase):
         self.assertEqual(leonard.entry, 12942)
         self.assertFalse(get_vendor_profile('tharynn').can_repair)
 
+    def test_theramore_full_town_services_innkeeper_fm_vendor_trainer_cli(self):
+        from wowclient.cli import build_parser
+        from wowclient.town import INNKEEPER_PROFILES, get_innkeeper_profile
+
+        # 1. Flight Master Baldruc (HR-026: dynamic face_heading=None, taxi_node_id=32)
+        fm = FLIGHT_MASTER_PROFILES['theramore']
+        self.assertEqual(fm.npc_name, 'Baldruc')
+        self.assertEqual(fm.taxi_node_id, 32)
+        self.assertEqual(fm.map_id, 1)
+        self.assertIsNone(fm.face_heading)
+
+        # 2. Innkeeper Janene registered in INNKEEPER_PROFILES
+        self.assertIn('theramore', INNKEEPER_PROFILES)
+        inn = get_innkeeper_profile('theramore')
+        self.assertEqual(inn.npc_name, 'Innkeeper Janene')
+        self.assertEqual(inn.zone, 'dustwallow')
+        self.assertIsNone(inn.face_heading)
+        self.assertGreaterEqual(len(inn.outdoor_approach), 8)
+        self.assertGreaterEqual(len(inn.indoor_approach), 4)
+        self.assertGreaterEqual(len(inn.walk_out), 4)
+
+        # 3. Repair & Junk Vendor Piter Verance verified coords
+        piter = get_vendor_profile('piter')
+        self.assertTrue(piter.can_repair)
+        self.assertEqual(piter.entry, 4890)
+        self.assertEqual(piter.map_id, 1)
+        self.assertEqual(len(piter.world_xyz), 3)
+        self.assertEqual(len(piter.stand_world_xyz), 3)
+        self.assertIsNone(piter.face_heading)
+
+        # 4. Mage Trainer Horace Alder verified coords + theramore_mage_tower
+        horace = get_trainer_profile('horace')
+        self.assertEqual(horace.npc_name, 'Horace Alder')
+        self.assertTrue(horace.patrolling)
+        self.assertEqual(horace.indoor_route_key, 'theramore_mage_tower')
+        self.assertEqual(len(horace.world_xyz), 3)
+
+        # 5. Unified CLI argparse accepts all Theramore & boat & Dustwallow commands
+        parser = build_parser()
+        a_boat = parser.parse_args(['boat', '--route', 'menethil-theramore', '--validate-only'])
+        self.assertTrue(a_boat.validate_only)
+        a_fm = parser.parse_args(['unlock-flight-master', '--node', 'theramore'])
+        self.assertEqual(a_fm.node, 'theramore')
+        a_inn = parser.parse_args(['bind-hearthstone', '--inn', 'theramore'])
+        self.assertEqual(a_inn.inn, 'theramore')
+        a_trn = parser.parse_args(['town', '--action', 'train-mage', '--theramore'])
+        self.assertTrue(a_trn.theramore)
+        a_sell = parser.parse_args(['sell-junk', '--merchant', 'piter', '--walk-to-vendor'])
+        self.assertEqual(a_sell.merchant, 'piter')
+        a_hearth = parser.parse_args(['hearth', '--dest-zone', 'theramore', '--escape-zone', 'dustwallow'])
+        self.assertEqual(a_hearth.dest_zone, 'theramore')
+        a_walk = parser.parse_args(['walk', '--route', 'theramore-dustwallow-36-38'])
+        self.assertEqual(a_walk.route, 'theramore-dustwallow-36-38')
+
 
 if __name__ == '__main__':
     unittest.main()

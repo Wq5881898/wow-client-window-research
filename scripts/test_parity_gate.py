@@ -3077,6 +3077,86 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
             self.assertFalse(r_ep['ok'])
             self.assertIn('escape_path_away_from_safe_anchor', [e['code'] for e in r_ep['errors']])
 
+    def test_dustwallow_36_38_and_39_41_ooze_parity_and_hr026_theramore(self):
+        from wowclient.cli import build_parser
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW
+        from wowclient.parity_gate import COASTAL_WATER_PROFILES
+        from wowclient.town import FLIGHT_MASTER_PROFILES
+
+        expected = {
+            'dustwallow-36-38': {
+                'route': 'dustwallow_36_38_v1.json',
+                'patrol_id': 'f7faf78f23beedb45fa25b9f657d41ac',
+                'n_points': 32,
+                'target_levels': [36, 40],
+                'target_hp': 2600,
+                'coastal': False,
+                'excluded_sample': ('Brackenwall Enforcer', 'Grimtotem Earthbinder', 'Shardi'),
+            },
+            'dustwallow-39-41-ooze': {
+                'route': 'dustwallow_39_41_ooze_v1.json',
+                'patrol_id': 'patrol-1',
+                'n_points': 42,
+                'target_levels': [38, 43],
+                'target_hp': 2800,
+                'coastal': True,
+                'excluded_sample': ('The Rot', 'Ripscale', 'Hayoc', 'Grimtotem Earthbinder'),
+            },
+        }
+        parser = build_parser()
+        for pname, spec in expected.items():
+            self.assertIn(pname, FIELD_PROFILES)
+            if spec['coastal']:
+                self.assertIn(pname, COASTAL_WATER_PROFILES)
+            cli_args = parser.parse_args(['field-session', '--profile', pname])
+            self.assertEqual(cli_args.profile, pname)
+
+            prof = load_field_profile(pname)
+            self.assertEqual(prof['zone_hash'], HASH_ZONE_DUSTWALLOW)
+            self.assertEqual(prof['route'], spec['route'])
+            self.assertEqual(prof['patrol_id'], spec['patrol_id'])
+            self.assertEqual(len(prof['world']), spec['n_points'])
+            self.assertEqual(prof['target_levels'], spec['target_levels'])
+            self.assertEqual(prof['target_hp'], spec['target_hp'])
+            self.assertTrue(prof['wand_finisher_enabled'])
+            self.assertTrue(prof['disable_chase'])
+            self.assertEqual(prof['safe_anchor_world_xy'], [-3828.88, -4517.51])
+            self.assertEqual(len(prof['escape_paths']), 2)
+            self.assertGreaterEqual(len(prof['danger_exclusion_boxes_world']), 3)
+            for mob in spec['excluded_sample']:
+                self.assertIn(mob, prof.get('excluded_mob_names') or ())
+
+            ov = {
+                k: (parse_key_spec(v, default=None) if k.endswith('_key') else v)
+                for k, v in (prof.get('action_bar_overrides') or {}).items()
+            }
+            bar = load_live_action_bar_config(**ov)
+            gate = validate_field_session_parity(prof, action_bar=bar, turn_mode='mouse_rmb')
+            self.assertTrue(gate['ok'], f'{pname} failed parity gate: {gate}')
+
+            # HR-030 guard: reversing escape_path away from Theramore Baldruc must fail
+            bad_ep = copy.deepcopy(prof)
+            ep0 = dict(bad_ep['escape_paths'][0])
+            ep0['waypoints_world'] = list(reversed(ep0['waypoints_world']))
+            bad_ep['escape_paths'] = (ep0,)
+            r_ep = validate_field_session_parity(bad_ep, action_bar=bar, turn_mode='mouse_rmb')
+            self.assertFalse(r_ep['ok'])
+            self.assertIn('escape_path_away_from_safe_anchor', [e['code'] for e in r_ep['errors']])
+
+            if spec['coastal']:
+                bad_ex = copy.deepcopy(prof)
+                bad_ex['boxes'] = ()
+                bad_ex['danger_exclusion_boxes_world'] = []
+                r_ex = validate_field_session_parity(bad_ex, action_bar=bar, turn_mode='mouse_rmb')
+                self.assertFalse(r_ex['ok'])
+                self.assertIn('coastal_profile_missing_exclusions', [e['code'] for e in r_ex['errors']])
+
+        # HR-026 guard: Theramore Baldruc has dynamic face_heading (None) and valid taxi_node_id=32
+        baldruc = FLIGHT_MASTER_PROFILES['theramore']
+        self.assertEqual(baldruc.npc_name, 'Baldruc')
+        self.assertEqual(baldruc.taxi_node_id, 32)
+        self.assertIsNone(baldruc.face_heading)
+
 
 if __name__ == '__main__':
     unittest.main()
