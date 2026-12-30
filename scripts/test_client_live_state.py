@@ -167,10 +167,10 @@ class LiveStateTests(unittest.TestCase):
         from client_live_layout import V19_LAYOUT, V20_LAYOUT
         from client_live_state import SPELL_BIT_ORDER, SPELL_BITS
 
-        # Verify bit order matches canonical 3.3.5a Mage spell IDs (including v20/v21 additions).
+        # Verify bit order matches canonical 3.3.5a Mage spell IDs (including v20/v21/v22 additions).
         self.assertEqual(
             SPELL_BIT_ORDER,
-            (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958, 6117),
+            (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958, 6117, 2139),
         )
         self.assertEqual(set(SPELL_BITS.keys()), set(SPELL_BIT_ORDER))
 
@@ -443,6 +443,57 @@ class LiveStateTests(unittest.TestCase):
         st_old = decode(build_strip(build_payload(V20_LAYOUT, dict(base, fire_blast_in_range=1 | 4 | 8 | 32)), pitch=8.0, trailer=True))
         self.assertFalse(st_old['water_breath_telemetry'])
         self.assertFalse(st_old['water_breath_active'])
+
+    def test_v22_target_casting_bits_and_counterspell_spell_bit_backward_compat(self):
+        from client_live_layout import V21_LAYOUT, V22_LAYOUT
+
+        base_v22 = {
+            'protocol': 22, 'length': 225, 'sequence': 77, 'game_ms': 90000,
+            'health': 1800, 'max_health': 1800, 'power': 2600, 'spell_range': 1,
+            'spell_learned': 1, 'spell_bits': (1 << 0) | (1 << 15),  # Frostbolt + Counterspell(2139)
+            'frost_armor': 1, 'extra_buff_bits': 128,
+            'fire_blast_in_range': 2 | 8, 'frostbolt_cast_time_20ms': 125,
+            'taxi_flags': 128,
+            'gem_known_mask': 0, 'gem_stock_mask': 0,
+            'water_food_ranks': 0, 'highest_water_count': 0, 'highest_food_count': 0,
+            'slot_probe_slot': 62, 'slot_probe_id': 7302,
+        }
+        # New v22 frame: target_casting=True (bit 3 = 8) + target_casting_telemetry=True (bit 4 = 16)
+        st_cast = decode(build_strip(build_payload(
+            V22_LAYOUT, dict(base_v22, cons_flags=128 | (2 << 1) | 8 | 16)
+        ), pitch=6.5, trailer=True))
+        self.assertTrue(st_cast['consumable_sync_telemetry'])
+        self.assertTrue(st_cast['target_casting_telemetry'])
+        self.assertTrue(st_cast['target_casting'])
+        self.assertEqual(st_cast['action_slot_probe_kind'], 2)
+        self.assertEqual(st_cast['action_slot_probe_slot'], 62)
+        self.assertIn(2139, st_cast['known_spells'])
+
+        # New v22 frame: capability bit set (16), target NOT casting (bit 3 = 0)
+        st_idle = decode(build_strip(build_payload(
+            V22_LAYOUT, dict(base_v22, cons_flags=128 | (2 << 1) | 16)
+        ), pitch=6.5, trailer=True))
+        self.assertTrue(st_idle['target_casting_telemetry'])
+        self.assertFalse(st_idle['target_casting'])
+
+        # Legacy v22 frame: capability bit 16 clear -> target_casting_telemetry=False, target_casting=False
+        st_old_v22 = decode(build_strip(build_payload(
+            V22_LAYOUT, dict(base_v22, cons_flags=128 | 1 | (1 << 1))
+        ), pitch=6.5, trailer=True))
+        self.assertTrue(st_old_v22['consumable_sync_telemetry'])
+        self.assertFalse(st_old_v22['target_casting_telemetry'])
+        self.assertFalse(st_old_v22['target_casting'])
+
+        # v21 frame backward compat -> both False
+        st_v21 = decode(build_strip(build_payload(V21_LAYOUT, {
+            'protocol': 21, 'length': 215, 'sequence': 78, 'game_ms': 90033,
+            'health': 1800, 'max_health': 1800, 'power': 2600, 'spell_range': 1,
+            'spell_learned': 1, 'frost_armor': 1, 'extra_buff_bits': 128,
+            'fire_blast_in_range': 2 | 8, 'frostbolt_cast_time_20ms': 125,
+            'taxi_flags': 128,
+        }), pitch=7.6, trailer=True))
+        self.assertFalse(st_v21['target_casting_telemetry'])
+        self.assertFalse(st_v21['target_casting'])
 
 
 if __name__ == '__main__':

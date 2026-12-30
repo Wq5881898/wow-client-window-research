@@ -2529,14 +2529,72 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 if expected_max_health is not None
                 else durability_guard.baseline_max_health
             )
+            _under_attack_initial = (
+                not initial_state.get('dead')
+                and is_under_attack(initial_state, prev_hp=initial_prev_hp)
+            )
+            _observed_action_slots = None
+            if (
+                not initial_state.get('dead')
+                and not initial_state.get('combat')
+                and not _under_attack_initial
+                and initial_state.get('consumable_sync_telemetry') is True
+                and hasattr(runtime, 'read')
+            ):
+                from .action_bar_sync import collect_live_action_slot_snapshot
+
+                _slot_snap_aborted = [False]
+
+                def _read_ooc_slot_frame():
+                    if not runtime.running or runtime.clock() >= deadline:
+                        _slot_snap_aborted[0] = True
+                        return initial_state
+                    try:
+                        st_now = runtime.read()
+                    except Exception:
+                        _slot_snap_aborted[0] = True
+                        return initial_state
+                    if isinstance(st_now, dict) and (
+                        st_now.get('dead')
+                        or st_now.get('combat')
+                        or is_under_attack(st_now, prev_hp=initial_state.get('health'))
+                    ):
+                        _slot_snap_aborted[0] = True
+                    return st_now
+
+                _snap_timeout_s = min(1.8, max(0.0, deadline - runtime.clock()))
+                if _snap_timeout_s > 0.0:
+                    _slot_snap = collect_live_action_slot_snapshot(
+                        _read_ooc_slot_frame,
+                        timeout_s=_snap_timeout_s,
+                        clock=(lambda: (deadline + 1.0) if _slot_snap_aborted[0] else runtime.clock()),
+                        sleep=runtime.sleep,
+                    )
+                    _observed_action_slots = _slot_snap.get('observed_slots') or None
+                    report['live_action_slot_snapshot'] = dict(
+                        ok=bool(_slot_snap.get('ok')),
+                        complete=bool(_slot_snap.get('complete')),
+                        aborted=bool(_slot_snap_aborted[0]),
+                        observed_count=len(_slot_snap.get('observed_slots') or {}),
+                        missing_slots=list(_slot_snap.get('missing_slots') or ()),
+                        elapsed_s=float(_slot_snap.get('elapsed_s') or 0.0),
+                    )
+                    _latest_snap = _slot_snap.get('latest_state')
+                    if isinstance(_latest_snap, dict) and _latest_snap:
+                        initial_state = _latest_snap
+                        _under_attack_initial = (
+                            not initial_state.get('dead')
+                            and is_under_attack(initial_state, prev_hp=initial_prev_hp)
+                        )
             report['live_char_parity'] = validate_live_character_parity(
                 initial_state,
                 profile_name=profile['name'],
                 expected_max_health=eff_expected_hp,
                 action_bar=bar,
                 baseline_store_path=durability_guard.baseline_store_path,
+                observed_action_slots=_observed_action_slots,
             )
-            if not initial_state.get('dead') and is_under_attack(initial_state, prev_hp=initial_prev_hp):
+            if _under_attack_initial:
                 guard_rec = finish('guard', transition=True)
                 report['initial_combat_guard'] = guard_rec
                 report['transition_guard'] = guard_rec

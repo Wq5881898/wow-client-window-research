@@ -136,7 +136,7 @@ def check_live_source(live_text: str) -> list[str]:
     return issues
 
 
-EXPECTED_PROBE_SLOTS = [6, 9, 10, 67, 68]
+EXPECTED_PROBE_SLOTS = [2, 5, 6, 9, 10, 62, 67, 68]
 MAX_DATA_BYTES = 255
 
 

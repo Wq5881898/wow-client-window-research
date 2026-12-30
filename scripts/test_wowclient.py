@@ -4329,6 +4329,8 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
                 events=events[-4:],
             )
 
+        from wowclient.wand_finisher import WandFinisherConfig
+
         res = engage_single_target(
             read(),
             '0xMOB_L13',
@@ -4337,6 +4339,7 @@ class CombatRotationBuffsAndConjureTests(unittest.TestCase):
             running=lambda: True,
             multiple=lambda _s, _g: False,
             action_bar=ActionBarConfig(),
+            wand_finisher_config=WandFinisherConfig(enabled=False),
             clock=lambda: now[0],
             sleep=lambda dt: now.__setitem__(0, now[0] + dt),
             lease_type=InstantLease,

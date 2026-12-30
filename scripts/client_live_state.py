@@ -73,7 +73,7 @@ V14_OFFSETS, V14_TOTAL = offsets(V14_LAYOUT)
 
 # Canonical 3.3.5a Mage spells reported in the 16-bit spell_bits field
 # (synchronized with KNOWN_SPELLS in probes/WowProbeWotLK/WowProbeLive.lua).
-SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958, 6117)
+SPELL_BIT_ORDER = (116, 120, 122, 133, 168, 2136, 1459, 6143, 1953, 12472, 12051, 11426, 759, 11958, 6117, 2139)
 SPELL_BITS = {
     116: 'Frostbolt',
     120: 'Cone of Cold',
@@ -90,6 +90,7 @@ SPELL_BITS = {
     759: 'Conjure Mana Gem',
     11958: 'Cold Snap',
     6117: 'Mage Armor',
+    2139: 'Counterspell',
 }
 
 # The classification of the target as reported by the client.
@@ -201,6 +202,8 @@ def _decode_v2(data):
                   mage_armor_telemetry=False,
                   water_breath_active=False,
                   water_breath_telemetry=False,
+                  target_casting=False,
+                  target_casting_telemetry=False,
                   arcane_intellect=bool(data[53] & 2),
                   drinking=bool(data[53] & 4),
                   eating=bool(data[53] & 8),
@@ -243,6 +246,8 @@ def _base_state(data, table):
                   mage_armor_telemetry=False,
                   water_breath_active=False,
                   water_breath_telemetry=False,
+                  target_casting=False,
+                  target_casting_telemetry=False,
                   arcane_intellect=bool(data[table['frost_armor'][0]] & 2),
                   drinking=bool(data[table['frost_armor'][0]] & 4),
                   eating=bool(data[table['frost_armor'][0]] & 8),
@@ -609,6 +614,8 @@ def _attempt(pixels, image, y, x, pitch):
             # Protocol v22 consumable / mana gem / slot carousel defaults (v20/v21 compat).
             result['consumable_sync_telemetry'] = False
             result['cursor_busy'] = False
+            result['target_casting'] = False
+            result['target_casting_telemetry'] = False
             result['gem_known_mask'] = 0
             result['gem_stock_mask'] = 0
             result['highest_water_rank_idx'] = 0
@@ -636,6 +643,8 @@ def _attempt(pixels, image, y, x, pitch):
             result['consumable_sync_telemetry'] = bool(cf & 128)
             result['cursor_busy'] = bool(cf & 1)
             result['action_slot_probe_kind'] = (cf >> 1) & 3
+            result['target_casting_telemetry'] = bool(cf & 16)
+            result['target_casting'] = bool(cf & 8) if (cf & 16) else False
             result['gem_known_mask'] = data[V22_OFFSETS['gem_known_mask'][0]]
             result['gem_stock_mask'] = data[V22_OFFSETS['gem_stock_mask'][0]]
             wfr = data[V22_OFFSETS['water_food_ranks'][0]]

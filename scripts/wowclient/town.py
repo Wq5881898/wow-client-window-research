@@ -55,14 +55,21 @@ from .cursor import (
     uiparent_to_raw_ui,
 )
 from .navigation import (
-    GOLDSHIRE_INN_DOOR_TO_FARLEY,
-    GOLDSHIRE_INN_FARLEY_TO_ROAD,
-    GOLDSHIRE_ROAD_TO_INN_DOOR,
-    MENETHIL_FLIGHT_MASTER_TO_PLAZA,
-    MENETHIL_INN_DOOR_TO_HELBREK,
-    MENETHIL_INN_HELBREK_TO_PLAZA,
-    MENETHIL_PLAZA_TO_FLIGHT_MASTER,
-    MENETHIL_PLAZA_TO_INN_DOOR,
+    GOLDSHIRE_BLACKSMITH_DOOR_IN as _GOLDSHIRE_BLACKSMITH_DOOR_IN_FALLBACK,
+    GOLDSHIRE_BLACKSMITH_TO_ROAD as _GOLDSHIRE_BLACKSMITH_TO_ROAD_FALLBACK,
+    GOLDSHIRE_INN_DOOR_TO_FARLEY as _GOLDSHIRE_INN_DOOR_TO_FARLEY_FALLBACK,
+    GOLDSHIRE_INN_FARLEY_TO_ROAD as _GOLDSHIRE_INN_FARLEY_TO_ROAD_FALLBACK,
+    GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH as _GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH_FALLBACK,
+    GOLDSHIRE_ROAD_TO_INN_DOOR as _GOLDSHIRE_ROAD_TO_INN_DOOR_FALLBACK,
+    GOLDSHIRE_ROAD_TO_THARYNN as _GOLDSHIRE_ROAD_TO_THARYNN_FALLBACK,
+    GOLDSHIRE_THARYNN_TO_ROAD as _GOLDSHIRE_THARYNN_TO_ROAD_FALLBACK,
+    MENETHIL_FLIGHT_MASTER_TO_GREENBELT as _MENETHIL_FLIGHT_MASTER_TO_GREENBELT_FALLBACK,
+    MENETHIL_FLIGHT_MASTER_TO_PLAZA as _MENETHIL_FLIGHT_MASTER_TO_PLAZA_FALLBACK,
+    MENETHIL_INN_DOOR_TO_HELBREK as _MENETHIL_INN_DOOR_TO_HELBREK_FALLBACK,
+    MENETHIL_INN_HELBREK_TO_PLAZA as _MENETHIL_INN_HELBREK_TO_PLAZA_FALLBACK,
+    MENETHIL_PLAZA_TO_FLIGHT_MASTER as _MENETHIL_PLAZA_TO_FLIGHT_MASTER_FALLBACK,
+    MENETHIL_PLAZA_TO_INN_DOOR as _MENETHIL_PLAZA_TO_INN_DOOR_FALLBACK,
+    MENETHIL_PLAZA_TO_WETLANDS_GREENBELT as _MENETHIL_PLAZA_TO_WETLANDS_GREENBELT_FALLBACK,
     heading_to,
     trim_waypoints_from_position,
     turn_to,
@@ -1849,6 +1856,27 @@ THERAMORE_TOWN_ROUTE_ASSETS = {
     'fm_to_tower': 'theramore_fm_to_tower_v1.json',
 }
 
+# HR-038 versioned 3D route-library assets for Goldshire (map 0, Elwynn Forest, zone_hash=48885).
+GOLDSHIRE_TOWN_ROUTE_ASSETS = {
+    'blacksmith_kurran': 'goldshire_blacksmith_kurran_v1.json',
+    'inn_farley': 'goldshire_inn_farley_v1.json',
+    'vendor_tharynn': 'goldshire_vendor_tharynn_v1.json',
+    'mailbox': 'goldshire_mailbox_v1.json',
+}
+
+# HR-038 versioned 3D route-library assets for Menethil Harbor (map 0, Wetlands, zone_hash=27655).
+MENETHIL_TOWN_ROUTE_ASSETS = {
+    'inn_helbrek': 'menethil_inn_helbrek_v1.json',
+    'flight_master_shellei': 'menethil_flight_master_shellei_v1.json',
+    'fm_to_greenbelt': 'menethil_fm_to_greenbelt_v1.json',
+}
+
+TOWN_ROUTE_ASSETS = {
+    'theramore': THERAMORE_TOWN_ROUTE_ASSETS,
+    'goldshire': GOLDSHIRE_TOWN_ROUTE_ASSETS,
+    'menethil': MENETHIL_TOWN_ROUTE_ASSETS,
+}
+
 
 def load_town_library_route_world(
     route_filename,
@@ -2006,6 +2034,111 @@ THERAMORE_FM_TO_TOWER = load_town_library_route_norm(
 )
 THERAMORE_JANENE_NPC_XY = (0.66587, 0.45223)
 THERAMORE_PITER_NPC_XY = (0.67393, 0.47864)
+
+# Goldshire (map 0, Elwynn Forest, zone_hash=48885) & Menethil Harbor (map 0, Wetlands, zone_hash=27655)
+# HR-038 versioned 3D route-library loaders (JSON primary, `navigation.py` tuples fallback).
+GOLDSHIRE_ROAD_TO_INN_DOOR = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['inn_farley'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='outdoor_approach_world',
+    fallback=_GOLDSHIRE_ROAD_TO_INN_DOOR_FALLBACK,
+)
+GOLDSHIRE_INN_DOOR_TO_FARLEY = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['inn_farley'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='indoor_approach_world',
+    fallback=_GOLDSHIRE_INN_DOOR_TO_FARLEY_FALLBACK,
+)
+GOLDSHIRE_INN_FARLEY_TO_ROAD = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['inn_farley'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='walk_out_world',
+    fallback=_GOLDSHIRE_INN_FARLEY_TO_ROAD_FALLBACK,
+)
+GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['blacksmith_kurran'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='outdoor_approach_world',
+    fallback=_GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH_FALLBACK,
+)
+GOLDSHIRE_BLACKSMITH_DOOR_IN = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['blacksmith_kurran'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='indoor_approach_world',
+    fallback=_GOLDSHIRE_BLACKSMITH_DOOR_IN_FALLBACK,
+)
+GOLDSHIRE_BLACKSMITH_TO_ROAD = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['blacksmith_kurran'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='walk_out_world',
+    fallback=_GOLDSHIRE_BLACKSMITH_TO_ROAD_FALLBACK,
+)
+GOLDSHIRE_ROAD_TO_THARYNN = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['vendor_tharynn'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='waypoints_world',
+    fallback=_GOLDSHIRE_ROAD_TO_THARYNN_FALLBACK,
+)
+GOLDSHIRE_THARYNN_TO_ROAD = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['vendor_tharynn'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='walk_out_world',
+    fallback=_GOLDSHIRE_THARYNN_TO_ROAD_FALLBACK,
+)
+GOLDSHIRE_ROAD_TO_MAILBOX = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['mailbox'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='waypoints_world',
+    fallback=(),
+)
+GOLDSHIRE_MAILBOX_TO_ROAD = load_town_library_route_norm(
+    GOLDSHIRE_TOWN_ROUTE_ASSETS['mailbox'],
+    zone_hash=HASH_ZONE_ELWYNN_FOREST,
+    field='walk_out_world',
+    fallback=(),
+)
+MENETHIL_PLAZA_TO_INN_DOOR = load_town_library_route_norm(
+    MENETHIL_TOWN_ROUTE_ASSETS['inn_helbrek'],
+    zone_hash=HASH_ZONE_WETLANDS,
+    field='outdoor_approach_world',
+    fallback=_MENETHIL_PLAZA_TO_INN_DOOR_FALLBACK,
+)
+MENETHIL_INN_DOOR_TO_HELBREK = load_town_library_route_norm(
+    MENETHIL_TOWN_ROUTE_ASSETS['inn_helbrek'],
+    zone_hash=HASH_ZONE_WETLANDS,
+    field='indoor_approach_world',
+    fallback=_MENETHIL_INN_DOOR_TO_HELBREK_FALLBACK,
+)
+MENETHIL_INN_HELBREK_TO_PLAZA = load_town_library_route_norm(
+    MENETHIL_TOWN_ROUTE_ASSETS['inn_helbrek'],
+    zone_hash=HASH_ZONE_WETLANDS,
+    field='walk_out_world',
+    fallback=_MENETHIL_INN_HELBREK_TO_PLAZA_FALLBACK,
+)
+MENETHIL_PLAZA_TO_FLIGHT_MASTER = load_town_library_route_norm(
+    MENETHIL_TOWN_ROUTE_ASSETS['flight_master_shellei'],
+    zone_hash=HASH_ZONE_WETLANDS,
+    field='waypoints_world',
+    fallback=_MENETHIL_PLAZA_TO_FLIGHT_MASTER_FALLBACK,
+)
+MENETHIL_FLIGHT_MASTER_TO_PLAZA = load_town_library_route_norm(
+    MENETHIL_TOWN_ROUTE_ASSETS['flight_master_shellei'],
+    zone_hash=HASH_ZONE_WETLANDS,
+    field='walk_out_world',
+    fallback=_MENETHIL_FLIGHT_MASTER_TO_PLAZA_FALLBACK,
+)
+MENETHIL_FLIGHT_MASTER_TO_GREENBELT = load_town_library_route_norm(
+    MENETHIL_TOWN_ROUTE_ASSETS['fm_to_greenbelt'],
+    zone_hash=HASH_ZONE_WETLANDS,
+    field='waypoints_world',
+    fallback=_MENETHIL_FLIGHT_MASTER_TO_GREENBELT_FALLBACK,
+)
+MENETHIL_PLAZA_TO_WETLANDS_GREENBELT = load_town_library_route_norm(
+    MENETHIL_TOWN_ROUTE_ASSETS['fm_to_greenbelt'],
+    zone_hash=HASH_ZONE_WETLANDS,
+    field='plaza_to_greenbelt_world',
+    fallback=_MENETHIL_PLAZA_TO_WETLANDS_GREENBELT_FALLBACK,
+)
 
 INNKEEPER_PROFILES = {
     'goldshire': InnkeeperSpec(

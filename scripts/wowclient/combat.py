@@ -1580,6 +1580,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                          combat_config=None,
                          retreat_config=None,
                          wand_finisher_config=None,
+                         counterspell_config=None,
                          nav3d=None,
                          session_cooldowns=None,
                          recently_killed_guids=None,
@@ -1698,6 +1699,11 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     defense_result = None
 
     from .constants import load_live_wand_finisher_config, parse_key_spec
+    from .counterspell import (
+        CounterspellConfig,
+        CounterspellTracker,
+        try_counterspell_target,
+    )
     from .execute_kite import estimate_level_shield_absorb, resolve_execute_kite_config
     from .wand_finisher import (
         should_use_wand_finisher,
@@ -1707,6 +1713,11 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     )
 
     _wand_cfg = load_live_wand_finisher_config() if wand_finisher_config is None else wand_finisher_config
+    _cs_cfg = CounterspellConfig() if counterspell_config is None else counterspell_config
+    _cs_tracker = cooldowns.get('counterspell')
+    if _cs_tracker is None:
+        _cs_tracker = CounterspellTracker(cooldown_s=float(getattr(_cs_cfg, 'cooldown_s', 24.0)))
+        cooldowns['counterspell'] = _cs_tracker
 
     def _active_shield_absorb(t):
         lvl = int(t.get('level') or 0)
@@ -3387,6 +3398,64 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             if isinstance(session_cooldowns, dict)
             else None
         )
+        # Reactive Counterspell (spell 2139, F9): strictly gated on `target_casting_telemetry`
+        # and `target_casting`, learned spell 2139, bound F9 key, 24s CD, healthy HP/mana,
+        # and safe range (<=30yd instant, or bounded <=0.95s close-in from 30..36yd while casting).
+        if (
+            _cs_cfg is not None
+            and _cs_cfg.enabled
+            and bar.counterspell_key is not None
+            and state.get('target_casting_telemetry')
+            and state.get('target_casting')
+            and running()
+            and not state.get('dead')
+            and state.get('combat')
+            and not _effective_below_retreat(state)
+        ):
+            _cs_allow_close = bool(
+                not two_mob_burst_active
+                and not kite_mode
+                and not multiple(state, guid)
+            )
+            _cs_res = try_counterspell_target(
+                state,
+                guid,
+                _cs_cfg,
+                read=read,
+                send=send,
+                running=running,
+                key=bar.counterspell_key,
+                tracker=_cs_tracker,
+                in_bounds=in_bounds,
+                abort_fn=lambda s: _effective_below_retreat(s) or (not two_mob_burst_active and multiple(s, guid)),
+                allow_close_in=_cs_allow_close,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            state = _cs_res['state']
+            if _cs_res.get('closed_in'):
+                ctx.skill_counts['counterspell_close_steps'] = ctx.skill_counts.get('counterspell_close_steps', 0) + 1
+            if _cs_res.get('attempted'):
+                ctx.skill_counts['counterspell_attempts'] = ctx.skill_counts.get('counterspell_attempts', 0) + 1
+                if _cs_res.get('succeeded'):
+                    ctx.skill_counts['counterspell_succeeded'] = ctx.skill_counts.get('counterspell_succeeded', 0) + 1
+                ctx.casts.append(dict(
+                    spell='counterspell',
+                    result=_cs_res.get('reason'),
+                    closed_in=bool(_cs_res.get('closed_in')),
+                    close_step_s=float(_cs_res.get('close_step_s') or 0.0),
+                ))
+            if state.get('dead'):
+                outcome = 'player_dead'
+                break
+            if not state.get('combat') and (state.get('target_guid') != guid or state.get('target_dead')):
+                outcome = 'out_of_combat'
+                break
+            if _cs_res.get('attempted') or _cs_res.get('closed_in'):
+                need_loop_read = False
+                continue
+
         _wand_single_mob_eligible = bool(
             _wand_cfg is not None
             and _wand_cfg.enabled
@@ -3562,8 +3631,17 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     break
 
         # Inform PrimaryCastSkill of the active wand-settle HP threshold so early_lead_release
-        # does not preempt a finishing cast with casting=True right before projectile impact.
-        if (
+        # does not preempt a finishing cast with casting=True right before projectile impact,
+        # and synchronize wand state onto CombatContext so FireBlastCombatSkill defers 2-shot
+        # kills to 0-mana Wand when `prefer_wand_over_fire_blast_in_two_shot` is enabled.
+        ctx.wand_finisher_config = _wand_cfg
+        ctx.wand_shots_used = wand_shots_used
+        ctx.observed_wand_dmg = (
+            session_cooldowns.get('observed_wand_dmg')
+            if isinstance(session_cooldowns, dict)
+            else None
+        )
+        ctx.wand_single_mob_eligible = bool(
             _wand_cfg is not None
             and _wand_cfg.enabled
             and _wand_cfg.wand_key
@@ -3571,7 +3649,8 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             and not multiple(state, guid)
             and can_act(state)
             and wand_shots_used < int(_wand_cfg.max_shots)
-        ):
+        )
+        if ctx.wand_single_mob_eligible:
             _, _next_settle_thresh = should_wait_for_projectile_before_wand(
                 state,
                 _wand_cfg,
@@ -3579,11 +3658,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 fire_blast_ready=_is_fire_blast_ready_for_wand(state),
                 attacker_count=1,
                 shots_used=wand_shots_used,
-                observed_wand_dmg=(
-                    session_cooldowns.get('observed_wand_dmg')
-                    if isinstance(session_cooldowns, dict)
-                    else None
-                ),
+                observed_wand_dmg=ctx.observed_wand_dmg,
             )
             ctx.wand_projectile_settle_limit = int(_next_settle_thresh)
         else:

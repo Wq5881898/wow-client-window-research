@@ -67,6 +67,7 @@ local function spell_id(name)
   s = GetSpellInfo(759);   if s and name == s then return 759 end   -- Conjure Mana Gem
   s = GetSpellInfo(11958); if s and name == s then return 11958 end -- Cold Snap
   s = GetSpellInfo(1463);  if s and name == s then return 1463 end  -- Mana Shield
+  s = GetSpellInfo(2139);  if s and name == s then return 2139 end  -- Counterspell
   return 0
 end
 
@@ -546,6 +547,7 @@ local KNOWN_SPELLS = {
   [759]   = 12, -- Conjure Mana Gem
   [11958] = 13, -- Cold Snap
   [6117]  = 14, -- Mage Armor
+  [2139]  = 15, -- Counterspell
 }
 
 local function corpse_popup(focus)
@@ -737,9 +739,16 @@ local FOOD_RANKS = {
   {587, 5349}, {597, 1113}, {990, 1114}, {6129, 1487},
   {10144, 8075}, {10145, 8076}, {28612, 22895}, {33717, 22019},
 }
-local PROBE_SLOTS = {6, 9, 10, 67, 68}
+local PROBE_SLOTS = {2, 5, 6, 9, 10, 62, 67, 68}
 local slot_carousel_pos = 1
 local slot_carousel_tick = 0
+
+local function has_target_casting()
+  if not UnitExists("target") or UnitIsDead("target") then return 0 end
+  if UnitCastingInfo and UnitCastingInfo("target") ~= nil then return 1 end
+  if UnitChannelInfo and UnitChannelInfo("target") ~= nil then return 1 end
+  return 0
+end
 
 local function resolve_action_slot(slot)
   if not GetActionInfo then return 0, 0 end
@@ -813,7 +822,13 @@ local function consumable_state()
   local kind, aid = resolve_action_slot(slot)
   if aid < 0 then aid = 0 elseif aid > 16777215 then aid = 16777215 end
 
-  local flags = 128 + cursor_busy + kind * 2
+  -- cons_flags (1 byte, zero byte increment):
+  --   bit 0 (1):    cursor_busy
+  --   bits 1..2:    action_slot_probe_kind (0=empty, 1=item, 2=spell, 3=other)
+  --   bit 3 (8):    target_casting (UnitCastingInfo/UnitChannelInfo on live target)
+  --   bit 4 (16):   target_casting_telemetry capability bit (always 1)
+  --   bit 7 (128):  consumable_sync_telemetry capability bit (always 1 on Protocol v22)
+  local flags = 128 + cursor_busy + kind * 2 + has_target_casting() * 8 + 16
   local wf_ranks = w_idx + f_idx * 16
   return flags, gem_known, gem_stock, wf_ranks, w_cnt, f_cnt, slot, aid
 end

@@ -72,7 +72,7 @@ class ProbeStaticCheckV22Tests(unittest.TestCase):
         self.assertEqual(checker.parse_lua_pair_table(self.live_src, "FOOD_RANKS"), FOOD_RANKS_ASC)
         self.assertEqual(
             checker.parse_lua_int_list(self.live_src, "PROBE_SLOTS"),
-            [6, 9, 10, 67, 68],
+            [2, 5, 6, 9, 10, 62, 67, 68],
         )
         data_bytes = checker.parse_lua_data_bytes(self.live_src)
         self.assertIsNotNone(data_bytes)
@@ -83,7 +83,7 @@ class ProbeStaticCheckV22Tests(unittest.TestCase):
             ("GEM_RANKS_MISMATCH", "{42985, 33312}", "{42985, 99999}"),
             ("WATER_RANKS_MISMATCH", "{27090, 22018}", "{27090, 99999}"),
             ("FOOD_RANKS_MISMATCH", "{33717, 22019}", "{33717, 99999}"),
-            ("PROBE_SLOTS_MISMATCH", "local PROBE_SLOTS = {6, 9, 10, 67, 68}", "local PROBE_SLOTS = {6, 9, 10, 67}"),
+            ("PROBE_SLOTS_MISMATCH", "local PROBE_SLOTS = {2, 5, 6, 9, 10, 62, 67, 68}", "local PROBE_SLOTS = {6, 9, 10, 67}"),
         )
         for expected_tag, old, new in cases:
             with self.subTest(tag=expected_tag):

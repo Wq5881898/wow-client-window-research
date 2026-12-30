@@ -1052,5 +1052,305 @@ class TestProjectileLandingWaitAndWandRegressions(unittest.TestCase):
         self.assertAlmostEqual(cooldowns_b['ema_frostbolt_dmg'], 250.0, places=2)
 
 
+class TestPreferWandOverFireBlastAndProjectileWait(unittest.TestCase):
+    def test_profile_enables_prefer_wand_over_fire_blast_while_default_stays_backward_compat(self):
+        import json
+        from wowclient.constants import DEFAULT_ACTION_BAR_PROFILE_PATH
+
+        self.assertFalse(WandFinisherConfig().prefer_wand_over_fire_blast_in_two_shot)
+        raw = json.loads(DEFAULT_ACTION_BAR_PROFILE_PATH.read_text(encoding='utf-8'))
+        cfg = WandFinisherConfig.from_dict(raw.get('wand_finisher'))
+        self.assertTrue(cfg.enabled)
+        self.assertTrue(cfg.fire_blast_on_cd)
+        self.assertTrue(cfg.prefer_wand_over_fire_blast_in_two_shot)
+
+    def test_two_shot_band_prefers_wand_over_ready_fire_blast_and_uses_observed_wand_dmg(self):
+        import contextlib
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, parse_key_spec
+        from wowclient.rotation import CombatContext, FireBlastCombatSkill, SkillSpec
+        from wowclient.wand_finisher import should_defer_fire_blast_for_wand
+
+        cfg = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            fire_blast_on_cd=True,
+            prefer_wand_over_fire_blast_in_two_shot=True,
+            max_shots=2,
+            shoot_wait_s=0.4,
+        )
+        # Level 37 estimate = round(37*1.9)=70 -> 2-shot=140; observed_wand_dmg=85 -> 2-shot=170.
+        st_obs = _base_state(level=37, target_health=160, target_max_health=1400, fire_blast_in_range=1)
+        # Without observed_wand_dmg: 160 > 140 -> defers to Fire Blast
+        ok_lvl, reason_lvl = should_use_wand_finisher(st_obs, cfg, fire_blast_ready=True, attacker_count=1)
+        self.assertFalse(ok_lvl)
+        self.assertEqual(reason_lvl, 'fire_blast_ready')
+        # With observed_wand_dmg=85: 160 <= 170 -> prefers 0-mana Wand even when Fire Blast is ready!
+        ok_obs, reason_obs = should_use_wand_finisher(
+            st_obs, cfg, fire_blast_ready=True, attacker_count=1, observed_wand_dmg=85.0
+        )
+        self.assertTrue(ok_obs)
+        self.assertEqual(reason_obs, 'wand_execute_ok')
+        self.assertTrue(should_defer_fire_blast_for_wand(st_obs, cfg, attacker_count=1, observed_wand_dmg=85.0))
+
+        # Direct FireBlastCombatSkill.trigger_mode defers inside 2-shot wand band
+        fb_skill = FireBlastCombatSkill(
+            SkillSpec(
+                name='fire_blast', kind='instant_target', key=parse_key_spec('8'),
+                spell_id=2136, cooldown_s=8.0, min_mana=46, max_range_yd=20.0,
+                execute_hp_pct=0.30, execute_hp_abs=260, execute_min_casts=0,
+            )
+        )
+        ctx = CombatContext(
+            guid='0xMOB1', start_hp=1600, deadline=100.0,
+            wand_finisher_config=cfg, wand_shots_used=0,
+            observed_wand_dmg=85.0, wand_single_mob_eligible=True,
+        )
+        self.assertIsNone(fb_skill.trigger_mode(st_obs, ctx, 10.0))
+
+        # End-to-end engage_single_target: mob at 130 HP (within 2-shot wand), Fire Blast READY & in 20yd range
+        # -> MUST finish with Wand (0 mana), NEVER fire Fire Blast!
+        guid = 0xF130000000000101
+        wand_key = parse_key_spec('Shift+1')
+        fb_key = parse_key_spec('8')
+        bolt_key = parse_key_spec('3')
+        now = [10.0]
+        hp = [130]
+        dead = [False]
+        combat = [True]
+        keys_pressed = []
+
+        def read_e2e():
+            return dict(
+                guid=1, target_guid=guid, health=1020, max_health=1020,
+                power=2000, max_power=2500, level=37, xp=1250 if dead[0] else 1000, xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=1,
+                target_exists=True, target_dead=dead[0], target_attackable=not dead[0],
+                target_health=hp[0], target_max_health=1400,
+                target_distance=15.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid if combat[0] else 0,
+                game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                cast_started=0, cast_succeeded=0, cast_failed=0,
+                last_error_reason=0, event_serial=1, events=(), ui_errors=0,
+            )
+
+        def send_e2e(key, down):
+            if not down:
+                return
+            keys_pressed.append(key)
+            if key == wand_key:
+                hp[0] = max(0, hp[0] - 75)
+                if hp[0] <= 0:
+                    dead[0] = True
+                    combat[0] = False
+
+        @contextlib.contextmanager
+        def fake_lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        res = engage_single_target(
+            read_e2e(),
+            guid,
+            read=read_e2e,
+            send=send_e2e,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=cfg,
+            session_cooldowns={'observed_wand_dmg': 75.0, 'ema_frostbolt_dmg': 250.0},
+            budget_s=15.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=fake_lease,
+        )
+        self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertEqual(res.skill_stats.get('fire_blast_attempts'), 0)
+        self.assertNotIn(fb_key, keys_pressed)
+        self.assertIn(wand_key, keys_pressed)
+
+    def test_above_two_shot_band_still_triggers_fire_blast_execute_and_shatter(self):
+        from wowclient.constants import parse_key_spec
+        from wowclient.rotation import CombatContext, FireBlastCombatSkill, SkillSpec
+        from wowclient.wand_finisher import should_defer_fire_blast_for_wand
+
+        cfg = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            fire_blast_on_cd=True,
+            prefer_wand_over_fire_blast_in_two_shot=True,
+            max_shots=2,
+        )
+        # Observed wand dmg = 70 -> 2-shot ceiling = 140 HP.
+        # Mob at 230 HP (16.4% of 1400): > 140 HP (above 2-shot wand), <= Fire Blast execute (<= 35% close).
+        st_mid = _base_state(level=37, target_health=230, target_max_health=1400, fire_blast_in_range=1)
+        ok_w, reason_w = should_use_wand_finisher(
+            st_mid, cfg, fire_blast_ready=True, attacker_count=1, observed_wand_dmg=70.0
+        )
+        self.assertFalse(ok_w)
+        self.assertEqual(reason_w, 'fire_blast_ready')
+        self.assertFalse(should_defer_fire_blast_for_wand(st_mid, cfg, attacker_count=1, observed_wand_dmg=70.0))
+
+        fb_skill = FireBlastCombatSkill(
+            SkillSpec(
+                name='fire_blast', kind='instant_target', key=parse_key_spec('8'),
+                spell_id=2136, cooldown_s=8.0, min_mana=46, max_range_yd=20.0,
+                execute_hp_pct=0.30, execute_hp_abs=260, execute_min_casts=0,
+            )
+        )
+        ctx = CombatContext(
+            guid='0xMOB1', start_hp=1600, deadline=100.0,
+            wand_finisher_config=cfg, wand_shots_used=0,
+            observed_wand_dmg=70.0, wand_single_mob_eligible=True,
+        )
+        self.assertEqual(fb_skill.trigger_mode(st_mid, ctx, 10.0), 'execute')
+
+        # Higher-HP frozen target (600 HP = 42.8%): still triggers shatter_combo!
+        st_shatter = _base_state(
+            level=37, target_health=600, target_max_health=1400,
+            fire_blast_in_range=1, target_frozen=True,
+        )
+        ctx.casts.append(dict(spell='frostbolt', result='started'))
+        self.assertEqual(fb_skill.trigger_mode(st_shatter, ctx, 10.0), 'shatter_combo')
+
+    def test_projectile_landing_wait_triggers_with_ready_fire_blast_and_finishes_with_wand(self):
+        import contextlib
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, parse_key_spec
+        from wowclient.wand_finisher import should_wait_for_projectile_before_wand
+
+        cfg = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            fire_blast_on_cd=True,
+            prefer_wand_over_fire_blast_in_two_shot=True,
+            max_shots=2,
+            shoot_wait_s=0.4,
+            projectile_wait_s=0.75,
+        )
+        # Target at 380 HP, Frostbolt EMA = 250, observed wand dmg = 70 (2-shot = 140) -> thresh = 390.
+        # Even with Fire Blast READY, should_wait_for_projectile_before_wand MUST return (True, 390)!
+        st_air = _base_state(level=37, target_health=380, target_max_health=1400, fire_blast_in_range=1)
+        pw_ok, pw_thresh = should_wait_for_projectile_before_wand(
+            st_air, cfg, observed_bolt_dmg=250.0, fire_blast_ready=True,
+            attacker_count=1, shots_used=0, observed_wand_dmg=70.0,
+        )
+        self.assertTrue(pw_ok)
+        self.assertEqual(pw_thresh, 390)
+
+        # End-to-end: Frostbolt finishes casting at t=10.30 (in flight until t=10.65, <=0.75s wait);
+        # Fire Blast is READY in 20yd range (mob starts at 380 HP -> >35%? 27% -> wait: if mob is at
+        # 520 HP initially? No, test a Frostbolt cast at 380 HP while Fire Blast is on short CD or OOR
+        # until after cast ends, OR target starts at 620 HP and drops to 380 mid-cast!).
+        # Scenario: target starts at 620 HP (out of Fire Blast execute/weave range before cast #1),
+        # Frostbolt #1 starts; mid-cast a previous bolt lands dropping target to 380 HP; at cast end
+        # Fire Blast is READY in 20yd range, Frostbolt #1 is in flight for 0.35s, then lands for 250
+        # dropping target to 130 HP -> combat waits <=0.75s (wand_projectile_waits>=1), NEVER queues
+        # Frostbolt #2 or Fire Blast, and finishes with 0-mana Wand!
+        guid = 0xF130000000000202
+        bolt_key = parse_key_spec('3')
+        fb_key = parse_key_spec('8')
+        wand_key = parse_key_spec('Shift+1')
+        now = [10.0]
+        hp = [620]
+        dead = [False]
+        combat = [True]
+        cast_end = [0.0]
+        bolt_land_at = [None]
+        bolt_casts = [0]
+        ev_ring = []
+        keys_pressed = []
+
+        def read_pw():
+            if bolt_land_at[0] is not None and now[0] >= bolt_land_at[0]:
+                hp[0] = max(1, hp[0] - 250)
+                bolt_land_at[0] = None
+            casting = now[0] < cast_end[0]
+            rem_ms = max(0, int(round((cast_end[0] - now[0]) * 1000))) if casting else 0
+            # Mid-cast prior bolt dropped target from 620 to 380 so at cast end HP is 380 (<= 390)!
+            if casting and bolt_casts[0] == 1 and hp[0] == 620 and rem_ms <= 120:
+                hp[0] = 380
+            return dict(
+                protocol=22,
+                guid=1, target_guid=guid, health=1020, max_health=1020,
+                power=2000, max_power=2500, level=37, xp=1280 if dead[0] else 1000, xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=casting,
+                cast_remaining_ms=rem_ms, gcd_remaining_ms=0,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=(1 if bolt_casts[0] >= 1 else 0),
+                target_exists=True, target_dead=dead[0], target_attackable=not dead[0],
+                target_health=hp[0], target_max_health=1400,
+                target_distance=(18.0 if bolt_casts[0] >= 1 else 26.0),
+                facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid if combat[0] else 0,
+                game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                cast_started=bolt_casts[0], cast_succeeded=0, cast_failed=0,
+                last_error_reason=0, event_serial=1 + bolt_casts[0],
+                events=tuple(ev_ring[-4:]), ui_errors=0,
+            )
+
+        def send_pw(key, down):
+            if not down:
+                return
+            keys_pressed.append(key)
+            if key == bolt_key:
+                bolt_casts[0] += 1
+                ev_ring.append(dict(serial=1 + bolt_casts[0], kind=1, spell=116, reason=0))
+                cast_end[0] = now[0] + 0.30
+                # Projectile lands 0.35s AFTER cast finishes (within 0.75s projectile_wait_s)
+                bolt_land_at[0] = cast_end[0] + 0.35
+            elif key == wand_key:
+                hp[0] = max(0, hp[0] - 75)
+                if hp[0] <= 0:
+                    dead[0] = True
+                    combat[0] = False
+
+        @contextlib.contextmanager
+        def fake_lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        res = engage_single_target(
+            read_pw(),
+            guid,
+            read=read_pw,
+            send=send_pw,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=cfg,
+            session_cooldowns={'observed_wand_dmg': 70.0, 'ema_frostbolt_dmg': 250.0},
+            budget_s=15.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=fake_lease,
+        )
+        self.assertGreaterEqual(res.skill_stats.get('wand_projectile_waits', 0), 1)
+        self.assertEqual(res.skill_stats.get('frostbolt_started'), 1)
+        self.assertEqual(res.skill_stats.get('fire_blast_attempts'), 0)
+        self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertNotIn(fb_key, keys_pressed)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -3176,5 +3176,158 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
         self.assertGreaterEqual(len(ep_transit), 40)
 
 
+class TestActionBarSlotAuditParityGateCheckH(unittest.TestCase):
+    """Check (h) `action_bar_slot_audit` in `validate_live_character_parity`."""
+
+    def test_backwards_compatible_skip_when_no_observed_slots_or_probe_slot(self):
+        from wowclient.parity_gate import validate_live_character_parity
+
+        st = {
+            'level': 38,
+            'max_health': 820,
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': True,
+            'extra_buff_telemetry': True,
+            'has_unspent_talents': False,
+            'known_spells': [168, 7302, 6117, 1459, 1463, 12472],
+        }
+        res = validate_live_character_parity(
+            st,
+            profile_name='dustwallow-36-38',
+            expected_max_health=820,
+            last_mail_level=30,
+        )
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['warnings'], [])
+        self.assertEqual(res['checks']['action_bar_slot_audit']['status'], 'skipped')
+        self.assertEqual(res['checks']['action_bar_slot_audit']['reason'], 'no_observed_action_slots')
+
+    def test_check_h_emits_non_blocking_warnings_for_asf_lv38_and_lv40_slot_mismatches(self):
+        from wowclient.parity_gate import validate_live_character_parity
+
+        # Asf Lv38 live defects: F7 empty, 6=Conjure Water(6127), F2=Frost Armor(168), 2=Arcane Explosion(1449)
+        st38 = {
+            'level': 38,
+            'max_health': 820,
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': True,
+            'extra_buff_telemetry': True,
+            'has_unspent_talents': False,
+            'consumable_sync_telemetry': True,
+            'gem_known_mask': 0b110000,
+            'gem_stock_mask': 0,
+            'highest_water_rank_idx': 5,
+            'highest_food_rank_idx': 5,
+            'known_spells': [116, 120, 122, 133, 168, 759, 1459, 1463, 1953, 2136, 6117, 6143, 7302, 12051, 12472],
+        }
+        obs38 = {
+            67: (0, 0),      # F7 empty
+            6: (2, 6127),    # 6 wrong Conjure Water spell
+            62: (2, 168),    # F2 outdated Frost Armor
+            2: (2, 1449),    # 2 Arcane Explosion instead of Mage Armor
+            9: (1, 3772),    # 9 outdated Spring Water
+            10: (1, 8075),   # 0 up-to-date Sourdough
+        }
+        res38 = validate_live_character_parity(
+            st38,
+            profile_name='dustwallow-36-38',
+            expected_max_health=820,
+            last_mail_level=30,
+            observed_action_slots=obs38,
+        )
+        # MUST NOT hard-block emergency rescue!
+        self.assertTrue(res38['ok'], res38)
+        self.assertEqual(res38['errors'], [])
+        chk = res38['checks']['action_bar_slot_audit']
+        self.assertEqual(chk['status'], 'warning')
+        self.assertTrue(chk['plan']['zero_typing'])
+        warn_codes = [w['code'] for w in res38['warnings']]
+        for expected_code in (
+            'slot67_missing_conjure_mana_gem',
+            'slot6_wrong_spell_instead_of_mana_gem',
+            'slot62_outdated_frost_armor_when_ice_armor_known',
+            'slot2_missing_mage_armor',
+            'slot9_outdated_water',
+        ):
+            self.assertIn(expected_code, warn_codes)
+
+        # Lv40 with empty slot 5 -> explicit non-blocking warning `slot5_missing_ice_barrier_lv40`
+        st40 = dict(st38, level=40, known_spells=st38['known_spells'] + [11426])
+        obs40 = {
+            67: (2, 3552),
+            6: (1, 5513),
+            62: (2, 7302),
+            2: (2, 6117),
+            5: (0, 0),
+            9: (1, 8077),
+            10: (1, 8075),
+        }
+        res40 = validate_live_character_parity(
+            st40,
+            profile_name='tanaris-40-43',
+            expected_max_health=820,
+            last_mail_level=40,
+            observed_action_slots=obs40,
+        )
+        self.assertTrue(res40['ok'])
+        self.assertEqual([w['code'] for w in res40['warnings']], ['slot5_missing_ice_barrier_lv40'])
+
+        # Clean Lv40 bar -> Check (h) status == 'ok' and zero warnings
+        obs40_clean = {**obs40, 5: (2, 11426)}
+        res40_ok = validate_live_character_parity(
+            st40,
+            profile_name='tanaris-40-43',
+            expected_max_health=820,
+            last_mail_level=40,
+            observed_action_slots=obs40_clean,
+        )
+        self.assertTrue(res40_ok['ok'])
+        self.assertEqual(res40_ok['warnings'], [])
+        self.assertEqual(res40_ok['checks']['action_bar_slot_audit']['status'], 'ok')
+
+    def test_check_h_auto_audits_single_state_action_slot_probe_slot(self):
+        from wowclient.parity_gate import validate_live_character_parity
+
+        st_probe67 = {
+            'level': 38,
+            'max_health': 820,
+            'nameplate_cvar_telemetry': True,
+            'enemy_nameplates_on': True,
+            'extra_buff_telemetry': True,
+            'has_unspent_talents': False,
+            'consumable_sync_telemetry': True,
+            'gem_known_mask': 0b110000,
+            'known_spells': [168, 759, 6117, 7302, 1459, 1463, 12472],
+            'action_slot_probe_slot': 67,
+            'action_slot_probe_kind': 0,
+            'action_slot_probe_id': 0,
+        }
+        res67 = validate_live_character_parity(
+            st_probe67,
+            profile_name='dustwallow-36-38',
+            expected_max_health=820,
+            last_mail_level=30,
+        )
+        self.assertTrue(res67['ok'])
+        self.assertEqual([w['code'] for w in res67['warnings']], ['slot67_missing_conjure_mana_gem'])
+        self.assertEqual(res67['checks']['action_bar_slot_audit']['checked_slots'], [67])
+
+        st_probe6 = dict(
+            st_probe67,
+            action_slot_probe_slot=6,
+            action_slot_probe_kind=2,
+            action_slot_probe_id=6127,
+        )
+        res6 = validate_live_character_parity(
+            st_probe6,
+            profile_name='dustwallow-36-38',
+            expected_max_health=820,
+            last_mail_level=30,
+        )
+        self.assertTrue(res6['ok'])
+        self.assertEqual([w['code'] for w in res6['warnings']], ['slot6_wrong_spell_instead_of_mana_gem'])
+        self.assertEqual(res6['checks']['action_bar_slot_audit']['checked_slots'], [6])
+
+
 if __name__ == '__main__':
     unittest.main()

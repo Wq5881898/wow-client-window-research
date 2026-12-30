@@ -189,6 +189,10 @@ class CombatContext:
     projectile_settle_pending: bool = False
     last_primary_cast_finished_mono: float = 0.0
     last_primary_cast_spell: str = ''
+    wand_finisher_config: object = None
+    wand_shots_used: int = 0
+    observed_wand_dmg: float = None
+    wand_single_mob_eligible: bool = False
     cast_timer: object = None
     casts: list = field(default_factory=list)
     facing_turns: list = field(default_factory=list)
@@ -212,6 +216,9 @@ class CombatContext:
         overkill_kills_saved=0,
         wand_projectile_waits=0,
         wand_projectile_kills_saved=0,
+        counterspell_attempts=0,
+        counterspell_succeeded=0,
+        counterspell_close_steps=0,
         multi_harvest_attempts=0,
         multi_harvest_kills=0,
         two_mob_kite_attempts=0,
@@ -434,6 +441,26 @@ class FireBlastCombatSkill(CombatSkillModule):
         primary_n = ctx.primary_casts_started()
         t_hp = int(state.get('target_health') or 0)
         t_max = int(state.get('target_max_health') or 0)
+        # Mana-saving wand synergy: when single-mob, healthy player, and target HP is
+        # already within 2-shot wand execute range (`prefer_wand_over_fire_blast_in_two_shot`),
+        # defer 200+ mana Fire Blast so 0-mana Wand Shoot finishes the kill; reserve Fire Blast
+        # for higher-HP executes (> 2*est_shot) or shatter combos.
+        w_cfg = getattr(ctx, 'wand_finisher_config', None)
+        if (
+            w_cfg is not None
+            and getattr(w_cfg, 'prefer_wand_over_fire_blast_in_two_shot', False)
+            and getattr(ctx, 'wand_single_mob_eligible', False)
+        ):
+            from .wand_finisher import should_defer_fire_blast_for_wand
+
+            if should_defer_fire_blast_for_wand(
+                state,
+                w_cfg,
+                attacker_count=1,
+                shots_used=int(getattr(ctx, 'wand_shots_used', 0) or 0),
+                observed_wand_dmg=getattr(ctx, 'observed_wand_dmg', None),
+            ):
+                return None
         took_hit = state.get('health', 0) < ctx.start_hp
         known_close = (fb_range_v20 == 1) or (0 < dist < 1000.0 and dist <= sp.max_range_yd)
         engaged = (

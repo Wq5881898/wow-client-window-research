@@ -378,7 +378,7 @@ MANA_SHIELD_SPELL_IDS = frozenset({
 })
 SPELL_BITS_OBSERVABLE_IDS = frozenset({
     116, 120, 122, 133, 168, 2136, 1459, 6143,
-    1953, 12472, 12051, 11426, 759, 11958, 6117,
+    1953, 12472, 12051, 11426, 759, 11958, 6117, 2139,
 })
 
 
@@ -390,6 +390,7 @@ def validate_live_character_parity(
     action_bar: Any = None,
     last_mail_level: int | None = None,
     baseline_store_path: Any = _DEFAULT_BASELINE_STORE,
+    observed_action_slots: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure live-character parity audit against the Probehuman operational baseline.
 
@@ -408,6 +409,12 @@ def validate_live_character_parity(
       (g) HR-035 milestone gear mail check: when `level >= 10` and persisted
           `last_mail_level < (level // 10) * 10` (capped at Lv50), emits explicit
           non-blocking warning `milestone_mail_unclaimed_lvXX`.
+      (h) HR-029 live action bar slot audit (`action_bar_slot_audit`): when
+          `observed_action_slots` is provided (or `state` carries a Protocol v22
+          `action_slot_probe_slot`), audits actual action-slot contents via
+          `action_bar_sync.audit_observed_action_slots` and emits explicit
+          non-blocking warnings for empty/misbound/outdated key slots (never
+          hard-blocks emergency rescue).
 
     Returns ``{ok, profile, level, warnings, errors, checks}``.
     """
@@ -748,6 +755,81 @@ def validate_live_character_parity(
             status='skipped',
             reason='below_level_10',
         )
+
+    # (h) HR-029 Live Action Bar Slot Audit (never hard-blocks emergency rescue, never silent)
+    from .action_bar_sync import (
+        audit_observed_action_slots,
+        extract_probe_slot_from_state,
+        normalize_observed_action_slots,
+    )
+
+    merged_observed_slots = extract_probe_slot_from_state(st)
+    if observed_action_slots is not None:
+        merged_observed_slots.update(normalize_observed_action_slots(observed_action_slots))
+
+    if not merged_observed_slots:
+        checks['action_bar_slot_audit'] = dict(
+            ok=True,
+            status='skipped',
+            reason='no_observed_action_slots',
+        )
+    else:
+        slot_audit = audit_observed_action_slots(
+            st,
+            merged_observed_slots,
+            action_bar=action_bar,
+            include_state_probe_slot=False,
+        )
+        mismatches = slot_audit.get('mismatches') or []
+        if mismatches:
+            checks['action_bar_slot_audit'] = dict(
+                ok=True,
+                status='warning',
+                checked_slots=list(slot_audit['checked_slots']),
+                ok_slots=list(slot_audit['ok_slots']),
+                skipped_slots=list(slot_audit['skipped_slots']),
+                unobserved_slots=list(slot_audit['unobserved_slots']),
+                mismatch_codes=[m['code'] for m in mismatches],
+                mismatches=mismatches,
+                plan=slot_audit['plan'],
+            )
+            for m in mismatches:
+                warnings.append(dict(
+                    code=m['code'],
+                    check='action_bar_slot_audit',
+                    rule='HR-029',
+                    slot=m['slot'],
+                    key=m['key'],
+                    name=m['name'],
+                    issue=m['issue'],
+                    observed_kind=m['observed_kind'],
+                    observed_id=m['observed_id'],
+                    expected_kind=m['expected_kind'],
+                    expected_id=m['expected_id'],
+                    expected_name=m['expected_name'],
+                    remediation_primitive=m['remediation_primitive'],
+                    message=m['message'],
+                ))
+        elif slot_audit['checked_slots']:
+            checks['action_bar_slot_audit'] = dict(
+                ok=True,
+                status='ok',
+                checked_slots=list(slot_audit['checked_slots']),
+                ok_slots=list(slot_audit['ok_slots']),
+                skipped_slots=list(slot_audit['skipped_slots']),
+                unobserved_slots=list(slot_audit['unobserved_slots']),
+                mismatch_codes=[],
+                mismatches=[],
+            )
+        else:
+            checks['action_bar_slot_audit'] = dict(
+                ok=True,
+                status='skipped',
+                reason='no_applicable_key_slots_observed',
+                observed_slots=sorted(merged_observed_slots.keys()),
+                skipped_slots=list(slot_audit['skipped_slots']),
+                unobserved_slots=list(slot_audit['unobserved_slots']),
+            )
 
     return dict(
         ok=(len(errors) == 0),

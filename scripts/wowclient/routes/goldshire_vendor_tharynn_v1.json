@@ -1,0 +1,83 @@
+{
+  "name": "goldshire_vendor_tharynn_v1",
+  "route_library_map": "elwynn",
+  "route_library_name": "闪金镇_商贩Tharynn_3D",
+  "map_id": 0,
+  "zone": "elwynn",
+  "zone_hash": 48885,
+  "description": "3D .mmap verified Goldshire Trade Supplies vendor Tharynn Bouden approach and exit",
+  "loop": false,
+  "waypoint_count": 7,
+  "length_yd": 153.19,
+  "max_slope_deg": 7.2,
+  "z_range": [
+    56.25,
+    64.03
+  ],
+  "exclusion_hits": 0,
+  "waypoints_world": [
+    [
+      -9409.343,
+      -19.517,
+      64.03
+    ],
+    [
+      -9423.231,
+      -16.046,
+      62.23
+    ],
+    [
+      -9444.062,
+      42.958,
+      57.78
+    ],
+    [
+      -9469.522,
+      49.9,
+      57.47
+    ],
+    [
+      -9488.039,
+      49.9,
+      56.82
+    ],
+    [
+      -9490.354,
+      74.196,
+      56.25
+    ],
+    [
+      -9492.668,
+      80.79,
+      56.36
+    ]
+  ],
+  "walk_out_world": [
+    [
+      -9490.354,
+      74.196,
+      56.25
+    ],
+    [
+      -9488.039,
+      49.9,
+      56.82
+    ],
+    [
+      -9469.522,
+      49.9,
+      57.47
+    ],
+    [
+      -9444.062,
+      42.958,
+      57.78
+    ]
+  ],
+  "route_library": {
+    "map": "elwynn",
+    "source": "elwynn",
+    "name": "闪金镇_商贩Tharynn_3D",
+    "loop": false
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "name": "menethil_flight_master_shellei_v1",
+  "route_library_map": "wetlands",
+  "route_library_name": "米奈希尔港_鸟点Shellei_3D",
+  "map_id": 0,
+  "zone": "wetlands",
+  "zone_hash": 27655,
+  "description": "3D .mmap verified Menethil Harbor Plaza to Flight Master Shellei Brondir (TaxiNode 7) approach and exit",
+  "loop": false,
+  "waypoint_count": 3,
+  "length_yd": 21.52,
+  "max_slope_deg": 1.0,
+  "z_range": [
+    9.49,
+    9.75
+  ],
+  "exclusion_hits": 0,
+  "waypoints_world": [
+    [
+      -3791.193,
+      -807.26,
+      9.75
+    ],
+    [
+      -3790.641,
+      -795.681,
+      9.66
+    ],
+    [
+      -3790.641,
+      -785.756,
+      9.49
+    ]
+  ],
+  "walk_out_world": [
+    [
+      -3790.641,
+      -795.681,
+      9.66
+    ],
+    [
+      -3791.193,
+      -807.26,
+      9.75
+    ]
+  ],
+  "route_library": {
+    "map": "wetlands",
+    "source": "wetlands",
+    "name": "米奈希尔港_鸟点Shellei_3D",
+    "loop": false
+  }
+}

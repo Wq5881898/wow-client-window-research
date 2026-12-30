@@ -53,6 +53,7 @@ class WandFinisherConfig:
     max_attackers: int = 1
     require_in_range: bool = True
     fire_blast_on_cd: bool = True
+    prefer_wand_over_fire_blast_in_two_shot: bool = False
     max_shots: int = 2
     shoot_wait_s: float = 1.6
     auto_repeat_shoot: bool = False
@@ -105,6 +106,12 @@ class WandFinisherConfig:
             max_attackers=max(1, int(data.get('max_attackers', defaults.max_attackers))),
             require_in_range=bool(data.get('require_in_range', defaults.require_in_range)),
             fire_blast_on_cd=bool(data.get('fire_blast_on_cd', defaults.fire_blast_on_cd)),
+            prefer_wand_over_fire_blast_in_two_shot=bool(
+                data.get(
+                    'prefer_wand_over_fire_blast_in_two_shot',
+                    defaults.prefer_wand_over_fire_blast_in_two_shot,
+                )
+            ),
             max_shots=max(1, int(data.get('max_shots', defaults.max_shots))),
             shoot_wait_s=max(0.0, float(data.get('shoot_wait_s', defaults.shoot_wait_s))),
             auto_repeat_shoot=bool(data.get('auto_repeat_shoot', defaults.auto_repeat_shoot)),
@@ -157,6 +164,109 @@ def _is_target_in_range(state: dict[str, Any]) -> bool:
     return False
 
 
+def estimate_wand_two_shot_budget_hp(
+    state: dict[str, Any],
+    cfg: WandFinisherConfig,
+    *,
+    shots_used: int = 0,
+    observed_wand_dmg: float | None = None,
+) -> int:
+    """Return the HP ceiling strictly killable within remaining wand shots (default 2).
+
+    Prefers live ``observed_wand_dmg`` over conservative level-scaled estimation,
+    and respects ``two_shot_hp_pct_cap`` and optional ``target_hp_abs_max``.
+    """
+    rem_shots = max(0, int(cfg.max_shots) - int(shots_used))
+    if rem_shots <= 0:
+        return 0
+    t_max = int(state.get('target_max_health') or 0) if isinstance(state, dict) else 0
+    if observed_wand_dmg is not None and float(observed_wand_dmg) > 0:
+        est_shot = max(12.0, float(observed_wand_dmg))
+    else:
+        lvl = int(state.get('level') or 0) if isinstance(state, dict) else 0
+        est_shot = float(estimate_wand_shot_damage(lvl))
+    raw_two_shot = int(round(rem_shots * est_shot))
+    if t_max > 0:
+        cap_two_shot = int(round(t_max * float(cfg.two_shot_hp_pct_cap) / 100.0))
+        budget = min(raw_two_shot, cap_two_shot)
+    else:
+        budget = raw_two_shot
+    if cfg.target_hp_abs_max is not None:
+        budget = min(budget, int(cfg.target_hp_abs_max))
+    return max(0, budget)
+
+
+def is_wand_two_shot_killable(
+    state: dict[str, Any],
+    cfg: WandFinisherConfig,
+    *,
+    shots_used: int = 0,
+    observed_wand_dmg: float | None = None,
+) -> tuple[bool, int]:
+    """Return ``(killable, budget_hp)`` for whether target HP fits in remaining wand shots."""
+    if not isinstance(state, dict):
+        return False, 0
+    raw_t_hp = state.get('target_health')
+    if raw_t_hp is None or int(raw_t_hp) <= 0:
+        return False, 0
+    target_hp_pct = _get_target_hp_pct(state)
+    if target_hp_pct is None or target_hp_pct > float(cfg.two_shot_hp_pct_cap) + 1e-9:
+        return False, 0
+    rem_shots = max(0, int(cfg.max_shots) - int(shots_used))
+    if rem_shots <= 0:
+        return False, 0
+    if observed_wand_dmg is not None and float(observed_wand_dmg) > 0:
+        est_shot = max(12.0, float(observed_wand_dmg))
+    else:
+        lvl = int(state.get('level') or 0)
+        est_shot = float(estimate_wand_shot_damage(lvl))
+    budget = int(round(rem_shots * est_shot))
+    if cfg.target_hp_abs_max is not None:
+        budget = min(budget, int(cfg.target_hp_abs_max))
+    return (int(raw_t_hp) <= budget and budget > 0), max(0, budget)
+
+
+def should_defer_fire_blast_for_wand(
+    state: dict[str, Any],
+    cfg: WandFinisherConfig | None,
+    *,
+    attacker_count: int = 1,
+    shots_used: int = 0,
+    observed_wand_dmg: float | None = None,
+) -> bool:
+    """Return True when 200+ mana Fire Blast should yield to 0-mana 2-shot Wand finish."""
+    if cfg is None or not cfg.enabled or not cfg.prefer_wand_over_fire_blast_in_two_shot:
+        return False
+    if not cfg.wand_key or not str(cfg.wand_key).strip():
+        return False
+    if not isinstance(state, dict):
+        return False
+    if state.get('dead') or not state.get('combat') or state.get('casting'):
+        return False
+    if state.get('chat_open') or state.get('game_menu'):
+        return False
+    if 'target_exists' in state and not state.get('target_exists'):
+        return False
+    if state.get('target_dead'):
+        return False
+    if 'target_attackable' in state and not state.get('target_attackable'):
+        return False
+    if int(attacker_count) > int(cfg.max_attackers):
+        return False
+    if cfg.require_in_range and not _is_target_in_range(state):
+        return False
+    player_hp_pct = _get_player_hp_pct(state)
+    if player_hp_pct is None or player_hp_pct + 1e-9 < float(cfg.min_player_hp_pct):
+        return False
+    killable, _ = is_wand_two_shot_killable(
+        state,
+        cfg,
+        shots_used=shots_used,
+        observed_wand_dmg=observed_wand_dmg,
+    )
+    return bool(killable)
+
+
 def should_use_wand_finisher(
     state: dict[str, Any],
     cfg: WandFinisherConfig,
@@ -206,7 +316,7 @@ def should_use_wand_finisher(
     if int(attacker_count) > int(cfg.max_attackers):
         return False, 'too_many_attackers'
 
-    if cfg.fire_blast_on_cd and fire_blast_ready:
+    if cfg.fire_blast_on_cd and fire_blast_ready and not cfg.prefer_wand_over_fire_blast_in_two_shot:
         return False, 'fire_blast_ready'
 
     if cfg.require_in_range and not _is_target_in_range(state):
@@ -222,15 +332,20 @@ def should_use_wand_finisher(
     if target_hp_pct is None:
         return False, 'unknown_target_hp'
     two_shot_killable = False
-    if cfg.auto_two_shot_threshold and raw_t_hp is not None and target_hp_pct <= float(cfg.two_shot_hp_pct_cap) + 1e-9:
-        rem_shots = max(1, int(cfg.max_shots) - int(shots_used))
-        if observed_wand_dmg is not None and float(observed_wand_dmg) > 0:
-            est_shot = max(12.0, float(observed_wand_dmg))
-        else:
-            est_shot = float(estimate_wand_shot_damage(int(state.get('level') or 0)))
-        if int(raw_t_hp) <= int(round(rem_shots * est_shot)):
-            two_shot_killable = True
-    if target_hp_pct > float(cfg.target_hp_pct_max) + 1e-9 and not two_shot_killable:
+    if cfg.auto_two_shot_threshold or cfg.prefer_wand_over_fire_blast_in_two_shot:
+        two_shot_killable, _ = is_wand_two_shot_killable(
+            state,
+            cfg,
+            shots_used=shots_used,
+            observed_wand_dmg=observed_wand_dmg,
+        )
+
+    if cfg.fire_blast_on_cd and fire_blast_ready:
+        if not (cfg.prefer_wand_over_fire_blast_in_two_shot and two_shot_killable):
+            return False, 'fire_blast_ready'
+
+    allow_two_shot_override = bool(cfg.auto_two_shot_threshold and two_shot_killable)
+    if target_hp_pct > float(cfg.target_hp_pct_max) + 1e-9 and not allow_two_shot_override:
         return False, 'target_hp_pct_too_high'
 
     if cfg.target_hp_abs_max is not None:
@@ -361,7 +476,8 @@ def should_wait_for_projectile_before_wand(
         return False, 0
     if int(attacker_count) > int(cfg.max_attackers):
         return False, 0
-    if cfg.fire_blast_on_cd and fire_blast_ready:
+    fb_defer_only_two_shot = bool(cfg.fire_blast_on_cd and fire_blast_ready)
+    if fb_defer_only_two_shot and not cfg.prefer_wand_over_fire_blast_in_two_shot:
         return False, 0
     if cfg.require_in_range and not _is_target_in_range(state):
         return False, 0
@@ -382,12 +498,22 @@ def should_wait_for_projectile_before_wand(
     else:
         bolt_dmg = float(estimate_primary_bolt_damage(int(state.get('level') or 0)))
 
-    wand_budget = estimate_wand_finisher_budget_hp(
-        state,
-        cfg,
-        shots_used=shots_used,
-        observed_wand_dmg=observed_wand_dmg,
-    )
+    if fb_defer_only_two_shot:
+        wand_budget = estimate_wand_two_shot_budget_hp(
+            state,
+            cfg,
+            shots_used=shots_used,
+            observed_wand_dmg=observed_wand_dmg,
+        )
+        if wand_budget <= 0:
+            return False, 0
+    else:
+        wand_budget = estimate_wand_finisher_budget_hp(
+            state,
+            cfg,
+            shots_used=shots_used,
+            observed_wand_dmg=observed_wand_dmg,
+        )
     threshold = int(round(bolt_dmg)) + int(wand_budget)
     return (t_hp <= threshold), threshold
 
@@ -671,6 +797,9 @@ __all__ = [
     'estimate_primary_bolt_damage',
     'estimate_wand_finisher_budget_hp',
     'estimate_wand_shot_damage',
+    'estimate_wand_two_shot_budget_hp',
+    'is_wand_two_shot_killable',
+    'should_defer_fire_blast_for_wand',
     'should_use_wand_finisher',
     'should_wait_for_projectile_before_wand',
     'try_wand_finish',

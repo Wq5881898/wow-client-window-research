@@ -1,0 +1,66 @@
+{
+  "name": "goldshire_mailbox_v1",
+  "route_library_map": "elwynn",
+  "route_library_name": "闪金镇_旅店门口邮箱_3D",
+  "map_id": 0,
+  "zone": "elwynn",
+  "zone_hash": 48885,
+  "description": "3D .mmap verified Goldshire Lion's Pride Inn front-door mailbox approach and exit",
+  "loop": false,
+  "waypoint_count": 4,
+  "length_yd": 91.21,
+  "max_slope_deg": 7.2,
+  "z_range": [
+    57.05,
+    64.03
+  ],
+  "exclusion_hits": 0,
+  "waypoints_world": [
+    [
+      -9409.343,
+      -19.517,
+      64.03
+    ],
+    [
+      -9423.231,
+      -16.046,
+      62.23
+    ],
+    [
+      -9444.062,
+      42.958,
+      57.78
+    ],
+    [
+      -9457.95,
+      46.46,
+      57.05
+    ]
+  ],
+  "walk_out_world": [
+    [
+      -9457.95,
+      46.46,
+      57.05
+    ],
+    [
+      -9444.062,
+      42.958,
+      57.78
+    ]
+  ],
+  "mailbox_world_xy": [
+    -9456.0,
+    45.8
+  ],
+  "stand_world_xy": [
+    -9457.95,
+    46.46
+  ],
+  "route_library": {
+    "map": "elwynn",
+    "source": "elwynn",
+    "name": "闪金镇_旅店门口邮箱_3D",
+    "loop": false
+  }
+}
