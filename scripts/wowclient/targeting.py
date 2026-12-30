@@ -21,6 +21,7 @@ from .constants import (
     HASH_WILD_TURKEY,
     HASH_WORLD_FRAME,
     REASON_NOT_READY,
+    VK_F7,
     VK_TAB,
     ZERO_GUID,
 )
@@ -1199,6 +1200,177 @@ def try_evocation_rest(runtime, state, *, action_bar=None, evocation_tracker=Non
     return True, 'evocated', cur
 
 
+CONJURE_CAST_START_TIMEOUT_S = 0.65
+MANA_GEM_CONJURE_SHORT_BACKOFF_S = 30.0
+MANA_GEM_CONJURE_UNBOUND_BACKOFF_S = 600.0
+
+
+def _v22_mana_gem_slot_confirmed_empty(state, key):
+    """Return True when Protocol v22 carousel explicitly observes slot 67 (F7) as empty."""
+    if not isinstance(state, dict) or key != VK_F7:
+        return False
+    if not state.get('consumable_sync_telemetry'):
+        return False
+    return (
+        int(state.get('action_slot_probe_slot') or 0) == 67
+        and int(state.get('action_slot_probe_kind') or 0) == 0
+        and int(state.get('action_slot_probe_id') or 0) == 0
+    )
+
+
+def _emit_runtime_alert_once(runtime, session_cooldowns, *, kind, detail=None):
+    """Record a deduplicated alert onto ClientRuntime.report['alerts'] / runtime.alert."""
+    flag_key = f'_alerted_{kind}'
+    if isinstance(session_cooldowns, dict):
+        if session_cooldowns.get(flag_key):
+            return False
+        session_cooldowns[flag_key] = True
+    started = getattr(runtime, 'started', None)
+    at = round(runtime.clock() - started, 2) if isinstance(started, (int, float)) else round(runtime.clock(), 2)
+    entry = dict(kind=kind, at=at)
+    if isinstance(detail, dict):
+        entry.update(detail)
+    alert_fn = getattr(runtime, 'alert', None)
+    if callable(alert_fn):
+        try:
+            alert_fn(entry)
+            return True
+        except TypeError:
+            alert_fn(kind)
+            return True
+    report = getattr(runtime, 'report', None)
+    if isinstance(report, dict):
+        alerts = report.setdefault('alerts', [])
+        if isinstance(alerts, list):
+            if not any(isinstance(a, dict) and a.get('kind') == kind for a in alerts):
+                alerts.append(entry)
+                return True
+            return False
+    alerts_attr = getattr(runtime, 'alerts', None)
+    if isinstance(alerts_attr, list):
+        if not any(isinstance(a, dict) and a.get('kind') == kind for a in alerts_attr):
+            alerts_attr.append(entry)
+            return True
+        return False
+    return False
+
+
+def _record_mana_gem_conjure_outcome(
+    runtime,
+    state,
+    *,
+    saw_cast,
+    session_cooldowns,
+    key=None,
+    reason=None,
+):
+    """Update mana-gem conjure backoff and emit a one-time alert when key is unbound."""
+    if not isinstance(state, dict) or not state.get('extra_buff_telemetry') or state.get('has_mana_gem'):
+        return
+    if not saw_cast:
+        if isinstance(session_cooldowns, dict):
+            session_cooldowns['mana_gem_conjure_backoff_until'] = (
+                runtime.clock() + MANA_GEM_CONJURE_UNBOUND_BACKOFF_S
+            )
+            session_cooldowns['mana_gem_conjure_unbound'] = True
+        _emit_runtime_alert_once(
+            runtime,
+            session_cooldowns,
+            kind='mana_gem_key_not_bound',
+            detail=dict(
+                key=key,
+                reason=reason or 'cast_never_started',
+                backoff_s=MANA_GEM_CONJURE_UNBOUND_BACKOFF_S,
+            ),
+        )
+    elif isinstance(session_cooldowns, dict):
+        session_cooldowns['mana_gem_conjure_backoff_until'] = (
+            runtime.clock() + MANA_GEM_CONJURE_SHORT_BACKOFF_S
+        )
+
+
+def _conjure_cast_and_wait(
+    runtime,
+    key,
+    *,
+    read_fn,
+    deadline,
+    kind=None,
+    expect_field=None,
+    initial_state=None,
+    cast_start_timeout_s=CONJURE_CAST_START_TIMEOUT_S,
+    max_cast_s=None,
+):
+    """Tap a conjure key and wait for completion with fast-fail if casting never begins.
+
+    Returns `(state, saw_cast)`:
+      - Waits out any residual `gcd_remaining_ms > 0` before tapping so bound spells do not
+        falsely fail to start casting.
+      - Exits immediately if `expect_field` flips True (preserving FakeRuntime compatibility)
+        or once an observed cast (`casting=True`) finishes.
+      - If `not saw_cast` after `cast_start_timeout_s` (adjusted for live `gcd_remaining_ms`)
+        and `expect_field` is still False (or v22 slot probe confirms slot 67 empty), aborts
+        early instead of blocking for 3.8s + 0.35s.
+      - Only runs the 0.35s post-cast mana-gem settle loop when `saw_cast=True`.
+    """
+    if expect_field is None and kind is not None:
+        expect_field = {'mana_gem': 'has_mana_gem', 'water': 'has_water', 'food': 'has_food'}.get(kind)
+    if max_cast_s is None:
+        max_cast_s = 3.8 if kind == 'mana_gem' else 3.4
+
+    if isinstance(initial_state, dict) and int(initial_state.get('gcd_remaining_ms') or 0) > 0:
+        pre_gcd_ms = int(initial_state.get('gcd_remaining_ms') or 0)
+        gcd_end = min(deadline, runtime.clock() + min(1.6, pre_gcd_ms / 1000.0 + 0.08))
+        st_gcd = initial_state
+        while runtime.running and runtime.clock() < gcd_end and int(st_gcd.get('gcd_remaining_ms') or 0) > 0:
+            runtime.sleep(0.05)
+            st_gcd = read_fn()
+            if st_gcd.get('dead') or st_gcd.get('combat'):
+                return st_gcd, False
+
+    runtime.tap_key(key)
+    tap_at = runtime.clock()
+    cast_end = min(deadline, tap_at + float(max_cast_s))
+    cast_start_deadline = min(cast_end, tap_at + float(cast_start_timeout_s))
+    saw_cast = False
+    st = None
+    while runtime.running and runtime.clock() < cast_end:
+        st = read_fn()
+        if st.get('dead') or st.get('combat'):
+            return st, saw_cast
+        if st.get('casting'):
+            saw_cast = True
+        elif saw_cast or (expect_field and st.get(expect_field)):
+            break
+        else:
+            if kind == 'mana_gem' and _v22_mana_gem_slot_confirmed_empty(st, key):
+                break
+            gcd_ms = int(st.get('gcd_remaining_ms') or 0)
+            if gcd_ms > 0:
+                cast_start_deadline = max(
+                    cast_start_deadline,
+                    min(cast_end, runtime.clock() + min(1.6, gcd_ms / 1000.0) + float(cast_start_timeout_s)),
+                )
+            elif runtime.clock() >= cast_start_deadline:
+                break
+        runtime.sleep(0.10)
+    if st is None:
+        st = read_fn()
+        if st.get('dead') or st.get('combat'):
+            return st, saw_cast
+    if (kind == 'mana_gem'
+            and saw_cast
+            and st.get('extra_buff_telemetry')
+            and not st.get('has_mana_gem')):
+        settle_end = min(deadline, runtime.clock() + 0.35)
+        while runtime.running and runtime.clock() < settle_end and not st.get('has_mana_gem'):
+            runtime.sleep(0.05)
+            st = read_fn()
+            if st.get('dead') or st.get('combat'):
+                return st, saw_cast
+    return st, saw_cast
+
+
 def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                      min_mana_pct=None,
                      target_hp_pct=None, target_mana_pct=None,
@@ -1303,27 +1475,17 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                 recoveries += 1
                 return runtime.wait_ready(timeout=5.0)
 
-    def _conjure_and_wait(key, *, kind=None):
-        runtime.tap_key(key)
-        cast_end = min(deadline, runtime.clock() + (3.8 if kind == 'mana_gem' else 3.4))
-        saw_cast = False
-        st = _read_resilient()
-        while runtime.running and runtime.clock() < cast_end:
-            st = _read_resilient()
-            if st['dead'] or st['combat']:
-                return st
-            if st.get('casting'):
-                saw_cast = True
-            elif saw_cast or (kind == 'mana_gem' and st.get('has_mana_gem')):
-                break
-            runtime.sleep(0.10)
-        if kind == 'mana_gem' and st.get('extra_buff_telemetry') and not st.get('has_mana_gem'):
-            settle_end = min(deadline, runtime.clock() + 0.35)
-            while runtime.running and runtime.clock() < settle_end and not st.get('has_mana_gem'):
-                runtime.sleep(0.05)
-                st = _read_resilient()
-                if st['dead'] or st['combat']:
-                    return st
+    def _conjure_and_wait(key, *, kind=None, initial_state=None):
+        st, saw_cast = _conjure_cast_and_wait(
+            runtime,
+            key,
+            read_fn=_read_resilient,
+            deadline=deadline,
+            kind=kind,
+            initial_state=initial_state,
+        )
+        if st['dead'] or st['combat']:
+            return st, saw_cast
         if kind in ('water', 'food') and st.get('consumables_telemetry'):
             tel_field = 'has_water' if kind == 'water' else 'has_food'
             if not st.get(tel_field) and not st.get('dead') and not st.get('combat'):
@@ -1336,7 +1498,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                 )
                 if sync_rec.get('after') is not None:
                     st = sync_rec['after']
-        return st
+        return st, saw_cast
 
     def _effective_max_power(st):
         return effective_max_power(runtime, st)
@@ -1368,6 +1530,16 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
         and init_gem_backoff_ok
         and state['power'] >= init_gem_min_mp
     )
+    if init_need_mana_gem and _v22_mana_gem_slot_confirmed_empty(state, bar.conjure_mana_gem_key):
+        _record_mana_gem_conjure_outcome(
+            runtime,
+            state,
+            saw_cast=False,
+            session_cooldowns=session_cooldowns,
+            key=bar.conjure_mana_gem_key,
+            reason='v22_slot_67_empty',
+        )
+        init_need_mana_gem = False
     init_min_mp_abs = (
         max(min_mana, int(min_mana_pct * init_max_mp / 100))
         if (min_mana_pct and init_max_mp > 0)
@@ -1621,11 +1793,30 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                         or (not need_mp and not need_hp)
                     )):
                 conjured_mana_gem = True
-                state = _conjure_and_wait(bar.conjure_mana_gem_key, kind='mana_gem')
+                if _v22_mana_gem_slot_confirmed_empty(state, bar.conjure_mana_gem_key):
+                    _record_mana_gem_conjure_outcome(
+                        runtime,
+                        state,
+                        saw_cast=False,
+                        session_cooldowns=session_cooldowns,
+                        key=bar.conjure_mana_gem_key,
+                        reason='v22_slot_67_empty',
+                    )
+                    continue
+                state, saw_gem_cast = _conjure_and_wait(
+                    bar.conjure_mana_gem_key,
+                    kind='mana_gem',
+                    initial_state=state,
+                )
                 if state['dead'] or state['combat']:
                     return state
-                if state.get('extra_buff_telemetry') and not state.get('has_mana_gem') and isinstance(session_cooldowns, dict):
-                    session_cooldowns['mana_gem_conjure_backoff_until'] = runtime.clock() + 30.0
+                _record_mana_gem_conjure_outcome(
+                    runtime,
+                    state,
+                    saw_cast=saw_gem_cast,
+                    session_cooldowns=session_cooldowns,
+                    key=bar.conjure_mana_gem_key,
+                )
                 if state['power'] < target_mp:
                     deadline = max(deadline, runtime.clock() + 25.0)
                 drank = False
@@ -1704,9 +1895,30 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                                 and (not state.get('known_spells') or bar.conjure_mana_gem_spell in state.get('known_spells', ()))
                                 and state['power'] >= gem_min_mp):
                             conjured_mana_gem = True
-                            state = _conjure_and_wait(bar.conjure_mana_gem_key, kind='mana_gem')
-                            if state['dead'] or state['combat']:
-                                return state
+                            if _v22_mana_gem_slot_confirmed_empty(state, bar.conjure_mana_gem_key):
+                                _record_mana_gem_conjure_outcome(
+                                    runtime,
+                                    state,
+                                    saw_cast=False,
+                                    session_cooldowns=session_cooldowns,
+                                    key=bar.conjure_mana_gem_key,
+                                    reason='v22_slot_67_empty',
+                                )
+                            else:
+                                state, saw_gem_cast = _conjure_and_wait(
+                                    bar.conjure_mana_gem_key,
+                                    kind='mana_gem',
+                                    initial_state=state,
+                                )
+                                if state['dead'] or state['combat']:
+                                    return state
+                                _record_mana_gem_conjure_outcome(
+                                    runtime,
+                                    state,
+                                    saw_cast=saw_gem_cast,
+                                    session_cooldowns=session_cooldowns,
+                                    key=bar.conjure_mana_gem_key,
+                                )
                     drank = False
                     drink_tapped_at = None
                     drink_tap_retries = 0
@@ -1736,7 +1948,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                             if state['dead'] or state['combat']:
                                 return state
                             conjured_water = True
-                            state = _conjure_and_wait(bar.conjure_water_key, kind='water')
+                            state, _ = _conjure_and_wait(bar.conjure_water_key, kind='water', initial_state=state)
                             if state['dead'] or state['combat']:
                                 return state
                             drank = False
@@ -1791,7 +2003,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                     if state['dead'] or state['combat']:
                         return state
                     conjured_water = True
-                    state = _conjure_and_wait(bar.conjure_water_key, kind='water')
+                    state, _ = _conjure_and_wait(bar.conjure_water_key, kind='water', initial_state=state)
                     if state['dead'] or state['combat']:
                         return state
                     drank = False
@@ -1822,7 +2034,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                     if state['dead'] or state['combat']:
                         return state
                     conjured_food = True
-                    state = _conjure_and_wait(bar.conjure_food_key, kind='food')
+                    state, _ = _conjure_and_wait(bar.conjure_food_key, kind='food', initial_state=state)
                     if state['dead'] or state['combat']:
                         return state
                     ate = False
@@ -1854,7 +2066,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                             if state['dead'] or state['combat']:
                                 return state
                             conjured_food = True
-                            state = _conjure_and_wait(bar.conjure_food_key, kind='food')
+                            state, _ = _conjure_and_wait(bar.conjure_food_key, kind='food', initial_state=state)
                             if state['dead'] or state['combat']:
                                 return state
                             ate = False
@@ -1909,7 +2121,7 @@ def rest_until_ready(runtime, *, min_hp_pct=None, min_mana=None,
                     if state['dead'] or state['combat']:
                         return state
                     conjured_food = True
-                    state = _conjure_and_wait(bar.conjure_food_key, kind='food')
+                    state, _ = _conjure_and_wait(bar.conjure_food_key, kind='food', initial_state=state)
                     if state['dead'] or state['combat']:
                         return state
                     ate = False
@@ -2004,19 +2216,18 @@ def conjure_water_batch(runtime, state, *, action_bar=None, target_bottles=20,
             if state.get('power', 0) < cast_mana_floor:
                 break
 
-        runtime.tap_key(bar.conjure_water_key)
-        cast_end = min(end_at, runtime.clock() + 3.4)
-        saw_cast = False
         first_cast = (casts_done == 0)
-        while runtime.running and runtime.clock() < cast_end:
-            state = _read()
-            if state.get('dead') or state.get('combat'):
-                return state, casts_done, casts_done * per_cast
-            if state.get('casting'):
-                saw_cast = True
-            elif saw_cast or (first_cast and state.get('has_water')):
-                break
-            runtime.sleep(0.10)
+        state, _saw_cast = _conjure_cast_and_wait(
+            runtime,
+            bar.conjure_water_key,
+            read_fn=_read,
+            deadline=end_at,
+            kind='water',
+            expect_field=('has_water' if first_cast else None),
+            initial_state=state,
+        )
+        if state.get('dead') or state.get('combat'):
+            return state, casts_done, casts_done * per_cast
         # If the first cast did not light up Slot 9 (`has_water`), a newer Conjure Water rank
         # may have created a higher-tier water item ID than what Slot 9 is bound to: sync Slot 9
         # to the highest-rank conjured water in bags before giving up on batch conjuring.
@@ -2055,6 +2266,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
                       post_conjure_rest_budget_s=None,
                       evocation_tracker=None,
                       bag_full_slots=80,
+                      session_cooldowns=None,
                       action_bar=None, timeout=45.0,
                       allow_ui_open=False, in_water_fn=None,
                       lease_type=TimedKey):
@@ -2162,30 +2374,26 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
             and not water_check(s)
         )
 
-    def _conjure_supply(key, expect_field):
-        runtime.tap_key(key)
-        cast_end = min(deadline, runtime.clock() + (3.8 if expect_field == 'has_mana_gem' else 3.4))
-        saw_cast = False
-        st = _read()
-        while runtime.running and runtime.clock() < cast_end:
-            st = _read()
-            if st.get('dead') or st.get('combat'):
-                return st
-            if st.get('casting'):
-                saw_cast = True
-            elif saw_cast or (expect_field and st.get(expect_field)):
-                break
-            runtime.sleep(0.10)
-        if expect_field == 'has_mana_gem' and st.get('extra_buff_telemetry') and not st.get('has_mana_gem'):
-            settle_end = min(deadline, runtime.clock() + 0.35)
-            while runtime.running and runtime.clock() < settle_end and not st.get('has_mana_gem'):
-                runtime.sleep(0.05)
-                st = _read()
-                if st.get('dead') or st.get('combat'):
-                    return st
-        return st
+    attempted_mana_gem = False
+
+    def _conjure_supply(key, expect_field, *, initial_state=None):
+        kind = {
+            'has_mana_gem': 'mana_gem',
+            'has_water': 'water',
+            'has_food': 'food',
+        }.get(expect_field)
+        return _conjure_cast_and_wait(
+            runtime,
+            key,
+            read_fn=_read,
+            deadline=deadline,
+            kind=kind,
+            expect_field=expect_field,
+            initial_state=initial_state,
+        )
 
     def _ensure_dual_supplies(cur):
+        nonlocal attempted_mana_gem
         if not (use_consumables and auto_conjure and hasattr(runtime, 'tap_key')):
             return cur
         if cur.get('consumables_telemetry'):
@@ -2221,7 +2429,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
                     and cur.get('power', 0) >= conjure_min_mana
                     and runtime.clock() < deadline):
                 rec['conjured_food'] = True
-                cur = _conjure_supply(bar.conjure_food_key, 'has_food')
+                cur, _ = _conjure_supply(bar.conjure_food_key, 'has_food', initial_state=cur)
                 if (cur.get('consumables_telemetry') and not cur.get('has_food')
                         and not cur.get('dead') and not cur.get('combat')):
                     from .spellbook import sync_conjured_consumables_to_bar
@@ -2246,18 +2454,48 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
             getattr(bar, 'conjure_mana_gem_min_mana', 350),
         )
         _has_bag_slot = (bag_full_slots <= 0) or (int(cur.get('bag_items', 0) or 0) < bag_full_slots)
+        _gem_backoff_ok = (
+            not isinstance(session_cooldowns, dict)
+            or runtime.clock() >= float(session_cooldowns.get('mana_gem_conjure_backoff_until', -1e9))
+        )
         if (getattr(bar, 'mana_gem_enabled', False)
-                and not rec.get('conjured_mana_gem')
+                and not attempted_mana_gem
                 and _need_mana_gem
                 and _has_bag_slot
+                and _gem_backoff_ok
                 and _can_prep(cur)
                 and not cur.get('casting')
                 and bar.conjure_mana_gem_key is not None
                 and (not cur.get('known_spells') or bar.conjure_mana_gem_spell in cur.get('known_spells', ()))
                 and cur.get('power', 0) >= _gem_min_mp
                 and runtime.clock() < deadline):
-            rec['conjured_mana_gem'] = True
-            cur = _conjure_supply(bar.conjure_mana_gem_key, 'has_mana_gem')
+            attempted_mana_gem = True
+            if _v22_mana_gem_slot_confirmed_empty(cur, bar.conjure_mana_gem_key):
+                _record_mana_gem_conjure_outcome(
+                    runtime,
+                    cur,
+                    saw_cast=False,
+                    session_cooldowns=session_cooldowns,
+                    key=bar.conjure_mana_gem_key,
+                    reason='v22_slot_67_empty',
+                )
+            else:
+                cur, saw_gem_cast = _conjure_supply(
+                    bar.conjure_mana_gem_key,
+                    'has_mana_gem',
+                    initial_state=cur,
+                )
+                if cur.get('dead') or cur.get('combat'):
+                    return cur
+                _record_mana_gem_conjure_outcome(
+                    runtime,
+                    cur,
+                    saw_cast=saw_gem_cast,
+                    session_cooldowns=session_cooldowns,
+                    key=bar.conjure_mana_gem_key,
+                )
+                if saw_gem_cast or cur.get('has_mana_gem') or not cur.get('extra_buff_telemetry'):
+                    rec['conjured_mana_gem'] = True
         return cur
 
     # 1. Frost Armor
@@ -2380,6 +2618,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
                 force_rest_to_target=(conjured_batch or need_water_conjure_mp or (low_startup_mp and sync_mode != 'any_floor')),
                 post_conjure_rest_budget_s=fresh_post_conjure,
                 evocation_tracker=evocation_tracker,
+                session_cooldowns=session_cooldowns,
                 action_bar=bar,
                 timeout=step4_budget,
             )
@@ -2453,6 +2692,7 @@ def ensure_mage_ready(runtime, state=None, *, min_hp_pct=None, min_mana=None,
                     force_rest_to_target=True,
                     post_conjure_rest_budget_s=fresh_post_conjure,
                     evocation_tracker=evocation_tracker,
+                    session_cooldowns=session_cooldowns,
                     action_bar=bar,
                     timeout=fresh_post_conjure,
                 )

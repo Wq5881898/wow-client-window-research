@@ -1055,6 +1055,243 @@ class TestV20SecondaryTuningAndP0Fixes(unittest.TestCase):
         self.assertTrue(summary2['enemy_nameplates_on'])
         self.assertEqual(summary2['nameplate_v_heals'], 0)
 
+    def test_unbound_mana_gem_f7_fast_aborts_drinks_immediately_and_long_backoff(self):
+        from wowclient.constants import ActionBarConfig, VK_6, VK_9, VK_F7
+        from wowclient.targeting import ensure_mage_ready, rest_until_ready
+
+        bar = ActionBarConfig(
+            mana_gem_enabled=True,
+            mana_gem_emergency_only=True,
+            conjure_mana_gem_key=VK_F7,
+            mana_gem_key=VK_6,
+            water_key=VK_9,
+            evocation_key=None,
+        )
+
+        # (A) Unbound F7 (casting stays False, has_mana_gem stays False):
+        #     fast-aborts in < 1.0s, immediately drinks, sets long backoff (>= 300s),
+        #     records one-time alert, and skips F7 completely 35s later.
+        clk = _Clock(100.0)
+        taps = []
+
+        class _UnboundF7RT:
+            running = True
+            started = 100.0
+
+            def __init__(self):
+                self.alerts = []
+                self.report = {'alerts': self.alerts}
+                self.st = _state(
+                    sequence=1, level=37, combat=False, health=1500, max_health=1500,
+                    power=1200, max_power=2800, consumables_telemetry=True,
+                    extra_buff_telemetry=True, has_water=True, has_food=True,
+                    has_mana_gem=False, drinking=False, eating=False,
+                    casting=False, bag_items=50, known_spells=(116, 759),
+                )
+
+            def clock(self):
+                return clk()
+
+            def sleep(self, dt):
+                clk.sleep(dt)
+                if self.st.get('drinking'):
+                    new_mp = min(2800, self.st['power'] + int(dt * 900))
+                    self.st = dict(self.st, power=new_mp, drinking=(new_mp < 2600))
+
+            def phase(self, _name):
+                pass
+
+            def read(self):
+                self.st = dict(self.st, sequence=self.st['sequence'] + 1)
+                return self.st
+
+            def tap_key(self, vk):
+                taps.append((vk, clk()))
+                if vk == VK_9:
+                    self.st = dict(self.st, drinking=True)
+                # VK_F7 is unbound -> no casting, no mana gem!
+
+        rt = _UnboundF7RT()
+        cooldowns = {}
+        t0 = clk()
+        after1 = rest_until_ready(
+            rt, min_hp_pct=75, min_mana=260, min_mana_pct=48, target_mana_pct=88,
+            bag_full_slots=80, session_cooldowns=cooldowns, action_bar=bar, timeout=20.0,
+        )
+        self.assertGreaterEqual(after1['power'], int(2800 * 0.88))
+        f7_taps = [t for vk, t in taps if vk == VK_F7]
+        drink_taps = [t for vk, t in taps if vk == VK_9]
+        self.assertEqual(len(f7_taps), 1)
+        self.assertGreaterEqual(len(drink_taps), 1)
+        # Must fast-abort well under 1.0s (no 4.15s stall!) and start drinking immediately.
+        self.assertLess(drink_taps[0] - t0, 1.0)
+        backoff_until = cooldowns.get('mana_gem_conjure_backoff_until', 0.0)
+        self.assertGreaterEqual(backoff_until - t0, 300.0)
+        self.assertEqual([a['kind'] for a in rt.report['alerts']], ['mana_gem_key_not_bound'])
+
+        # 35s later: second rest_until_ready must NOT press F7 at all and must drink at 0.0s!
+        clk.sleep(35.0)
+        taps.clear()
+        rt.st = dict(rt.st, power=1200, drinking=False, has_mana_gem=False)
+        t1 = clk()
+        after2 = rest_until_ready(
+            rt, min_hp_pct=75, min_mana=260, min_mana_pct=48, target_mana_pct=88,
+            bag_full_slots=80, session_cooldowns=cooldowns, action_bar=bar, timeout=20.0,
+        )
+        self.assertGreaterEqual(after2['power'], int(2800 * 0.88))
+        self.assertEqual([vk for vk, _ in taps if vk == VK_F7], [])
+        drink_taps2 = [t for vk, t in taps if vk == VK_9]
+        self.assertGreaterEqual(len(drink_taps2), 1)
+        self.assertLess(drink_taps2[0] - t1, 0.05)
+        self.assertEqual(len(rt.report['alerts']), 1)
+
+        # (B) Properly bound F7 (casting=True for 3.0s -> casting=False -> has_mana_gem=True):
+        #     waits full cast + settle window and conjures the gem cleanly without backoff/alert.
+        clk_ok = _Clock(500.0)
+        taps_ok = []
+
+        class _BoundF7RT:
+            running = True
+            started = 500.0
+
+            def __init__(self, *, succeed=True):
+                self.succeed = succeed
+                self.alerts = []
+                self.report = {'alerts': self.alerts}
+                self.cast_tap_at = None
+                self.st = _state(
+                    sequence=1, level=37, combat=False, health=1500, max_health=1500,
+                    power=2600, max_power=2800, consumables_telemetry=True,
+                    extra_buff_telemetry=True, has_water=True, has_food=True,
+                    has_mana_gem=False, drinking=False, eating=False,
+                    casting=False, bag_items=50, known_spells=(116, 759),
+                )
+
+            def clock(self):
+                return clk_ok()
+
+            def sleep(self, dt):
+                clk_ok.sleep(dt)
+
+            def phase(self, _name):
+                pass
+
+            def read(self):
+                now = clk_ok()
+                casting = False
+                has_gem = self.st['has_mana_gem']
+                if self.cast_tap_at is not None:
+                    dt = now - self.cast_tap_at
+                    if 0.15 <= dt < 3.15:
+                        casting = True
+                    elif self.succeed and dt >= 3.25:
+                        has_gem = True
+                self.st = dict(
+                    self.st,
+                    sequence=self.st['sequence'] + 1,
+                    casting=casting,
+                    has_mana_gem=has_gem,
+                )
+                return self.st
+
+            def tap_key(self, vk):
+                taps_ok.append((vk, clk_ok()))
+                if vk == VK_F7:
+                    self.cast_tap_at = clk_ok()
+
+        rt_bound = _BoundF7RT(succeed=True)
+        cd_bound = {}
+        t_b0 = clk_ok()
+        after_b = rest_until_ready(
+            rt_bound, min_hp_pct=75, min_mana=260, min_mana_pct=48, target_mana_pct=88,
+            bag_full_slots=80, session_cooldowns=cd_bound, action_bar=bar, timeout=20.0,
+        )
+        self.assertTrue(after_b['has_mana_gem'])
+        self.assertGreaterEqual(clk_ok() - t_b0, 3.15)
+        self.assertNotIn('mana_gem_conjure_backoff_until', cd_bound)
+        self.assertEqual(rt_bound.report['alerts'], [])
+
+        # (C) Bound F7 starts casting (saw_cast=True) but fails to yield gem (e.g. interrupted/bag full):
+        #     keeps short 30s backoff and does NOT emit unbound-key alert.
+        rt_fail = _BoundF7RT(succeed=False)
+        cd_fail = {}
+        t_f0 = clk_ok()
+        after_f = rest_until_ready(
+            rt_fail, min_hp_pct=75, min_mana=260, min_mana_pct=48, target_mana_pct=88,
+            bag_full_slots=80, session_cooldowns=cd_fail, action_bar=bar, timeout=20.0,
+        )
+        self.assertFalse(after_f['has_mana_gem'])
+        short_rem = cd_fail['mana_gem_conjure_backoff_until'] - t_f0
+        self.assertGreaterEqual(short_rem, 25.0)
+        self.assertLess(short_rem, 60.0)
+        self.assertEqual(rt_fail.report['alerts'], [])
+
+        # (D) Protocol v22 slot 67 confirmed empty fast-path + ensure_mage_ready fast-abort.
+        clk_v22 = _Clock(900.0)
+        taps_v22 = []
+
+        class _V22EmptyRT(_UnboundF7RT):
+            started = 900.0
+
+            def __init__(self, *, v22_slot67_empty):
+                super().__init__()
+                self.st = dict(
+                    self.st,
+                    power=1200,
+                    frost_armor=True,
+                    arcane_intellect=True,
+                    consumable_sync_telemetry=bool(v22_slot67_empty),
+                    action_slot_probe_slot=67 if v22_slot67_empty else 0,
+                    action_slot_probe_kind=0,
+                    action_slot_probe_id=0,
+                )
+
+            def clock(self):
+                return clk_v22()
+
+            def sleep(self, dt):
+                clk_v22.sleep(dt)
+                if self.st.get('drinking'):
+                    new_mp = min(2800, self.st['power'] + int(dt * 900))
+                    self.st = dict(self.st, power=new_mp, drinking=(new_mp < 2600))
+
+            def send_key(self, _k, _d):
+                pass
+
+            def tap_key(self, vk):
+                taps_v22.append((vk, clk_v22()))
+                if vk == VK_9:
+                    self.st = dict(self.st, drinking=True)
+
+        rt_v22 = _V22EmptyRT(v22_slot67_empty=True)
+        cd_v22 = {}
+        t_v0 = clk_v22()
+        rest_until_ready(
+            rt_v22, min_hp_pct=75, min_mana=260, min_mana_pct=48, target_mana_pct=88,
+            bag_full_slots=80, session_cooldowns=cd_v22, action_bar=bar, timeout=20.0,
+        )
+        # Zero F7 taps, instant drink (0.0s delay), long backoff + one-time alert!
+        self.assertEqual([vk for vk, _ in taps_v22 if vk == VK_F7], [])
+        self.assertLess(taps_v22[0][1] - t_v0, 0.05)
+        self.assertGreaterEqual(cd_v22['mana_gem_conjure_backoff_until'] - t_v0, 300.0)
+        self.assertEqual([a['kind'] for a in rt_v22.report['alerts']], ['mana_gem_key_not_bound'])
+
+        # ensure_mage_ready with unbound F7 (no v22 frame): fast-aborts < 1.0s and records backoff.
+        taps_v22.clear()
+        rt_prep = _V22EmptyRT(v22_slot67_empty=False)
+        rt_prep.st = dict(rt_prep.st, power=2700)
+        cd_prep = {}
+        t_p0 = clk_v22()
+        prep = ensure_mage_ready(
+            rt_prep, rt_prep.st, action_bar=bar, bag_full_slots=80,
+            session_cooldowns=cd_prep, timeout=15.0, lease_type=_FakeLease,
+        )
+        self.assertTrue(prep['ready'])
+        self.assertFalse(prep['conjured_mana_gem'])
+        self.assertLess(clk_v22() - t_p0, 1.0)
+        self.assertGreaterEqual(cd_prep['mana_gem_conjure_backoff_until'] - t_p0, 300.0)
+        self.assertEqual([a['kind'] for a in rt_prep.report['alerts']], ['mana_gem_key_not_bound'])
+
 
 if __name__ == '__main__':
     unittest.main()
