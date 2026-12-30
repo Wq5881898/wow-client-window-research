@@ -891,7 +891,12 @@ class CombatTests(unittest.TestCase):
             send=send,
             running=lambda: True,
             multiple=lambda _s, _g: False,
-            action_bar=ActionBarConfig(fire_blast_key=VK_8, fire_blast_after_fireballs=1, fire_blast_weave_require_close=False),
+            action_bar=ActionBarConfig(
+                fire_blast_key=VK_8,
+                fire_blast_after_fireballs=1,
+                fire_blast_weave_enabled=True,
+                fire_blast_weave_require_close=False,
+            ),
             clock=lambda: now[0],
             sleep=lambda dt: now.__setitem__(0, now[0] + dt),
             lease_type=InstantLease,
@@ -10138,6 +10143,7 @@ class DuskwoodFixesAndPluggableSkillsTests(unittest.TestCase):
             fire_blast_execute_hp_pct=0.25,
             fire_blast_execute_hp_abs=125,
             fire_blast_cooldown_s=8.0,
+            fire_blast_weave_enabled=True,
             combat_skills=('fire_blast', 'frostbolt'),
         )
         res = engage_single_target(
@@ -11338,6 +11344,7 @@ class DuskwoodEfficiencyFixTests(unittest.TestCase):
             fire_blast_execute_hp_abs=125,
             fire_blast_execute_min_casts=1,
             fire_blast_cooldown_s=8.5,
+            fire_blast_weave_enabled=True,
             fire_blast_weave_require_close=False,
             combat_skills=('fire_blast', 'frostbolt'),
         )
@@ -12580,16 +12587,26 @@ class Top123EfficiencyOptimizationTests(unittest.TestCase):
         # After 3 Frostbolts: target <= 155 HP -> execute fires!
         self.assertEqual(fb.trigger_mode(st_far_low, ctx, 7.0), 'execute')
 
-        # After 4 Frostbolts with unknown distance & undamaged player: Duskwood weave_require_close
-        # suppresses blind weave OOR probes, while melee hit or known <=20yd triggers weave immediately!
+        # Default Scheme B (`fire_blast_weave_enabled=False`): suppresses non-execute, non-shatter
+        # mid-HP weave even at close range or melee hit, while preserving execute & shatter_combo!
         ctx.casts = [dict(spell='frostbolt', result='started')] * 4
+        self.assertFalse(bar.fire_blast_weave_enabled)
         self.assertIsNone(fb.trigger_mode(st_far_mid, ctx, 9.5))
         st_melee_mid = dict(st_far_mid, health=920)
-        self.assertEqual(fb.trigger_mode(st_melee_mid, ctx, 9.5), 'weave')
+        self.assertIsNone(fb.trigger_mode(st_melee_mid, ctx, 9.5))
         st_known_close_mid = dict(st_far_mid, target_distance=18.5)
-        self.assertEqual(fb.trigger_mode(st_known_close_mid, ctx, 9.5), 'weave')
+        self.assertIsNone(fb.trigger_mode(st_known_close_mid, ctx, 9.5))
         # Execute (<=155 HP) still triggers even without taking a melee hit!
         self.assertEqual(fb.trigger_mode(st_far_low, ctx, 9.5), 'execute')
+
+        # Opt-in weave (`fire_blast_weave_enabled=True`): Duskwood weave_require_close still
+        # suppresses blind weave OOR probes, while melee hit or known <=20yd triggers weave!
+        bar_weave = ActionBarConfig(**{**vars(bar), 'fire_blast_weave_enabled': True})
+        fb_weave = build_combat_rotation(bar_weave).get('fire_blast')
+        self.assertIsNone(fb_weave.trigger_mode(st_far_mid, ctx, 9.5))
+        self.assertEqual(fb_weave.trigger_mode(st_melee_mid, ctx, 9.5), 'weave')
+        self.assertEqual(fb_weave.trigger_mode(st_known_close_mid, ctx, 9.5), 'weave')
+        self.assertEqual(fb_weave.trigger_mode(st_far_low, ctx, 9.5), 'execute')
 
     def test_top2_multi_harvest_65pct_hp_and_155hp_execute_threshold(self):
         from wowclient.combat import _can_multi_attacker_harvest
@@ -12795,6 +12812,7 @@ class DuskwoodExpandedNorthLoopTests(unittest.TestCase):
         self.assertEqual(cfg.target_policy.min_level, 19)
         self.assertEqual(cfg.target_policy.max_level, 23)
         self.assertEqual(effective_max_target_level(cfg.target_policy.max_level, 22), 23)
+        self.assertFalse(bar.fire_blast_weave_enabled)
         self.assertTrue(bar.fire_blast_weave_require_close)
         self.assertEqual(bar.fire_blast_execute_hp_abs, 155)
 
@@ -12803,18 +12821,25 @@ class DuskwoodExpandedNorthLoopTests(unittest.TestCase):
         ctx = CombatContext(guid='0xWOLF', start_hp=967, deadline=30.0)
         ctx.casts = [dict(spell='frostbolt', result='started')] * 5
 
-        # Undamaged + unknown distance + >155 HP: no blind weave OOR probe even after 5 Frostbolts!
+        # Default Scheme B (`fire_blast_weave_enabled=False`): suppresses non-execute, non-shatter
+        # mid-HP weave even at <=20yd or melee hit; <=155 HP execute & frozen shatter still fire!
         st_blind = make_state(level=22, health=967, max_health=967, power=1500, combat=True,
                               target_health=220, target_max_health=530, target_distance=6552.6)
         self.assertIsNone(fb.trigger_mode(st_blind, ctx, 12.0))
-        # Known <=20yd -> weave triggers!
-        self.assertEqual(fb.trigger_mode(dict(st_blind, target_distance=19.0), ctx, 12.0), 'weave')
-        # Known >20yd -> suppressed!
+        self.assertIsNone(fb.trigger_mode(dict(st_blind, target_distance=19.0), ctx, 12.0))
         self.assertIsNone(fb.trigger_mode(dict(st_blind, target_distance=24.0), ctx, 12.0))
-        # Took melee hit -> weave triggers!
-        self.assertEqual(fb.trigger_mode(dict(st_blind, health=900), ctx, 12.0), 'weave')
+        self.assertIsNone(fb.trigger_mode(dict(st_blind, health=900), ctx, 12.0))
+        self.assertEqual(fb.trigger_mode(dict(st_blind, target_distance=19.0, target_frozen=True), ctx, 12.0), 'shatter_combo')
         # <=155 HP execute -> triggers even if undamaged!
         self.assertEqual(fb.trigger_mode(dict(st_blind, target_health=150), ctx, 12.0), 'execute')
+
+        # Opt-in weave (`fire_blast_weave_enabled=True`): close-range gating preserved!
+        fb_optin = build_combat_rotation(ActionBarConfig(**{**vars(bar), 'fire_blast_weave_enabled': True})).get('fire_blast')
+        self.assertIsNone(fb_optin.trigger_mode(st_blind, ctx, 12.0))
+        self.assertEqual(fb_optin.trigger_mode(dict(st_blind, target_distance=19.0), ctx, 12.0), 'weave')
+        self.assertIsNone(fb_optin.trigger_mode(dict(st_blind, target_distance=24.0), ctx, 12.0))
+        self.assertEqual(fb_optin.trigger_mode(dict(st_blind, health=900), ctx, 12.0), 'weave')
+        self.assertEqual(fb_optin.trigger_mode(dict(st_blind, target_health=150), ctx, 12.0), 'execute')
 
 
 class ColdStartManaAndConjureWaterTests(unittest.TestCase):

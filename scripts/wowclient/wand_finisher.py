@@ -821,6 +821,30 @@ def try_wand_finish(
                         state=cur,
                         observed_shot_dmg=observed_shot_dmg,
                     )
+            if gcd_slept > 0.0 and shot_idx == 0:
+                eff_attackers_gcd = (
+                    int(cur['attacker_count'])
+                    if isinstance(cur, dict) and cur.get('attacker_count') is not None
+                    else attacker_count
+                )
+                ok_post_gcd, reason_post_gcd = should_use_wand_finisher(
+                    cur,
+                    cfg,
+                    fire_blast_ready=fire_blast_ready,
+                    attacker_count=eff_attackers_gcd,
+                    shots_used=int(shots_used),
+                    observed_wand_dmg=observed_wand_dmg,
+                )
+                if not ok_post_gcd:
+                    return dict(
+                        used=False,
+                        killed=False,
+                        shots=0,
+                        extension_shots=0,
+                        reason=reason_post_gcd,
+                        state=cur,
+                        observed_shot_dmg=observed_shot_dmg,
+                    )
 
         hp_before_shot = (
             int(cur.get('target_health') or 0)

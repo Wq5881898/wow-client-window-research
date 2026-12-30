@@ -670,7 +670,18 @@
       "safe_anchor_world_xy": [
         931.32,
         -1430.11
-      ]
+      ],
+      "rotation_overrides": {
+        "fire_blast_weave_enabled": false,
+        "fire_blast_shatter_combo_enabled": true,
+        "cone_of_cold_single_target_enabled": false,
+        "counterspell_enabled": true,
+        "wand_finisher": {
+          "enabled": true,
+          "max_shots": 2,
+          "finish_extension_shots": 2
+        }
+      }
     },
     "wpl-sorrowhill3": {
       "route": "wpl_sorrowhill3_v1.json",
@@ -1086,13 +1097,6 @@
     "tanaris-40-43": {
       "route": "tanaris_40_43_loop_v1.json",
       "zone": "tanaris",
-      "insert_after": {
-        "29": [
-          -7522.6,
-          -3698.2,
-          10.6
-        ]
-      },
       "target_levels": [
         38,
         45
@@ -1108,7 +1112,17 @@
       "safe_anchor_world_xy": [
         -7224.87,
         -3738.21
-      ]
+      ],
+      "rotation_overrides": {
+        "fire_blast_weave_enabled": false,
+        "fire_blast_shatter_combo_enabled": true,
+        "counterspell_enabled": true,
+        "wand_finisher": {
+          "enabled": true,
+          "max_shots": 2,
+          "finish_extension_shots": 2
+        }
+      }
     },
     "tanaris-43-46": {
       "route": "tanaris_43_46_user_new_v1.json",
@@ -1412,7 +1426,16 @@
       "safe_anchor_world_xy": [
         -3606.25,
         -864.74
-      ]
+      ],
+      "rotation_overrides": {
+        "fire_blast_weave_enabled": false,
+        "cone_of_cold_single_target_enabled": false,
+        "wand_finisher": {
+          "enabled": true,
+          "max_shots": 2,
+          "finish_extension_shots": 2
+        }
+      }
     },
     "duskwood-28-30": {
       "route": "duskwood_28_30_v1.json",

@@ -133,16 +133,34 @@ local function is_protected_tooltip_text(txt)
   return txt == ITEM_SOULBOUND or txt == ITEM_BIND_QUEST or txt == ITEM_CONJURED
 end
 
-local function is_bag_item_bound(bag, slot)
+local function is_lockbox_tooltip_text(txt)
+  return (LOCKED and txt == LOCKED)
+    or txt == "Locked"
+    or txt:find("Lockpicking", 1, true) ~= nil
+end
+
+local function scan_bag_tooltip(bag, slot)
+  local bound, lockpick = 0, 0
   tooltip:SetOwner(WorldFrame, "ANCHOR_NONE")
   tooltip:SetBagItem(bag, slot)
   for i = 1, tooltip:NumLines() do
     local line = _G["WowProbeTownTooltipTextLeft" .. i]
-    if line and is_protected_tooltip_text(line:GetText() or "") then
-      return 1
+    if line then
+      local txt = line:GetText() or ""
+      if is_protected_tooltip_text(txt) then
+        bound = 1
+      end
+      if is_lockbox_tooltip_text(txt) then
+        lockpick = 1
+      end
     end
   end
-  return 0
+  return bound, lockpick
+end
+
+local function is_bag_item_bound(bag, slot)
+  local bound = scan_bag_tooltip(bag, slot)
+  return bound
 end
 
 local function raw_center(widget)
@@ -184,13 +202,18 @@ local function open_bags_mask()
   return mask
 end
 
-local function item_flags(bag, slot, item_type, locked, readable)
+local function item_flags(bag, slot, item_type, locked, readable, lootable, equip_loc)
   local is_quest = GetContainerItemQuestInfo and GetContainerItemQuestInfo(bag, slot)
+  local bound, lockpick = scan_bag_tooltip(bag, slot)
+  local is_equip = (equip_loc and equip_loc ~= "") and true or false
+  local is_openable = (lootable and not is_equip and lockpick == 0) and true or false
   return ((is_quest or item_type == "Quest") and 1 or 0)
-    + (is_bag_item_bound(bag, slot) == 1 and 2 or 0)
+    + (bound == 1 and 2 or 0)
     + (item_type == "Consumable" and 4 or 0)
     + (locked and 8 or 0)
     + (readable and 16 or 0)
+    + (is_openable and 64 or 0)
+    + (lockpick == 1 and 128 or 0)
 end
 
 local function build_merchant_status_payload()
@@ -237,6 +260,19 @@ local ACTION_BAR_CONSUMABLE_IDS = {
   [22895] = true, [22019] = true,
 }
 
+-- Known 1-60 (and WotLK) unlocked loot bags/clams (often sell_val == 0) so they are
+-- always emitted in KIND_BAG_PAGE alongside live GetContainerItemInfo 6th-return `lootable`.
+local KNOWN_OPENABLE_CONTAINER_IDS = {
+  [20768] = true, -- Oozing Bag
+  [20767] = true, -- Scum Covered Bag
+  [20766] = true, -- Slimy Bag
+  [5523]  = true, -- Small Barnacled Clam
+  [5524]  = true, -- Thick-shelled Clam
+  [7973]  = true, -- Big-mouth Clam
+  [24476] = true, -- Jaggal Clam
+  [36781] = true, -- Darkwater Clam
+}
+
 local function build_bag_pages(bag)
   local pages = {}
   local f = open_bag_frame_index(bag)
@@ -254,11 +290,14 @@ local function build_bag_pages(bag)
     for s = s0, n do
       local link = GetContainerItemLink and GetContainerItemLink(bag, s)
       if link then
-        local _, cnt, locked, _, readable = GetContainerItemInfo(bag, s)
-        local _, _, qual, _, _, item_type, _, _, _, _, sell_val = GetItemInfo(link)
+        local _, cnt, locked, _, readable, lootable = GetContainerItemInfo(bag, s)
+        local _, _, qual, _, _, item_type, _, _, equip_loc, _, sell_val = GetItemInfo(link)
         local item_id = tonumber(link:match("item:(%d+)")) or 0
+        local is_known_container = (item_id > 0 and KNOWN_OPENABLE_CONTAINER_IDS[item_id]) and true or false
         local pack_item = (qual ~= nil and qual <= 3 and (sell_val or 0) > 0)
           or (qual == 0)
+          or (lootable and true or false)
+          or is_known_container
           or (item_id > 0 and ACTION_BAR_CONSUMABLE_IDS[item_id])
         local fl = nil
         if pack_item then
@@ -268,7 +307,7 @@ local function build_bag_pages(bag)
             rx, ry = raw_center(_G["ContainerFrame" .. f .. "Item" .. item_idx])
           end
           if fl == nil then
-            fl = item_flags(bag, s, item_type, locked, readable)
+            fl = item_flags(bag, s, item_type, locked, readable, lootable, equip_loc)
           end
           push_int(p, s, 1)
           push_int(p, item_idx, 1)

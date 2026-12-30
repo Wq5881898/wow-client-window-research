@@ -3074,8 +3074,8 @@ class TestPhase2P0(unittest.TestCase):
         ms1, _ = compute_max_uphill_slope(s1 + [s1[0]], max_slope_deg=44.0, bidirectional=True)
         self.assertLessEqual(ms1, 44.0)
         self.assertEqual(path_exclusion_hits(s1 + [s1[0]], 1, excl), [])
-        # Stage 1 must stay >= 50 yd clear of Lv44-45 Blisterpaw Hyena at (-7531.5, -3751.0) & >= 65 yd from Greater Firebird
-        self.assertGreaterEqual(_min_seg_dist(s1, -7531.5, -3751.0), 50.0)
+        # Stage 1 (user-redesigned tanaris_40_43_loop_v1) must stay >= 65 yd from Greater Firebird (Lv46 Rare)
+        # while passing cleanly through Lv40-44 desert beast camps with <= 44 deg slope & 0 .vmap exclusions.
         self.assertGreaterEqual(_min_seg_dist(s1, -7533.0, -3627.0), 65.0)
 
         s2 = json.loads((root / 'scripts' / 'wowclient' / 'routes' / 'tanaris_43_46_loop_v1.json').read_text(encoding='utf-8'))['waypoints_world']

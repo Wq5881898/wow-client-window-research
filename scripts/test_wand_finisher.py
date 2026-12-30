@@ -1806,5 +1806,661 @@ class TestWandFinishExtension(unittest.TestCase):
         self.assertNotIn('wand_no_damage_until', cooldowns_b)
 
 
+class TestFireBlastSchemeBAndPostCastContinuity(unittest.TestCase):
+    """Scheme B Fire Blast + Wand + Frostbolt regression suite (all 6 scenarios)."""
+
+    @staticmethod
+    def _scheme_b_wand_cfg(**overrides):
+        params = dict(
+            enabled=True,
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            min_player_hp_pct=50.0,
+            max_attackers=1,
+            fire_blast_on_cd=True,
+            prefer_wand_over_fire_blast_in_two_shot=True,
+            max_shots=2,
+            finish_extension_shots=2,
+            shoot_wait_s=0.35,
+            auto_repeat_shoot=False,
+        )
+        params.update(overrides)
+        return WandFinisherConfig(**params)
+
+    @staticmethod
+    def _fake_lease():
+        import contextlib
+
+        @contextlib.contextmanager
+        def _lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        return _lease
+
+    def test_scheme_b_defaults_and_opt_in_weave_config_plumbing(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.config import CombatKiteConfig
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_START,
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FIRE_BLAST,
+            SPELL_FROSTBOLT,
+            load_live_action_bar_config,
+            parse_key_spec,
+        )
+        from wowclient.rotation import CombatContext, SkillSpec, build_combat_rotation
+
+        self.assertFalse(ActionBarConfig().fire_blast_weave_enabled)
+        self.assertFalse(CombatKiteConfig().fire_blast_weave_enabled)
+        self.assertFalse(load_live_action_bar_config().fire_blast_weave_enabled)
+        self.assertFalse(SkillSpec(name='fire_blast', kind='instant_target').weave_enabled)
+
+        kite_on = CombatKiteConfig.from_dict({'fire_blast_weave_enabled': True})
+        self.assertTrue(kite_on.fire_blast_weave_enabled)
+        self.assertTrue(kite_on.to_dict()['fire_blast_weave_enabled'])
+
+        # Direct trigger_mode: Scheme B default suppresses weave; opt-in ActionBarConfig enables weave
+        rot_default = build_combat_rotation(ActionBarConfig(prefer_frostbolt=True, fire_blast_key=parse_key_spec('8')))
+        fb_default = rot_default.get('fire_blast')
+        ctx = CombatContext(guid='0xMOB', start_hp=1500, deadline=100.0)
+        ctx.casts = [dict(spell='frostbolt', result='started')] * 4
+        st_mid = _base_state(
+            level=37, health=1400, max_health=1500, target_health=980, target_max_health=1400,
+            fire_blast_in_range=1, target_distance=15.0, target_frozen=False, fingers_of_frost=False,
+        )
+        self.assertIsNone(fb_default.trigger_mode(st_mid, ctx, 20.0))
+
+        rot_optin = build_combat_rotation(
+            ActionBarConfig(prefer_frostbolt=True, fire_blast_key=parse_key_spec('8'), fire_blast_weave_enabled=True)
+        )
+        self.assertEqual(rot_optin.get('fire_blast').trigger_mode(st_mid, ctx, 20.0), 'weave')
+
+        # CombatKiteConfig(fire_blast_weave_enabled=True) propagates into engage_single_target
+        guid = 0xF130000000000501
+        bolt_key = parse_key_spec('3')
+        fb_key = parse_key_spec('8')
+        now = [10.0]
+        hp = [980]
+        dead = [False]
+        combat = [True]
+        ev_serial = [1]
+        events = []
+        cast_end = [0.0]
+
+        def read_s():
+            casting = now[0] < cast_end[0] and not dead[0]
+            return dict(
+                guid=1, target_guid=guid, health=1400, max_health=1500,
+                power=2000, max_power=2500, level=37, xp=1250 if dead[0] else 1000, xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=casting,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=1, target_frozen=False, fingers_of_frost=False,
+                target_exists=True, target_dead=dead[0], target_attackable=not dead[0],
+                target_health=hp[0], target_max_health=1400, target_distance=15.0,
+                facing=0.0, known_spells=(116, 2136), attacker_serial=1,
+                attacker_guid=guid if combat[0] else 0,
+                game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                cast_started=0, cast_succeeded=0, cast_failed=0, last_error_reason=0,
+                event_serial=ev_serial[0], events=events[-4:], ui_errors=0,
+            )
+
+        def send_s(k, down):
+            if not down:
+                return
+            ev_serial[0] += 1
+            if k == bolt_key:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, reason=0))
+                cast_end[0] = now[0] + 0.15
+                hp[0] = max(600, hp[0] - 100)
+            elif k == fb_key:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, reason=0))
+                hp[0] = 0
+                dead[0] = True
+                combat[0] = False
+
+        res = engage_single_target(
+            read_s(),
+            guid,
+            read=read_s,
+            send=send_s,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                fire_blast_after_fireballs=1, fire_blast_weave_enabled=False,
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            combat_config=CombatKiteConfig(fire_blast_weave_enabled=True),
+            wand_finisher_config=WandFinisherConfig(enabled=False),
+            budget_s=15.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=self._fake_lease(),
+        )
+        self.assertEqual(res.skill_stats.get('fire_blast_succeeded'), 1)
+        fb_casts = [c for c in res.casts if c.get('spell') == 'fire_blast']
+        self.assertEqual(fb_casts[0].get('mode'), 'weave')
+
+    def test_scenario_1_mid_hp_unfrozen_in_20yd_skips_fire_blast_and_casts_frostbolt(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_START,
+            SPELL_FROSTBOLT,
+            parse_key_spec,
+        )
+
+        guid = 0xF130000000000511
+        bolt_key = parse_key_spec('3')
+        fb_key = parse_key_spec('8')
+        wand_key = parse_key_spec('Shift+1')
+        now = [10.0]
+        hp = [1100]  # 78.6% -> drops to 920 (65.7%) -> 740 (52.9%) -> 560 (40.0%) -> dead on bolt #4
+        player_hp = [1400]
+        dead = [False]
+        combat = [True]
+        ev_serial = [1]
+        events = []
+        cast_end = [0.0]
+        keys_pressed = []
+
+        def read_s():
+            casting = now[0] < cast_end[0] and not dead[0]
+            return dict(
+                guid=1, target_guid=guid, health=player_hp[0], max_health=1500,
+                power=2000, max_power=2500, level=37, xp=1250 if dead[0] else 1000, xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=casting,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=1, target_frozen=False, fingers_of_frost=False,
+                target_exists=True, target_dead=dead[0], target_attackable=not dead[0],
+                target_health=hp[0], target_max_health=1400, target_distance=14.0,
+                facing=0.0, known_spells=(116, 2136), attacker_serial=2,
+                attacker_guid=guid if combat[0] else 0,
+                game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                cast_started=0, cast_succeeded=0, cast_failed=0, last_error_reason=0,
+                event_serial=ev_serial[0], events=events[-4:], ui_errors=0,
+            )
+
+        def send_s(k, down):
+            if not down:
+                return
+            keys_pressed.append(k)
+            ev_serial[0] += 1
+            if k == bolt_key:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, reason=0))
+                cast_end[0] = now[0] + 0.15
+                player_hp[0] = 1320  # Even after taking a melee hit inside 20yd, must NOT naked weave!
+                if hp[0] > 600:
+                    hp[0] -= 180
+                else:
+                    hp[0] = 0
+                    dead[0] = True
+                    combat[0] = False
+
+        res = engage_single_target(
+            read_s(),
+            guid,
+            read=read_s,
+            send=send_s,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                fire_blast_after_fireballs=1, icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=self._scheme_b_wand_cfg(),
+            session_cooldowns={'observed_wand_dmg': 70.0, 'ema_frostbolt_dmg': 250.0},
+            budget_s=20.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=self._fake_lease(),
+        )
+        self.assertTrue(dead[0])
+        self.assertEqual(res.skill_stats.get('fire_blast_attempts'), 0)
+        self.assertNotIn(fb_key, keys_pressed)
+        self.assertNotIn(wand_key, keys_pressed)
+        self.assertEqual(res.skill_stats.get('frostbolt_started'), 4)
+
+    def test_scenario_2_mid_hp_frozen_triggers_shatter_combo_fire_blast(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_START,
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FIRE_BLAST,
+            SPELL_FROSTBOLT,
+            parse_key_spec,
+        )
+
+        guid = 0xF130000000000512
+        bolt_key = parse_key_spec('3')
+        fb_key = parse_key_spec('8')
+        now = [10.0]
+        hp = [980]  # 70% HP
+        frozen = [False]
+        dead = [False]
+        combat = [True]
+        ev_serial = [1]
+        events = []
+        cast_end = [0.0]
+        keys_pressed = []
+
+        def read_s():
+            casting = now[0] < cast_end[0] and not dead[0]
+            return dict(
+                guid=1, target_guid=guid, health=1500, max_health=1500,
+                power=2000, max_power=2500, level=37, xp=1250 if dead[0] else 1000, xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=casting,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=1, target_frozen=frozen[0], fingers_of_frost=False,
+                target_exists=True, target_dead=dead[0], target_attackable=not dead[0],
+                target_health=hp[0], target_max_health=1400, target_distance=16.0,
+                facing=0.0, known_spells=(116, 2136), attacker_serial=1,
+                attacker_guid=guid if combat[0] else 0,
+                game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                cast_started=0, cast_succeeded=0, cast_failed=0, last_error_reason=0,
+                event_serial=ev_serial[0], events=events[-4:], ui_errors=0,
+            )
+
+        def send_s(k, down):
+            if not down:
+                return
+            keys_pressed.append(k)
+            ev_serial[0] += 1
+            if k == bolt_key:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, reason=0))
+                cast_end[0] = now[0] + 0.15
+                if not frozen[0]:
+                    frozen[0] = True  # Frostbite proc!
+                    hp[0] = 880
+                else:
+                    hp[0] = 0
+                    dead[0] = True
+                    combat[0] = False
+            elif k == fb_key:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, reason=0))
+                hp[0] = 480  # Shatter crit!
+
+        res = engage_single_target(
+            read_s(),
+            guid,
+            read=read_s,
+            send=send_s,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=self._scheme_b_wand_cfg(),
+            session_cooldowns={'observed_wand_dmg': 70.0, 'ema_frostbolt_dmg': 250.0},
+            budget_s=20.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=self._fake_lease(),
+        )
+        self.assertTrue(dead[0])
+        self.assertEqual(res.skill_stats.get('fire_blast_shatter_combos'), 1)
+        self.assertEqual(res.skill_stats.get('fire_blast_succeeded'), 1)
+        self.assertEqual(keys_pressed[:2], [bolt_key, fb_key])
+
+    def test_scenario_3_and_4_two_shot_wand_vs_fire_blast_execute_priority(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FIRE_BLAST,
+            parse_key_spec,
+        )
+
+        bolt_key = parse_key_spec('3')
+        fb_key = parse_key_spec('8')
+        wand_key = parse_key_spec('Shift+1')
+
+        # Scenario 3: 130/1400 HP (<= 2-shot wand 140 HP), Fire Blast ready & in 20yd -> Wand only!
+        guid3 = 0xF130000000000513
+        now3 = [10.0]
+        hp3 = [130]
+        dead3 = [False]
+        combat3 = [True]
+        keys3 = []
+
+        def read3():
+            return dict(
+                guid=1, target_guid=guid3, health=1500, max_health=1500,
+                power=2000, max_power=2500, level=37, xp=1250 if dead3[0] else 1000, xp_max=50000,
+                combat=combat3[0], dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=1, target_frozen=False,
+                target_exists=True, target_dead=dead3[0], target_attackable=not dead3[0],
+                target_health=hp3[0], target_max_health=1400, target_distance=15.0,
+                facing=0.0, known_spells=(116, 2136), attacker_serial=1,
+                attacker_guid=guid3 if combat3[0] else 0,
+                game_ms=int(now3[0] * 1000), attacker_at=int(now3[0] * 1000) - 100,
+                cast_started=0, cast_succeeded=0, cast_failed=0, last_error_reason=0,
+                event_serial=1, events=(), ui_errors=0,
+            )
+
+        def send3(k, down):
+            if not down:
+                return
+            keys3.append(k)
+            if k == wand_key:
+                hp3[0] = max(0, hp3[0] - 70)
+                if hp3[0] <= 0:
+                    dead3[0] = True
+                    combat3[0] = False
+
+        res3 = engage_single_target(
+            read3(),
+            guid3,
+            read=read3,
+            send=send3,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=self._scheme_b_wand_cfg(),
+            session_cooldowns={'observed_wand_dmg': 70.0, 'ema_frostbolt_dmg': 280.0},
+            budget_s=15.0,
+            clock=lambda: now3[0],
+            sleep=lambda dt: now3.__setitem__(0, now3[0] + dt),
+            lease_type=self._fake_lease(),
+        )
+        self.assertTrue(dead3[0])
+        self.assertEqual(res3.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertEqual(res3.skill_stats.get('fire_blast_attempts'), 0)
+        self.assertEqual(res3.skill_stats.get('frostbolt_started'), 0)
+        self.assertNotIn(fb_key, keys3)
+
+        # Scenario 4: 260/1400 HP (> 2-shot wand 140 HP, <= Fire Blast execute), in 20yd -> Fire Blast kills immediately!
+        guid4 = 0xF130000000000514
+        now4 = [10.0]
+        hp4 = [260]
+        dead4 = [False]
+        combat4 = [True]
+        ev4 = [1]
+        events4 = []
+        keys4 = []
+
+        def read4():
+            return dict(
+                guid=1, target_guid=guid4, health=1500, max_health=1500,
+                power=2000, max_power=2500, level=37, xp=1250 if dead4[0] else 1000, xp_max=50000,
+                combat=combat4[0], dead=False, speed=0.0, casting=False,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=1, target_frozen=False,
+                target_exists=True, target_dead=dead4[0], target_attackable=not dead4[0],
+                target_health=hp4[0], target_max_health=1400, target_distance=15.0,
+                facing=0.0, known_spells=(116, 2136), attacker_serial=1,
+                attacker_guid=guid4 if combat4[0] else 0,
+                game_ms=int(now4[0] * 1000), attacker_at=int(now4[0] * 1000) - 100,
+                cast_started=0, cast_succeeded=0, cast_failed=0, last_error_reason=0,
+                event_serial=ev4[0], events=events4[-4:], ui_errors=0,
+            )
+
+        def send4(k, down):
+            if not down:
+                return
+            keys4.append(k)
+            ev4[0] += 1
+            if k == fb_key:
+                events4.append(dict(serial=ev4[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, reason=0))
+                hp4[0] = 0
+                dead4[0] = True
+                combat4[0] = False
+
+        res4 = engage_single_target(
+            read4(),
+            guid4,
+            read=read4,
+            send=send4,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=self._scheme_b_wand_cfg(),
+            session_cooldowns={'observed_wand_dmg': 70.0, 'ema_frostbolt_dmg': 280.0},
+            budget_s=15.0,
+            clock=lambda: now4[0],
+            sleep=lambda dt: now4.__setitem__(0, now4[0] + dt),
+            lease_type=self._fake_lease(),
+        )
+        self.assertTrue(dead4[0])
+        self.assertIn(res4.outcome, ('out_of_combat', 'target_dead_or_gone'))
+        self.assertEqual(res4.skill_stats.get('fire_blast_executes'), 1)
+        self.assertEqual(res4.skill_stats.get('wand_finisher_shots', 0), 0)
+        self.assertEqual(res4.skill_stats.get('frostbolt_started', 0), 0)
+        self.assertEqual(keys4, [fb_key])
+
+    def test_scenario_5_fire_blast_partial_resist_to_two_shot_band_waits_gcd_and_finishes_with_wand(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FIRE_BLAST,
+            parse_key_spec,
+        )
+
+        guid = 0xF130000000000515
+        bolt_key = parse_key_spec('3')
+        fb_key = parse_key_spec('8')
+        wand_key = parse_key_spec('Shift+1')
+        now = [10.0]
+        hp = [260]
+        dead = [False]
+        combat = [True]
+        ev_serial = [1]
+        events = []
+        fb_gcd_end = [0.0]
+        wand_tap_gcds = []
+        wand_shots = [0]
+        keys_pressed = []
+
+        def _gcd_rem_ms():
+            return max(0, int(round((fb_gcd_end[0] - now[0]) * 1000.0)))
+
+        def read_s():
+            return dict(
+                guid=1, target_guid=guid, health=1500, max_health=1500,
+                power=2000, max_power=2500, level=37, xp=1250 if dead[0] else 1000, xp_max=50000,
+                combat=combat[0], dead=False, speed=0.0, casting=False,
+                gcd_remaining_ms=_gcd_rem_ms(),
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=1, target_frozen=False,
+                target_exists=True, target_dead=dead[0], target_attackable=not dead[0],
+                target_health=hp[0], target_max_health=1400, target_distance=15.0,
+                facing=0.0, known_spells=(116, 2136), attacker_serial=1,
+                attacker_guid=guid if combat[0] else 0,
+                game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                cast_started=0, cast_succeeded=0, cast_failed=0, last_error_reason=0,
+                event_serial=ev_serial[0], events=events[-4:], ui_errors=0,
+            )
+
+        def send_s(k, down):
+            if not down:
+                return
+            keys_pressed.append(k)
+            ev_serial[0] += 1
+            if k == fb_key:
+                events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, reason=0))
+                fb_gcd_end[0] = now[0] + 1.50
+                # Partial resist: deals only 140 dmg -> mob survives at 120 HP (<= 2-shot wand 130 HP)!
+                hp[0] = 120
+            elif k == wand_key:
+                wand_tap_gcds.append(_gcd_rem_ms())
+                wand_shots[0] += 1
+                # Low wand rolls trigger bounded finish_extension_shots: 120 -> 70 -> 25 -> 0 (3 shots!)
+                dmg_seq = (50, 45, 35)
+                dmg = dmg_seq[min(wand_shots[0] - 1, len(dmg_seq) - 1)]
+                hp[0] = max(0, hp[0] - dmg)
+                if hp[0] <= 0:
+                    dead[0] = True
+                    combat[0] = False
+
+        cooldowns = {'observed_wand_dmg': 65.0, 'ema_frostbolt_dmg': 280.0}
+        res = engage_single_target(
+            read_s(),
+            guid,
+            read=read_s,
+            send=send_s,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=self._scheme_b_wand_cfg(),
+            session_cooldowns=cooldowns,
+            budget_s=15.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            lease_type=self._fake_lease(),
+        )
+        self.assertTrue(dead[0])
+        self.assertEqual(res.skill_stats.get('fire_blast_executes'), 1)
+        self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertEqual(res.skill_stats.get('wand_finisher_shots'), 3)
+        self.assertEqual(res.skill_stats.get('wand_finisher_extension_shots'), 1)
+        self.assertEqual(res.skill_stats.get('frostbolt_started'), 0)
+        self.assertNotIn(bolt_key, keys_pressed)
+        # Residual Fire Blast GCD must be fully drained before Wand Shot 1 is tapped!
+        self.assertEqual(wand_tap_gcds[0], 0)
+        # Partial-resist Fire Blast & Wand hits must NEVER corrupt ema_frostbolt_dmg!
+        self.assertAlmostEqual(cooldowns['ema_frostbolt_dmg'], 280.0, places=1)
+
+    def test_scenario_6_fire_blast_full_resist_or_mob_heal_skips_wand_and_resumes_frostbolt(self):
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import (
+            ActionBarConfig,
+            EVENT_CAST_START,
+            EVENT_CAST_SUCCEEDED,
+            SPELL_FIRE_BLAST,
+            SPELL_FROSTBOLT,
+            parse_key_spec,
+        )
+
+        bolt_key = parse_key_spec('3')
+        fb_key = parse_key_spec('8')
+        wand_key = parse_key_spec('Shift+1')
+
+        # Subcase A: Full resist (260 -> 260 HP, > 2-shot wand 140 HP & > 12%) -> skip Wand, resume Frostbolt!
+        # Subcase B: Target heals during Fire Blast GCD (260 -> 650 HP) -> skip Wand, resume Frostbolt!
+        for case_name, post_fb_hp in (('full_resist', 260), ('mob_healed', 650)):
+            with self.subTest(case=case_name):
+                guid = 0xF130000000000516
+                now = [10.0]
+                hp = [260]
+                dead = [False]
+                combat = [True]
+                ev_serial = [1]
+                events = []
+                cast_end = [0.0]
+                keys_pressed = []
+
+                def read_s():
+                    casting = now[0] < cast_end[0] and not dead[0]
+                    return dict(
+                        guid=1, target_guid=guid, health=1500, max_health=1500,
+                        power=2000, max_power=2500, level=37, xp=1250 if dead[0] else 1000, xp_max=50000,
+                        combat=combat[0], dead=False, speed=0.0, casting=casting,
+                        chat_open=False, game_menu=False, spell_range=1,
+                        fire_blast_in_range=1, target_frozen=False,
+                        target_exists=True, target_dead=dead[0], target_attackable=not dead[0],
+                        target_health=hp[0], target_max_health=1400, target_distance=15.0,
+                        facing=0.0, known_spells=(116, 2136), attacker_serial=1,
+                        attacker_guid=guid if combat[0] else 0,
+                        game_ms=int(now[0] * 1000), attacker_at=int(now[0] * 1000) - 100,
+                        cast_started=0, cast_succeeded=0, cast_failed=0, last_error_reason=0,
+                        event_serial=ev_serial[0], events=events[-4:], ui_errors=0,
+                    )
+
+                def send_s(k, down):
+                    if not down:
+                        return
+                    keys_pressed.append(k)
+                    ev_serial[0] += 1
+                    if k == fb_key:
+                        events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_SUCCEEDED, spell=SPELL_FIRE_BLAST, reason=0))
+                        hp[0] = post_fb_hp
+                    elif k == bolt_key:
+                        events.append(dict(serial=ev_serial[0], kind=EVENT_CAST_START, spell=SPELL_FROSTBOLT, reason=0))
+                        cast_end[0] = now[0] + 0.15
+                        hp[0] = max(0, hp[0] - 340)
+                        if hp[0] <= 0:
+                            dead[0] = True
+                            combat[0] = False
+
+                res = engage_single_target(
+                    read_s(),
+                    guid,
+                    read=read_s,
+                    send=send_s,
+                    running=lambda: True,
+                    multiple=lambda s, g: False,
+                    action_bar=ActionBarConfig(
+                        prefer_frostbolt=True, frostbolt_key=bolt_key, fire_blast_key=fb_key,
+                        icy_veins_key=None, ice_barrier_key=None,
+                    ),
+                    wand_finisher_config=self._scheme_b_wand_cfg(),
+                    session_cooldowns={'observed_wand_dmg': 70.0, 'ema_frostbolt_dmg': 280.0},
+                    budget_s=15.0,
+                    clock=lambda: now[0],
+                    sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                    lease_type=self._fake_lease(),
+                )
+                self.assertTrue(dead[0])
+                self.assertEqual(res.skill_stats.get('fire_blast_attempts'), 1)
+                self.assertEqual(res.skill_stats.get('fire_blast_executes'), 1)
+                self.assertEqual(res.skill_stats.get('wand_finisher_shots', 0), 0)
+                self.assertNotIn(wand_key, keys_pressed)
+                self.assertGreaterEqual(res.skill_stats.get('frostbolt_started', 0), 1)
+                self.assertEqual(keys_pressed[0], fb_key)
+                self.assertEqual(keys_pressed[1], bolt_key)
+
+        # Subcase C: Target heals above wand range DURING residual GCD wait inside try_wand_finish!
+        now_c = [10.0]
+        taps_c = []
+        reads_c = [0]
+
+        def read_c():
+            reads_c[0] += 1
+            # GCD clears on read #1 while mob heals from 100 HP -> 550 HP!
+            return _base_state(
+                level=37, health=1500, max_health=1500,
+                target_health=550, target_max_health=1400, gcd_remaining_ms=0,
+            )
+
+        res_c = try_wand_finish(
+            _base_state(
+                level=37, health=1500, max_health=1500,
+                target_health=100, target_max_health=1400, gcd_remaining_ms=40,
+            ),
+            self._scheme_b_wand_cfg(),
+            tap_key_fn=lambda k: taps_c.append(k),
+            read_fn=read_c,
+            sleep_fn=lambda dt: now_c.__setitem__(0, now_c[0] + dt),
+            clock_fn=lambda: now_c[0],
+            fire_blast_ready=False,
+            attacker_count=1,
+            observed_wand_dmg=70.0,
+        )
+        self.assertFalse(res_c['used'])
+        self.assertEqual(res_c['shots'], 0)
+        self.assertEqual(res_c['reason'], 'target_hp_pct_too_high')
+        self.assertEqual(taps_c, [])
+
+
 if __name__ == '__main__':
     unittest.main()

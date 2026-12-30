@@ -200,6 +200,8 @@ class CombatKiteConfig:
     melee_pushback_nova_sidestep_enabled: bool = True
     melee_pushback_min_target_hp_pct: int = 35
     melee_pushback_sidestep_s: float = 0.78
+    fire_blast_weave_enabled: bool = False
+    fire_blast_shatter_combo_enabled: bool = True
 
     def __post_init__(self):
         self.max_adds_to_fight = _clamp_int(self.max_adds_to_fight, 1, 5, 'max_adds_to_fight')
@@ -269,6 +271,8 @@ class CombatKiteConfig:
         self.melee_pushback_sidestep_s = _clamp_float(
             self.melee_pushback_sidestep_s, 0.1, 3.0, 'melee_pushback_sidestep_s'
         )
+        self.fire_blast_weave_enabled = bool(self.fire_blast_weave_enabled)
+        self.fire_blast_shatter_combo_enabled = bool(self.fire_blast_shatter_combo_enabled)
 
     def effective_ambush_level_delta(self) -> int:
         """Level delta ceiling for ambush/blocking counterattack (falls back to `max_target_level_delta`)."""
@@ -490,3 +494,12 @@ class BotPolicyConfig:
         new_retreat = replace(self.retreat, **_filter_known(RetreatPolicyConfig, retreat)) if retreat else replace(self.retreat)
         new_patrol = replace(self.patrol, **_filter_known(PatrolPolicyConfig, patrol)) if patrol else replace(self.patrol)
         return BotPolicyConfig(rest=new_rest, combat=new_combat, retreat=new_retreat, patrol=new_patrol)
+
+
+from .rotation_composer import (  # noqa: E402
+    DEFAULT_LEVEL_TIER_PRESETS,
+    deep_merge_dicts,
+    load_base_rotation_profile,
+    resolve_combat_rotation_config,
+    select_level_tier,
+)

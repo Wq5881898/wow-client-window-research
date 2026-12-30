@@ -264,6 +264,58 @@ ITEM_FLAG_CONSUMABLE = 1 << 2
 ITEM_FLAG_LOCKED = 1 << 3
 ITEM_FLAG_READABLE = 1 << 4
 ITEM_FLAG_EQUIPPED = 1 << 5
+ITEM_FLAG_LOOTABLE = 1 << 6
+ITEM_FLAG_LOCKBOX = 1 << 7
+
+# Verified 1-60 (and WotLK) unlocked right-click loot containers (sell_val == 0)
+# that are always safe to open when out-of-combat with >=1 free bag slot.
+# Used as a fallback alongside the live `ITEM_FLAG_LOOTABLE` bit from
+# `GetContainerItemInfo(b, s)` 6th return (`lootable`).
+DEFAULT_OPENABLE_CONTAINER_IDS = frozenset({
+    20768,  # Oozing Bag
+    20767,  # Scum Covered Bag
+    20766,  # Slimy Bag
+    5523,   # Small Barnacled Clam
+    5524,   # Thick-shelled Clam
+    7973,   # Big-mouth Clam
+    24476,  # Jaggal Clam
+    36781,  # Darkwater Clam
+})
+
+# Explicit deny-list of lockboxes / pickpocket junkboxes requiring Rogue Lockpicking.
+# Combined with the read-only tooltip `ITEM_FLAG_LOCKBOX` bit so locked boxes are
+# never right-clicked by the container opener.
+LOCKED_LOCKBOX_ITEM_IDS = frozenset({
+    4632,   # Ornate Bronze Lockbox
+    4633,   # Heavy Bronze Lockbox
+    4634,   # Iron Lockbox
+    4636,   # Strong Iron Lockbox
+    4637,   # Steel Lockbox
+    4638,   # Reinforced Steel Lockbox
+    5758,   # Mithril Lockbox
+    5759,   # Thorium Lockbox
+    5760,   # Eternium Lockbox
+    16882,  # Battered Junkbox
+    16883,  # Worn Junkbox
+    16884,  # Sturdy Junkbox
+    16885,  # Heavy Junkbox
+    29569,  # Strong Junkbox
+    31952,  # Khorium Lockbox
+    43575,  # Reinforced Junkbox
+    43622,  # Froststeel Lockbox
+    43624,  # Titanium Lockbox
+    45986,  # Tiny Titanium Lockbox
+})
+
+# Standard WotLK 3.3.5a LootFrame top-left UIParent button centers (used when
+# Auto-Loot is disabled or inverted and LootFrame opens after right-clicking a container).
+UIPARENT_LOOT_BUTTONS = (
+    (43, 188),
+    (43, 229),
+    (43, 270),
+    (43, 311),
+)
+UIPARENT_LOOT_CLOSE = (168, 121)
 
 # Read-only top-center micro-strip protocol (Cyan-Yellow-Red header + Cyan trailer,
 # distinct from WowProbeLive's RGB + Magenta strip at bottom-left y=664..672).
@@ -378,6 +430,7 @@ def send_chat_command(runtime, text, *, wait_after_s=0.35, chunk_size=10, active
 
 
 def click_named_button(runtime, target_xy, button_name, *, button='left',
+                       shift=False,
                        coord_space='uiparent', budget=5.0, max_steps=38,
                        tolerance=3.5, inspect=False, state_guard=None,
                        allow_ghost=False):
@@ -390,11 +443,20 @@ def click_named_button(runtime, target_xy, button_name, *, button='left',
         raw_xy = (float(target_xy[0]), float(target_xy[1]))
     else:
         raw_xy = screen_to_raw_ui(*target_xy)
+
+    def _do_click():
+        if shift:
+            try:
+                return runtime.click_mouse(button, shift=True, hold_s=0.05)
+            except TypeError:
+                return runtime.click_mouse(button, hold_s=0.05)
+        return runtime.click_mouse(button, hold_s=0.05)
+
     res = aim_and_click(
         raw_xy,
         read=lambda: _read_advancing(runtime),
         move_rel=runtime.move_mouse_rel,
-        click=lambda: runtime.click_mouse(button, hold_s=0.05),
+        click=_do_click,
         active=_active_ui(runtime),
         focus_check=lambda s: (s.get('mouse_focus_hash') == expected_hash and not s['combat']
                                and (allow_ghost or not s['dead']) and (state_guard is None or state_guard(s))),
@@ -3884,6 +3946,8 @@ class ReadOnlyLuaMerchantScanner:
                     locked=bool(flags & ITEM_FLAG_LOCKED),
                     readable=bool(flags & ITEM_FLAG_READABLE),
                     is_equipped=bool(flags & ITEM_FLAG_EQUIPPED),
+                    is_lootable=bool(flags & ITEM_FLAG_LOOTABLE),
+                    is_lockbox=bool(flags & ITEM_FLAG_LOCKBOX),
                 ))
             if next_slot == 0 or next_slot <= expected_start:
                 break
@@ -3961,6 +4025,8 @@ class ReadOnlyLuaMerchantScanner:
                     locked=bool(flags & ITEM_FLAG_LOCKED),
                     readable=bool(flags & ITEM_FLAG_READABLE),
                     is_equipped=bool(flags & ITEM_FLAG_EQUIPPED),
+                    is_lootable=bool(flags & ITEM_FLAG_LOOTABLE),
+                    is_lockbox=bool(flags & ITEM_FLAG_LOCKBOX),
                 ))
             if next_slot == 0 or next_slot <= start_slot:
                 break
@@ -4266,6 +4332,692 @@ def _wait_sale_confirmation(runtime, pre_money, pre_bags, *, timeout_s=1.6):
     return latest, 'no_delta'
 
 
+def is_openable_loot_container(
+    item,
+    *,
+    protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
+    openable_container_ids=DEFAULT_OPENABLE_CONTAINER_IDS,
+    locked_box_ids=LOCKED_LOCKBOX_ITEM_IDS,
+):
+    """Strict safety-gated classifier for unlocked right-click loot containers (bags/clams).
+
+    Uses two complementary positive signals:
+      1. Live probe `ITEM_FLAG_LOOTABLE` (`is_lootable` / `lootable`) from WoW 3.3.5a
+         `GetContainerItemInfo(b, s)` 6th return (priority).
+      2. Verified unlocked 1-60/WotLK fallback ID table (`DEFAULT_OPENABLE_CONTAINER_IDS`,
+         covering Oozing Bag 20768, Slimy/Scum Covered Bag 20766/20767, clams 5523/5524/
+         7973/24476/36781).
+
+    Hard-blocks (zero false positives):
+      - Locked lockboxes / pickpocket junkboxes (`LOCKED_LOCKBOX_ITEM_IDS` or `ITEM_FLAG_LOCKBOX`
+        from read-only tooltip `LOCKED` / `Lockpicking` scan)
+      - Hearthstone (6948), Mana Gems, Conjured Water/Food (`protected_item_ids` / `is_conjured`)
+      - Quest items (`is_quest` / `ITEM_FLAG_QUEST`), even if `lootable` is set
+      - Consumables (`is_consumable` / `ITEM_FLAG_CONSUMABLE`)
+      - Readable scrolls/books (`readable` / `ITEM_FLAG_READABLE`)
+      - Transiently locked slots (`locked` / `ITEM_FLAG_LOCKED`)
+      - Equipped or equippable gear/bags (`is_equipped` / `ITEM_FLAG_EQUIPPED` / `is_equippable` / `equip_loc`)
+      - Epic/Legendary items (`quality >= 4`)
+    """
+    if not isinstance(item, dict):
+        return False, 'invalid_item_record'
+    bag = item.get('bag')
+    slot = item.get('slot')
+    if bag not in (0, 1, 2, 3, 4) or not isinstance(slot, int) or slot < 1:
+        return False, 'invalid_bag_slot'
+
+    count = int(item.get('count', 1) if item.get('count') is not None else 1)
+    if count < 1:
+        return False, 'empty_stack'
+
+    item_id = int(item.get('item_id', 0) or 0)
+    if item_id <= 0:
+        return False, 'invalid_item_id'
+
+    if item_id in protected_item_ids:
+        return False, 'protected_item_id'
+
+    flags = int(item.get('flags', 0) or 0)
+    if item_id in locked_box_ids or item.get('is_lockbox') or (flags & ITEM_FLAG_LOCKBOX):
+        return False, 'locked_lockbox'
+
+    if item.get('is_equipped') or (flags & ITEM_FLAG_EQUIPPED):
+        return False, 'equipped_item'
+
+    if item.get('is_equippable') or bool(item.get('equip_loc')):
+        return False, 'equippable_item'
+
+    if item.get('is_quest') or (flags & ITEM_FLAG_QUEST):
+        return False, 'quest_item'
+
+    if item.get('is_conjured'):
+        return False, 'conjured_item'
+
+    if item.get('is_consumable') or (flags & ITEM_FLAG_CONSUMABLE):
+        return False, 'consumable_item'
+
+    if item.get('locked') or (flags & ITEM_FLAG_LOCKED):
+        return False, 'locked_item'
+
+    if item.get('readable') or (flags & ITEM_FLAG_READABLE):
+        return False, 'readable_item'
+
+    quality = item.get('quality')
+    if isinstance(quality, int) and not isinstance(quality, bool) and quality >= 4:
+        return False, 'epic_or_higher_protected'
+
+    has_lootable_flag = bool(
+        item.get('is_lootable') or item.get('lootable') or (flags & ITEM_FLAG_LOOTABLE)
+    )
+    in_known_ids = item_id in openable_container_ids
+    if has_lootable_flag and in_known_ids:
+        return True, 'probe_lootable_and_known_id'
+    if has_lootable_flag:
+        return True, 'probe_lootable_flag'
+    if in_known_ids:
+        return True, 'known_openable_container_id'
+    return False, 'not_openable_container'
+
+
+def _loot_open_loot_frame(runtime, *, budget=4.0, max_slots=4):
+    """Drain an open `LootFrame` zero-chat by clicking `LootButton1..4` gated by `mouse_focus_hash`.
+
+    Handles both default top-left `LootFrame` positioning (`UIPARENT_LOOT_BUTTONS`) and
+    "Open Loot Window at Mouse" positioning (relative to current `ui_cursor_x/y`).
+    If items remain (e.g. bags filled mid-loot), attempts to close `LootCloseButton`.
+    """
+    deadline = runtime.clock() + float(budget)
+    looted_clicks = 0
+    closed_by_btn = False
+    state = _read_advancing(runtime)
+    if state.get('dead') or state.get('combat'):
+        return dict(
+            looted_clicks=0,
+            closed=False,
+            loot_shown_after=bool(state.get('loot_shown')),
+            combat_or_dead=True,
+            closed_by_btn=False,
+        )
+
+    for _pass in range(2):
+        if not state.get('loot_shown'):
+            break
+        clicked_this_pass = False
+        for slot_idx in range(1, max(1, int(max_slots)) + 1):
+            if not runtime.running or runtime.clock() >= deadline:
+                break
+            state = _read_advancing(runtime)
+            if state.get('dead') or state.get('combat'):
+                return dict(
+                    looted_clicks=looted_clicks,
+                    closed=False,
+                    loot_shown_after=bool(state.get('loot_shown')),
+                    combat_or_dead=True,
+                    closed_by_btn=closed_by_btn,
+                )
+            if not state.get('loot_shown'):
+                break
+            btn_name = f'LootButton{slot_idx}'
+            candidates = [('uiparent', UIPARENT_LOOT_BUTTONS[min(slot_idx - 1, len(UIPARENT_LOOT_BUTTONS) - 1)])]
+            cur_x = state.get('ui_cursor_x')
+            cur_y = state.get('ui_cursor_y')
+            if isinstance(cur_x, (int, float)) and isinstance(cur_y, (int, float)):
+                # "Open Loot Window at Mouse" places LootButton1 near the cursor center.
+                dy = (slot_idx - 1) * 41.0
+                candidates.append(('raw', (float(cur_x), float(cur_y) - dy)))
+            hit = False
+            for cspace, pt in candidates:
+                rem = deadline - runtime.clock()
+                if rem <= 0.25:
+                    break
+                res = click_named_button(
+                    runtime,
+                    pt,
+                    btn_name,
+                    button='left',
+                    coord_space=cspace,
+                    budget=min(1.2, rem),
+                    tolerance=6.0,
+                )
+                if res.get('state') and (res['state'].get('dead') or res['state'].get('combat')):
+                    return dict(
+                        looted_clicks=looted_clicks,
+                        closed=False,
+                        loot_shown_after=bool(res['state'].get('loot_shown')),
+                        combat_or_dead=True,
+                        closed_by_btn=closed_by_btn,
+                    )
+                if res.get('ok'):
+                    looted_clicks += 1
+                    clicked_this_pass = True
+                    hit = True
+                    runtime.sleep(0.18)
+                    state = _read_advancing(runtime)
+                    break
+            if not hit and slot_idx == 1:
+                break
+        if not clicked_this_pass:
+            break
+
+    state = _read_advancing(runtime)
+    if state.get('loot_shown') and not state.get('dead') and not state.get('combat') and runtime.clock() < deadline:
+        close_res = click_named_button(
+            runtime,
+            UIPARENT_LOOT_CLOSE,
+            'LootCloseButton',
+            button='left',
+            coord_space='uiparent',
+            budget=min(1.5, max(0.3, deadline - runtime.clock())),
+            tolerance=6.0,
+        )
+        if close_res.get('ok'):
+            closed_by_btn = True
+            runtime.sleep(0.18)
+            state = _read_advancing(runtime)
+
+    still_shown = bool(state.get('loot_shown'))
+    return dict(
+        looted_clicks=looted_clicks,
+        closed=not still_shown,
+        loot_shown_after=still_shown,
+        combat_or_dead=bool(state.get('dead') or state.get('combat')),
+        closed_by_btn=closed_by_btn,
+    )
+
+
+def open_bag_loot_containers(
+    runtime,
+    *,
+    scanner=None,
+    scanner_mode='builtin_addon',
+    auto_loot=False,
+    max_open_containers=32,
+    max_slot_retries=2,
+    min_free_slots=1,
+    budget_s=45.0,
+    open_confirm_s=0.45,
+    protected_item_ids=DEFAULT_PROTECTED_ITEM_IDS,
+    openable_container_ids=DEFAULT_OPENABLE_CONTAINER_IDS,
+    locked_box_ids=LOCKED_LOCKBOX_ITEM_IDS,
+    close_bags_after=True,
+    teardown_scanner=True,
+):
+    """Zero-chat auto-opener for unlocked loot bags/clams in bags 0..4 BEFORE merchant interaction.
+
+    Invariants:
+      - MUST only run while `MerchantFrame` is closed (otherwise right-clicking an item
+        attempts to sell it to the merchant instead of opening it).
+      - Requires OOC, alive, no game menu, and at least `min_free_slots` free bag slots.
+      - Uses `Shift+Right-Click` (or plain `Right-Click` when `auto_loot=True`), draining
+        `LootFrame` via `LootButton1..4` if it opens and auto-flipping shift polarity once
+        so subsequent containers loot in 1 click regardless of client Auto-Loot CVar.
+      - Verifies every opened container by re-scanning the bag slot (slot cleared, item_id
+        changed, or stack count decremented) with bounded retries & cap (`max_open_containers`).
+    """
+    started = runtime.clock()
+    deadline = started + float(budget_s)
+    max_open = max(0, int(max_open_containers))
+    rec = dict(
+        result='init',
+        enabled=(max_open > 0),
+        status='init',
+        stop_reason=None,
+        containers_opened=[],
+        container_open_attempts=0,
+        container_open_skipped=[],
+        free_slots_before=None,
+        bag_items_before_open=0,
+        bag_items_after_open=0,
+        money_before_open=0,
+        money_after_open=0,
+        elapsed_s=0.0,
+    )
+    if max_open <= 0:
+        rec['result'] = 'disabled'
+        rec['status'] = 'disabled'
+        rec['stop_reason'] = 'max_open_containers_zero'
+        return rec
+
+    state = _read_advancing(runtime)
+    if state.get('dead') or state.get('combat'):
+        rec['result'] = 'combat_or_dead'
+        rec['status'] = 'aborted'
+        rec['stop_reason'] = 'combat_or_dead'
+        rec['final'] = state
+        rec['elapsed_s'] = round(runtime.clock() - started, 2)
+        return rec
+    if state.get('game_menu'):
+        rec['result'] = 'unsafe_state'
+        rec['status'] = 'aborted'
+        rec['stop_reason'] = 'game_menu_open'
+        rec['final'] = state
+        rec['elapsed_s'] = round(runtime.clock() - started, 2)
+        return rec
+
+    rec['bag_items_before_open'] = int(state.get('bag_items', 0) or 0)
+    rec['money_before_open'] = int(state.get('money', 0) or 0)
+
+    own_scanner = scanner is None
+    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
+    toggled_bag_for_probe = False
+    bag_bar_coords = {}
+    aborted_reason = None
+    stop_reason = None
+
+    try:
+        runtime.phase('town_open_containers_scan')
+        setup_res = sc.setup()
+        if not setup_res.get('ok') and scanner_mode in ('builtin_addon', 'auto'):
+            # WowProbeTown.lua emits strip while any bag is open; tap 'B' (VK_B) zero-chat.
+            _tap_key_unoccluded(runtime, VK_B)
+            toggled_bag_for_probe = True
+            runtime.sleep(0.45)
+            setup_res = sc.setup()
+        if not setup_res.get('ok'):
+            rec['result'] = 'scanner_' + setup_res.get('reason', 'setup_failed')
+            rec['status'] = 'scanner_unavailable'
+            rec['stop_reason'] = 'scanner_unavailable'
+            rec['final'] = _read_advancing(runtime)
+            rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            return rec
+
+        mstatus = sc.read_merchant_status()
+        if mstatus.get('merchant_shown'):
+            rec['result'] = 'skipped_merchant_open'
+            rec['status'] = 'skipped_merchant_open'
+            rec['stop_reason'] = 'merchant_already_open'
+            rec['final'] = _read_advancing(runtime)
+            rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            return rec
+
+        bag_bar_coords = sc.read_bag_bar_coords() or {}
+        bag_slots = mstatus.get('bag_slots', [16, 0, 0, 0, 0]) or [16, 0, 0, 0, 0]
+        total_slots = sum(max(0, int(n or 0)) for n in bag_slots[:5])
+
+        bags_with_containers = []
+        eligible_survey = []
+        scanned_used = 0
+        for bag_idx in range(5):
+            if bag_idx >= len(bag_slots) or int(bag_slots[bag_idx] or 0) <= 0:
+                continue
+            if runtime.clock() >= deadline:
+                stop_reason = 'budget_exhausted'
+                break
+            scan = sc.scan_bag(bag_idx)
+            bag_items_list = scan.get('items', ()) or ()
+            bag_non_empty = int(scan.get('total_non_empty', len(bag_items_list)) or 0)
+            scanned_used += max(bag_non_empty, len(bag_items_list))
+            eligible_in_bag = []
+            for item in bag_items_list:
+                ok, reason = is_openable_loot_container(
+                    item,
+                    protected_item_ids=protected_item_ids,
+                    openable_container_ids=openable_container_ids,
+                    locked_box_ids=locked_box_ids,
+                )
+                if ok:
+                    eligible_in_bag.append((item, reason))
+                    eligible_survey.append((bag_idx, item, reason))
+                elif reason == 'locked_lockbox':
+                    rec['container_open_skipped'].append(dict(
+                        bag=bag_idx,
+                        slot=item.get('slot'),
+                        item_id=item.get('item_id'),
+                        quality=item.get('quality'),
+                        count=item.get('count'),
+                        reason='locked_lockbox',
+                    ))
+            if eligible_in_bag:
+                bags_with_containers.append(bag_idx)
+
+        cur_st = _read_advancing(runtime)
+        if cur_st.get('dead') or cur_st.get('combat'):
+            aborted_reason = 'combat_or_dead'
+        else:
+            used_now = max(int(cur_st.get('bag_items', 0) or 0), scanned_used)
+            free_slots_before = max(0, total_slots - used_now) if total_slots > 0 else 0
+            rec['free_slots_before'] = free_slots_before
+            if not bags_with_containers:
+                stop_reason = stop_reason or 'no_containers_found'
+            elif free_slots_before < int(min_free_slots):
+                stop_reason = 'no_free_bag_slots'
+                for b_idx, it, _match_reason in eligible_survey:
+                    rec['container_open_skipped'].append(dict(
+                        bag=b_idx,
+                        slot=it.get('slot'),
+                        item_id=it.get('item_id'),
+                        quality=it.get('quality'),
+                        count=it.get('count'),
+                        reason='no_free_bag_slots',
+                    ))
+
+        if aborted_reason is None and stop_reason is None and bags_with_containers:
+            runtime.phase('town_open_containers')
+            open_mask = int(mstatus.get('open_bags_mask', 0) or 0)
+            bags_with_containers.sort(key=lambda b: (0 if (open_mask & (1 << b)) else 1, b))
+
+            effective_shift = not bool(auto_loot)
+            shift_flipped = False
+            failed_slots = set()
+            consecutive_failures = 0
+            max_consecutive_failures = 3
+
+            for bag_idx in bags_with_containers:
+                if aborted_reason is not None or stop_reason is not None:
+                    break
+                if not runtime.running:
+                    aborted_reason = 'interrupted'
+                    break
+                if runtime.clock() >= deadline:
+                    stop_reason = 'budget_exhausted'
+                    break
+                if len(rec['containers_opened']) >= max_open:
+                    stop_reason = 'max_open_containers_reached'
+                    break
+
+                cur_status = sc.read_merchant_status()
+                if cur_status.get('merchant_shown'):
+                    stop_reason = 'merchant_opened_mid_pass'
+                    break
+
+                cur_open = int(cur_status.get('open_bags_mask', 0) or 0)
+                closed_any = False
+                for other_b in range(5):
+                    if other_b != bag_idx and (cur_open & (1 << other_b)):
+                        if bag_bar_coords.get(other_b) and bag_bar_coords[other_b] != (0, 0):
+                            _toggle_bag_via_bar(
+                                runtime,
+                                other_b,
+                                bag_bar_coords,
+                                budget=min(4.0, max(0.5, deadline - runtime.clock())),
+                            )
+                            closed_any = True
+                if closed_any:
+                    cur_status = sc.read_merchant_status()
+                    cur_open = int(cur_status.get('open_bags_mask', 0) or 0)
+
+                opened_here = False
+                if not (cur_open & (1 << bag_idx)):
+                    if bag_bar_coords.get(bag_idx) and bag_bar_coords[bag_idx] != (0, 0):
+                        open_res = _toggle_bag_via_bar(
+                            runtime,
+                            bag_idx,
+                            bag_bar_coords,
+                            budget=min(4.5, max(0.5, deadline - runtime.clock())),
+                        )
+                    elif bag_idx == 0:
+                        _tap_key_unoccluded(runtime, VK_B)
+                        runtime.sleep(0.28)
+                        open_res = dict(ok=True, reason='vk_b_open')
+                    else:
+                        open_res = dict(ok=False, reason='bag_bar_coord_unavailable')
+                    if not open_res.get('ok'):
+                        rec['container_open_skipped'].append(dict(
+                            bag=bag_idx,
+                            slot=None,
+                            item_id=0,
+                            reason='bag_open_' + open_res.get('reason', 'failed'),
+                        ))
+                        continue
+                    opened_here = True
+
+                bag_scan = sc.scan_bag(bag_idx)
+                frame_idx = int(bag_scan.get('frame_idx', 0) or 0)
+                close_xy = bag_scan.get('close_xy', (0, 0))
+                if not frame_idx:
+                    rec['container_open_skipped'].append(dict(
+                        bag=bag_idx,
+                        slot=None,
+                        item_id=0,
+                        reason='bag_frame_not_visible',
+                    ))
+                    continue
+
+                while runtime.running and aborted_reason is None and stop_reason is None:
+                    if runtime.clock() >= deadline:
+                        stop_reason = 'budget_exhausted'
+                        break
+                    if len(rec['containers_opened']) >= max_open:
+                        stop_reason = 'max_open_containers_reached'
+                        break
+                    if consecutive_failures >= max_consecutive_failures:
+                        stop_reason = 'consecutive_open_failures'
+                        break
+
+                    target_item = None
+                    match_reason = None
+                    for cand in (bag_scan.get('items', ()) or ()):
+                        c_slot = cand.get('slot')
+                        if (bag_idx, c_slot) in failed_slots:
+                            continue
+                        ok, reason = is_openable_loot_container(
+                            cand,
+                            protected_item_ids=protected_item_ids,
+                            openable_container_ids=openable_container_ids,
+                            locked_box_ids=locked_box_ids,
+                        )
+                        if ok:
+                            target_item = cand
+                            match_reason = reason
+                            break
+                    if target_item is None:
+                        break
+
+                    pre_st = _read_advancing(runtime)
+                    if pre_st.get('dead') or pre_st.get('combat'):
+                        aborted_reason = 'combat_or_dead'
+                        break
+                    if total_slots > 0:
+                        cur_free = total_slots - int(pre_st.get('bag_items', 0) or 0)
+                        if cur_free < int(min_free_slots):
+                            stop_reason = 'no_free_bag_slots'
+                            rec['container_open_skipped'].append(dict(
+                                bag=bag_idx,
+                                slot=target_item.get('slot'),
+                                item_id=target_item.get('item_id'),
+                                quality=target_item.get('quality'),
+                                count=target_item.get('count'),
+                                reason='no_free_bag_slots',
+                            ))
+                            break
+
+                    raw_xy = (target_item.get('raw_x', 0), target_item.get('raw_y', 0))
+                    item_idx = int(target_item.get('item_idx', 0) or 0)
+                    slot_num = target_item.get('slot')
+                    old_item_id = int(target_item.get('item_id', 0) or 0)
+                    old_count = int(target_item.get('count', 1) or 1)
+                    if not item_idx or (raw_xy[0] == 0 and raw_xy[1] == 0):
+                        failed_slots.add((bag_idx, slot_num))
+                        rec['container_open_skipped'].append(dict(
+                            bag=bag_idx,
+                            slot=slot_num,
+                            item_id=old_item_id,
+                            reason='slot_coord_unavailable',
+                        ))
+                        continue
+
+                    btn_name = f'ContainerFrame{frame_idx}Item{item_idx}'
+                    opened_entry = None
+                    last_fail_reason = 'slot_unchanged_after_click'
+
+                    for attempt in range(1, max(1, int(max_slot_retries)) + 1):
+                        rem = deadline - runtime.clock()
+                        if rem <= 0.4:
+                            stop_reason = 'budget_exhausted'
+                            break
+                        atk_st = _read_advancing(runtime)
+                        if atk_st.get('dead') or atk_st.get('combat'):
+                            aborted_reason = 'combat_or_dead'
+                            break
+
+                        rec['container_open_attempts'] += 1
+                        used_shift = effective_shift
+                        click_res = click_named_button(
+                            runtime,
+                            raw_xy,
+                            btn_name,
+                            button='right',
+                            shift=used_shift,
+                            coord_space='raw',
+                            budget=min(4.5, rem),
+                            tolerance=5.0,
+                        )
+                        if not click_res['ok']:
+                            last_fail_reason = 'click_' + click_res['reason']
+                            if click_res.get('state') and (
+                                click_res['state'].get('dead') or click_res['state'].get('combat')
+                            ):
+                                aborted_reason = 'combat_or_dead'
+                                break
+                            continue
+
+                        loot_frame_used = False
+                        confirm_end = min(deadline, runtime.clock() + float(open_confirm_s))
+                        while runtime.running and runtime.clock() < confirm_end:
+                            runtime.sleep(0.08)
+                            post_st = _read_advancing(runtime)
+                            if post_st.get('dead') or post_st.get('combat'):
+                                aborted_reason = 'combat_or_dead'
+                                break
+                            if post_st.get('loot_shown'):
+                                loot_frame_used = True
+                                loot_res = _loot_open_loot_frame(
+                                    runtime,
+                                    budget=min(4.0, max(0.5, deadline - runtime.clock())),
+                                )
+                                if loot_res.get('combat_or_dead'):
+                                    aborted_reason = 'combat_or_dead'
+                                    break
+                                if loot_res.get('closed') and not shift_flipped:
+                                    effective_shift = not effective_shift
+                                    shift_flipped = True
+                                if loot_res.get('loot_shown_after'):
+                                    stop_reason = 'loot_frame_stuck_or_bags_full'
+                                    last_fail_reason = 'loot_frame_not_emptied'
+                                break
+                        if aborted_reason is not None:
+                            break
+
+                        verify_scan = sc.scan_bag(bag_idx)
+                        bag_scan = verify_scan
+                        frame_idx = int(bag_scan.get('frame_idx', frame_idx) or frame_idx)
+                        close_xy = bag_scan.get('close_xy', close_xy)
+                        after_item = next(
+                            (it for it in (verify_scan.get('items', ()) or ()) if it.get('slot') == slot_num),
+                            None,
+                        )
+                        new_item_id = int(after_item.get('item_id', 0) or 0) if after_item is not None else 0
+                        new_count = int(after_item.get('count', 0) or 0) if after_item is not None else 0
+                        opened_ok = (
+                            (after_item is None)
+                            or (new_item_id != old_item_id)
+                            or (new_count < old_count)
+                        )
+                        if opened_ok:
+                            opened_entry = dict(
+                                bag=bag_idx,
+                                slot=slot_num,
+                                item_id=old_item_id,
+                                quality=target_item.get('quality'),
+                                count_before=old_count,
+                                count_after=(new_count if new_item_id == old_item_id else 0),
+                                match_reason=match_reason,
+                                button_name=btn_name,
+                                shift_used=used_shift,
+                                loot_frame_used=loot_frame_used,
+                                attempts=attempt,
+                            )
+                            rec['containers_opened'].append(opened_entry)
+                            consecutive_failures = 0
+                            break
+
+                        if stop_reason is not None:
+                            break
+                        chk_ms = sc.read_merchant_status()
+                        if chk_ms.get('merchant_shown'):
+                            stop_reason = 'merchant_opened_mid_pass'
+                            last_fail_reason = 'merchant_opened_mid_pass'
+                            break
+
+                    if aborted_reason is not None:
+                        break
+                    if opened_entry is None:
+                        failed_slots.add((bag_idx, slot_num))
+                        rec['container_open_skipped'].append(dict(
+                            bag=bag_idx,
+                            slot=slot_num,
+                            item_id=old_item_id,
+                            button_name=btn_name,
+                            reason=last_fail_reason,
+                        ))
+                        consecutive_failures += 1
+
+                if aborted_reason not in ('combat_or_dead', 'interrupted') and (
+                    opened_here or len(bags_with_containers) > 1 or close_bags_after
+                ):
+                    if runtime.clock() < deadline and frame_idx:
+                        _close_bag_frame(
+                            runtime,
+                            bag_idx,
+                            frame_idx,
+                            close_xy,
+                            bag_bar_coords,
+                            budget=min(4.0, max(0.5, deadline - runtime.clock())),
+                        )
+
+    except Exception as exc:
+        stop_reason = f'container_open_error:{exc}'
+    finally:
+        if close_bags_after and aborted_reason not in ('combat_or_dead', 'interrupted'):
+            try:
+                if toggled_bag_for_probe or getattr(sc, '_installed', False):
+                    ms_end = sc.read_merchant_status()
+                    rem_mask = int(ms_end.get('open_bags_mask', 0) or 0)
+                    if rem_mask != 0 and not ms_end.get('merchant_shown'):
+                        for b in range(5):
+                            if rem_mask & (1 << b):
+                                if bag_bar_coords.get(b) and bag_bar_coords[b] != (0, 0):
+                                    _toggle_bag_via_bar(runtime, b, bag_bar_coords, budget=2.5)
+                                elif b == 0:
+                                    _tap_key_unoccluded(runtime, VK_B)
+                                    runtime.sleep(0.20)
+            except Exception:
+                pass
+        if own_scanner and teardown_scanner:
+            sc.teardown()
+
+    try:
+        end_st = _read_advancing(runtime)
+    except (RuntimeError, ValueError):
+        end_st = getattr(runtime, 'latest', None) or {}
+    rec['bag_items_after_open'] = int(end_st.get('bag_items', rec['bag_items_before_open']) or 0)
+    rec['money_after_open'] = int(end_st.get('money', rec['money_before_open']) or 0)
+    rec['final'] = end_st
+    rec['elapsed_s'] = round(runtime.clock() - started, 2)
+
+    if aborted_reason in ('combat_or_dead', 'interrupted'):
+        rec['result'] = aborted_reason
+        rec['status'] = 'aborted'
+        rec['stop_reason'] = aborted_reason
+    elif rec['containers_opened']:
+        rec['result'] = 'opened_containers' if stop_reason is None else 'partial_' + stop_reason
+        rec['status'] = 'opened' if stop_reason is None else 'partial'
+        rec['stop_reason'] = stop_reason
+    elif stop_reason == 'no_free_bag_slots':
+        rec['result'] = 'skipped_no_free_slots'
+        rec['status'] = 'skipped'
+        rec['stop_reason'] = stop_reason
+    elif stop_reason == 'no_containers_found':
+        rec['result'] = 'no_containers_found'
+        rec['status'] = 'none_found'
+        rec['stop_reason'] = None
+    else:
+        rec['result'] = stop_reason or 'no_containers_opened'
+        rec['status'] = 'stopped'
+        rec['stop_reason'] = stop_reason
+    return rec
+
+
 def vendor_sell_junk(
     runtime,
     *,
@@ -4285,11 +5037,17 @@ def vendor_sell_junk(
     sell_profile=None,
     scanner=None,
     scanner_mode='builtin_addon',
+    open_containers=True,
+    max_open_containers=32,
+    auto_loot=False,
     lease_type=TimedKey,
 ):
     """Sell Poor (quality == 0) junk items at a WotLK 3.3.5a merchant, then repair & audit.
 
     WotLK 3.3.5a has no native `MerchantSellAllJunkButton`, so selling proceeds by:
+      0. Before opening the merchant (when `open_containers=True` and `not already_open`),
+         auto-opening unlocked loot bags/clams (e.g. Oozing Bag 20768, clams 5523/5524/7973/
+         24476) while `MerchantFrame` is closed so their loot is sold in this same pass.
       1. Opening the verified merchant window (unless `already_open=True`).
       2. Scanning bags 0..4 via read-only Lua (`GetItemInfo`, `GetContainerItemQuestInfo`,
          hidden read-only tooltip Soulbound/Quest/Conjured check) — never guessing by color.
@@ -4315,6 +5073,10 @@ def vendor_sell_junk(
                 else ('conservative' if int(max_quality) <= 0 else f'max_quality_{int(max_quality)}')
             )
         ),
+        containers_opened=[],
+        container_open_attempts=0,
+        container_open_skipped=[],
+        container_open_summary=None,
         interact=None,
         merchant_status=None,
         money_before=0,
@@ -4342,6 +5104,68 @@ def vendor_sell_junk(
         rec['elapsed_s'] = round(runtime.clock() - started, 2)
         return rec
 
+    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
+
+    # Pre-merchant container-opening pass: MUST happen while MerchantFrame is closed
+    # (otherwise right-clicking a bag/clam tries to sell it to the merchant instead of opening).
+    if not open_containers:
+        rec['container_open_summary'] = dict(
+            enabled=False,
+            status='disabled',
+            opened_count=0,
+            attempts=0,
+            skipped_count=0,
+            stop_reason='disabled',
+        )
+    elif already_open:
+        rec['container_open_summary'] = dict(
+            enabled=True,
+            status='skipped_merchant_open',
+            opened_count=0,
+            attempts=0,
+            skipped_count=0,
+            stop_reason='merchant_already_open',
+        )
+    else:
+        open_budget = min(45.0, max(5.0, (deadline - runtime.clock()) * 0.45))
+        open_res = open_bag_loot_containers(
+            runtime,
+            scanner=sc,
+            scanner_mode=scanner_mode,
+            auto_loot=auto_loot,
+            max_open_containers=max_open_containers,
+            max_slot_retries=max_slot_retries,
+            budget_s=open_budget,
+            protected_item_ids=protected_item_ids,
+            close_bags_after=True,
+            teardown_scanner=False,
+        )
+        rec['containers_opened'] = list(open_res.get('containers_opened', ()))
+        rec['container_open_attempts'] = int(open_res.get('container_open_attempts', 0) or 0)
+        rec['container_open_skipped'] = list(open_res.get('container_open_skipped', ()))
+        rec['container_open_summary'] = dict(
+            enabled=True,
+            result=open_res.get('result'),
+            status=open_res.get('status'),
+            opened_count=len(rec['containers_opened']),
+            attempts=rec['container_open_attempts'],
+            skipped_count=len(rec['container_open_skipped']),
+            stop_reason=open_res.get('stop_reason'),
+            free_slots_before=open_res.get('free_slots_before'),
+            bag_items_before_open=open_res.get('bag_items_before_open'),
+            bag_items_after_open=open_res.get('bag_items_after_open'),
+            money_before_open=open_res.get('money_before_open'),
+            money_after_open=open_res.get('money_after_open'),
+            elapsed_s=open_res.get('elapsed_s'),
+        )
+        if open_res.get('result') in ('combat_or_dead', 'interrupted'):
+            sc.teardown()
+            rec['result'] = open_res['result']
+            rec['final'] = open_res.get('final', _read_advancing(runtime))
+            rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            return rec
+        state = open_res.get('final') or _read_advancing(runtime)
+
     if not already_open:
         inter = rec['interact'] = interact_with_target_npc(
             runtime,
@@ -4351,6 +5175,7 @@ def vendor_sell_junk(
             lease_type=lease_type,
         )
         if not inter['ok']:
+            sc.teardown()
             rec['result'] = 'interact_' + inter['reason']
             rec['final'] = inter.get('state', runtime.latest)
             rec['elapsed_s'] = round(runtime.clock() - started, 2)
@@ -4361,7 +5186,6 @@ def vendor_sell_junk(
     rec['money_before'] = state.get('money', 0)
     rec['bag_items_before'] = state.get('bag_items', 0)
 
-    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
     aborted_reason = None
     toggled_bag_for_probe = False
     try:

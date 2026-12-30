@@ -2654,6 +2654,9 @@ def cmd_sell_junk(args):
                 max_sell_quality=getattr(args, 'max_sell_quality', None),
                 sell_profile=getattr(args, 'sell_profile', None),
                 scanner_mode=getattr(args, 'scanner_mode', 'builtin_addon'),
+                open_containers=not bool(getattr(args, 'no_open_containers', False)),
+                max_open_containers=int(getattr(args, 'max_open_containers', 32)),
+                auto_loot=bool(getattr(args, 'auto_loot', False)),
             )
             if walk_rec is not None:
                 rec['walk_to_vendor'] = walk_rec
@@ -3746,6 +3749,7 @@ def _build_patrol_spec(profile, *, budget=90.0, no_gain_limit=480.0,
         fire_blast_execute_hp_pct=0.25,
         fire_blast_execute_hp_abs=155 if high_zone else 0,
         fire_blast_execute_min_casts=3 if high_zone else default_bar.fire_blast_execute_min_casts,
+        fire_blast_weave_enabled=default_bar.fire_blast_weave_enabled,
         fire_blast_weave_close_casts=4 if high_zone else default_bar.fire_blast_weave_close_casts,
         fire_blast_weave_require_close=True if high_zone else default_bar.fire_blast_weave_require_close,
         prefer_frostbolt=(not fireball_rotation) if (is_crescent or is_westfall_south or high_zone or frost_rotation) else False,
@@ -4454,6 +4458,9 @@ def build_parser():
     p_sell.add_argument('--include-common', action='store_true', help='Also sell unbound non-quest non-consumable white (quality==1) items; green+ and Hearthstone stay protected')
     p_sell.add_argument('--max-sell-quality', type=int, choices=(0, 1, 2, 3), default=None, help='Explicit max quality to sell (0=grey, 1=white, 2=green, 3=unequipped replaced blue); Hearthstone/conjured/quest/consumables/equipped/epic+ always hard-protected')
     p_sell.add_argument('--sell-profile', choices=tuple(SELL_PROFILES.keys()), default=None, help='Named bag-clearing policy profile (overrides --max-sell-quality)')
+    p_sell.add_argument('--no-open-containers', action='store_true', help='Skip auto-opening lootable bags/clams before merchant interaction')
+    p_sell.add_argument('--max-open-containers', type=int, default=32, help='Upper bound on loot containers opened before selling (default: 32)')
+    p_sell.add_argument('--auto-loot', action='store_true', help='Client Auto-Loot is enabled (use plain right-click instead of Shift+right-click when opening containers)')
     p_sell.add_argument('--scanner-mode', choices=('builtin_addon', 'chat_run', 'auto'), default='builtin_addon', help='Read-only merchant/bag scanner mode (default: zero-chat builtin_addon; explicit chat_run/auto required for legacy /run)')
     p_sell.add_argument('--budget', type=float, default=300.0, help='Total time budget in seconds')
     p_sell.set_defaults(func=cmd_sell_junk)

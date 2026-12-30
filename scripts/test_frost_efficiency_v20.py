@@ -212,6 +212,7 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
 
         live_bar = load_live_action_bar_config()
         self.assertFalse(live_bar.cone_of_cold_single_target_enabled)
+        self.assertFalse(live_bar.fire_blast_weave_enabled)
         self.assertTrue(live_bar.fire_blast_weave_require_close)
 
         # Opt-in CoC must wait ~1.55s GCD before returning to loop (preventing error_3!)

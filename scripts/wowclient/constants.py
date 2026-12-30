@@ -248,6 +248,7 @@ SPELL_ICE_BARRIER = 11426
 SPELL_COLD_SNAP = 11958
 SPELL_EVOCATION = 12051   # Channeled 8s mana restore (60% max mana, 240s CD, Lv20 Mage).
 SPELL_ICY_VEINS = 12472   # Instant 0-GCD +20% spell haste for 20s (180s CD, Lv20 Frost Mage).
+SPELL_SUMMON_WATER_ELEMENTAL = 31687  # Summon Water Elemental (Lv50 Frost talent extension slot).
 
 # Probe event kinds.
 EVENT_CAST_START = 1
@@ -561,8 +562,10 @@ class ActionBarConfig:
     fire_blast_execute_hp_pct: float = 0.25
     fire_blast_execute_hp_abs: int = 0
     fire_blast_execute_min_casts: int = 2
+    fire_blast_weave_enabled: bool = False
     fire_blast_weave_close_casts: int = 0
     fire_blast_weave_require_close: bool = True
+    fire_blast_shatter_combo_enabled: bool = True
     prefer_frostbolt: bool = False
     water_key: Any = VK_9
     food_key: Any = VK_0
@@ -658,7 +661,9 @@ def load_live_action_bar_config(profile_path=None, **overrides):
         for bool_field in (
             'prefer_frostbolt',
             'cone_of_cold_single_target_enabled',
+            'fire_blast_weave_enabled',
             'fire_blast_weave_require_close',
+            'fire_blast_shatter_combo_enabled',
             'mana_gem_enabled',
             'mana_gem_emergency_only',
         ):
@@ -714,6 +719,24 @@ def load_live_wand_finisher_config(profile_path=None, **overrides):
     if not section:
         return WandFinisherConfig()
     return WandFinisherConfig.from_dict(section)
+
+
+def load_live_counterspell_config(profile_path=None, **overrides):
+    """Load `CounterspellConfig` from `action_bar_profile.json['counterspell']`."""
+    import json
+    from .counterspell import CounterspellConfig
+    path = Path(profile_path) if profile_path is not None else DEFAULT_ACTION_BAR_PROFILE_PATH
+    section = {}
+    if path.is_file():
+        data = json.loads(path.read_text(encoding='utf-8'))
+        raw = data.get('counterspell')
+        if isinstance(raw, dict):
+            section.update(raw)
+    if overrides:
+        section.update(overrides)
+    if not section:
+        return CounterspellConfig()
+    return CounterspellConfig.from_dict(section)
 
 
 _KNOWN_SPELL_BAR_FIELDS = (

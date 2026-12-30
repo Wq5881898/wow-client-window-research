@@ -1606,6 +1606,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     retreat_low_hp_pct = int(r_cfg.retreat_low_hp_pct)
     min_cast_mp = int(c_cfg.min_cast_mana)
     rot = rotation or build_combat_rotation(bar)
+    if rotation is None and combat_config is not None:
+        _fb_rot_mod = rot.get('fire_blast') if hasattr(rot, 'get') else None
+        if _fb_rot_mod is not None and hasattr(_fb_rot_mod, 'spec'):
+            if bool(c_cfg.fire_blast_weave_enabled):
+                _fb_rot_mod.spec.weave_enabled = True
+            if not bool(getattr(c_cfg, 'fire_blast_shatter_combo_enabled', True)):
+                _fb_rot_mod.spec.shatter_combo_enabled = False
     raw_multiple = multiple
     raw_attacker_count = attacker_count
 
@@ -3487,6 +3494,17 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             and not multiple(state, guid)
             and can_act(state)
         )
+        # Keep wand context synced BEFORE projectile-settle / wand evaluation so
+        # `_is_fire_blast_ready_for_wand(state)` -> `FireBlastCombatSkill.can_trigger()`
+        # sees exact 2-shot wand deferral state even on iteration 1 of a fight.
+        ctx.wand_finisher_config = _wand_cfg
+        ctx.wand_shots_used = wand_shots_used
+        ctx.observed_wand_dmg = _obs_wand_dmg
+        ctx.wand_single_mob_eligible = bool(
+            _wand_single_mob_eligible
+            and _wand_cfg is not None
+            and wand_shots_used < int(_wand_cfg.max_shots)
+        )
         # Bounded projectile-landing wait: when a Frostbolt/Fireball has just been released
         # (still in mid-air) and target_health <= est_bolt + wand_budget_hp (likely to die
         # outright or land in 2-wand-shot execute range), wait up to projectile_wait_s (0.75s,
@@ -3665,6 +3683,16 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     ctx.skill_counts['wand_finisher_exited_ooc'] = ctx.skill_counts.get('wand_finisher_exited_ooc', 0) + 1
                     outcome = 'target_dead_or_gone'
                     break
+                if _wf_reason in (
+                    'too_many_attackers',
+                    'player_hp_too_low',
+                    'out_of_range',
+                    'target_lost',
+                    'target_changed',
+                    'ui_blocked',
+                ):
+                    need_loop_read = False
+                    continue
 
         # Inform PrimaryCastSkill of the active wand-settle HP threshold so early_lead_release
         # does not preempt a finishing cast with casting=True right before projectile impact,
@@ -6224,6 +6252,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   escape_paths=None,
                   transit_forward_escape=False,
                   wand_finisher_config=None,
+                  counterspell_config=None,
                   budget_s=None,
                   clock=time.monotonic, sleep=time.sleep, lease_type=TimedKey):
     """Unified counterattack-first wilderness ambush handler.
@@ -6354,6 +6383,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             session_cooldowns=session_cooldowns,
             recently_killed_guids=recently_killed_guids,
             wand_finisher_config=wand_finisher_config,
+            counterspell_config=counterspell_config,
             nav3d=nav3d,
             **({'budget_s': float(budget_s)} if budget_s is not None else {}),
             clock=clock,

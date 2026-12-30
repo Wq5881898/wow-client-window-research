@@ -58,8 +58,10 @@ class SkillSpec:
     execute_hp_pct: float = 0.0
     execute_hp_abs: int = 0
     execute_min_casts: int = 1
+    weave_enabled: bool = False
     weave_close_casts: int = 0
     weave_require_close: bool = False
+    shatter_combo_enabled: bool = True
     require_melee: bool = False
     require_aligned_heading: bool = False
     max_heading_err_rad: float = 0.26
@@ -405,14 +407,17 @@ class IcyVeinsCombatSkill(CombatSkillModule):
 
 
 class FireBlastCombatSkill(CombatSkillModule):
-    """Instant 20yd Fire Blast module with low-HP execute priority and mid-fight weave.
+    """Instant 20yd Fire Blast module with low-HP execute, Shatter combo, and opt-in weave.
 
-    Triggers in two prioritized modes:
-      1. `execute`: Target is low HP (`<= execute_hp_pct` or `<= max(execute_hp_abs, observed_hit)`)
-         after at least `execute_min_casts` started casts (or already in combat) -> instant kill
+    Triggers in prioritized modes (Scheme B default: `weave_enabled=False`):
+      1. `execute`: Target is low HP (`<= execute_hp_pct` or `<= max(execute_hp_abs, observed_hit)`
+         or confirmed <=20yd mid-low HP) and above the 2-shot 0-mana wand band -> instant kill
          without starting a slow 2.5s Frostbolt/Fireball cast.
-      2. `weave`: Target has closed toward melee after `min_primary_casts` primary casts (default 2),
-         keeping Fire Blast on cooldown so a second Fire Blast comes ready in time to execute.
+      2. `shatter_combo`: Target is frozen (`target_frozen` or `fingers_of_frost`) within 20yd
+         after at least 1 primary cast -> instant Fire Blast double-dips +50% Shatter crit.
+      3. `weave` (opt-in via `weave_enabled=True`): Non-execute, non-shatter mid-fight weave
+         after `min_primary_casts` primary casts. Disabled by default to preserve mana and
+         Frostbolt chill/Frostbite procs.
     """
 
     def trigger_mode(self, state, ctx, now):
@@ -487,16 +492,18 @@ class FireBlastCombatSkill(CombatSkillModule):
 
         # Shatter double-crit combo: immediately follow a completed Frostbolt with instant
         # Fire Blast while target is frozen or Fingers of Frost is active (both spells get +50% crit).
-        if (primary_n >= 1
+        if (sp.shatter_combo_enabled
+                and primary_n >= 1
                 and t_hp > 0
                 and (known_close or took_hit)
                 and (state.get('target_frozen') or state.get('fingers_of_frost'))):
             return 'shatter_combo'
 
-        if primary_n >= max(0, int(sp.min_primary_casts)):
-            # Suppress mid-fight weave probes while a chilled 30yd pull hasn't closed to <=20yd yet:
+        if sp.weave_enabled and primary_n >= max(0, int(sp.min_primary_casts)):
+            # Opt-in non-execute, non-shatter mid-fight weave (disabled by default under Scheme B).
+            # Suppress blind weave probes while a chilled 30yd pull hasn't closed to <=20yd yet:
             # when weave_require_close is enabled, require explicit close-range confirmation
-            # (`took_hit` or `known_close`); execute mode above still harvests <=155 HP targets.
+            # (`took_hit` or `known_close`); execute mode above still harvests low-HP targets.
             if not took_hit and not known_close:
                 if sp.weave_require_close:
                     return None
@@ -550,21 +557,46 @@ class FireBlastCombatSkill(CombatSkillModule):
             gcd_until = fb_started + eff_gcd_s
             saw_gcd_nonzero = int(state.get('gcd_remaining_ms') or 0) > 0
             retreat_check = executors.get('below_retreat_health') or below_retreat_health
-            while clock() < gcd_until:
-                t = read()
-                state = t
-                if (t['dead'] or not running() or multiple(t, ctx.guid)
-                        or retreat_check(t)
-                        or t['target_guid'] != ctx.guid or t['target_dead']
-                        or not t['combat']):
-                    break
-                gcd_rem = int(t.get('gcd_remaining_ms') or 0)
-                if gcd_rem > 0:
-                    saw_gcd_nonzero = True
-                lead_ms = ctx.cast_timer.lead_ms if ctx.cast_timer is not None else 25.0
-                if saw_gcd_nonzero and gcd_rem <= lead_ms:
-                    break
-                sleep(0.015 if (gcd_until - clock()) <= 0.20 else 0.035)
+
+            def _fb_stop(t):
+                return bool(
+                    t['dead'] or not running() or multiple(t, ctx.guid)
+                    or retreat_check(t)
+                    or t['target_guid'] != ctx.guid or t['target_dead']
+                    or not t['combat']
+                )
+
+            polled_post_fb = False
+            if not _fb_stop(state):
+                while clock() < gcd_until:
+                    t = read()
+                    state = t
+                    polled_post_fb = True
+                    if _fb_stop(t):
+                        break
+                    gcd_rem = int(t.get('gcd_remaining_ms') or 0)
+                    if gcd_rem > 0:
+                        saw_gcd_nonzero = True
+                    lead_ms = ctx.cast_timer.lead_ms if ctx.cast_timer is not None else 25.0
+                    if saw_gcd_nonzero and gcd_rem <= lead_ms:
+                        break
+                    sleep(0.015 if (gcd_until - clock()) <= 0.20 else 0.035)
+                if not polled_post_fb and not _fb_stop(state):
+                    state = read()
+            # Sync last_target_hp after Fire Blast damage/resist/heal so the top-of-loop
+            # primary-damage tracker never mistakes a partial-resist Fire Blast for a Frostbolt
+            # hit (corrupting ema_frostbolt_dmg), and stays calibrated if the target healed.
+            if (isinstance(state, dict)
+                    and not state.get('dead')
+                    and not state.get('target_dead')
+                    and state.get('target_guid') == ctx.guid):
+                post_hp = int(state.get('target_health') or 0)
+                if post_hp > 0:
+                    if post_hp < ctx.last_target_hp:
+                        ctx.hit_at = clock()
+                        if ctx.observed_hit <= 0:
+                            ctx.observed_hit = ctx.last_target_hp - post_hp
+                    ctx.last_target_hp = post_hp
             return 'continue', state
         if fb_res == 'out_of_range':
             ctx.skill_counts['fire_blast_out_of_range'] += 1
@@ -1092,8 +1124,10 @@ def _default_combat_specs(bar):
             execute_hp_pct=bar.fire_blast_execute_hp_pct,
             execute_hp_abs=bar.fire_blast_execute_hp_abs,
             execute_min_casts=bar.fire_blast_execute_min_casts,
+            weave_enabled=bool(getattr(bar, 'fire_blast_weave_enabled', False)),
             weave_close_casts=bar.fire_blast_weave_close_casts,
             weave_require_close=bar.fire_blast_weave_require_close,
+            shatter_combo_enabled=bool(getattr(bar, 'fire_blast_shatter_combo_enabled', True)),
             require_known_spell=False,
             range_retry_s=4.5,
             failed_backoff_s=2.0,

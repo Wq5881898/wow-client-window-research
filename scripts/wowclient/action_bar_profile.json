@@ -3,8 +3,12 @@
   "description": "Single source of truth for live WoW 3.3.5a Bar 1 + Bar 2 keybindings and Frost Mage combat flags. Update THIS file whenever any spell slot or keybind changes.",
   "prefer_frostbolt": true,
   "cone_of_cold_single_target_enabled": false,
+  "fire_blast_weave_enabled": false,
   "fire_blast_weave_require_close": true,
+  "fire_blast_shatter_combo_enabled": true,
+  "icy_veins_enabled": true,
   "icy_veins_cooldown_s": 144.0,
+  "ice_barrier_enabled": true,
   "ice_barrier_cooldown_s": 30.5,
   "ice_barrier_min_mana": 305,
   "ice_barrier_ooc_min_mana_pct": 80,
@@ -20,6 +24,18 @@
   "mana_gem_min_deficit": 450,
   "spell_timing_profile": "mage_frost_lv40",
   "armor_mode": "frost_armor",
+  "water_elemental_enabled": false,
+  "deep_winter_enabled": false,
+  "counterspell": {
+    "enabled": true,
+    "cooldown_s": 24.0,
+    "max_range_yd": 30.0,
+    "max_close_range_yd": 36.0,
+    "max_close_step_s": 0.95,
+    "min_cast_mana": 120,
+    "min_player_hp_pct": 35.0,
+    "interrupt_own_cast": false
+  },
   "wand_finisher": {
     "enabled": true,
     "wand_key": "Shift+1",
@@ -33,6 +49,116 @@
     "max_shots": 2,
     "finish_extension_shots": 2,
     "auto_repeat_shoot": true
+  },
+  "level_tier_presets": {
+    "lv1_4": {
+      "min_level": 1,
+      "max_level": 4,
+      "description": "Starter caster (Lv1-4): basic cast + Fire Blast execute; no wand, no Icy Veins/Ice Barrier/Shatter/Counterspell.",
+      "wand_finisher": {
+        "enabled": false
+      },
+      "icy_veins_enabled": false,
+      "ice_barrier_enabled": false,
+      "counterspell_enabled": false,
+      "fire_blast_shatter_combo_enabled": false,
+      "fire_blast_weave_enabled": false,
+      "cone_of_cold_single_target_enabled": false,
+      "water_elemental_enabled": false,
+      "deep_winter_enabled": false
+    },
+    "lv5_19": {
+      "min_level": 5,
+      "max_level": 19,
+      "description": "Early leveling (Lv5-19): 2-shot + extension wand finisher, primary cast + Fire Blast execute.",
+      "wand_finisher": {
+        "enabled": true,
+        "max_shots": 2,
+        "finish_extension_shots": 2,
+        "auto_two_shot_threshold": true,
+        "prefer_wand_over_fire_blast_in_two_shot": true
+      },
+      "icy_veins_enabled": false,
+      "ice_barrier_enabled": false,
+      "counterspell_enabled": false,
+      "fire_blast_shatter_combo_enabled": false,
+      "fire_blast_weave_enabled": false,
+      "cone_of_cold_single_target_enabled": false,
+      "water_elemental_enabled": false,
+      "deep_winter_enabled": false
+    },
+    "lv20_35": {
+      "min_level": 20,
+      "max_level": 35,
+      "description": "Mid-early Frost (Lv20-35): unlocks Icy Veins (gated by live known_spells) + wand finisher.",
+      "wand_finisher": {
+        "enabled": true,
+        "max_shots": 2,
+        "finish_extension_shots": 2
+      },
+      "icy_veins_enabled": true,
+      "ice_barrier_enabled": false,
+      "counterspell_enabled": false,
+      "fire_blast_shatter_combo_enabled": false,
+      "fire_blast_weave_enabled": false,
+      "cone_of_cold_single_target_enabled": false,
+      "water_elemental_enabled": false,
+      "deep_winter_enabled": false
+    },
+    "lv36_39": {
+      "min_level": 36,
+      "max_level": 39,
+      "description": "Pre-40 Shatter Frost (Lv36-39): unlocks Fire Blast shatter combo on frozen/FoF targets.",
+      "wand_finisher": {
+        "enabled": true,
+        "max_shots": 2,
+        "finish_extension_shots": 2
+      },
+      "icy_veins_enabled": true,
+      "ice_barrier_enabled": false,
+      "counterspell_enabled": false,
+      "fire_blast_shatter_combo_enabled": true,
+      "fire_blast_weave_enabled": false,
+      "cone_of_cold_single_target_enabled": false,
+      "water_elemental_enabled": false,
+      "deep_winter_enabled": false
+    },
+    "lv40_49": {
+      "min_level": 40,
+      "max_level": 49,
+      "description": "Core Frost (Lv40-49): unlocks Ice Barrier & reactive Counterspell (both gated by live known_spells).",
+      "wand_finisher": {
+        "enabled": true,
+        "max_shots": 2,
+        "finish_extension_shots": 2
+      },
+      "icy_veins_enabled": true,
+      "ice_barrier_enabled": true,
+      "counterspell_enabled": true,
+      "fire_blast_shatter_combo_enabled": true,
+      "fire_blast_weave_enabled": false,
+      "cone_of_cold_single_target_enabled": false,
+      "water_elemental_enabled": false,
+      "deep_winter_enabled": false
+    },
+    "lv50_60": {
+      "min_level": 50,
+      "max_level": 60,
+      "description": "High-level Frost (Lv50-60+): retains all core switches plus Water Elemental & Deep Winter extension slots.",
+      "wand_finisher": {
+        "enabled": true,
+        "max_shots": 2,
+        "finish_extension_shots": 2
+      },
+      "icy_veins_enabled": true,
+      "ice_barrier_enabled": true,
+      "counterspell_enabled": true,
+      "fire_blast_shatter_combo_enabled": true,
+      "fire_blast_weave_enabled": false,
+      "cone_of_cold_single_target_enabled": false,
+      "water_elemental_enabled": true,
+      "deep_winter_enabled": true
+    }
   },
   "keys": {
     "fireball_key": "1",

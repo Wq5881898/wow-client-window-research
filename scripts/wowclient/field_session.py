@@ -1,5 +1,6 @@
 """Versioned field-route orchestration; UI and combat stay in shared primitives."""
 
+from dataclasses import replace as dc_replace
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ from .atlas_hazards import AtlasHazardReporter
 from .cast_timer import CastTimer
 from .combat import BlinkTracker, NovaTracker, _normalize_escape_paths_world
 from .config import BotPolicyConfig, CombatKiteConfig, RestPolicyConfig, RetreatPolicyConfig
+from .rotation_composer import deep_merge_dicts, resolve_combat_rotation_config
 from .constants import (
     HASH_ZONE_DUSKWOOD, HASH_ZONE_DUSTWALLOW, HASH_ZONE_ELWYNN_FOREST, HASH_ZONE_STRANGLETHORN, HASH_ZONE_TANARIS, HASH_ZONE_WESTERN_PLAGUELANDS, HASH_ZONE_WESTFALL, HASH_ZONE_WETLANDS, HASH_ZONE_WINTERSPRING,
     load_live_action_bar_config, load_live_wand_finisher_config, parse_key_spec,
@@ -897,7 +899,14 @@ def load_field_profile(name):
         raise ValueError('unsupported field session schema')
     profile = manifest['profiles'][name]
     if 'inherits' in profile:
-        profile = dict(manifest['profiles'][profile['inherits']], **profile)
+        parent = manifest['profiles'][profile['inherits']]
+        merged_profile = dict(parent, **profile)
+        if isinstance(parent.get('rotation_overrides'), dict) and isinstance(profile.get('rotation_overrides'), dict):
+            merged_profile['rotation_overrides'] = deep_merge_dicts(
+                parent['rotation_overrides'],
+                profile['rotation_overrides'],
+            )
+        profile = merged_profile
     elwynn = profile['zone'] == 'elwynn'
     westfall = profile['zone'] == 'westfall'
     duskwood = profile['zone'] == 'duskwood'
@@ -1670,21 +1679,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
     )
     nav = navigator if navigator is not None else Detour3DNavigator(
         exclusions=profile['exclusions'], bypass_cache_path=None)
-    bar_overrides = {}
-    for k, v in (profile.get('action_bar_overrides') or {}).items():
-        if k.endswith('_key'):
-            bar_overrides[k] = parse_key_spec(v, default=None)
-        else:
-            bar_overrides[k] = v
+    cli_rotation_overrides = {}
     if armor_mode is not None:
-        bar_overrides['armor_mode'] = str(armor_mode)
-    bar = load_live_action_bar_config(**bar_overrides)
-    wand_overrides = {}
-    if isinstance(profile.get('wand_finisher'), dict):
-        wand_overrides.update(profile['wand_finisher'])
-    if 'wand_finisher_enabled' in profile and profile['wand_finisher_enabled'] is not None:
-        wand_overrides['enabled'] = bool(profile['wand_finisher_enabled'])
-    wand_cfg = load_live_wand_finisher_config(**wand_overrides) if wand_overrides else None
+        cli_rotation_overrides['armor_mode'] = str(armor_mode)
+    resolved_rot = resolve_combat_rotation_config(
+        zone_profile=profile,
+        overrides=cli_rotation_overrides or None,
+    )
+    bar = resolved_rot['effective_bar']
+    wand_cfg = resolved_rot['effective_wand_cfg']
+    counterspell_cfg = resolved_rot['effective_counterspell_cfg']
     parity_result = validate_field_session_parity(
         profile,
         action_bar=bar,
@@ -1775,6 +1779,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                   three_add_nova_kill_one_then_retreat=three_add_enabled,
                   parity_gate=parity_result,
                   live_char_parity=None,
+                  resolved_rotation=resolved_rot['summary'],
                   addon_sync_check=addon_sync_check,
                   durability_guard=durability_guard.snapshot(),
                   approach=[], patrol=[], recovery=None, safety=None, safe_terminal=False)
@@ -1903,6 +1908,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         **({'escape_path_max_entry_dist_yd': float(profile['escape_path_max_entry_dist_yd'])}
            if profile.get('escape_path_max_entry_dist_yd') is not None else {}),
     )
+    _init_kite_rot_kw = dict(resolved_rot.get('effective_kite_kwargs') or {})
     combat_kite_cfg = CombatKiteConfig(
         max_target_level_delta=profile['pull_delta'],
         ambush_max_target_level_delta=profile['ambush_delta'],
@@ -1917,7 +1923,15 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         three_add_continue_min_mana_pct=profile.get('three_add_continue_min_mana_pct', 35),
         second_mob_engage_min_hp_pct=profile.get('second_mob_engage_min_hp_pct', 60),
         second_mob_engage_min_mana_pct=profile.get('second_mob_engage_min_mana_pct', 25),
+        fire_blast_weave_enabled=bool(_init_kite_rot_kw.get('fire_blast_weave_enabled', getattr(bar, 'fire_blast_weave_enabled', False))),
+        fire_blast_shatter_combo_enabled=bool(_init_kite_rot_kw.get('fire_blast_shatter_combo_enabled', getattr(bar, 'fire_blast_shatter_combo_enabled', True))),
     )
+    _extra_kite_kw = {
+        k: v for k, v in _init_kite_rot_kw.items()
+        if k not in ('fire_blast_weave_enabled', 'fire_blast_shatter_combo_enabled')
+    }
+    if _extra_kite_kw:
+        combat_kite_cfg = dc_replace(combat_kite_cfg, **_extra_kite_kw)
 
     def finish(kind, *, transition=False):
         return ensure_safe_finish(
@@ -2502,6 +2516,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             arrival_radius=eff_arrival_radius,
             walk_y_rate=7 * yards_to_norm_radius(1, zone), action_bar=bar,
             wand_finisher_config=wand_cfg,
+            counterspell_config=counterspell_cfg,
             enable_loot=True, loot_budget_s=profile['loot_budget_s'], skip_loot_when_bags_full=True,
             use_consumables=True, enable_nameplate_scan=True,
             nameplate_scan_interval_s=0.25 if slow_push else PatrolConfig.nameplate_scan_interval_s,
@@ -2554,16 +2569,86 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
 
     last_reconciled_level = [0]
 
+    def _recompose_rotation_for_state(cur_st, *, reason):
+        nonlocal bar, wand_cfg, counterspell_cfg, combat_kite_cfg, resolved_rot
+        if not isinstance(cur_st, dict):
+            return []
+        raw_lvl = cur_st.get('level')
+        cur_lvl = (
+            int(raw_lvl)
+            if (raw_lvl is not None and not isinstance(raw_lvl, bool) and int(raw_lvl) > 0)
+            else None
+        )
+        has_known = ('known_spells' in cur_st and cur_st.get('known_spells') is not None)
+        cur_known = cur_st.get('known_spells') if has_known else None
+
+        prev_bar = bar
+        new_resolved = resolve_combat_rotation_config(
+            level=cur_lvl,
+            known_spells=cur_known,
+            zone_profile=profile,
+            overrides=cli_rotation_overrides or None,
+        )
+        new_bar = new_resolved['effective_bar']
+        new_bar, _act = reconcile_action_bar_with_live_known_spells(
+            new_bar, cur_st, profile=profile,
+        )
+        # Keep HR-039 tier/zone/known_spells disables authoritative after Iron Law #2 reconcile.
+        _flags = new_resolved['effective_flags']
+        _bar_fix = {}
+        if not _flags.get('icy_veins_enabled', False) and new_bar.icy_veins_key is not None:
+            _bar_fix['icy_veins_key'] = None
+        if not _flags.get('ice_barrier_enabled', False) and new_bar.ice_barrier_key is not None:
+            _bar_fix['ice_barrier_key'] = None
+        if not _flags.get('counterspell_enabled', False) and new_bar.counterspell_key is not None:
+            _bar_fix['counterspell_key'] = None
+        if _bar_fix:
+            new_bar = dc_replace(new_bar, **_bar_fix)
+
+        # Record any spell keys promoted from None -> active across recomposition (e.g. level-up).
+        _activated_list = list(_act)
+        if prev_bar is not None:
+            for _kf in (
+                'blink_key',
+                'icy_veins_key',
+                'evocation_key',
+                'cone_of_cold_key',
+                'ice_barrier_key',
+                'mage_armor_key',
+                'counterspell_key',
+                'mana_gem_key',
+                'conjure_mana_gem_key',
+            ):
+                if getattr(prev_bar, _kf, None) is None and getattr(new_bar, _kf, None) is not None:
+                    if _kf not in _activated_list:
+                        _activated_list.append(_kf)
+
+        bar = new_bar
+        wand_cfg = new_resolved['effective_wand_cfg']
+        counterspell_cfg = new_resolved['effective_counterspell_cfg']
+        _kite_kw = dict(new_resolved.get('effective_kite_kwargs') or {})
+        if _kite_kw:
+            combat_kite_cfg = dc_replace(combat_kite_cfg, **_kite_kw)
+        resolved_rot = new_resolved
+        report['resolved_rotation'] = new_resolved['summary']
+        if reason != 'startup':
+            report.setdefault('resolved_rotation_events', []).append(dict(
+                level=cur_lvl or 0,
+                reason=reason,
+                resolved_tier=new_resolved['resolved_tier'],
+                applied_layers=list(new_resolved['applied_layers']),
+                gated_unlearned_spells=list(new_resolved['gated_unlearned_spells']),
+                flags=dict(_flags),
+            ))
+        return _activated_list
+
     def _reconcile_bar_ooc(cur_st, *, reason):
-        nonlocal bar
         if not isinstance(cur_st, dict) or cur_st.get('dead') or cur_st.get('combat'):
             return
         cur_lvl = int(cur_st.get('level') or 0)
         if reason != 'startup' and cur_lvl <= last_reconciled_level[0]:
             return
-        bar, _act = reconcile_action_bar_with_live_known_spells(
-            bar, cur_st, profile=profile,
-        )
+        _act = _recompose_rotation_for_state(cur_st, reason=reason)
         if cur_lvl > last_reconciled_level[0]:
             last_reconciled_level[0] = cur_lvl
         rec_box = report.setdefault('live_ability_reconcile', dict(activated=[]))
@@ -2628,8 +2713,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             if not initial_state.get('dead'):
                 durability_guard.observe_alive_state(initial_state, runtime.clock())
                 report['durability_guard'] = durability_guard.snapshot()
-            bar, _activated_spells = reconcile_action_bar_with_live_known_spells(
-                bar, initial_state, profile=profile,
+            _activated_spells = _recompose_rotation_for_state(
+                initial_state, reason='startup',
             )
             _init_lvl = int(initial_state.get('level') or 0)
             if _init_lvl > last_reconciled_level[0]:
