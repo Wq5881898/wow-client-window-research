@@ -3157,6 +3157,24 @@ class TestHR035MilestoneMailPersistenceAndParityGate(unittest.TestCase):
         self.assertEqual(baldruc.taxi_node_id, 32)
         self.assertIsNone(baldruc.face_heading)
 
+        # HR-038 / dustwallow-36-38 live-verified :8817 entry path (`入场路线 1`, 43 pts, water transit)
+        from wowclient.field_session import plan_entry_path_transit
+
+        prof36 = load_field_profile('dustwallow-36-38')
+        self.assertTrue(prof36.get('entry_path_passive_transit'))
+        self.assertTrue(prof36.get('entry_path_allow_water'))
+        entry_names = [ep['name'] for ep in (prof36.get('entry_paths') or ())]
+        self.assertIn('入场路线 1', entry_names)
+        entry1 = next(ep for ep in prof36['entry_paths'] if ep['name'] == '入场路线 1')
+        self.assertEqual(len(entry1['waypoints_world']), 43)
+        ep_transit = plan_entry_path_transit(
+            (-3657.8, -4371.9),
+            prof36['entry_paths'],
+            prof36['world'],
+            zone=prof36['zone_hash'],
+        )
+        self.assertGreaterEqual(len(ep_transit), 40)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,101 @@
+{
+  "name": "theramore_flight_master_baldruc_v1",
+  "route_library_map": "dustwallow",
+  "route_library_name": "塞拉摩_鸟点Baldruc_3D",
+  "map_id": 1,
+  "zone": "dustwallow",
+  "zone_hash": 2294,
+  "description": "3D .mmap verified Theramore Isle Pier to Flight Master Baldruc (TaxiNode 32) route",
+  "loop": false,
+  "waypoint_count": 15,
+  "length_yd": 274.9,
+  "max_slope_deg": 7.6,
+  "z_range": [
+    4.47,
+    11.14
+  ],
+  "exclusion_hits": 0,
+  "waypoints_world": [
+    [
+      -4004.15,
+      -4727.99,
+      5.18
+    ],
+    [
+      -3996.74,
+      -4721.33,
+      4.92
+    ],
+    [
+      -3989.33,
+      -4714.67,
+      4.47
+    ],
+    [
+      -3968.0,
+      -4693.33,
+      5.27
+    ],
+    [
+      -3946.67,
+      -4672.0,
+      9.27
+    ],
+    [
+      -3925.33,
+      -4650.67,
+      9.27
+    ],
+    [
+      -3909.33,
+      -4629.33,
+      9.8
+    ],
+    [
+      -3898.9,
+      -4615.42,
+      9.99
+    ],
+    [
+      -3888.37,
+      -4601.38,
+      9.54
+    ],
+    [
+      -3877.33,
+      -4586.67,
+      9.27
+    ],
+    [
+      -3861.33,
+      -4565.33,
+      8.2
+    ],
+    [
+      -3851.24,
+      -4550.46,
+      9.15
+    ],
+    [
+      -3840.0,
+      -4533.9,
+      9.92
+    ],
+    [
+      -3832.38,
+      -4522.67,
+      11.14
+    ],
+    [
+      -3828.88,
+      -4517.51,
+      10.93
+    ]
+  ],
+  "route_library": {
+    "map": "dustwallow",
+    "source": "dustwallow",
+    "name": "塞拉摩_鸟点Baldruc_3D",
+    "loop": false
+  }
+}

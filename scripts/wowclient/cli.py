@@ -211,6 +211,7 @@ from .town import (
     THERAMORE_PITER_NPC_XY,
     WILLIAM_MACGREGOR_SCAN_POINTS,
     bind_hearthstone_at_innkeeper,
+    build_town_nav3d,
     get_flight_master_profile,
     get_innkeeper_profile,
     get_mailbox_profile,
@@ -842,11 +843,11 @@ def cmd_walk(args):
                     return 1
             nav_walk = None
             eff_allow_water = bool(getattr(args, 'allow_water', False)) or elwynn_to_duskwood or duskwood_to_darkshire
-            if not is_indoor and not ironforge:
-                from .nav3d import Detour3DNavigator
-                _cand_nav = Detour3DNavigator()
-                if _cand_nav.available():
-                    nav_walk = _cand_nav
+            if not ironforge:
+                nav_walk = build_town_nav3d(
+                    zone_hash=eff_stop_zone if eff_stop_zone else None,
+                    zone=getattr(args, 'zone', None) or ('dustwallow' if dustwallow_transit else None),
+                )
             if stv_multi:
                 deadline = rt.clock() + float(args.timeout)
                 cur_st = rt.wait_ready()
@@ -1238,6 +1239,7 @@ def cmd_town(args):
                     _emit(rec, args.out)
                     return 1
                 walk_ok = True
+                theramore_nav3d = build_town_nav3d(zone_hash=HASH_ZONE_DUSTWALLOW, zone='dustwallow')
                 def _make_tower_step():
                     def _tower_step(from_idx, to_idx, start_xyz, end_xyz, *, arrival_radius_yd=1.5, detour_strafe=False):
                         wp = end_xyz
@@ -1249,6 +1251,13 @@ def cmd_town(args):
                         )
                         tgt_norm = world_to_zone_norm(wp[0], wp[1], HASH_ZONE_DUSTWALLOW)
                         arr_norm = yards_to_norm_radius(tuned['arrival_radius_yd'], HASH_ZONE_DUSTWALLOW)
+                        # Ground-floor tower entry (z<25) uses 3D Detour; elevated hollow spiral stairs (z>=25)
+                        # strictly preserve `detour_strafe=False` and avoid multi-floor 2D->3D Z snapping.
+                        step_nav3d = (
+                            theramore_nav3d
+                            if (float(start_xyz[2]) < 25.0 and float(end_xyz[2]) < 25.0)
+                            else None
+                        )
                         step_rec = walk_route_guarded(
                             rt,
                             (tgt_norm,),
@@ -1258,6 +1267,7 @@ def cmd_town(args):
                             detour_strafe=tuned['detour_strafe'],
                             trim_start=False,
                             xy_ratio=DUSTWALLOW_XY_RATIO,
+                            nav3d=step_nav3d,
                             timeout=min(25.0, float(args.walk_timeout)),
                             in_bounds=dw_bounds,
                         )
@@ -1292,6 +1302,7 @@ def cmd_town(args):
                             detour_strafe=True,
                             trim_start=True,
                             xy_ratio=DUSTWALLOW_XY_RATIO,
+                            nav3d=theramore_nav3d,
                             timeout=args.walk_timeout,
                             in_bounds=dw_bounds,
                         )
@@ -1314,6 +1325,7 @@ def cmd_town(args):
                             detour_strafe=entry_plan['start_detour_strafe'],
                             trim_start=False,
                             xy_ratio=DUSTWALLOW_XY_RATIO,
+                            nav3d=(theramore_nav3d if float(start_wp[2]) < 25.0 else None),
                             timeout=min(30.0, float(args.walk_timeout)),
                             in_bounds=dw_bounds,
                         )
@@ -1472,6 +1484,7 @@ def cmd_town(args):
                 _emit(entry, args.out)
                 return 1
             walk_in_ok = True
+            goldshire_nav3d = build_town_nav3d(zone_hash=HASH_ZONE_ELWYNN_FOREST, zone='elwynn')
             if not args.skip_walk_in:
                 cur = rt.wait_ready()
                 # If resuming on Lion's Pride Inn mid-staircase landing, go straight upstairs to Zaldimar.
@@ -1486,6 +1499,7 @@ def cmd_town(args):
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=False,
+                        nav3d=goldshire_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                     )
@@ -1503,6 +1517,7 @@ def cmd_town(args):
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=False,
+                        nav3d=goldshire_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                     )
@@ -1527,6 +1542,7 @@ def cmd_town(args):
                         max_step_s=0.45,
                         detour_strafe=True,
                         trim_start=False,
+                        nav3d=goldshire_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                     )
@@ -1539,6 +1555,7 @@ def cmd_town(args):
                             max_step_s=0.42,
                             detour_strafe=False,
                             trim_start=False,
+                            nav3d=goldshire_nav3d,
                             timeout=args.walk_timeout,
                             in_bounds=bounds_fn,
                         )
@@ -1559,6 +1576,7 @@ def cmd_town(args):
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=False,
+                        nav3d=goldshire_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                     )
@@ -1589,6 +1607,7 @@ def cmd_town(args):
                         max_step_s=0.55,
                         detour_strafe=False,
                         trim_start=trim_out,
+                        nav3d=goldshire_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                     )
@@ -1604,6 +1623,7 @@ def cmd_town(args):
                             max_step_s=0.42,
                             detour_strafe=False,
                             trim_start=False,
+                            nav3d=goldshire_nav3d,
                             timeout=args.walk_timeout,
                             in_bounds=bounds_fn,
                         )
@@ -1630,6 +1650,7 @@ def cmd_town(args):
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=False,
+                        nav3d=goldshire_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                     )
@@ -1694,6 +1715,10 @@ def cmd_bind_hearthstone(args):
                 _emit(entry, args.out)
                 return 1
             walk_in_ok = True
+            bind_nav3d = build_town_nav3d(
+                zone_hash=getattr(profile, 'zone_hash', None),
+                zone=zone_mode,
+            )
             if not args.skip_walk_in and (profile.outdoor_approach or profile.indoor_approach):
                 cur = rt.wait_ready()
                 already_inside_inn = (
@@ -1722,6 +1747,7 @@ def cmd_bind_hearthstone(args):
                         max_step_s=0.55,
                         detour_strafe=(zone_mode == 'dustwallow'),
                         trim_start=True,
+                        nav3d=bind_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                         **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
@@ -1738,6 +1764,7 @@ def cmd_bind_hearthstone(args):
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=already_inside_inn,
+                        nav3d=bind_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                         **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
@@ -1773,6 +1800,7 @@ def cmd_bind_hearthstone(args):
                         max_step_s=0.42,
                         detour_strafe=False,
                         trim_start=False,
+                        nav3d=bind_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
                         **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
@@ -1845,6 +1873,10 @@ def cmd_unlock_flight_master(args):
                 _emit(entry, args.out)
                 return 1
             walk_in_ok = True
+            fm_nav3d = build_town_nav3d(
+                zone_hash=getattr(profile, 'zone_hash', None),
+                zone=zone_mode,
+            )
             walk_in_route = profile.approach_route
             if not walk_in_route and (profile.stand_xy or profile.npc_xy):
                 walk_in_route = (profile.stand_xy or profile.npc_xy,)
@@ -1857,6 +1889,7 @@ def cmd_unlock_flight_master(args):
                     max_step_s=0.55,
                     detour_strafe=(zone_mode == 'stranglethorn'),
                     trim_start=True,
+                    nav3d=fm_nav3d,
                     timeout=args.walk_timeout,
                     in_bounds=bounds_fn,
                     **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
@@ -1890,8 +1923,10 @@ def cmd_unlock_flight_master(args):
                         max_step_s=0.55,
                         detour_strafe=False,
                         trim_start=False,
+                        nav3d=fm_nav3d,
                         timeout=args.walk_timeout,
                         in_bounds=bounds_fn,
+                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
                     )
                 walk_out_ok = args.skip_walk_out or not profile.walk_out or (
                     rec['walk_out'] and rec['walk_out']['result'] == 'completed'
@@ -2151,6 +2186,7 @@ def cmd_sell_junk(args):
                         exit_heading_fn=lambda s: heading_to(xy(s), alt_north, alt_ratio),
                         in_bounds=lambda s: s.get('zone_hash') in (HASH_ZONE_ALTERAC_MOUNTAINS, HASH_ZONE_WESTERN_PLAGUELANDS),
                         stop_if=lambda s: s.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS,
+                        nav3d=build_town_nav3d(zone_hash=HASH_ZONE_ALTERAC_MOUNTAINS, zone='alterac-mountains'),
                         xy_ratio=alt_ratio,
                     )
                     cur_st = alterac_walk_rec.get('final') or rt.wait_ready()
@@ -2179,6 +2215,7 @@ def cmd_sell_junk(args):
                     exit_heading_fn=heading_fn,
                     in_bounds=bounds_fn,
                     allow_water_transit=bool(plan.get('allow_water_transit', False)),
+                    nav3d=build_town_nav3d(zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS, zone='western-plaguelands'),
                     xy_ratio=zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS),
                 )
                 if alterac_walk_rec is not None:
@@ -2206,6 +2243,7 @@ def cmd_sell_junk(args):
                     timeout=min(120.0, float(args.budget)),
                     exit_heading_fn=heading_fn,
                     in_bounds=bounds_fn,
+                    nav3d=build_town_nav3d(zone_hash=HASH_ZONE_DUSTWALLOW, zone='dustwallow'),
                     xy_ratio=DUSTWALLOW_XY_RATIO,
                 )
                 if walk_rec.get('result') != 'completed':
@@ -2290,6 +2328,7 @@ def _walk_to_mailbox_if_needed(rt, spec, *, walk_timeout=90.0):
     )
     xy_ratio = zone_xy_ratio(zone_hash)
     inn_exit_rec = None
+    nav3d = build_town_nav3d(zone_hash=zone_hash)
 
     # Inside Goldshire Lion's Pride Inn (ground floor lobby, hearthstone spawn ~0.6578, or upstairs trainer) -> exit door first!
     if (
@@ -2322,6 +2361,7 @@ def _walk_to_mailbox_if_needed(rt, spec, *, walk_timeout=90.0):
             max_step_s=0.42,
             detour_strafe=False,
             trim_start=inn_trim,
+            nav3d=nav3d,
             timeout=min(float(walk_timeout), 60.0),
             in_bounds=bounds_fn,
             xy_ratio=xy_ratio,
@@ -2345,18 +2385,14 @@ def _walk_to_mailbox_if_needed(rt, spec, *, walk_timeout=90.0):
 
     stand_norm = world_to_zone_norm(spec.stand_world_xy[0], spec.stand_world_xy[1], zone_hash)
     waypoints = (stand_norm,)
-    nav3d = None
     nav_plan = None
-    try:
-        from .nav3d import Detour3DNavigator
-        cand_nav = Detour3DNavigator()
-        if cand_nav.available():
-            nav3d = cand_nav
-            nav_plan = cand_nav.plan_path_norm(xy(cur), stand_norm, zone_hash)
+    if nav3d is not None:
+        try:
+            nav_plan = nav3d.plan_path_norm(xy(cur), stand_norm, zone_hash)
             if nav_plan.get('ok') and nav_plan.get('waypoints_norm'):
                 waypoints = tuple(nav_plan['waypoints_norm']) + (stand_norm,)
-    except Exception:
-        nav3d = None
+        except Exception:
+            nav_plan = None
 
     walk_rec = walk_route_guarded(
         rt,

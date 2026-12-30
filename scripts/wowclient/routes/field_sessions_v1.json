@@ -2827,6 +2827,8 @@
       "dense_mob_mode": false,
       "skip_arrival_settle": true,
       "cruise_heading_tolerance": 0.35,
+      "entry_path_passive_transit": true,
+      "entry_path_allow_water": true,
       "target_levels": [
         36,
         40

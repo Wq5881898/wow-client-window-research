@@ -32,6 +32,7 @@ from .constants import (
     VK_D,
     VK_LEFT,
     VK_RIGHT,
+    VK_S,
     VK_SPACE,
     VK_W,
     WETLANDS_XY_RATIO,
@@ -274,6 +275,290 @@ def surface_and_escape_water(
     return rec
 
 
+def _attempt_narrow_backoff_detour3d(
+    state,
+    goal,
+    *,
+    nav3d,
+    eff_zone,
+    downstream_goals,
+    read,
+    send,
+    allowed,
+    stop_if,
+    in_bounds,
+    exclusion_boxes,
+    arrival_radius,
+    heading_tolerance,
+    max_step_s,
+    deadline,
+    xy_ratio,
+    rate,
+    ghost,
+    clock,
+    sleep,
+    lease_type,
+    trigger_reason,
+):
+    """Bounded narrow-doorway/bridge unstuck: verify safe space behind -> VK_S backoff -> Detour3D replan.
+
+    Prevents deadlocks when pressed flush against a gate wall, stone bridge pillar, or inn
+    doorframe where left/right lateral strafe probes both hit walls/ledges (`layer2_bounds_blocked`)
+    or when `detour_strafe=False` in an indoor doorway.
+
+    Safety invariants:
+      - Never backs off if the space behind exits `in_bounds`, enters `exclusion_boxes`, or fails
+        `nav3d.probe_lateral_safety_norm` (cliff/ledge drop-off protection).
+      - Strictly bounded to a single short `VK_S` backoff (`0.55s` or `0.35s`) followed by a
+        3D Detour replan toward `goal` or the next reachable downstream waypoint (`downstream_goals[:3]`).
+    """
+    from .detour import _point_in_exclusion_boxes, _state_with_xy
+
+    origin_xy = xy(state)
+    replan_fn = getattr(nav3d, 'replan_unstuck_norm', None)
+    if nav3d is None or not callable(replan_fn):
+        return dict(
+            ok=False,
+            stage='narrow_backoff_detour3d',
+            trigger=trigger_reason,
+            reason='nav3d_unavailable',
+            state=state,
+        )
+
+    probe_fn = (
+        getattr(nav3d, 'probe_lateral_safety_norm', None)
+        if (eff_zone is not None and getattr(nav3d, 'available', lambda: False)())
+        else None
+    )
+    back_heading = (float(state.get('facing', 0.0)) + math.pi) % math.tau
+    fx, fy = forward_vector(back_heading, xy_ratio)
+
+    chosen_back_s = None
+    last_block_reason = 'no_safe_backoff'
+    for cand_s in (0.55, 0.35):
+        if clock() + cand_s >= deadline:
+            last_block_reason = 'timeout'
+            continue
+        est_dist = cand_s * rate * 0.65
+        back_pt = (origin_xy[0] + fx * est_dist * xy_ratio, origin_xy[1] + fy * est_dist)
+        if exclusion_boxes and _point_in_exclusion_boxes(back_pt, exclusion_boxes):
+            last_block_reason = 'exclusion_box'
+            continue
+        if in_bounds is not None and not in_bounds(_state_with_xy(state, back_pt)):
+            last_block_reason = 'out_of_bounds'
+            continue
+        if callable(probe_fn):
+            try:
+                p3d = probe_fn(origin_xy, back_pt, eff_zone, max_drop_yd=2.5)
+            except Exception:
+                p3d = dict(safe=True, reason='probe_exception')
+            if isinstance(p3d, dict) and not p3d.get('safe', True):
+                last_block_reason = str(p3d.get('reason') or '3d_unsafe')
+                continue
+        chosen_back_s = cand_s
+        break
+
+    if chosen_back_s is None:
+        return dict(
+            ok=False,
+            stage='narrow_backoff_detour3d',
+            trigger=trigger_reason,
+            reason='backoff_blocked:' + last_block_reason,
+            backoff_blocked_reason=last_block_reason,
+            state=state,
+        )
+
+    cur_state = state
+    aborted_gate = False
+    stopped_cond = False
+    with lease_type(lambda down: send(VK_S, down), chosen_back_s) as lease:
+        while not lease.expired.wait(0.04):
+            cur_state = read()
+            if stop_if is not None and stop_if(cur_state):
+                stopped_cond = True
+                break
+            if not allowed(cur_state):
+                aborted_gate = True
+                break
+            if in_bounds is not None and not in_bounds(cur_state):
+                break
+            if clock() >= deadline:
+                break
+    for _ri in range(6):
+        try:
+            cur_state = read()
+            break
+        except RuntimeError:
+            sleep(0.05)
+
+    if stopped_cond or (stop_if is not None and stop_if(cur_state)):
+        return dict(
+            ok=True,
+            stage='narrow_backoff_detour3d',
+            trigger=trigger_reason,
+            reason='stop_condition',
+            backed_s=chosen_back_s,
+            state=cur_state,
+        )
+    if aborted_gate or not allowed(cur_state):
+        return dict(
+            ok=False,
+            stage='narrow_backoff_detour3d',
+            trigger=trigger_reason,
+            reason='gate_closed',
+            backed_s=chosen_back_s,
+            state=cur_state,
+        )
+
+    after_back = xy(cur_state)
+    backed_moved = world_dist(origin_xy, after_back, xy_ratio)
+
+    targets = [('goal', None, goal)]
+    for dg_i, dg in enumerate(tuple(downstream_goals)[:3]):
+        targets.append(('downstream', dg_i, dg))
+
+    sub_max_step_s = min(float(max_step_s), 0.85)
+    attempts = []
+    for tgt_kind, dg_idx, tgt_xy in targets:
+        if clock() >= deadline or not allowed(cur_state):
+            break
+        replan = replan_fn(after_back, tgt_xy, eff_zone)
+        for _ri in range(6):
+            try:
+                cur_state = read()
+                break
+            except RuntimeError:
+                sleep(0.05)
+        if not (isinstance(replan, dict) and replan.get('ok') and replan.get('waypoints_norm')):
+            attempts.append(dict(target=tgt_kind, downstream_idx=dg_idx, replan_ok=False, reason=(replan.get('reason') if isinstance(replan, dict) else 'invalid')))
+            continue
+
+        sub_wps = list(replan['waypoints_norm'])[:12]
+        sub_origin = xy(cur_state)
+        sub_reached_all = True
+        for swp in sub_wps:
+            if clock() >= deadline or not allowed(cur_state) or (stop_if is not None and stop_if(cur_state)):
+                sub_reached_all = False
+                break
+            sub_res = walk_to_waypoint(
+                swp,
+                cur_state,
+                read=read,
+                send=send,
+                allowed=allowed,
+                arrival_radius=max(arrival_radius, 0.0006),
+                heading_tolerance=heading_tolerance,
+                stop_if=stop_if,
+                max_stalls=1,
+                detour_strafe=False,
+                nav3d=None,
+                max_step_s=sub_max_step_s,
+                timeout=min(12.0, max(1.0, deadline - clock())),
+                xy_ratio=xy_ratio,
+                ghost=ghost,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            cur_state = sub_res.state
+            if stop_if is not None and stop_if(cur_state):
+                return dict(
+                    ok=True,
+                    stage='narrow_backoff_detour3d',
+                    trigger=trigger_reason,
+                    reason='stop_condition',
+                    backed_s=chosen_back_s,
+                    backed_moved=round(backed_moved, 5),
+                    target_kind=tgt_kind,
+                    downstream_idx=dg_idx,
+                    sub_wps=len(sub_wps),
+                    state=cur_state,
+                )
+            if not allowed(cur_state):
+                return dict(
+                    ok=False,
+                    stage='narrow_backoff_detour3d',
+                    trigger=trigger_reason,
+                    reason='gate_closed',
+                    backed_s=chosen_back_s,
+                    backed_moved=round(backed_moved, 5),
+                    target_kind=tgt_kind,
+                    downstream_idx=dg_idx,
+                    sub_wps=len(sub_wps),
+                    state=cur_state,
+                )
+            if world_dist(xy(cur_state), goal, xy_ratio) <= arrival_radius:
+                return dict(
+                    ok=True,
+                    stage='narrow_backoff_detour3d',
+                    trigger=trigger_reason,
+                    reason='arrived',
+                    backed_s=chosen_back_s,
+                    backed_moved=round(backed_moved, 5),
+                    target_kind=tgt_kind,
+                    downstream_idx=dg_idx,
+                    sub_wps=len(sub_wps),
+                    state=cur_state,
+                )
+            if not sub_res.reached:
+                sub_reached_all = False
+                break
+
+        sub_moved = world_dist(sub_origin, xy(cur_state), xy_ratio)
+        total_moved = world_dist(origin_xy, xy(cur_state), xy_ratio)
+        reached_downstream = (
+            tgt_kind == 'downstream'
+            and (
+                sub_reached_all
+                or world_dist(xy(cur_state), tgt_xy, xy_ratio) <= max(arrival_radius, 0.0008)
+                or _should_advance_downstream(xy(cur_state), goal, downstream_goals, xy_ratio)
+            )
+        )
+        sub_ok = bool(
+            reached_downstream
+            or (sub_reached_all and sub_moved >= max(0.0006, arrival_radius * 0.5))
+            or total_moved >= max(0.0010, arrival_radius * 0.7)
+        )
+        attempts.append(dict(
+            target=tgt_kind,
+            downstream_idx=dg_idx,
+            replan_ok=True,
+            sub_wps=len(sub_wps),
+            moved=round(sub_moved, 5),
+            total_moved=round(total_moved, 5),
+            sub_reached_all=sub_reached_all,
+            ok=sub_ok,
+        ))
+        if sub_ok:
+            return dict(
+                ok=True,
+                stage='narrow_backoff_detour3d',
+                trigger=trigger_reason,
+                reason=('detour_advanced_to_downstream' if reached_downstream else (replan.get('reason') or 'detour3d_after_backoff')),
+                backed_s=chosen_back_s,
+                backed_moved=round(backed_moved, 5),
+                target_kind=tgt_kind,
+                downstream_idx=dg_idx,
+                sub_wps=len(sub_wps),
+                moved=round(sub_moved, 5),
+                total_moved=round(total_moved, 5),
+                advanced_downstream=bool(reached_downstream),
+                attempts=attempts,
+                state=cur_state,
+            )
+
+    return dict(
+        ok=False,
+        stage='narrow_backoff_detour3d',
+        trigger=trigger_reason,
+        reason='detour3d_after_backoff_failed',
+        backed_s=chosen_back_s,
+        backed_moved=round(backed_moved, 5),
+        attempts=attempts,
+        state=cur_state,
+    )
+
+
 def walk_to_waypoint(goal, state, *, read, send, allowed,
                      arrival_radius=0.00050, heading_tolerance=0.12,
                      stop_if=None, max_stalls=2, detour_strafe=True,
@@ -302,6 +587,8 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
     stalls = 0
     strafe_side = 0
     last_stall_pos = None
+    narrow_backoffs = 0
+    max_narrow_backoffs = 2
     eff_deadband = (
         float(steer_deadband_rad)
         if float(steer_deadband_rad) > 0.0
@@ -591,6 +878,60 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                             result.state = state
                             return result
                         continue
+                # Indoor/corridor strict-centerline mode (`detour_strafe=False`, e.g., inn doorway
+                # exit/entry) with `nav3d` enabled: if direct 3D replan failed while pressed flush
+                # against a doorframe/post, try a bounded safe VK_S backoff + Detour3D replan
+                # before giving up. (High-altitude hollow stairs with `nav3d=None` never enter here.)
+                if (not detour_strafe) and narrow_backoffs < max_narrow_backoffs:
+                    narrow_backoffs += 1
+                    nb = _attempt_narrow_backoff_detour3d(
+                        state,
+                        goal,
+                        nav3d=nav3d,
+                        eff_zone=eff_zone,
+                        downstream_goals=downstream_goals,
+                        read=read,
+                        send=send,
+                        allowed=allowed,
+                        stop_if=stop_if,
+                        in_bounds=in_bounds,
+                        exclusion_boxes=exclusion_boxes,
+                        arrival_radius=arrival_radius,
+                        heading_tolerance=heading_tolerance,
+                        max_step_s=max_step_s,
+                        deadline=deadline,
+                        xy_ratio=xy_ratio,
+                        rate=rate,
+                        ghost=ghost,
+                        clock=clock,
+                        sleep=sleep,
+                        lease_type=lease_type,
+                        trigger_reason='indoor_detour3d_stall',
+                    )
+                    result.detours.append({k: v for k, v in nb.items() if k != 'state'})
+                    state = nb['state']
+                    result.steps.append(state)
+                    result.state = state
+                    if nb.get('reason') == 'stop_condition' or (stop_if is not None and stop_if(state)):
+                        result.reached = True
+                        result.reason = 'stop_condition'
+                        return result
+                    if nb.get('reason') == 'gate_closed' or not allowed(state):
+                        result.reason = 'gate_closed'
+                        return result
+                    if nb.get('reason') == 'arrived' or world_dist(xy(state), goal, xy_ratio) <= arrival_radius:
+                        result.reached = True
+                        result.reason = 'arrived'
+                        return result
+                    if nb.get('ok'):
+                        stalls = 0
+                        if nb.get('advanced_downstream') or _should_advance_downstream(xy(state), goal, downstream_goals, xy_ratio):
+                            result.detours[-1]['advanced_downstream'] = True
+                            result.reached = True
+                            result.reason = 'detour_advanced_to_downstream'
+                            result.state = state
+                            return result
+                        continue
             # When nav3d replanning fails or a thin obstacle (e.g. tree trunk missing from
             # mmaps) still blocks sub-waypoints (`not sub_ok`), immediately fall through to
             # `attempt_detour_unstuck` in the SAME stall iteration.
@@ -670,6 +1011,57 @@ def walk_to_waypoint(goal, state, *, read, send, allowed,
                         result.state = state
                     result.detours[-1]['reacquired_heading'] = round(reacq_h, 4)
                     continue
+                if det.get('stage') == 'layer2_bounds_blocked' and nav3d is not None and narrow_backoffs < max_narrow_backoffs:
+                    narrow_backoffs += 1
+                    eff_zone_nb = zone_hash if zone_hash is not None else state.get('zone_hash')
+                    nb = _attempt_narrow_backoff_detour3d(
+                        state,
+                        goal,
+                        nav3d=nav3d,
+                        eff_zone=eff_zone_nb,
+                        downstream_goals=downstream_goals,
+                        read=read,
+                        send=send,
+                        allowed=allowed,
+                        stop_if=stop_if,
+                        in_bounds=in_bounds,
+                        exclusion_boxes=exclusion_boxes,
+                        arrival_radius=arrival_radius,
+                        heading_tolerance=heading_tolerance,
+                        max_step_s=max_step_s,
+                        deadline=deadline,
+                        xy_ratio=xy_ratio,
+                        rate=rate,
+                        ghost=ghost,
+                        clock=clock,
+                        sleep=sleep,
+                        lease_type=lease_type,
+                        trigger_reason='layer2_bounds_blocked',
+                    )
+                    result.detours.append({k: v for k, v in nb.items() if k != 'state'})
+                    state = nb['state']
+                    result.steps.append(state)
+                    result.state = state
+                    if nb.get('reason') == 'stop_condition' or (stop_if is not None and stop_if(state)):
+                        result.reached = True
+                        result.reason = 'stop_condition'
+                        return result
+                    if nb.get('reason') == 'gate_closed' or not allowed(state):
+                        result.reason = 'gate_closed'
+                        return result
+                    if nb.get('reason') == 'arrived' or world_dist(xy(state), goal, xy_ratio) <= arrival_radius:
+                        result.reached = True
+                        result.reason = 'arrived'
+                        return result
+                    if nb.get('ok'):
+                        stalls = 0
+                        if nb.get('advanced_downstream') or _should_advance_downstream(xy(state), goal, downstream_goals, xy_ratio):
+                            result.detours[-1]['advanced_downstream'] = True
+                            result.reached = True
+                            result.reason = 'detour_advanced_to_downstream'
+                            result.state = state
+                            return result
+                        continue
                 if det.get('stage') in ('layer2_failed', 'layer2_bounds_blocked', 'layer3_failed'):
                     result.reason = 'no_progress'
                     return result

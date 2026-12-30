@@ -1,0 +1,86 @@
+{
+  "name": "theramore_fm_to_tower_v1",
+  "route_library_map": "dustwallow",
+  "route_library_name": "塞拉摩_鸟点至法师塔_3D",
+  "map_id": 1,
+  "zone": "dustwallow",
+  "zone_hash": 2294,
+  "description": "3D .mmap verified Theramore Baldruc to Mage Tower entrance outdoor approach",
+  "loop": false,
+  "waypoint_count": 12,
+  "length_yd": 213.54,
+  "max_slope_deg": 16.8,
+  "z_range": [
+    10.93,
+    18.5
+  ],
+  "exclusion_hits": 0,
+  "waypoints_world": [
+    [
+      -3828.868,
+      -4517.49,
+      10.93
+    ],
+    [
+      -3797.333,
+      -4510.612,
+      11.95
+    ],
+    [
+      -3775.983,
+      -4505.992,
+      13.08
+    ],
+    [
+      -3754.668,
+      -4501.32,
+      13.27
+    ],
+    [
+      -3733.318,
+      -4493.76,
+      13.69
+    ],
+    [
+      -3712.003,
+      -4484.782,
+      13.3
+    ],
+    [
+      -3702.413,
+      -4471.972,
+      15.25
+    ],
+    [
+      -3698.703,
+      -4458.69,
+      14.0
+    ],
+    [
+      -3695.413,
+      -4437.322,
+      18.5
+    ],
+    [
+      -3693.313,
+      -4420.26,
+      13.3
+    ],
+    [
+      -3704.793,
+      -4412.542,
+      14.85
+    ],
+    [
+      -3711.128,
+      -4405.612,
+      17.57
+    ]
+  ],
+  "route_library": {
+    "map": "dustwallow",
+    "source": "dustwallow",
+    "name": "塞拉摩_鸟点至法师塔_3D",
+    "loop": false
+  }
+}

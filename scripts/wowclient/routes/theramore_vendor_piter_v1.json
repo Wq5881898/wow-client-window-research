@@ -1,0 +1,91 @@
+{
+  "name": "theramore_vendor_piter_v1",
+  "route_library_map": "dustwallow",
+  "route_library_name": "塞拉摩_商贩PiterVerance_3D",
+  "map_id": 1,
+  "zone": "dustwallow",
+  "zone_hash": 2294,
+  "description": "3D .mmap verified Theramore Baldruc to Piter Verance repair/junk vendor route",
+  "loop": false,
+  "waypoint_count": 13,
+  "length_yd": 220.87,
+  "max_slope_deg": 6.1,
+  "z_range": [
+    10.63,
+    13.11
+  ],
+  "exclusion_hits": 0,
+  "waypoints_world": [
+    [
+      -3828.868,
+      -4517.49,
+      10.93
+    ],
+    [
+      -3797.333,
+      -4512.66,
+      12.01
+    ],
+    [
+      -3775.983,
+      -4509.352,
+      12.74
+    ],
+    [
+      -3755.718,
+      -4506.202,
+      13.11
+    ],
+    [
+      -3733.458,
+      -4502.79,
+      13.06
+    ],
+    [
+      -3714.173,
+      -4499.797,
+      12.82
+    ],
+    [
+      -3690.653,
+      -4501.32,
+      11.7
+    ],
+    [
+      -3682.918,
+      -4517.07,
+      11.16
+    ],
+    [
+      -3699.683,
+      -4530.247,
+      10.9
+    ],
+    [
+      -3712.003,
+      -4536.285,
+      10.63
+    ],
+    [
+      -3719.458,
+      -4526.152,
+      11.97
+    ],
+    [
+      -3712.003,
+      -4514.97,
+      12.16
+    ],
+    [
+      -3709.658,
+      -4513.762,
+      12.1
+    ]
+  ],
+  "route_library": {
+    "map": "dustwallow",
+    "source": "dustwallow",
+    "name": "塞拉摩_商贩PiterVerance_3D",
+    "loop": false
+  }
+}

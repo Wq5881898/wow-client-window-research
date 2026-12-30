@@ -75,6 +75,7 @@ def build_default_flight_master_profiles(
     menethil_approach_route,
     menethil_walk_out,
     taxi_close_candidates,
+    theramore_approach_route=(),
 ):
     """Build the Alliance Flight Master registry verified against local `acore_world` & `TaxiNodes.dbc`."""
     return {
@@ -195,6 +196,7 @@ def build_default_flight_master_profiles(
             npc_xy=(0.6748, 0.5130),
             stand_xy=(0.6749, 0.5142),
             scan_points=default_scan_points,
+            approach_route=theramore_approach_route,
             close_candidates=taxi_close_candidates,
             escape_target_xy=(),
             map_id=1,

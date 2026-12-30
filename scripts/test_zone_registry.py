@@ -1145,6 +1145,120 @@ class TestZoneRegistry(unittest.TestCase):
         # First N walk_to_waypoint goals must match Menethil water_escape_shore_world
         self.assertEqual(tuple(rescue_wps[:len(m2t.origin_water_escape_norm)]), m2t.origin_water_escape_norm)
 
+    def test_dustwallow_highways_zero_dups_zero_backtracks_slope_le_25_and_gate_centerline(self):
+        import json
+        import math
+        from pathlib import Path
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW, world_to_zone_norm, zone_norm_to_world
+        from wowclient.navigation import trim_waypoints_from_position
+        from wowclient.nav3d import (
+            Detour3DNavigator,
+            path_forbidden_box_hits,
+            validate_execution_path,
+        )
+
+        routes_dir = Path(__file__).resolve().parent / 'wowclient' / 'routes'
+        t36 = json.loads((routes_dir / 'theramore_to_dustwallow_36_38_v1.json').read_text(encoding='utf-8'))
+        o39 = json.loads((routes_dir / 'dustwallow_36_38_to_39_41_ooze_v1.json').read_text(encoding='utf-8'))
+        fs = json.loads((routes_dir / 'field_sessions_v1.json').read_text(encoding='utf-8'))
+        danger_boxes = (
+            list(fs['profiles']['dustwallow-36-38'].get('danger_exclusion_boxes_world', []))
+            + list(fs['profiles']['dustwallow-39-41-ooze'].get('danger_exclusion_boxes_world', []))
+        )
+        nav = Detour3DNavigator()
+
+        hwy = t36['waypoints_world']
+        conn = o39['waypoints_world']
+        merged = list(hwy) + list(conn)[1:]
+
+        for label, wps in (
+            ('theramore_to_dustwallow_36_38_v1', hwy),
+            ('dustwallow_36_38_to_39_41_ooze_v1', conn),
+            ('theramore-dustwallow-39-41-ooze', merged),
+        ):
+            # 0 duplicate / near-duplicate adjacent waypoints
+            for i, (a, b) in enumerate(zip(wps, wps[1:])):
+                d2 = math.hypot(b[0] - a[0], b[1] - a[1])
+                self.assertGreaterEqual(d2, 3.0, f'{label} duplicate/too-close edge {i}->{i+1}: {a} -> {b}')
+            # 0 backtracking / reverse loops (no sharp turn > 105 deg)
+            for i in range(1, len(wps) - 1):
+                v1 = (wps[i][0] - wps[i - 1][0], wps[i][1] - wps[i - 1][1])
+                v2 = (wps[i + 1][0] - wps[i][0], wps[i + 1][1] - wps[i][1])
+                l1, l2 = math.hypot(*v1), math.hypot(*v2)
+                cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)))
+                turn_deg = math.degrees(math.acos(cos_a))
+                self.assertLessEqual(turn_deg, 105.0, f'{label} backtrack turn {turn_deg:.1f}deg at WP{i}')
+            # Strictly <= 25 deg bidirectional slope, no z=84 cliff/roof spike, 0 exclusion hits, 0 danger boxes
+            val = validate_execution_path(wps, 1, nav.exclusions, 25.0)
+            self.assertTrue(val['ok'], f'{label} 3D validation failed: {val}')
+            self.assertLessEqual(val['max_slope_deg'], 25.0, f'{label} slope={val["max_slope_deg"]}')
+            self.assertEqual(val['exclusion_hits'], 0, f'{label} hit nav3d_exclusions')
+            self.assertEqual(path_forbidden_box_hits(wps, danger_boxes), [], f'{label} hit danger box')
+            self.assertLess(max(p[2] for p in wps), 50.0, f'{label} has roof/cliff z spike')
+
+        # Verify Theramore West Gate & Stone Bridge centerline alignment and smooth trim from stuck spot
+        stuck_norm = (0.641459, 0.449775)
+        hwy_norm = [world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in hwy]
+        trimmed = trim_waypoints_from_position(hwy_norm, stuck_norm, arrival_radius=0.00095)
+        self.assertGreater(len(trimmed), 100)
+        next_w = zone_norm_to_world(*trimmed[0], HASH_ZONE_DUSTWALLOW)
+        # Must aim cleanly onto the stone bridge midpoint centerline (-3604.6, -4329.5), NOT north wall
+        self.assertLess(math.hypot(next_w[0] - (-3604.6), next_w[1] - (-4329.5)), 20.0, next_w)
+
+    def test_hr038_dustwallow_36_38_entry_path_and_highway_library_metadata(self):
+        import json
+        from pathlib import Path
+        from wowclient.cli import _load_canonical_walk_route
+        from wowclient.field_session import load_field_profile
+        from wowclient.zone_registry import get_zone_spec
+
+        routes_dir = Path(__file__).resolve().parent / 'wowclient' / 'routes'
+
+        # 1. dustwallow_36_38_v1.json includes live-verified :8817 `入场路线 1` (43 pts) + preserved metadata
+        dw36 = json.loads((routes_dir / 'dustwallow_36_38_v1.json').read_text(encoding='utf-8'))
+        self.assertEqual(dw36.get('route_library_map'), 'dustwallow')
+        self.assertEqual(dw36.get('route_library_name'), '尘泥沼泽 战士优化36-38')
+        self.assertEqual(
+            dw36.get('revision'),
+            '01280cef278f026a9a9e2ecdb90a6c5043662c4836e706be3c6d2de1018d2974',
+        )
+        entry_routes = [
+            r for r in (dw36.get('data') or {}).get('routes', [])
+            if r.get('type') == 'entry' and r.get('name') == '入场路线 1'
+        ]
+        self.assertEqual(len(entry_routes), 1)
+        self.assertEqual(len(entry_routes[0].get('waypoints', [])), 43)
+
+        # field_sessions_v1.json enables entry_path_passive_transit + entry_path_allow_water
+        fs = json.loads((routes_dir / 'field_sessions_v1.json').read_text(encoding='utf-8'))
+        fs_prof = fs['profiles']['dustwallow-36-38']
+        self.assertTrue(fs_prof.get('entry_path_passive_transit'))
+        self.assertTrue(fs_prof.get('entry_path_allow_water'))
+        loaded_prof = load_field_profile('dustwallow-36-38')
+        self.assertEqual(len(loaded_prof['entry_paths']), 1)
+        self.assertEqual(loaded_prof['entry_paths'][0]['name'], '入场路线 1')
+        self.assertEqual(len(loaded_prof['entry_paths'][0]['waypoints_world']), 43)
+
+        # 2. Both Dustwallow highway JSONs carry :8817 route_library_map / route_library_name and load cleanly
+        expected_highways = (
+            ('theramore_to_dustwallow_36_38_v1.json', 'theramore-dustwallow-36-38', '塞拉摩_西门公路至36至38练级区_3D', 155),
+            ('dustwallow_36_38_to_39_41_ooze_v1.json', 'dustwallow-36-38-to-39-41-ooze', '尘泥沼泽_36至38至39至41软泥怪公路_3D', 55),
+        )
+        for fname, walk_key, lib_name, exp_n in expected_highways:
+            doc = json.loads((routes_dir / fname).read_text(encoding='utf-8'))
+            self.assertEqual(doc.get('route_library_map'), 'dustwallow')
+            self.assertEqual(doc.get('route_library_name'), lib_name)
+            self.assertEqual((doc.get('route_library') or {}).get('map'), 'dustwallow')
+            self.assertEqual((doc.get('route_library') or {}).get('name'), lib_name)
+            self.assertEqual(len(doc['waypoints_world']), exp_n)
+            norm_pts = _load_canonical_walk_route(walk_key)
+            self.assertEqual(len(norm_pts), exp_n)
+
+        # 3. zone_registry resolves Dustwallow cleanly
+        zspec = get_zone_spec('dustwallow')
+        self.assertEqual(zspec.flight_master_key, 'theramore')
+        self.assertEqual(zspec.map_id, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

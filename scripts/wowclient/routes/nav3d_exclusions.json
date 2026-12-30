@@ -42,14 +42,6 @@
       "reason": "Recurring swamp tree trunk at v4 Corner 32 (4x stalls)"
     },
     {
-      "id": "theramore_stone_bridge_west_parapet",
-      "map_id": 1,
-      "wx": -3628.0,
-      "wy": -4348.0,
-      "radius_yd": 4.5,
-      "reason": "Theramore stone bridge west parapet ledge"
-    },
-    {
       "id": "vmap_tree_202097",
       "map_id": 1,
       "wx": -2802.3,
@@ -2850,30 +2842,6 @@
       "model": "Dustwallowfootbridge.wmo"
     },
     {
-      "id": "vmap_tree_222216",
-      "map_id": 1,
-      "wx": -2907.1,
-      "wy": -3634.4,
-      "radius_yd": 8.8,
-      "model": "Dustwallowfootbridge.wmo"
-    },
-    {
-      "id": "vmap_tree_222217",
-      "map_id": 1,
-      "wx": -2909.7,
-      "wy": -3656.1,
-      "radius_yd": 8.8,
-      "model": "Dustwallowfootbridge.wmo"
-    },
-    {
-      "id": "vmap_tree_222218",
-      "map_id": 1,
-      "wx": -2962.2,
-      "wy": -3247.3,
-      "radius_yd": 8.9,
-      "model": "Dustwallowfootbridge.wmo"
-    },
-    {
       "id": "vmap_tree_231076",
       "map_id": 1,
       "wx": -2758.5,
@@ -4152,14 +4120,6 @@
       "wy": -4196.4,
       "radius_yd": 6.0,
       "model": "Swamptreelog03.m2"
-    },
-    {
-      "id": "vmap_tree_231546",
-      "map_id": 1,
-      "wx": -3053.8,
-      "wy": -3842.4,
-      "radius_yd": 8.8,
-      "model": "Dustwallowfootbridge.wmo"
     },
     {
       "id": "vmap_tree_202241",
@@ -8040,14 +8000,6 @@
       "wy": -4279.2,
       "radius_yd": 7.1,
       "model": "Swamptreelog01.m2"
-    },
-    {
-      "id": "vmap_tree_241655",
-      "map_id": 1,
-      "wx": -3609.1,
-      "wy": -4333.0,
-      "radius_yd": 10.0,
-      "model": "Elwynnlionbridge.wmo"
     },
     {
       "id": "vmap_tree_202519",

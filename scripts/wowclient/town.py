@@ -8,7 +8,9 @@ Strictly adheres to the read-only Lua + external keyboard/mouse input boundary:
   - Keeps all world scan points outside the 7px telemetry strip avoidance band.
 """
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 
 from client_live_state import name_hash
 from client_timed_key import TimedKey
@@ -62,10 +64,43 @@ from .navigation import (
     MENETHIL_PLAZA_TO_FLIGHT_MASTER,
     MENETHIL_PLAZA_TO_INN_DOOR,
     heading_to,
+    trim_waypoints_from_position,
     turn_to,
     walk_to_waypoint,
     xy,
 )
+
+
+def build_town_nav3d(*, zone_hash=None, zone=None, map_id=None, nav3d=None):
+    """Auto-assemble an available `Detour3DNavigator` for town indoor/outdoor walks.
+
+    - If caller already passed an explicit `nav3d`, returns it unchanged.
+    - Returns `None` for Ironforge (strict grate-avoidance street guard `max_stalls=0`).
+    - Automatically selects the appropriate persistent `.vmap` exclusion table
+      (`tanaris_vmap_exclusions.json` for Tanaris, default `nav3d_exclusions.json` otherwise).
+    - Never raises if `.mmap` / `agent_wow_nav.exe` is unavailable; returns `None` cleanly.
+    """
+    if nav3d is not None:
+        return nav3d
+    zone_norm = str(zone or '').strip().lower()
+    if zone_hash == HASH_ZONE_IRONFORGE or zone_norm == 'ironforge':
+        return None
+    try:
+        from pathlib import Path
+        from .nav3d import DEFAULT_EXCLUSIONS_PATH, Detour3DNavigator
+
+        is_tanaris = (zone_hash == HASH_ZONE_TANARIS) or ('tanaris' in zone_norm) or ('gadgetzan' in zone_norm)
+        excl_path = (
+            Path(DEFAULT_EXCLUSIONS_PATH).with_name('tanaris_vmap_exclusions.json')
+            if is_tanaris
+            else DEFAULT_EXCLUSIONS_PATH
+        )
+        cand = Detour3DNavigator(exclusions_path=excl_path)
+        if cand.available():
+            return cand
+    except Exception:
+        return None
+    return None
 
 # Canonical top-left UIParent button coordinates (uiScale-invariant via `uiparent_to_raw_ui`),
 # measured directly from live 1920x1080 frames (`trainer_gossip.png`, `repair_scale.png`, `train_scale.png`).
@@ -1804,8 +1839,69 @@ UIPARENT_TAXI_CLOSE_CANDIDATES = (
     (346, 138),
 )
 
+_TOWN_ROUTES_DIR = Path(__file__).with_name('routes')
+
+# HR-038 versioned 3D route-library assets for Theramore Isle (map 1, Dustwallow Marsh, zone_hash=2294).
+THERAMORE_TOWN_ROUTE_ASSETS = {
+    'inn_janene': 'theramore_inn_janene_v1.json',
+    'vendor_piter': 'theramore_vendor_piter_v1.json',
+    'flight_master_baldruc': 'theramore_flight_master_baldruc_v1.json',
+    'fm_to_tower': 'theramore_fm_to_tower_v1.json',
+}
+
+
+def load_town_library_route_world(
+    route_filename,
+    *,
+    field='waypoints_world',
+    routes_dir=None,
+):
+    """Load 3D world waypoints from a versioned route-library JSON in `wowclient/routes/` (HR-038)."""
+    base = Path(routes_dir) if routes_dir is not None else _TOWN_ROUTES_DIR
+    path = base / str(route_filename)
+    doc = json.loads(path.read_text(encoding='utf-8'))
+    pts = doc.get(field)
+    if not isinstance(pts, list) or not pts:
+        raise ValueError(f'{path.name} missing non-empty {field!r}')
+    return tuple(
+        tuple(float(v) for v in pt[:3])
+        for pt in pts
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2
+    )
+
+
+def load_town_library_route_norm(
+    route_filename,
+    *,
+    zone_hash=HASH_ZONE_DUSTWALLOW,
+    field='waypoints_world',
+    fallback=(),
+    routes_dir=None,
+    ndigits=5,
+):
+    """Load a versioned 3D route-library JSON and project it to `(x, y)` zone-normalized waypoints.
+
+    Prioritizes the versioned route-library asset (`wowclient/routes/*.json`, HR-038)
+    and falls back to `fallback` only if the asset is unavailable.
+    """
+    try:
+        world_pts = load_town_library_route_world(
+            route_filename,
+            field=field,
+            routes_dir=routes_dir,
+        )
+        return tuple(
+            tuple(round(v, int(ndigits)) for v in world_to_zone_norm(pt[0], pt[1], zone_hash))
+            for pt in world_pts
+        )
+    except Exception:
+        return tuple(fallback)
+
+
 # Theramore Isle 3D `.mmap`-verified town service approaches (Dustwallow Marsh, map 1, zone_hash=2294).
-THERAMORE_FM_TO_INN_DOOR = (
+# Primary source of truth: versioned 3D route-library JSONs registered on `:8817` (HR-038).
+# Inline fallbacks retained solely for resilience / backward-compatible exports.
+_THERAMORE_FM_TO_INN_DOOR_FALLBACK = (
     (0.67476, 0.51301),
     (0.67375, 0.50400),
     (0.67306, 0.49790),
@@ -1818,11 +1914,11 @@ THERAMORE_FM_TO_INN_DOOR = (
     (0.66215, 0.46133),
     (0.66061, 0.45790),
 )
-# 3D `.mmap` + `.vmap` verified (0 M2/planter/table/chair/keg collisions, <=5.9 deg bidirectional):
+# 3D `.mmap` + `.vmap` verified (0 M2/planter/table/chair/keg collisions, <=20.8 deg bidirectional):
 # clears Stormwindwindowplanterb.m2 (-3621.5..-3619.4), enters dead-center of the north doorway
 # (x=-3617..-3614 -> -3616.0), routes west of Duskwoodbookshelf01 partition & Inntable/chairs,
 # and stops at (-3615.65, -4465.30) right in front of Innkeeper Janene (5.54 yd, z=14.35).
-THERAMORE_INN_DOOR_TO_JANENE = (
+_THERAMORE_INN_DOOR_TO_JANENE_FALLBACK = (
     (0.66061, 0.45790),
     (0.65895, 0.45505),
     (0.65895, 0.45048),
@@ -1834,7 +1930,7 @@ THERAMORE_INN_DOOR_TO_JANENE = (
     (0.66460, 0.45300),
     (0.66520, 0.45210),
 )
-THERAMORE_INN_JANENE_TO_PLAZA = (
+_THERAMORE_INN_JANENE_TO_PLAZA_FALLBACK = (
     (0.66460, 0.45300),
     (0.66290, 0.45360),
     (0.66223, 0.45364),
@@ -1847,7 +1943,7 @@ THERAMORE_INN_JANENE_TO_PLAZA = (
     (0.66215, 0.46133),
     (0.66488, 0.46743),
 )
-THERAMORE_FM_TO_PITER = (
+_THERAMORE_FM_TO_PITER_FALLBACK = (
     (0.67476, 0.51301),
     (0.67384, 0.50400),
     (0.67321, 0.49790),
@@ -1862,7 +1958,7 @@ THERAMORE_FM_TO_PITER = (
     (0.67428, 0.47962),
     (0.67405, 0.47895),
 )
-THERAMORE_FM_TO_TOWER = (
+_THERAMORE_FM_TO_TOWER_FALLBACK = (
     (0.67476, 0.51301),
     (0.67345, 0.50400),
     (0.67257, 0.49790),
@@ -1875,6 +1971,38 @@ THERAMORE_FM_TO_TOWER = (
     (0.65624, 0.47428),
     (0.65477, 0.47756),
     (0.65345, 0.47937),
+)
+
+THERAMORE_FM_TO_INN_DOOR = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['inn_janene'],
+    field='outdoor_approach_world',
+    fallback=_THERAMORE_FM_TO_INN_DOOR_FALLBACK,
+)
+THERAMORE_PLAZA_TO_INN_DOOR = THERAMORE_FM_TO_INN_DOOR
+THERAMORE_INN_DOOR_TO_JANENE = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['inn_janene'],
+    field='indoor_approach_world',
+    fallback=_THERAMORE_INN_DOOR_TO_JANENE_FALLBACK,
+)
+THERAMORE_INN_JANENE_TO_PLAZA = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['inn_janene'],
+    field='walk_out_world',
+    fallback=_THERAMORE_INN_JANENE_TO_PLAZA_FALLBACK,
+)
+THERAMORE_FM_TO_PITER = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['vendor_piter'],
+    field='waypoints_world',
+    fallback=_THERAMORE_FM_TO_PITER_FALLBACK,
+)
+THERAMORE_PIER_TO_BALDRUC = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['flight_master_baldruc'],
+    field='waypoints_world',
+    fallback=(),
+)
+THERAMORE_FM_TO_TOWER = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['fm_to_tower'],
+    field='waypoints_world',
+    fallback=_THERAMORE_FM_TO_TOWER_FALLBACK,
 )
 THERAMORE_JANENE_NPC_XY = (0.66587, 0.45223)
 THERAMORE_PITER_NPC_XY = (0.67393, 0.47864)
@@ -1945,6 +2073,7 @@ FLIGHT_MASTER_PROFILES = build_default_flight_master_profiles(
     menethil_approach_route=MENETHIL_PLAZA_TO_FLIGHT_MASTER,
     menethil_walk_out=MENETHIL_FLIGHT_MASTER_TO_PLAZA,
     taxi_close_candidates=UIPARENT_TAXI_CLOSE_CANDIDATES,
+    theramore_approach_route=THERAMORE_PIER_TO_BALDRUC,
 )
 
 (
@@ -2247,6 +2376,15 @@ def discover_flight_path(
         if need_walk:
             zh = st.get('zone_hash')
             wps = list(approach_route or spec.approach_route or ())
+            if len(wps) > 1 and st.get('pos_x') is not None and st.get('pos_y') is not None:
+                trimmed = trim_waypoints_from_position(
+                    wps,
+                    xy(st),
+                    arrival_radius=yards_to_norm_radius(max(arrival_yd, 3.5), zh),
+                    xy_ratio=zone_xy_ratio(zh),
+                )
+                if trimmed:
+                    wps = list(trimmed)
             if not wps:
                 target_norm = spec.stand_xy or spec.npc_xy
                 if not target_norm and zh in ZONE_WORLD_MAP_BOUNDS and spec.world_xyz:
@@ -2270,6 +2408,7 @@ def discover_flight_path(
             if wps:
                 rec['walked'] = True
                 runtime.phase('town_walk_to_flight_master')
+                eff_walk_nav3d = build_town_nav3d(zone_hash=zh, zone=spec.zone, nav3d=nav3d)
                 for idx, wp in enumerate(wps):
                     st = _read_advancing(runtime)
                     if st.get('dead') or st.get('combat'):
@@ -2288,7 +2427,7 @@ def discover_flight_path(
                         xy_ratio=zone_xy_ratio(zh),
                         timeout=walk_timeout,
                         detour_strafe=True,
-                        nav3d=nav3d,
+                        nav3d=eff_walk_nav3d,
                         zone_hash=zh,
                     )
                     rec['walk_legs'].append(dict(idx=idx, reached=wres.reached, reason=wres.reason))
@@ -2596,11 +2735,16 @@ def fly_to_taxi_node(
     inter = None
     if not already_open:
         if walk_to_origin:
+            eff_origin_nav3d = build_town_nav3d(
+                zone_hash=start.get('zone_hash'),
+                zone=profile.zone,
+                nav3d=nav3d,
+            )
             inter = rec['interact'] = discover_flight_path(
                 runtime,
                 profile,
                 walk_to_npc=True,
-                nav3d=nav3d,
+                nav3d=eff_origin_nav3d,
                 close_after=False,
                 audit_taxi=False,
             )
@@ -4695,6 +4839,7 @@ def interact_with_mailbox(
     verify_open_fn=None,
     walk_fn=None,
     turn_fn=None,
+    nav3d=None,
     budget_s=25.0,
     lease_type=TimedKey,
 ):
@@ -4774,6 +4919,8 @@ def interact_with_mailbox(
                 cur_w = world_xy_fn(state)
                 dist_yd = math.dist(cur_w, mailbox_world_xy)
             elif stand_norm_xy is not None:
+                eff_mb_zh = zone_hash or state.get('zone_hash')
+                eff_mb_nav3d = build_town_nav3d(zone_hash=eff_mb_zh, nav3d=nav3d)
                 wres = walk_to_waypoint(
                     stand_norm_xy,
                     state,
@@ -4782,6 +4929,8 @@ def interact_with_mailbox(
                     allowed=_safe_move,
                     xy_ratio=xy_ratio,
                     detour_strafe=False,
+                    nav3d=eff_mb_nav3d,
+                    zone_hash=eff_mb_zh,
                     max_step_s=0.35,
                     arrival_radius=0.0007,
                     timeout=min(12.0, max(2.0, deadline - runtime.clock())),
