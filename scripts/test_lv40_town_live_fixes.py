@@ -715,21 +715,24 @@ class TestFix4TheramorePiterAndTowerRouting(unittest.TestCase):
             rc = cli.cmd_town(args)
 
         self.assertEqual(rc, 0)
-        # Call 1: exact 4-point Foothold Citadel archway reverse exit
+        # Call 1: exact 6-point reverse `theramore_vendor_piter_v1` Armory -> Front Door -> Plaza exit
+        # with `nav3d=None` so Detour never clips Torq Ironblast's decorative gun rack.
         expected_citadel_exit = (
-            (0.67732, 0.48130),
+            (0.67428, 0.47962),
+            (0.67641, 0.48175),
             (0.67834, 0.47962),
-            (0.67679, 0.47535),
-            (0.67524, 0.47108),
+            (0.67719, 0.47610),
+            (0.67468, 0.47131),
+            (0.67168, 0.47352),
         )
         self.assertEqual(walk_calls[0][0], expected_citadel_exit)
-        self.assertIs(walk_calls[0][1]['nav3d'], fake_nav)
+        self.assertIsNone(walk_calls[0][1]['nav3d'])
         self.assertAlmostEqual(
             walk_calls[0][1]['arrival_radius'],
-            yards_to_norm_radius(1.8, HASH_ZONE_DUSTWALLOW),
+            yards_to_norm_radius(1.6, HASH_ZONE_DUSTWALLOW),
         )
         self.assertAlmostEqual(walk_calls[0][1]['max_step_s'], 0.45)
-        self.assertTrue(walk_calls[0][1]['trim_start'])
+        self.assertFalse(walk_calls[0][1]['trim_start'])
 
         # 3D lead-in planned with map_id=1, epsilon_yd=0.5
         fake_nav.plan_path_world.assert_called_once()

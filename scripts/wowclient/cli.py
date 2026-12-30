@@ -1355,8 +1355,8 @@ def _theramore_tower_step_params(start_xyz, end_xyz, *, arrival_radius_yd=1.65, 
 
 def cmd_town(args):
     if getattr(args, 'theramore', False):
-        if args.action != 'train-mage':
-            raise SystemExit('--theramore currently supports --action train-mage (use sell-junk --merchant piter for repair/sell)')
+        if args.action not in ('train-mage', 'descend-tower'):
+            raise SystemExit('--theramore currently supports --action train-mage or descend-tower (use sell-junk --merchant piter for repair/sell)')
         tower_route = get_indoor_route('theramore_mage_tower')
         dw_bounds = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
         dw_heading = lambda s: heading_to(xy(s), (0.67476, 0.51301), xy_ratio=DUSTWALLOW_XY_RATIO)
@@ -1435,6 +1435,41 @@ def cmd_town(args):
                         return out
                     return res
 
+                if args.action == 'descend-tower':
+                    cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
+                    start_i = int(getattr(args, 'tower_start_idx', 0) or 0)
+                    if start_i <= 0:
+                        start_i = min(
+                            range(len(tower_route.waypoints_world)),
+                            key=lambda i: math.dist(cur_w, tower_route.waypoints_world[i][:2]),
+                        )
+                    # Center squarely onto tower_route[start_i] first (0.9 yd) so tight spiral railing corners clear cleanly.
+                    start_wp = tower_route.waypoints_world[start_i]
+                    start_norm = world_to_zone_norm(start_wp[0], start_wp[1], HASH_ZONE_DUSTWALLOW)
+                    walk_route_guarded(
+                        rt,
+                        (start_norm,),
+                        cast_armor=False,
+                        arrival_radius=yards_to_norm_radius(0.9, HASH_ZONE_DUSTWALLOW),
+                        max_step_s=0.25,
+                        detour_strafe=False,
+                        trim_start=False,
+                        xy_ratio=DUSTWALLOW_XY_RATIO,
+                        nav3d=None,
+                        timeout=12.0,
+                        in_bounds=dw_bounds,
+                    )
+                    rec['descend_tower'] = _sanitize_indoor_res(follow_indoor_route(
+                        tower_route,
+                        _make_tower_step(),
+                        direction='reverse',
+                        start_idx=start_i,
+                        max_retries_per_step=5,
+                    ))
+                    rec['result'] = 'descended' if rec['descend_tower'].get('ok') else 'descend_tower_failed'
+                    rt.report['training'] = rec
+                    _emit(rec, args.out)
+                    return 0 if rec['result'] == 'descended' else 1
                 if not args.skip_walk_in:
                     cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
                     entry_plan = _plan_theramore_tower_entry(
@@ -1447,24 +1482,47 @@ def cmd_town(args):
                         tower_outdoor_route = THERAMORE_FM_TO_TOWER
                         tower_outdoor_trim = True
                         if int(cur.get('subzone_hash') or 0) == 53274:
-                            # Inside Foothold Citadel (Piter Verance): exit along the exact live-verified
-                            # 0-detour reverse of `PLAZA_TO_PITER` straight out the archway to plaza (55929).
-                            citadel_exit = (
-                                (0.67732, 0.48130),
-                                (0.67834, 0.47962),
-                                (0.67679, 0.47535),
-                                (0.67524, 0.47108),
-                            )
+                            # Inside Foothold Citadel:
+                            # - Near Piter's Armory (<=12 yd): follow the exact reverse of
+                            #   `theramore_vendor_piter_v1.json` (piter[11..6]) out the Front Door to Plaza
+                            #   with `nav3d=None` so Detour never cuts through Torq's decorative gun rack.
+                            # - Elsewhere inside Citadel: plan 3D Detour straight to Citadel Front Door
+                            #   `piter[7]` (-3682.9, -4517.1, 11.2) then step onto Plaza `piter[6]`.
+                            if math.dist(cur_w, (-3709.658, -4513.762)) <= 12.0 or theramore_nav3d is None:
+                                citadel_exit = (
+                                    (0.67428, 0.47962),
+                                    (0.67641, 0.48175),
+                                    (0.67834, 0.47962),
+                                    (0.67719, 0.47610),
+                                    (0.67468, 0.47131),
+                                    (0.67168, 0.47352),
+                                )
+                            else:
+                                cit_plan = theramore_nav3d.plan_path_world(
+                                    (cur_w[0], cur_w[1], 12.2),
+                                    (-3682.918, -4517.07, 11.16),
+                                    map_id=1,
+                                    epsilon_yd=0.5,
+                                )
+                                citadel_exit = (
+                                    tuple(
+                                        world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW)
+                                        for p in cit_plan['waypoints_world']
+                                    )
+                                    + ((0.67168, 0.47352),)
+                                    if (cit_plan and cit_plan.get('ok') and cit_plan.get('waypoints_world'))
+                                    else ((0.67834, 0.47962), (0.67719, 0.47610), (0.67468, 0.47131), (0.67168, 0.47352))
+                                )
                             citadel_rec = walk_route_guarded(
                                 rt,
                                 citadel_exit,
                                 cast_armor=False,
-                                arrival_radius=yards_to_norm_radius(1.8, HASH_ZONE_DUSTWALLOW),
+                                arrival_radius=yards_to_norm_radius(1.6, HASH_ZONE_DUSTWALLOW),
                                 max_step_s=0.45,
                                 detour_strafe=True,
-                                trim_start=True,
+                                trim_start=False,
                                 xy_ratio=DUSTWALLOW_XY_RATIO,
-                                nav3d=theramore_nav3d,
+                                nav3d=None,
                                 timeout=min(60.0, float(args.walk_timeout)),
                                 in_bounds=dw_bounds,
                             )
@@ -2492,7 +2550,21 @@ def cmd_sell_junk(args):
                         else THERAMORE_FM_TO_PITER
                     )
                 else:
-                    piter_route = THERAMORE_FM_TO_PITER
+                    min_fm_piter_d = min(
+                        math.dist(cur_w, zone_norm_to_world(wx, wy, HASH_ZONE_DUSTWALLOW))
+                        for wx, wy in THERAMORE_FM_TO_PITER
+                    )
+                    piter_w = zone_norm_to_world(*THERAMORE_FM_TO_PITER[-1], HASH_ZONE_DUSTWALLOW)
+                    direct_plan = (
+                        piter_nav.plan_path_world((cur_w[0], cur_w[1], 12.5), (piter_w[0], piter_w[1], 12.1), map_id=1, epsilon_yd=0.6)
+                        if (piter_nav is not None and min_fm_piter_d > 12.0)
+                        else None
+                    )
+                    piter_route = (
+                        tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in direct_plan['waypoints_world'])
+                        if (isinstance(direct_plan, dict) and direct_plan.get('ok') and direct_plan.get('waypoints_world'))
+                        else THERAMORE_FM_TO_PITER
+                    )
                 walk_rec = walk_route_guarded(
                     rt,
                     piter_route,
@@ -4205,7 +4277,7 @@ def build_parser():
 
     p_town = sub.add_parser('town', help='Town services: Goldshire repair/train, Ironforge train, or Theramore Mage Tower train')
     p_town.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_town.add_argument('--action', choices=('repair-audit', 'train-mage'), required=True)
+    p_town.add_argument('--action', choices=('repair-audit', 'train-mage', 'descend-tower'), required=True)
     p_town.add_argument('--skip-walk-in', action='store_true')
     p_town.add_argument('--skip-walk-out', action='store_true')
     p_town.add_argument('--walk-timeout', type=float, default=120.0)

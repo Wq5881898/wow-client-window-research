@@ -577,5 +577,586 @@ class TestFullTransitStateMachine(unittest.TestCase):
         self.assertFalse(args.no_unlock_flight)
 
 
+class _InstantLease:
+    """Deterministic TimedKey drop-in for offline default-path contract tests."""
+
+    class _Expired:
+        def __init__(self, ticks_before_expire: int = 1):
+            self._rem = int(ticks_before_expire)
+
+        def wait(self, _timeout: float = 0.0) -> bool:
+            if self._rem <= 0:
+                return True
+            self._rem -= 1
+            return False
+
+        def is_set(self) -> bool:
+            return self._rem <= 0
+
+    def __init__(self, setter, duration: float):
+        self._setter = setter
+        self.duration = float(duration)
+        self.expired = self._Expired(1)
+
+    def __enter__(self):
+        self._setter(True)
+        return self
+
+    def __exit__(self, *_exc):
+        self._setter(False)
+        return False
+
+
+class _StrictClientRuntimeStub:
+    """Runtime stub matching exact `ClientRuntime` method signatures (zero `**kwargs` shortcuts)."""
+
+    def __init__(self, initial_state: dict):
+        self.running = True
+        self.clock = _FakeClock(2000.0)
+        self.sleep = self.clock.sleep
+        self.state = dict(initial_state)
+        self.state.setdefault('protocol', 16)
+        self.state.setdefault('sequence', 1)
+        self.state.setdefault('game_ms', 10000)
+        self.state.setdefault('ui_cursor_x', 682.667)
+        self.state.setdefault('ui_cursor_y', 455.111)
+        self.state.setdefault('ui_scale', 1.0)
+        self.state.setdefault('ui_height', 768.0)
+        self.state.setdefault('speed', 0.0)
+        self.state.setdefault('casting', False)
+        self.state.setdefault('level', 42)
+        self.keys: list[tuple] = []
+        self.mouse_moves: list[tuple[int, int, bool]] = []
+        self.clicks: list[tuple[str, bool, float]] = []
+        self.chat_commands: list[str] = []
+        self.released_all_keys_count = 0
+        self.on_click = None
+        self.on_key = None
+        self.on_read = None
+
+    @property
+    def latest(self):
+        return dict(self.state)
+
+    def read(self, *, allow_ui_open=False, retry_decode_s=0.0, use_roi=False):
+        self.state['sequence'] = int(self.state.get('sequence', 0)) + 1
+        self.state['game_ms'] = int(self.state.get('game_ms', 0)) + 50
+        if callable(self.on_read):
+            self.on_read(self.state)
+        return dict(self.state)
+
+    def can_send_input(self, *, require_fresh=True):
+        return bool(self.running)
+
+    def send_key(self, vk, down, *, require_fresh=True):
+        self.keys.append((vk, bool(down), bool(require_fresh)))
+        if callable(self.on_key):
+            self.on_key(vk, bool(down), self.state)
+
+    def move_mouse_rel(self, dx, dy, *, require_fresh=True):
+        self.mouse_moves.append((int(dx), int(dy), bool(require_fresh)))
+        self.state['ui_cursor_x'] = float(self.state.get('ui_cursor_x', 682.667)) + float(dx)
+        self.state['ui_cursor_y'] = float(self.state.get('ui_cursor_y', 455.111)) - float(dy)
+
+    def click_mouse(self, button='left', *, shift=False, hold_s=0.05):
+        self.clicks.append((str(button), bool(shift), float(hold_s)))
+        if callable(self.on_click):
+            self.on_click(str(button), self.state)
+
+    def multiple_attackers(self, state, guid, window_s=6.0):
+        return False
+
+    def attacker_count(self, state=None, primary_guid=None, window_s=6.0):
+        return 1 if (state or self.state).get('combat') else 0
+
+    def recently_killed_guids(self, window_s=45.0):
+        return frozenset()
+
+    def release_all_keys(self):
+        self.released_all_keys_count += 1
+
+    def phase(self, name):
+        pass
+
+
+class TestLiveDefaultPathSignatureContracts(unittest.TestCase):
+    """Contract tests exercising DEFAULT live branches (NO injected walk/hover/escape/fight fns)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.route_data = load_theramore_to_gadgetzan_route(DEFAULT_KALIMDOR_TRANSIT_ROUTE_PATH)
+
+    def test_strict_stub_matches_real_client_runtime_signatures(self):
+        import inspect
+        from wowclient.owner import ClientRuntime
+
+        methods = (
+            'read',
+            'can_send_input',
+            'send_key',
+            'move_mouse_rel',
+            'click_mouse',
+            'multiple_attackers',
+            'attacker_count',
+            'recently_killed_guids',
+            'release_all_keys',
+            'phase',
+        )
+        for name in methods:
+            real_sig = inspect.signature(getattr(ClientRuntime, name))
+            stub_sig = inspect.signature(getattr(_StrictClientRuntimeStub, name))
+            self.assertEqual(
+                real_sig,
+                stub_sig,
+                f'_StrictClientRuntimeStub.{name} signature drifted from ClientRuntime.{name}',
+            )
+
+    def test_default_walk_world_waypoints_signature_nav3d_water_and_cross_zone(self):
+        import inspect
+        from unittest import mock
+        import wowclient.kalimdor_transit as kt
+        from wowclient.constants import VK_SPACE
+        from wowclient.nav3d import Detour3DNavigator
+        from wowclient.navigation import WalkResult, surface_and_escape_water, walk_to_waypoint
+
+        real_walk_sig = inspect.signature(walk_to_waypoint)
+        real_water_sig = inspect.signature(surface_and_escape_water)
+
+        wps = [
+            (-3643.99, -4361.10, 8.98),
+            (-3620.00, -4320.00, 9.20),
+            (-3590.00, -4280.00, 9.50),
+            (-3560.00, -4240.00, 9.80),
+        ]
+        rt = _StrictClientRuntimeStub(_make_state(
+            -3645.0, -4365.0, 8.90,
+            zone_hash=HASH_ZONE_DUSTWALLOW,
+            water_breath_active=True,
+            water_breath_telemetry=True,
+        ))
+
+        def _on_key(vk, down, st):
+            if vk == VK_SPACE and not down:
+                st['water_breath_active'] = False
+
+        rt.on_key = _on_key
+
+        walk_calls: list[dict] = []
+        water_calls: list[dict] = []
+
+        def checked_walk(*args, **kwargs):
+            bound = real_walk_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            walk_calls.append(dict(bound.arguments))
+            goal = bound.arguments['goal']
+            zh = bound.arguments['zone_hash']
+            wx, wy = transit_norm_to_world(goal[0], goal[1], zh)
+            rt.state.update(pos_x=goal[0], pos_y=goal[1], world_x=wx, world_y=wy)
+            return WalkResult(reached=True, reason='arrived', state=dict(rt.state))
+
+        def checked_water(*args, **kwargs):
+            bound = real_water_sig.bind(*args, **kwargs)
+            water_calls.append(dict(bound.arguments))
+            return surface_and_escape_water(*args, **kwargs)
+
+        with mock.patch.object(kt, 'walk_to_waypoint', side_effect=checked_walk), \
+             mock.patch.object(kt, 'surface_and_escape_water', side_effect=checked_water):
+            res = kt._walk_world_waypoints(
+                rt,
+                wps,
+                read_fn=rt.read,
+                stop_on_dead=True,
+                stop_on_combat=True,
+                arrival_yd=8.0,
+                lease_type=_InstantLease,
+            )
+
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['reached'], len(wps))
+        self.assertEqual(len(water_calls), 1, 'Expected HR-031 water surfacing on water_breath_active=True')
+        self.assertTrue(any(vk == VK_SPACE for vk, _, _ in rt.keys), 'Expected VK_SPACE tap for water surfacing')
+        self.assertEqual(len(walk_calls), len(wps))
+        first = walk_calls[0]
+        self.assertIsInstance(first['state'], dict)
+        self.assertTrue(first['detour_strafe'])
+        self.assertTrue(first['continuous_run'])
+        self.assertTrue(first['steer_while_running'])
+        self.assertEqual(first['zone_hash'], HASH_ZONE_DUSTWALLOW)
+        self.assertFalse(first['ghost'])
+        self.assertIsNotNone(first['stop_if'])
+        self.assertEqual(len(first['downstream_goals']), 3)
+        if first['nav3d'] is not None:
+            self.assertIsInstance(first['nav3d'], Detour3DNavigator)
+            self.assertGreater(len(first['nav3d'].exclusions), 0)
+
+        # Ghost mode (stop_on_dead=False) & explicit use_nav3d=False (Great Lift) MUST disable nav3d
+        walk_calls.clear()
+        rt_ghost = _StrictClientRuntimeStub(_make_state(
+            -4656.0, -1765.0, -41.0,
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+            dead=True,
+            corpse_exists=True,
+            health=1,
+        ))
+        with mock.patch.object(kt, 'walk_to_waypoint', side_effect=checked_walk):
+            gres = kt._walk_world_waypoints(
+                rt_ghost,
+                [(-4645.0, -1775.0, -41.0)],
+                read_fn=rt_ghost.read,
+                stop_on_dead=False,
+                stop_on_combat=False,
+                use_nav3d=False,
+                lease_type=_InstantLease,
+            )
+        self.assertTrue(gres['ok'])
+        self.assertTrue(walk_calls[0]['ghost'])
+        self.assertIsNone(walk_calls[0]['nav3d'])
+
+        # Cross-zone boundary re-projection (Dustwallow -> Barrens)
+        walk_calls.clear()
+        rt_xzone = _StrictClientRuntimeStub(_make_state(
+            -4050.0, -2450.0, 35.0,
+            zone_hash=HASH_ZONE_DUSTWALLOW,
+        ))
+        hop_done = [False]
+
+        def xzone_walk(*args, **kwargs):
+            bound = real_walk_sig.bind(*args, **kwargs)
+            walk_calls.append(dict(bound.arguments))
+            if not hop_done[0]:
+                hop_done[0] = True
+                px, py = world_to_transit_norm(-4069.2, -2049.2, HASH_ZONE_BARRENS)
+                rt_xzone.state.update(
+                    zone_hash=HASH_ZONE_BARRENS,
+                    pos_x=px,
+                    pos_y=py,
+                    world_x=-4069.2,
+                    world_y=-2049.2,
+                )
+                self.assertTrue(bound.arguments['stop_if'](rt_xzone.state))
+                return WalkResult(reached=True, reason='stop_condition', state=dict(rt_xzone.state))
+            goal = bound.arguments['goal']
+            rt_xzone.state.update(pos_x=goal[0], pos_y=goal[1])
+            return WalkResult(reached=True, reason='arrived', state=dict(rt_xzone.state))
+
+        with mock.patch.object(kt, 'walk_to_waypoint', side_effect=xzone_walk):
+            xres = kt._walk_world_waypoints(
+                rt_xzone,
+                [(-4069.2, -2049.2, 35.0)],
+                read_fn=rt_xzone.read,
+                lease_type=_InstantLease,
+            )
+        self.assertTrue(xres['ok'], xres)
+        self.assertEqual(len(walk_calls), 2)
+        self.assertEqual(walk_calls[0]['zone_hash'], HASH_ZONE_DUSTWALLOW)
+        self.assertEqual(walk_calls[1]['zone_hash'], HASH_ZONE_BARRENS)
+
+    def test_default_resurrect_at_spirit_healer_ui_signature_contract(self):
+        import inspect
+        from unittest import mock
+        import wowclient.kalimdor_transit as kt
+        from wowclient.cursor import aim_and_click, screen_to_raw_ui
+        from wowclient.navigation import WalkResult, turn_to, walk_to_waypoint
+        from wowclient.recovery import release_spirit_servo
+        from wowclient.town import click_named_button
+
+        real_release_sig = inspect.signature(release_spirit_servo)
+        real_walk_sig = inspect.signature(walk_to_waypoint)
+        real_turn_sig = inspect.signature(turn_to)
+        real_aim_click_sig = inspect.signature(aim_and_click)
+        real_click_btn_sig = inspect.signature(click_named_button)
+
+        raw_sh_x, raw_sh_y = screen_to_raw_ui(*kt.SPIRIT_HEALER_SCAN_POINTS[0])
+        rt = _StrictClientRuntimeStub(_make_state(
+            -4694.8, -1856.2, -48.8,
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+            dead=True,
+            health=0,
+            max_health=1600,
+            corpse_exists=False,
+            ui_cursor_x=raw_sh_x,
+            ui_cursor_y=raw_sh_y,
+        ))
+        stage = ['unreleased']
+
+        def _on_click(button, st):
+            if button == 'right' and stage[0] == 'at_sh':
+                stage[0] = 'gossip_open'
+                st['mouse_focus_hash'] = HASH_GOSSIP_TITLE_BUTTON1
+
+        rt.on_click = _on_click
+
+        def checked_release(*args, **kwargs):
+            real_release_sig.bind(*args, **kwargs)
+            stage[0] = 'ghost_gy'
+            px, py = world_to_transit_norm(-4656.0, -1765.0, HASH_ZONE_THOUSAND_NEEDLES)
+            rt.state.update(
+                pos_x=px,
+                pos_y=py,
+                world_x=-4656.0,
+                world_y=-1765.0,
+                world_z=-41.0,
+                dead=True,
+                health=1,
+                corpse_exists=True,
+            )
+            return dict(result='released_to_graveyard', state=dict(rt.state))
+
+        def checked_walk(*args, **kwargs):
+            bound = real_walk_sig.bind(*args, **kwargs)
+            self.assertTrue(bound.arguments['ghost'])
+            self.assertIsNone(bound.arguments['nav3d'])
+            stage[0] = 'at_sh'
+            goal = bound.arguments['goal']
+            wx, wy = transit_norm_to_world(goal[0], goal[1], bound.arguments['zone_hash'])
+            rt.state.update(
+                pos_x=goal[0],
+                pos_y=goal[1],
+                world_x=wx,
+                world_y=wy,
+                world_z=-41.0,
+                cursor_name_hash=HASH_SPIRIT_HEALER,
+                mouseover_exists=True,
+            )
+            return WalkResult(reached=True, reason='arrived', state=dict(rt.state))
+
+        def checked_turn(*args, **kwargs):
+            bound = real_turn_sig.bind(*args, **kwargs)
+            rt.state['facing'] = float(bound.arguments['goal_facing'])
+            return (rt.state['facing'], dict(rt.state))
+
+        def checked_aim_and_click(*args, **kwargs):
+            real_aim_click_sig.bind(*args, **kwargs)
+            return aim_and_click(*args, **kwargs)
+
+        def checked_click_button(*args, **kwargs):
+            bound = real_click_btn_sig.bind(*args, **kwargs)
+            btn_name = bound.arguments['button_name']
+            self.assertTrue(bound.arguments['allow_ghost'])
+            if btn_name == 'GossipTitleButton1':
+                stage[0] = 'popup_open'
+                rt.state['mouse_focus_hash'] = HASH_STATIC_POPUP_BUTTON1
+                return dict(ok=True, button_name=btn_name, state=dict(rt.state))
+            if btn_name == 'StaticPopup1Button1':
+                stage[0] = 'alive'
+                rt.state.update(dead=False, corpse_exists=False, health=400, max_health=400, mouse_focus_hash=0)
+                return dict(ok=True, button_name=btn_name, state=dict(rt.state))
+            return dict(ok=False, button_name=btn_name, state=dict(rt.state))
+
+        with mock.patch.object(kt, 'walk_to_waypoint', side_effect=checked_walk), \
+             mock.patch.object(kt, 'turn_to', side_effect=checked_turn), \
+             mock.patch.object(kt, 'aim_and_click', side_effect=checked_aim_and_click):
+            res = resurrect_at_spirit_healer_ui(
+                rt,
+                self.route_data,
+                baseline_max_health=1600,
+                release_fn=checked_release,
+                walk_step_fn=None,
+                hover_interact_fn=None,
+                click_button_fn=checked_click_button,
+                lease_type=_InstantLease,
+            )
+
+        self.assertTrue(res['ok'], res)
+        self.assertTrue(res['zero_chat'])
+        self.assertEqual(res['result'], 'resurrected_at_spirit_healer')
+        self.assertTrue(res['resurrection_sickness_active'])
+        self.assertTrue(any(btn == 'right' for btn, _, _ in rt.clicks), 'Expected right-click on Spirit Healer')
+
+    def test_default_handle_transit_combat_or_sickness_escape_and_fight_contracts(self):
+        import inspect
+        from unittest import mock
+        from client_ambush_response import AmbushResponse
+        import wowclient.kalimdor_transit as kt
+        from wowclient.combat import handle_ambush
+
+        real_ambush_sig = inspect.signature(handle_ambush)
+        recorded: list[dict] = []
+
+        def checked_handle_ambush(*args, **kwargs):
+            bound = real_ambush_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            a = dict(bound.arguments)
+            self.assertIsInstance(a['ambush_state'], AmbushResponse)
+            self.assertTrue(callable(a['multiple']))
+            # Verify `multiple(state, guid)` accepts real 2-arg call without TypeError
+            self.assertIsInstance(a['multiple'](a['state'], '0xF1300001'), bool)
+            recorded.append(a)
+            st = dict(a['state'])
+            st['combat'] = False
+            if not a['force_retreat']:
+                return dict(state=st, actions=['fight'], fight=object(), origin=a['origin'])
+            return dict(state=st, actions=['retreat'], retreat=dict(after=st), origin=a['origin'])
+
+        # 1) Sickness -> force_retreat=True (HR-035 escape, never fights)
+        rt_sick = _StrictClientRuntimeStub(_make_state(
+            -6860.0, -3758.0, 40.0,
+            zone_hash=HASH_ZONE_TANARIS,
+            combat=True,
+            health=350,
+            max_health=400,
+        ))
+        with mock.patch.object(kt, 'handle_ambush', side_effect=checked_handle_ambush):
+            out_sick = handle_transit_combat_or_sickness(
+                rt_sick,
+                rt_sick.read(),
+                forward_heading=1.57,
+                sickness_active=False,
+                baseline_max_health=1600,
+                escape_fn=None,
+                fight_fn=None,
+                lease_type=_InstantLease,
+            )
+        self.assertTrue(out_sick['engaged'])
+        self.assertTrue(out_sick['sickness_active'])
+        self.assertFalse(out_sick['fought_mob'])
+        self.assertEqual(out_sick['strategy'], 'hr035_sickness_forward_sprint_nova_blink')
+        self.assertTrue(recorded[-1]['force_retreat'])
+        self.assertTrue(recorded[-1]['transit_forward_escape'])
+
+        # 2) High-level mob (+4 levels) -> force_retreat=True (HR-035 escape)
+        rt_hi = _StrictClientRuntimeStub(_make_state(
+            -6860.0, -3758.0, 40.0,
+            zone_hash=HASH_ZONE_TANARIS,
+            combat=True,
+            health=1500,
+            max_health=1600,
+            level=42,
+            target_exists=True,
+            target_dead=False,
+            target_level=46,
+            target_class=0,
+        ))
+        with mock.patch.object(kt, 'handle_ambush', side_effect=checked_handle_ambush):
+            out_hi = handle_transit_combat_or_sickness(
+                rt_hi,
+                rt_hi.read(),
+                forward_heading=1.57,
+                sickness_active=False,
+                baseline_max_health=1600,
+                escape_fn=None,
+                fight_fn=None,
+                lease_type=_InstantLease,
+            )
+        self.assertFalse(out_hi['fought_mob'])
+        self.assertEqual(out_hi['strategy'], 'hr035_high_level_forward_escape')
+        self.assertTrue(recorded[-1]['force_retreat'])
+
+        # 3) Healthy & <=+2 level road mob -> counterattack allowed (force_retreat=False, max_level_delta=2)
+        rt_ok = _StrictClientRuntimeStub(_make_state(
+            -3800.0, -3200.0, 35.0,
+            zone_hash=HASH_ZONE_DUSTWALLOW,
+            combat=True,
+            health=1550,
+            max_health=1600,
+            level=42,
+            target_exists=True,
+            target_dead=False,
+            target_level=43,
+            target_class=0,
+        ))
+        with mock.patch.object(kt, 'handle_ambush', side_effect=checked_handle_ambush):
+            out_ok = handle_transit_combat_or_sickness(
+                rt_ok,
+                rt_ok.read(),
+                forward_heading=2.0,
+                sickness_active=False,
+                baseline_max_health=1600,
+                escape_fn=None,
+                fight_fn=None,
+                lease_type=_InstantLease,
+            )
+        self.assertTrue(out_ok['engaged'])
+        self.assertFalse(out_ok['sickness_active'])
+        self.assertTrue(out_ok['fought_mob'])
+        self.assertEqual(out_ok['strategy'], 'transit_counterattack_le2')
+        self.assertFalse(recorded[-1]['force_retreat'])
+        self.assertEqual(recorded[-1]['max_level_delta'], 2)
+        self.assertTrue(recorded[-1]['transit_forward_escape'])
+
+        # 4) Unpatched real `handle_ambush` end-to-end execution check (0 TypeError / AttributeError!)
+        rt_real = _StrictClientRuntimeStub(_make_state(
+            -6860.0, -3758.0, 40.0,
+            zone_hash=HASH_ZONE_TANARIS,
+            combat=True,
+            health=350,
+            max_health=400,
+            facing=1.57,
+            power=1800,
+            max_power=3200,
+        ))
+        reads_seen = [0]
+
+        def _drop_combat_after_escape(st):
+            reads_seen[0] += 1
+            if reads_seen[0] >= 3:
+                st['combat'] = False
+
+        rt_real.on_read = _drop_combat_after_escape
+        out_real = handle_transit_combat_or_sickness(
+            rt_real,
+            rt_real.read(),
+            forward_heading=1.57,
+            sickness_active=True,
+            baseline_max_health=1600,
+            escape_fn=None,
+            fight_fn=None,
+            lease_type=_InstantLease,
+        )
+        self.assertTrue(out_real['engaged'])
+        self.assertFalse(out_real['fought_mob'])
+        self.assertFalse(out_real['state'].get('combat'))
+        self.assertGreaterEqual(rt_real.released_all_keys_count, 1)
+
+    def test_theramore_mage_tower_west_street_auto_start_3d_lead_in_valid(self):
+        import json
+        from wowclient.nav3d import DEFAULT_EXCLUSIONS_PATH, compute_max_uphill_slope, path_exclusion_hits
+
+        exclusions = json.loads(Path(DEFAULT_EXCLUSIONS_PATH).read_text(encoding='utf-8')).get('exclusions', [])
+        for start_xyz in ((-3711.9, -4406.7, 13.0), (-3711.9, -4406.7, 17.35), (-3711.9, -4406.7)):
+            plan = select_start_mode_and_plan(
+                self.route_data,
+                start_pos_world=start_xyz,
+                start_mode='auto',
+            )
+            self.assertEqual(plan.start_mode, 'theramore_city')
+            self.assertEqual(plan.spine_start_combined_idx, 0)
+            self.assertFalse(plan.skip_great_lift)
+            self.assertGreaterEqual(len(plan.lead_in_waypoints_world), 5)
+            # Must end cleanly at entry_route_1[0]
+            end_pt = plan.lead_in_waypoints_world[-1]
+            entry0 = self.route_data.entry_route_1_world[0]
+            self.assertLessEqual(math.hypot(end_pt[0] - entry0[0], end_pt[1] - entry0[1]), 1.0)
+            # Must route through Theramore West Gate archway (-3663.57, -4393.95) & never clip city wall
+            near_west_gate = any(
+                math.hypot(p[0] - (-3663.57), p[1] - (-4393.95)) <= 12.0
+                for p in plan.lead_in_waypoints_world
+            )
+            self.assertTrue(near_west_gate, f'Lead-in missed Theramore West Gate: {plan.lead_in_waypoints_world}')
+            max_slope, bad_edges = compute_max_uphill_slope(plan.lead_in_waypoints_world)
+            self.assertEqual(bad_edges, [], f'Bad slope edges ({max_slope} deg) for {start_xyz}')
+            ex_hits = path_exclusion_hits(plan.lead_in_waypoints_world, 1, exclusions)
+            self.assertEqual(ex_hits, [], f'Exclusion hits for {start_xyz}: {ex_hits}')
+
+    def test_cli_cmd_dustwallow_to_gadgetzan_signature_matches_transit_runner(self):
+        import inspect
+        from wowclient.town import get_flight_master_profile, unlock_flight_master
+
+        gad_fm = get_flight_master_profile('gadgetzan')
+        self.assertEqual(gad_fm.npc_name, 'Bera Stonehammer')
+        inspect.signature(unlock_flight_master).bind(
+            object(),
+            spec=gad_fm,
+            close_after=True,
+            audit_taxi=True,
+        )
+        inspect.signature(run_dustwallow_to_gadgetzan_transit).bind(
+            object(),
+            start_mode='auto',
+            max_deaths=4,
+            unlock_flight_fn=lambda _r: {},
+        )
+
+
 if __name__ == '__main__':
     unittest.main()

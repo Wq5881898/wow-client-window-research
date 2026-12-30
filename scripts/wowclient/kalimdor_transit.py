@@ -40,11 +40,13 @@ from .constants import (
     HASH_STATIC_POPUP_BUTTON1,
     HASH_ZONE_DUSTWALLOW,
     HASH_ZONE_TANARIS,
+    VK_SPACE,
     VK_W,
+    ZONE_WORLD_MAP_BOUNDS,
     load_live_action_bar_config,
 )
 from .combat import NovaTracker, handle_ambush
-from .cursor import aim_ui_point, screen_to_raw_ui
+from .cursor import aim_and_click, aim_ui_point, screen_to_raw_ui
 from .nav3d import (
     DEFAULT_EXCLUSIONS_PATH,
     DEFAULT_MAX_SLOPE_DEG,
@@ -54,7 +56,14 @@ from .nav3d import (
     path_length_2d,
     rdp_simplify_3d,
 )
-from .navigation import heading_to, turn_to, walk_to_waypoint, xy
+from .navigation import (
+    heading_to,
+    is_submerged_or_drowning,
+    surface_and_escape_water,
+    turn_to,
+    walk_to_waypoint,
+    xy,
+)
 from .recovery import release_spirit_servo
 from .route_library import RouteAlreadyExistsError, save_route
 from .rotation import BlinkTracker
@@ -65,6 +74,11 @@ from .transit_guard import (
     reanchor_transit_waypoint_monotonic,
     resilient_read,
 )
+
+try:
+    from client_ambush_response import AmbushResponse
+except ImportError:  # pragma: no cover - fallback when scripts/ not on sys.path
+    from ..client_ambush_response import AmbushResponse  # type: ignore[no-redef]
 
 try:
     from client_live_state import name_hash
@@ -143,11 +157,98 @@ VALID_START_MODES: tuple[str, ...] = (
     'auto',
     'theramore_inn',
     'theramore_fm',
+    'theramore_city',
     'entry_route_1',
     'dustwallow_ooze',
     'main_route',
     'post_lift',
 )
+
+# Verified Theramore Mage Tower base ramp-out fallback (theramore_fm_to_tower_v1.json WP 10 -> WP 9)
+THERAMORE_MAGE_TOWER_EXIT_WAYPOINTS_WORLD: tuple[tuple[float, float, float], ...] = (
+    (-3704.793, -4412.542, 14.85),
+    (-3693.313, -4420.26, 13.3),
+)
+
+
+class _KalimdorTransitNav3D(Detour3DNavigator):
+    """Detour3DNavigator supporting all 4 Kalimdor transit zones (incl. Barrens & Thousand Needles)."""
+
+    def replan_unstuck_norm(
+        self,
+        cur_norm,
+        goal_norm,
+        zone_hash,
+        *,
+        max_slope_deg=None,
+        epsilon_yd=2.0,
+        extra_exclusions=None,
+    ):
+        if zone_hash in ZONE_WORLD_MAP_BOUNDS:
+            return super().replan_unstuck_norm(
+                cur_norm,
+                goal_norm,
+                zone_hash,
+                max_slope_deg=max_slope_deg,
+                epsilon_yd=epsilon_yd,
+                extra_exclusions=extra_exclusions,
+            )
+        if zone_hash not in KALIMDOR_TRANSIT_ZONE_BOUNDS or not self.available():
+            return dict(ok=False, reason='nav3d_unavailable', waypoints_norm=[])
+        slope_limit = self.max_slope_deg if max_slope_deg is None else float(max_slope_deg)
+        sx, sy = transit_norm_to_world(cur_norm[0], cur_norm[1], int(zone_hash))
+        gx, gy = transit_norm_to_world(goal_norm[0], goal_norm[1], int(zone_hash))
+        sz = self.estimate_ground_z(sx, sy, map_id=KALIMDOR_MAP_ID, thorough=True)
+        gz = self.estimate_ground_z(gx, gy, map_id=KALIMDOR_MAP_ID, thorough=True)
+        if sz is None or gz is None:
+            return dict(ok=False, reason='z_unavailable', waypoints_norm=[])
+        res = self.plan_path_world(
+            (sx, sy, sz),
+            (gx, gy, gz),
+            map_id=KALIMDOR_MAP_ID,
+            max_slope_deg=slope_limit,
+            epsilon_yd=epsilon_yd,
+            allow_lateral_bypass=True,
+            extra_exclusions=extra_exclusions,
+        )
+        pts_world = res.get('waypoints_world') or []
+        wps_norm = [
+            world_to_transit_norm(wx, wy, int(zone_hash))
+            for wx, wy, _wz in pts_world[1:]
+        ]
+        return dict(
+            res,
+            reason='direct_3d_replan' if (res.get('ok') and wps_norm) else 'no_path',
+            waypoints_norm=wps_norm,
+        )
+
+
+def build_kalimdor_transit_nav3d(
+    *,
+    exclusions_path: str | Path | None = DEFAULT_EXCLUSIONS_PATH,
+    tanaris_exclusions_path: str | Path | None = None,
+    max_slope_deg: float = DEFAULT_MAX_SLOPE_DEG,
+) -> Detour3DNavigator | None:
+    """Build a 3D Detour navigator merged with `nav3d_exclusions.json` + `tanaris_vmap_exclusions.json`."""
+    exclusions: list[dict[str, Any]] = []
+    if exclusions_path:
+        ep = Path(exclusions_path)
+        if ep.is_file():
+            try:
+                exclusions.extend(json.loads(ep.read_text(encoding='utf-8')).get('exclusions', []))
+            except Exception:
+                pass
+        tp = Path(tanaris_exclusions_path) if tanaris_exclusions_path else ep.with_name('tanaris_vmap_exclusions.json')
+        if tp.is_file():
+            try:
+                exclusions.extend(json.loads(tp.read_text(encoding='utf-8')).get('exclusions', []))
+            except Exception:
+                pass
+    nav = _KalimdorTransitNav3D(
+        max_slope_deg=max_slope_deg,
+        exclusions=exclusions,
+    )
+    return nav if nav.available() else None
 
 
 @dataclass(frozen=True)
@@ -502,13 +603,103 @@ def validate_theramore_to_gadgetzan_route(
     }
 
 
+def _is_in_theramore_city(px: float, py: float) -> bool:
+    """Return True if `(px, py)` lies inside Theramore Isle / city walls (south-east of West Gate bridge)."""
+    return -3920.0 <= float(px) <= -3540.0 and -4650.0 <= float(py) <= -4370.0
+
+
+def _plan_theramore_city_lead_in(
+    route_data: KalimdorTransitRouteData,
+    start_pos_world: Sequence[float] | None,
+    *,
+    nav3d: Detour3DNavigator | None = None,
+    epsilon_yd: float = 0.8,
+) -> tuple[tuple[float, float, float], ...]:
+    """Build a collision-free 3D Detour + West Gate highway lead-in from inside Theramore to `entry_route_1[0]`."""
+    hwy = route_data.lead_in_theramore_fm_world
+    if not hwy:
+        return (route_data.entry_route_1_world[0],)
+    if start_pos_world is None:
+        return hwy
+
+    px, py = float(start_pos_world[0]), float(start_pos_world[1])
+    pz = float(start_pos_world[2]) if len(start_pos_world) >= 3 and start_pos_world[2] is not None else None
+    entry0 = route_data.entry_route_1_world[0]
+
+    nav = nav3d if nav3d is not None else build_kalimdor_transit_nav3d()
+    if nav is not None and getattr(nav, 'available', lambda: False)():
+        z_candidates: list[float] = []
+        est_z = nav.estimate_ground_z(px, py, map_id=KALIMDOR_MAP_ID, thorough=True)
+        if est_z is not None:
+            z_candidates.append(float(est_z))
+        if pz is not None and all(abs(pz - z) > 0.5 for z in z_candidates):
+            z_candidates.append(pz)
+        if not z_candidates:
+            z_candidates.append(13.0)
+
+        # 1) Fast direct 3D Detour (`allow_lateral_bypass=False`) onto verified West Gate highway spine
+        #    (inside Theramore walls, exiting via West Gate highway avoids city wall detours and runs in <1s).
+        lo_anchor = min(10, max(0, len(hwy) - 2))
+        hi_anchor = min(len(hwy) - 1, 17)
+        anchor_indices = sorted(
+            range(lo_anchor, max(lo_anchor + 1, hi_anchor)),
+            key=lambda i: _dist2d((px, py), hwy[i]),
+        )
+        for a_idx in anchor_indices[:4]:
+            anchor = hwy[a_idx]
+            for z in z_candidates[:1]:
+                seg = nav.plan_path_world(
+                    (px, py, z),
+                    anchor,
+                    map_id=KALIMDOR_MAP_ID,
+                    epsilon_yd=epsilon_yd,
+                    allow_lateral_bypass=False,
+                )
+                if (
+                    seg.get('ok')
+                    and seg.get('waypoints_world')
+                    and not seg.get('bad_edge_count')
+                    and not seg.get('exclusion_hits')
+                ):
+                    stitched = [_tup3(p) for p in seg['waypoints_world']] + [_tup3(p) for p in hwy[a_idx + 1:]]
+                    _, bad_edges = compute_max_uphill_slope(stitched)
+                    if not bad_edges:
+                        return tuple(stitched)
+
+        # 2) Direct 3D Detour to `entry_route_1[0]` if already outside/at the gate archway
+        for z in z_candidates[:1]:
+            direct = nav.plan_path_world(
+                (px, py, z),
+                entry0,
+                map_id=KALIMDOR_MAP_ID,
+                epsilon_yd=epsilon_yd,
+                allow_lateral_bypass=False,
+            )
+            if (
+                direct.get('ok')
+                and direct.get('waypoints_world')
+                and not direct.get('bad_edge_count')
+                and not direct.get('exclusion_hits')
+                and path_length_2d(direct['waypoints_world']) <= 260.0
+            ):
+                return tuple(_tup3(p) for p in direct['waypoints_world'])
+
+    # Deterministic fallback when offline without .mmap: route through verified West Gate highway spine
+    if _dist2d((px, py), (-3711.128, -4405.612)) <= 35.0 and len(hwy) > 14:
+        return tuple(THERAMORE_MAGE_TOWER_EXIT_WAYPOINTS_WORLD) + tuple(hwy[14:])
+    gate_cap = min(len(hwy) - 1, 17)
+    near_idx = min(range(gate_cap), key=lambda i: _dist2d((px, py), hwy[i]))
+    return tuple(hwy[near_idx:])
+
+
 def select_start_mode_and_plan(
     route_data: KalimdorTransitRouteData,
     *,
     start_pos_world: Sequence[float] | None = None,
     start_mode: str = 'auto',
+    nav3d: Detour3DNavigator | None = None,
 ) -> KalimdorTransitPlan:
-    """Resolve the optimal lead-in + spine starting index for Theramore Inn / FM / Ooze / mid-route."""
+    """Resolve the optimal lead-in + spine starting index for Theramore (Inn/FM/Tower/City) / Ooze / mid-route."""
     mode = str(start_mode or 'auto').strip().lower()
     if mode not in VALID_START_MODES:
         raise ValueError(f'Unknown start_mode {mode!r}; valid={VALID_START_MODES}')
@@ -523,6 +714,8 @@ def select_start_mode_and_plan(
             mode = 'theramore_inn'
         elif _dist2d((px, py), route_data.lead_in_theramore_fm_world[0]) <= 120.0:
             mode = 'theramore_fm'
+        elif _is_in_theramore_city(px, py):
+            mode = 'theramore_city'
         elif _dist2d((px, py), route_data.lead_in_dustwallow_ooze_world[0]) <= 260.0 or (
             -4050.0 <= px <= -3750.0 and -3900.0 <= py <= -3550.0
         ):
@@ -551,6 +744,22 @@ def select_start_mode_and_plan(
         return KalimdorTransitPlan(
             start_mode=mode,
             lead_in_waypoints_world=route_data.lead_in_theramore_fm_world,
+            spine_start_combined_idx=0,
+            combined_waypoints_world=route_data.combined_waypoints_world,
+            great_lift=route_data.great_lift,
+            skip_great_lift=False,
+            destination_stand_world_xyz=route_data.destination_stand_world_xyz,
+        )
+    if mode == 'theramore_city':
+        lead = _plan_theramore_city_lead_in(
+            route_data,
+            start_pos_world,
+            nav3d=nav3d,
+            epsilon_yd=0.8,
+        )
+        return KalimdorTransitPlan(
+            start_mode=mode,
+            lead_in_waypoints_world=lead,
             spine_start_combined_idx=0,
             combined_waypoints_world=route_data.combined_waypoints_world,
             great_lift=route_data.great_lift,
@@ -649,6 +858,45 @@ def select_graveyard_recovery_plan(
     return best
 
 
+def _infer_transit_zone_hash(wp: Sequence[float]) -> int:
+    """Infer the most likely Kalimdor transit zone_hash for a world `(wx, wy, ...)` point."""
+    wx, wy = float(wp[0]), float(wp[1])
+    if wx <= -6680.0:
+        return HASH_ZONE_TANARIS
+    if wx <= -4610.0:
+        return HASH_ZONE_THOUSAND_NEEDLES
+    if wy >= -2400.0:
+        return HASH_ZONE_BARRENS
+    return HASH_ZONE_DUSTWALLOW
+
+
+def _collect_same_zone_downstream_goals(
+    wp: Sequence[float],
+    following_waypoints_world: Sequence[Sequence[float]],
+    zone_hash: int,
+    *,
+    max_goals: int = 3,
+) -> tuple[tuple[float, float], ...]:
+    """Return up to `max_goals` upcoming same-zone waypoints in normalized zone coordinates."""
+    goals: list[tuple[float, float]] = []
+    prev_z = float(wp[2]) if len(wp) >= 3 and wp[2] is not None else None
+    for cand in following_waypoints_world:
+        if len(goals) >= int(max_goals):
+            break
+        cz = float(cand[2]) if len(cand) >= 3 and cand[2] is not None else None
+        # Do not project downstream across steep vertical drops (e.g., Great Lift)
+        if prev_z is not None and cz is not None and abs(cz - prev_z) > 40.0:
+            break
+        if _infer_transit_zone_hash(cand) != int(zone_hash):
+            break
+        nx, ny = world_to_transit_norm(cand[0], cand[1], zone_hash)
+        if not (-0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05):
+            break
+        goals.append((nx, ny))
+        prev_z = cz
+    return tuple(goals)
+
+
 def _walk_world_waypoints(
     runtime,
     waypoints_world: Sequence[Sequence[float]],
@@ -658,6 +906,10 @@ def _walk_world_waypoints(
     stop_on_combat: bool = True,
     stop_on_z_below: float | None = None,
     arrival_yd: float = 8.0,
+    timeout_s: float = 45.0,
+    nav3d: Detour3DNavigator | None = None,
+    use_nav3d: bool = True,
+    downstream_waypoints_world: Sequence[Sequence[float]] = (),
     walk_step_fn: Callable[..., dict[str, Any]] | None = None,
     lease_type=TimedKey,
 ) -> dict[str, Any]:
@@ -665,8 +917,19 @@ def _walk_world_waypoints(
 
     Supports an injectable `walk_step_fn(runtime, target_world_xyz, state, ...)` for
     deterministic offline unit tests, while defaulting to `walk_to_waypoint` using
-    zone-matched DBC bounds (`KALIMDOR_TRANSIT_ZONE_BOUNDS`).
+    zone-matched DBC bounds (`KALIMDOR_TRANSIT_ZONE_BOUNDS`), 3D Detour stall
+    re-planning (`nav3d`), continuous run + live steering, and HR-031 water surfacing.
     """
+    clock = getattr(runtime, 'clock', time.monotonic)
+    sleep = getattr(runtime, 'sleep', time.sleep)
+    is_ghost = not bool(stop_on_dead)
+    eff_nav3d: Detour3DNavigator | None = None
+    if walk_step_fn is None and use_nav3d and not is_ghost:
+        if nav3d is not None:
+            eff_nav3d = nav3d if getattr(nav3d, 'available', lambda: True)() else None
+        else:
+            eff_nav3d = build_kalimdor_transit_nav3d()
+
     reached = 0
     last_state = read_fn()
     for idx, wp in enumerate(waypoints_world):
@@ -696,49 +959,207 @@ def _walk_world_waypoints(
                 return dict(ok=True, reason='z_threshold_reached', reached=reached, index=idx, state=last_state)
             continue
 
-        # Live zone-aware walk_to_waypoint dispatch
-        zh = int(last_state.get('zone_hash') or HASH_ZONE_DUSTWALLOW)
-        if zh not in KALIMDOR_TRANSIT_ZONE_BOUNDS:
-            zh = HASH_ZONE_THOUSAND_NEEDLES
-        target_norm = world_to_transit_norm(wp[0], wp[1], zh)
-        left, right, top, bottom = KALIMDOR_TRANSIT_ZONE_BOUNDS[zh]
-        map_h = max(1.0, abs(top - bottom))
-        tol_norm = max(0.0020, float(arrival_yd) / map_h)
-        xy_ratio = KALIMDOR_TRANSIT_ZONE_XY_RATIO[zh]
+        # Live zone-aware walk_to_waypoint dispatch (re-projects cleanly across zone boundaries)
+        following_wps = tuple(waypoints_world[idx + 1:]) + tuple(downstream_waypoints_world)
+        wp_done = False
+        for _zone_hop in range(3):
+            zh_raw = last_state.get('zone_hash')
+            zh = int(zh_raw) if zh_raw in KALIMDOR_TRANSIT_ZONE_BOUNDS else _infer_transit_zone_hash(wp)
+            target_norm = world_to_transit_norm(wp[0], wp[1], zh)
+            left, right, top, bottom = KALIMDOR_TRANSIT_ZONE_BOUNDS[zh]
+            map_h = max(1.0, abs(top - bottom))
+            tol_norm = max(0.0020, float(arrival_yd) / map_h)
+            xy_ratio = KALIMDOR_TRANSIT_ZONE_XY_RATIO[zh]
+            downstream_goals = _collect_same_zone_downstream_goals(wp, following_wps, zh, max_goals=3)
 
-        def _allowed(s: dict[str, Any]) -> bool:
-            if not getattr(runtime, 'running', True):
-                return False
-            if stop_on_dead and s.get('dead'):
-                return False
-            if stop_on_combat and s.get('combat'):
-                return False
-            if s.get('chat_open') or s.get('game_menu'):
-                return False
-            return True
+            def _allowed(s: dict[str, Any]) -> bool:
+                if not getattr(runtime, 'running', True):
+                    return False
+                if stop_on_dead and s.get('dead'):
+                    return False
+                if stop_on_combat and s.get('combat'):
+                    return False
+                if s.get('chat_open') or s.get('game_menu'):
+                    return False
+                return True
 
-        wres = walk_to_waypoint(
-            target_norm,
-            read=read_fn,
-            send=runtime.send_key,
-            allowed=_allowed,
-            xy_ratio=xy_ratio,
-            tol=tol_norm,
-            max_time=45.0,
-            clock=getattr(runtime, 'clock', time.monotonic),
-            sleep=getattr(runtime, 'sleep', time.sleep),
-            lease_type=lease_type,
-        )
-        last_state = wres.get('state') or read_fn()
-        if stop_on_dead and last_state.get('dead'):
-            return dict(ok=False, reason='dead', reached=reached, index=idx, state=last_state)
-        if stop_on_combat and last_state.get('combat'):
-            return dict(ok=False, reason='combat', reached=reached, index=idx, state=last_state)
-        if wres.get('result') not in ('arrived', 'ok'):
-            return dict(ok=False, reason=str(wres.get('result') or 'walk_failed'), reached=reached, index=idx, state=last_state)
-        reached += 1
+            def _stop_if(s: dict[str, Any], _zh: int = zh) -> bool:
+                if stop_on_dead and s.get('dead'):
+                    return True
+                if stop_on_combat and s.get('combat'):
+                    return True
+                if stop_on_z_below is not None:
+                    p = state_to_world_xyz(s)
+                    if p is not None and p[2] is not None and p[2] <= stop_on_z_below:
+                        return True
+                cur_zh = s.get('zone_hash')
+                if cur_zh in KALIMDOR_TRANSIT_ZONE_BOUNDS and int(cur_zh) != _zh:
+                    return True
+                return False
+
+            # HR-031 wading/swim surfacing protection (e.g. entry_route_1 shallow water)
+            if not is_ghost and is_submerged_or_drowning(last_state):
+                surf_rec = surface_and_escape_water(
+                    last_state,
+                    read=read_fn,
+                    send=runtime.send_key,
+                    allowed=_allowed,
+                    nav3d=None,
+                    zone_hash=zh,
+                    xy_ratio=xy_ratio,
+                    clock=clock,
+                    sleep=sleep,
+                    lease_type=lease_type,
+                )
+                last_state = surf_rec.get('state') or read_fn()
+                if stop_on_dead and last_state.get('dead'):
+                    return dict(ok=False, reason='dead', reached=reached, index=idx, state=last_state)
+                if stop_on_combat and last_state.get('combat'):
+                    return dict(ok=False, reason='combat', reached=reached, index=idx, state=last_state)
+
+            wres = walk_to_waypoint(
+                target_norm,
+                last_state,
+                read=read_fn,
+                send=runtime.send_key,
+                allowed=_allowed,
+                arrival_radius=tol_norm,
+                detour_strafe=True,
+                continuous_run=True,
+                steer_while_running=True,
+                nav3d=eff_nav3d,
+                zone_hash=zh,
+                timeout=float(timeout_s),
+                xy_ratio=xy_ratio,
+                ghost=is_ghost,
+                stop_if=_stop_if,
+                downstream_goals=downstream_goals,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            if hasattr(wres, 'state'):
+                last_state = wres.state or read_fn()
+                w_reached = bool(wres.reached)
+                w_reason = str(wres.reason or 'walk_failed')
+            else:
+                last_state = (wres.get('state') if isinstance(wres, dict) else None) or read_fn()
+                w_reason = str((wres.get('reason') or wres.get('result') or 'walk_failed') if isinstance(wres, dict) else 'walk_failed')
+                w_reached = bool(wres.get('reached', w_reason in ('arrived', 'ok', 'detour_advanced_to_downstream'))) if isinstance(wres, dict) else False
+
+            if not is_ghost and is_submerged_or_drowning(last_state):
+                surf_rec = surface_and_escape_water(
+                    last_state,
+                    read=read_fn,
+                    send=runtime.send_key,
+                    allowed=_allowed,
+                    nav3d=None,
+                    zone_hash=zh,
+                    xy_ratio=xy_ratio,
+                    clock=clock,
+                    sleep=sleep,
+                    lease_type=lease_type,
+                )
+                last_state = surf_rec.get('state') or read_fn()
+
+            if stop_on_dead and last_state.get('dead'):
+                return dict(ok=False, reason='dead', reached=reached, index=idx, state=last_state)
+            if stop_on_combat and last_state.get('combat'):
+                return dict(ok=False, reason='combat', reached=reached, index=idx, state=last_state)
+            pos_after = state_to_world_xyz(last_state)
+            if stop_on_z_below is not None and pos_after is not None and pos_after[2] is not None and pos_after[2] <= stop_on_z_below:
+                return dict(ok=True, reason='z_threshold_reached', reached=reached + (1 if w_reached else 0), index=idx, state=last_state)
+
+            new_zh = last_state.get('zone_hash')
+            if w_reason == 'stop_condition' and new_zh in KALIMDOR_TRANSIT_ZONE_BOUNDS and int(new_zh) != zh:
+                continue
+
+            if w_reached and w_reason != 'stop_condition':
+                reached += 1
+                wp_done = True
+                break
+
+            return dict(ok=False, reason=w_reason, reached=reached, index=idx, state=last_state)
+
+        if not wp_done:
+            return dict(ok=False, reason='zone_reprojection_exhausted', reached=reached, index=idx, state=last_state)
 
     return dict(ok=True, reason='completed', reached=reached, index=len(waypoints_world), state=last_state)
+
+
+def _default_hover_interact_spirit_healer(
+    runtime,
+    gy: GraveyardSpec,
+    state: dict[str, Any],
+    *,
+    read_fn: Callable[[], dict[str, Any]] | None = None,
+    scan_budget_s: float = 12.0,
+    lease_type=TimedKey,
+) -> dict[str, Any]:
+    """Default zero-chat Spirit Healer hover + right-click interaction using closed-loop cursor servo."""
+    clock = getattr(runtime, 'clock', time.monotonic)
+    sleep = getattr(runtime, 'sleep', time.sleep)
+    reader = read_fn or make_resilient_read(runtime, allow_ui_open=True)
+
+    # Turn ghost to face Spirit Healer before hover-scanning
+    pos_now = state_to_world_xyz(state)
+    zh = int(state.get('zone_hash') or gy.zone_hash)
+    if pos_now is not None and zh in KALIMDOR_TRANSIT_ZONE_BOUNDS:
+        cur_norm = world_to_transit_norm(pos_now[0], pos_now[1], zh)
+        sh_norm = world_to_transit_norm(
+            gy.spirit_healer_world_xyz[0],
+            gy.spirit_healer_world_xyz[1],
+            zh,
+        )
+        face_h = heading_to(cur_norm, sh_norm, KALIMDOR_TRANSIT_ZONE_XY_RATIO[zh])
+        turn_to(
+            face_h,
+            state,
+            read=reader,
+            send=runtime.send_key,
+            allowed=lambda s: bool(getattr(runtime, 'running', True)) and not s.get('chat_open') and not s.get('game_menu'),
+            tolerance=0.16,
+            timeout=2.5,
+            clock=clock,
+            lease_type=lease_type,
+        )
+        state = reader()
+
+    def _hovered_sh(s: dict[str, Any]) -> bool:
+        return bool(
+            s.get('cursor_name_hash') == HASH_SPIRIT_HEALER
+            or s.get('npc_name_hash') == HASH_SPIRIT_HEALER
+            or s.get('mouseover_exists')
+        )
+
+    deadline = clock() + float(scan_budget_s)
+    attempts = []
+    interacted = False
+    for sx, sy in SPIRIT_HEALER_SCAN_POINTS:
+        rem = deadline - clock()
+        if not getattr(runtime, 'running', True) or rem <= 0.3:
+            break
+        click_res = aim_and_click(
+            screen_to_raw_ui(sx, sy),
+            read=reader,
+            move_rel=runtime.move_mouse_rel,
+            click=lambda: runtime.click_mouse('right', hold_s=0.05),
+            active=lambda: bool(getattr(runtime, 'running', True)) and runtime.can_send_input(),
+            focus_check=_hovered_sh,
+            tolerance=14.0,
+            max_steps=28,
+            budget=min(2.2, rem),
+            strip_nudge=lambda dx, dy: runtime.move_mouse_rel(dx, dy, require_fresh=False),
+            clock=clock,
+            sleep=sleep,
+        )
+        attempts.append(dict(point=[sx, sy], ok=click_res.ok, clicked=click_res.clicked, reason=click_res.reason))
+        if click_res.ok:
+            sleep(0.45)
+            state = reader()
+            interacted = True
+            break
+    return dict(ok=interacted, attempts=attempts, state=state)
 
 
 def resurrect_at_spirit_healer_ui(
@@ -818,7 +1239,7 @@ def resurrect_at_spirit_healer_ui(
         zone_hash=state.get('zone_hash'),
     )
 
-    # Walk ghost to Spirit Healer stand point if not already close
+    # Walk ghost to Spirit Healer stand point if not already close (nav3d disabled in ghost state)
     walk_to_sh_rec = None
     if ghost_xyz is None or _dist2d(ghost_xyz, gy.spirit_healer_stand_world_xyz) > 6.0:
         walk_to_sh_rec = _walk_world_waypoints(
@@ -828,6 +1249,7 @@ def resurrect_at_spirit_healer_ui(
             stop_on_dead=False,
             stop_on_combat=False,
             arrival_yd=5.0,
+            use_nav3d=False,
             walk_step_fn=walk_step_fn,
             lease_type=lease_type,
         )
@@ -850,65 +1272,15 @@ def resurrect_at_spirit_healer_ui(
         interact_rec = hover_interact_fn(runtime, gy, state)
         state = interact_rec.get('state') or reader()
     else:
-        # Turn ghost to face Spirit Healer
-        pos_now = state_to_world_xyz(state)
-        zh = int(state.get('zone_hash') or gy.zone_hash)
-        if pos_now is not None and zh in KALIMDOR_TRANSIT_ZONE_BOUNDS:
-            cur_norm = world_to_transit_norm(pos_now[0], pos_now[1], zh)
-            sh_norm = world_to_transit_norm(
-                gy.spirit_healer_world_xyz[0],
-                gy.spirit_healer_world_xyz[1],
-                zh,
-            )
-            face_h = heading_to(cur_norm, sh_norm, KALIMDOR_TRANSIT_ZONE_XY_RATIO[zh])
-            turn_to(
-                face_h,
-                state,
-                read=reader,
-                send=runtime.send_key,
-                allowed=lambda s: getattr(runtime, 'running', True) and not s.get('chat_open') and not s.get('game_menu'),
-                tolerance=0.16,
-                timeout=2.5,
-                clock=clock,
-                lease_type=lease_type,
-            )
-            state = reader()
-
-        def _hovered_sh(s: dict[str, Any]) -> bool:
-            return bool(
-                s.get('cursor_name_hash') == HASH_SPIRIT_HEALER
-                or s.get('npc_name_hash') == HASH_SPIRIT_HEALER
-                or s.get('mouseover_exists')
-            )
-
-        deadline = clock() + float(scan_budget_s)
-        attempts = []
-        interacted = False
-        for sx, sy in SPIRIT_HEALER_SCAN_POINTS:
-            rem = deadline - clock()
-            if not getattr(runtime, 'running', True) or rem <= 0.3:
-                break
-            aim_res = aim_ui_point(
-                screen_to_raw_ui(sx, sy),
-                read=reader,
-                move_rel=runtime.move_mouse_rel,
-                active=lambda: getattr(runtime, 'running', True) and runtime.can_send_input(),
-                focus_check=_hovered_sh,
-                tolerance=14.0,
-                max_steps=28,
-                budget=min(2.2, rem),
-                strip_nudge=lambda dx, dy: runtime.move_mouse_rel(dx, dy, require_fresh=False),
-                clock=clock,
-                sleep=sleep,
-            )
-            attempts.append(dict(point=[sx, sy], ok=aim_res.ok, reason=aim_res.reason))
-            if aim_res.ok or (aim_res.state and _hovered_sh(aim_res.state)):
-                runtime.click_mouse('right', hold_s=0.05)
-                sleep(0.45)
-                state = reader()
-                interacted = True
-                break
-        interact_rec = dict(ok=interacted, attempts=attempts, state=state)
+        interact_rec = _default_hover_interact_spirit_healer(
+            runtime,
+            gy,
+            state,
+            read_fn=reader,
+            scan_budget_s=scan_budget_s,
+            lease_type=lease_type,
+        )
+        state = interact_rec.get('state') or reader()
 
     if not interact_rec.get('ok'):
         return dict(
@@ -1003,6 +1375,21 @@ def resurrect_at_spirit_healer_ui(
     )
 
 
+def _is_high_level_or_elite_threat(state: dict[str, Any], *, max_level_delta: int = 2) -> bool:
+    """Return True if the active target is an elite/boss or exceeds `player_level + max_level_delta`."""
+    if not isinstance(state, dict):
+        return False
+    if not state.get('target_exists') or state.get('target_dead'):
+        return False
+    if int(state.get('target_class') or 0) in (1, 5):
+        return True
+    p_lvl = int(state.get('level') or 0)
+    t_lvl = int(state.get('target_level') or 0)
+    if p_lvl > 0 and t_lvl > 0 and t_lvl > p_lvl + int(max_level_delta):
+        return True
+    return False
+
+
 def handle_transit_combat_or_sickness(
     runtime,
     state: dict[str, Any],
@@ -1010,21 +1397,30 @@ def handle_transit_combat_or_sickness(
     *,
     sickness_active: bool,
     baseline_max_health: int | None = None,
+    max_fight_level_delta: int = 2,
+    ambush_state: AmbushResponse | None = None,
     nova_tracker: NovaTracker | None = None,
     blink_tracker: BlinkTracker | None = None,
     action_bar=None,
+    nav3d: Detour3DNavigator | None = None,
     escape_fn: Callable[..., dict[str, Any]] | None = None,
+    fight_fn: Callable[..., dict[str, Any]] | None = None,
     read_fn: Callable[[], dict[str, Any]] | None = None,
+    lease_type=TimedKey,
 ) -> dict[str, Any]:
-    """HR-035 / HR-027 transit combat disengagement (never fight equal-level mobs while sick).
+    """HR-035 / HR-027 transit combat handler (flee when sick or facing >+2/elite mob; counterattack <=+2 road mob).
 
-    Whenever Resurrection Sickness is active (explicit 10-minute timer OR detected via
-    `is_resurrection_sickness_suspected`), or during transit against non-essential road
-    mobs, immediately breaks contact using Frost Nova + Blink + forward sprint along
-    `forward_heading` instead of stopping to cast damaging spells.
+    - Whenever Resurrection Sickness is active (explicit 10-minute timer OR detected via
+      `is_resurrection_sickness_suspected`) or the current target is elite / > `player_level + 2`,
+      immediately breaks contact via HR-035 forward sprint + Frost Nova/Blink (`force_retreat=True`).
+    - When healthy (not sick) against a single ordinary road mob (`<= player_level + 2`),
+      allows counterattack via `fight_fn` or `handle_ambush(..., force_retreat=False, max_level_delta=2,
+      transit_forward_escape=True)` which automatically falls back to forward retreat on high-level /
+      multi-mob / low-HP escalation.
     """
     probe = is_resurrection_sickness_suspected(state, expected_max_health=baseline_max_health)
     effective_sickness = bool(sickness_active or probe.get('suspected'))
+    high_level_threat = _is_high_level_or_elite_threat(state, max_level_delta=max_fight_level_delta)
     if not state.get('combat'):
         return dict(
             engaged=False,
@@ -1034,54 +1430,124 @@ def handle_transit_combat_or_sickness(
             state=state,
         )
 
+    clock = getattr(runtime, 'clock', time.monotonic)
+    sleep = getattr(runtime, 'sleep', time.sleep)
     reader = read_fn or make_resilient_read(runtime, allow_ui_open=False)
-    if escape_fn is not None:
-        esc = escape_fn(
-            runtime,
-            state,
-            forward_heading=forward_heading,
-            sickness_active=effective_sickness,
-            flee_only=True,
-        )
-        return dict(
-            engaged=True,
-            sickness_active=effective_sickness,
-            sickness_probe=probe,
-            strategy='hr035_sickness_forward_sprint_nova_blink' if effective_sickness else 'transit_forward_escape',
-            fought_mob=False,
-            escape=esc,
-            state=esc.get('after') or esc.get('state') or reader(),
-        )
+    must_flee = bool(effective_sickness or high_level_threat)
+
+    if must_flee:
+        strategy = 'hr035_sickness_forward_sprint_nova_blink' if effective_sickness else 'hr035_high_level_forward_escape'
+        if escape_fn is not None:
+            esc = escape_fn(
+                runtime,
+                state,
+                forward_heading=forward_heading,
+                sickness_active=effective_sickness,
+                flee_only=True,
+            )
+            return dict(
+                engaged=True,
+                sickness_active=effective_sickness,
+                sickness_probe=probe,
+                strategy=strategy,
+                fought_mob=False,
+                escape=esc,
+                state=esc.get('after') or esc.get('state') or reader(),
+            )
+    else:
+        if fight_fn is not None:
+            f_res = fight_fn(
+                runtime,
+                state,
+                forward_heading=forward_heading,
+                max_level_delta=max_fight_level_delta,
+            )
+            return dict(
+                engaged=True,
+                sickness_active=False,
+                sickness_probe=probe,
+                strategy='transit_counterattack_le2',
+                fought_mob=True,
+                fight=f_res,
+                state=f_res.get('after') or f_res.get('state') or reader(),
+            )
+        if escape_fn is not None:
+            esc = escape_fn(
+                runtime,
+                state,
+                forward_heading=forward_heading,
+                sickness_active=False,
+                flee_only=True,
+            )
+            return dict(
+                engaged=True,
+                sickness_active=False,
+                sickness_probe=probe,
+                strategy='transit_forward_escape',
+                fought_mob=False,
+                escape=esc,
+                state=esc.get('after') or esc.get('state') or reader(),
+            )
+
+    release_keys = getattr(runtime, 'release_all_keys', None)
+    if callable(release_keys):
+        release_keys()
 
     bar = action_bar or load_live_action_bar_config()
-    nova = nova_tracker or NovaTracker()
-    blink = blink_tracker or BlinkTracker()
-    esc = handle_ambush(
+    nova = nova_tracker or NovaTracker(bar.nova_cooldown_s)
+    blink = blink_tracker or BlinkTracker(bar.blink_cooldown_s)
+    ambush = ambush_state if isinstance(ambush_state, AmbushResponse) else AmbushResponse(clock=clock)
+    ambush.fight_used = False
+    ambush.retreat_used = False
+    multiple_fn = getattr(runtime, 'multiple_attackers', None)
+    if not callable(multiple_fn):
+        multiple_fn = lambda _s, _g: False
+
+    origin = (
+        'kalimdor_transit_sickness_escape'
+        if effective_sickness
+        else ('kalimdor_transit_high_level_escape' if high_level_threat else 'kalimdor_transit_road_ambush')
+    )
+    out = handle_ambush(
         state,
-        'kalimdor_transit_sickness_escape' if effective_sickness else 'kalimdor_transit_forward_escape',
-        ambush_state={},
+        origin,
+        ambush_state=ambush,
         read=reader,
         send=runtime.send_key,
         running=lambda: bool(getattr(runtime, 'running', True)),
-        multiple=False,
+        multiple=multiple_fn,
+        attacker_count=getattr(runtime, 'attacker_count', None),
+        recently_killed_guids=getattr(runtime, 'recently_killed_guids', None),
         nova_tracker=nova,
         blink_tracker=blink,
         action_bar=bar,
         heading_fn=lambda _s: forward_heading,
-        force_retreat=True,
+        force_retreat=must_flee,
+        max_level_delta=int(max_fight_level_delta),
         transit_forward_escape=True,
         max_run_s=4.5 if effective_sickness else 3.5,
-        clock=getattr(runtime, 'clock', time.monotonic),
-        sleep=getattr(runtime, 'sleep', time.sleep),
+        nav3d=nav3d,
+        clock=clock,
+        sleep=sleep,
+        lease_type=lease_type,
     )
+    fought = bool(not must_flee and out.get('fight') is not None)
+    if effective_sickness:
+        strategy = 'hr035_sickness_forward_sprint_nova_blink'
+    elif high_level_threat:
+        strategy = 'hr035_high_level_forward_escape'
+    elif fought:
+        strategy = 'transit_counterattack_le2'
+    else:
+        strategy = 'transit_forward_escape'
     return dict(
         engaged=True,
         sickness_active=effective_sickness,
         sickness_probe=probe,
-        strategy='hr035_sickness_forward_sprint_nova_blink' if effective_sickness else 'transit_forward_escape',
-        fought_mob=False,
-        escape=esc,
-        state=esc.get('state') or reader(),
+        strategy=strategy,
+        fought_mob=fought,
+        escape=out,
+        state=out.get('state') or reader(),
     )
 
 
@@ -1095,18 +1561,21 @@ def run_dustwallow_to_gadgetzan_transit(
     arrival_radius_yd: float = 12.0,
     max_deaths: int = 4,
     lift_wait_s: float = 15.0,
+    nav3d: Detour3DNavigator | None = None,
     unlock_flight_fn: Callable[[Any], dict[str, Any]] | None = None,
     walk_step_fn: Callable[..., dict[str, Any]] | None = None,
     release_fn: Callable[..., dict[str, Any]] = release_spirit_servo,
     click_button_fn: Callable[..., dict[str, Any]] = click_named_button,
     hover_interact_fn: Callable[..., dict[str, Any]] | None = None,
     escape_fn: Callable[..., dict[str, Any]] | None = None,
+    fight_fn: Callable[..., dict[str, Any]] | None = None,
     lease_type=TimedKey,
 ) -> dict[str, Any]:
     """Execute the full Dustwallow/Theramore -> Great Lift -> Gadgetzan Bera Stonehammer transit.
 
     Handles:
-      - Start from Theramore Inn, Theramore FM, Dustwallow 39-41 Ooze, Entry Route 1, or mid-route.
+      - Start from Theramore Inn, Theramore FM, Theramore Mage Tower / West Street,
+        Dustwallow 39-41 Ooze, Entry Route 1, or mid-route.
       - Normal Great Lift descent (alive at valley floor `Z <= -20` -> seamless continuation).
       - Great Lift fall death (or any transit death) -> immediate Release Spirit -> zero-chat
         pure-UI Spirit Healer resurrection -> 10-min Resurrection Sickness HR-035 forward-sprint /
@@ -1117,6 +1586,9 @@ def run_dustwallow_to_gadgetzan_transit(
     clock = getattr(runtime, 'clock', time.monotonic)
     sleep = getattr(runtime, 'sleep', time.sleep)
     reader = make_resilient_read(runtime, allow_ui_open=False)
+    transit_nav3d = nav3d if nav3d is not None else (
+        build_kalimdor_transit_nav3d() if walk_step_fn is None else None
+    )
 
     events: list[dict[str, Any]] = []
     deaths = 0
@@ -1125,6 +1597,7 @@ def run_dustwallow_to_gadgetzan_transit(
     sickness_until_mono: float | None = None
     elevator_outcome = 'not_reached'
     visited_combined_indices: list[int] = []
+    ambush_state = AmbushResponse(clock=clock)
     nova_tracker = NovaTracker()
     blink_tracker = BlinkTracker()
 
@@ -1133,7 +1606,12 @@ def run_dustwallow_to_gadgetzan_transit(
         baseline_max_health = int(state['max_health'])
 
     start_pos = state_to_world_xyz(state)
-    plan = select_start_mode_and_plan(data, start_pos_world=start_pos, start_mode=start_mode)
+    plan = select_start_mode_and_plan(
+        data,
+        start_pos_world=start_pos,
+        start_mode=start_mode,
+        nav3d=transit_nav3d,
+    )
     events.append(dict(
         phase='plan',
         start_mode=plan.start_mode,
@@ -1192,6 +1670,8 @@ def run_dustwallow_to_gadgetzan_transit(
                 stop_on_dead=True,
                 stop_on_combat=True,
                 arrival_yd=8.0,
+                nav3d=transit_nav3d,
+                use_nav3d=True,
                 walk_step_fn=walk_step_fn,
                 lease_type=lease_type,
             )
@@ -1217,10 +1697,14 @@ def run_dustwallow_to_gadgetzan_transit(
                     fh,
                     sickness_active=_is_sick(st_after),
                     baseline_max_health=baseline_max_health,
+                    ambush_state=ambush_state,
                     nova_tracker=nova_tracker,
                     blink_tracker=blink_tracker,
+                    nav3d=transit_nav3d,
                     escape_fn=escape_fn,
+                    fight_fn=fight_fn,
                     read_fn=reader,
+                    lease_type=lease_type,
                 )
                 if c_res.get('sickness_active'):
                     nonlocal sickness_flee_count
@@ -1252,7 +1736,7 @@ def run_dustwallow_to_gadgetzan_transit(
             )
         return float(st.get('facing') or 0.0)
 
-    # Phase 1: Optional 3D lead-in (Theramore Inn / FM / Dustwallow Ooze)
+    # Phase 1: Optional 3D lead-in (Theramore Inn / FM / City / Dustwallow Ooze)
     if plan.lead_in_waypoints_world:
         lead_wps = plan.lead_in_waypoints_world
         l_idx = 0
@@ -1264,6 +1748,11 @@ def run_dustwallow_to_gadgetzan_transit(
                 stop_on_dead=True,
                 stop_on_combat=True,
                 arrival_yd=8.0,
+                nav3d=transit_nav3d,
+                use_nav3d=True,
+                downstream_waypoints_world=plan.combined_waypoints_world[
+                    plan.spine_start_combined_idx : plan.spine_start_combined_idx + 3
+                ],
                 walk_step_fn=walk_step_fn,
                 lease_type=lease_type,
             )
@@ -1279,10 +1768,14 @@ def run_dustwallow_to_gadgetzan_transit(
                     _compute_forward_heading(state, lead_wps[l_idx]),
                     sickness_active=_is_sick(state),
                     baseline_max_health=baseline_max_health,
+                    ambush_state=ambush_state,
                     nova_tracker=nova_tracker,
                     blink_tracker=blink_tracker,
+                    nav3d=transit_nav3d,
                     escape_fn=escape_fn,
+                    fight_fn=fight_fn,
                     read_fn=reader,
+                    lease_type=lease_type,
                 )
                 if c_res.get('sickness_active'):
                     sickness_flee_count += 1
@@ -1349,7 +1842,7 @@ def run_dustwallow_to_gadgetzan_transit(
         target_wp = spine[cur_idx]
 
         # When stepping across The Great Lift (from WP 81 top -> WP 82 bottom),
-        # observe/descend onto the valley floor and branch cleanly on alive vs fall death.
+        # disable nav3d on the steep elevator drop edge and branch cleanly on alive vs fall death.
         if in_lift_crossing:
             events.append(dict(
                 phase='great_lift_crossing_start',
@@ -1367,6 +1860,8 @@ def run_dustwallow_to_gadgetzan_transit(
                 stop_on_combat=True,
                 stop_on_z_below=data.great_lift.valley_floor_z_threshold,
                 arrival_yd=10.0,
+                nav3d=None,
+                use_nav3d=False,
                 walk_step_fn=walk_step_fn,
                 lease_type=lease_type,
             )
@@ -1400,10 +1895,14 @@ def run_dustwallow_to_gadgetzan_transit(
                     _compute_forward_heading(state, target_wp),
                     sickness_active=_is_sick(state),
                     baseline_max_health=baseline_max_health,
+                    ambush_state=ambush_state,
                     nova_tracker=nova_tracker,
                     blink_tracker=blink_tracker,
+                    nav3d=None,
                     escape_fn=escape_fn,
+                    fight_fn=fight_fn,
                     read_fn=reader,
+                    lease_type=lease_type,
                 )
                 if c_res.get('sickness_active'):
                     sickness_flee_count += 1
@@ -1422,6 +1921,9 @@ def run_dustwallow_to_gadgetzan_transit(
             )
 
         # Standard single-waypoint step along pre-lift or post-lift spine
+        downstream_end = min(len(spine), cur_idx + 4)
+        if cur_idx <= lift_top_idx:
+            downstream_end = min(downstream_end, lift_top_idx + 1)
         wres = _walk_world_waypoints(
             runtime,
             [target_wp],
@@ -1429,6 +1931,9 @@ def run_dustwallow_to_gadgetzan_transit(
             stop_on_dead=True,
             stop_on_combat=True,
             arrival_yd=arrival_radius_yd if cur_idx == len(spine) - 1 else 10.0,
+            nav3d=transit_nav3d,
+            use_nav3d=True,
+            downstream_waypoints_world=spine[cur_idx + 1 : downstream_end],
             walk_step_fn=walk_step_fn,
             lease_type=lease_type,
         )
@@ -1465,10 +1970,14 @@ def run_dustwallow_to_gadgetzan_transit(
                 _compute_forward_heading(state, target_wp),
                 sickness_active=_is_sick(state),
                 baseline_max_health=baseline_max_health,
+                ambush_state=ambush_state,
                 nova_tracker=nova_tracker,
                 blink_tracker=blink_tracker,
+                nav3d=transit_nav3d,
                 escape_fn=escape_fn,
+                fight_fn=fight_fn,
                 read_fn=reader,
+                lease_type=lease_type,
             )
             state = c_res.get('state') or reader()
             if c_res.get('sickness_active'):
@@ -1950,6 +2459,7 @@ __all__ = [
     'GreatLiftSpec',
     'KalimdorTransitRouteData',
     'KalimdorTransitPlan',
+    'build_kalimdor_transit_nav3d',
     'world_to_transit_norm',
     'transit_norm_to_world',
     'state_to_world_xyz',
