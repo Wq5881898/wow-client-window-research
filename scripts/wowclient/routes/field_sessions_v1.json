@@ -1102,6 +1102,9 @@
       "ambush_delta": 4,
       "ambush_hp": 3200,
       "loot_budget_s": 1.4,
+      "rest_target_mana_pct": 92,
+      "rest_sync_mode": "sync_both",
+      "wand_finisher_enabled": true,
       "safe_anchor_world_xy": [
         -7224.87,
         -3738.21
@@ -1119,6 +1122,9 @@
       "ambush_delta": 4,
       "ambush_hp": 3200,
       "loot_budget_s": 1.4,
+      "rest_target_mana_pct": 92,
+      "rest_sync_mode": "sync_both",
+      "wand_finisher_enabled": true,
       "safe_anchor_world_xy": [
         -7224.87,
         -3738.21
@@ -1137,6 +1143,9 @@
       "ambush_delta": 4,
       "ambush_hp": 3600,
       "loot_budget_s": 1.4,
+      "rest_target_mana_pct": 92,
+      "rest_sync_mode": "sync_both",
+      "wand_finisher_enabled": true,
       "safe_anchor_world_xy": [
         -7224.87,
         -3738.21

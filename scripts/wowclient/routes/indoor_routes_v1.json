@@ -54,7 +54,7 @@
     "stormwind_mage_tower": {
       "display_name": "Stormwind Wizard's Sanctum",
       "map_id": 0,
-      "zone_hash": 1519,
+      "zone_hash": 25509,
       "default_arrival_radius_yd": 1.6,
       "default_detour_strafe": false,
       "z_gates": [],
@@ -95,7 +95,7 @@
     "stormwind_gryphon_tower": {
       "display_name": "Stormwind Gryphon Tower",
       "map_id": 0,
-      "zone_hash": 1519,
+      "zone_hash": 25509,
       "default_arrival_radius_yd": 1.8,
       "default_detour_strafe": false,
       "z_gates": [],

@@ -57,9 +57,11 @@ from .constants import (
     HASH_ZONE_DUSTWALLOW,
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_STRANGLETHORN,
+    HASH_ZONE_TANARIS,
     HASH_ZONE_WESTFALL,
     HASH_ZONE_WETLANDS,
     PLAYER_GUID_PROBEHUMAN,
+    TANARIS_XY_RATIO,
     VK_0,
     VK_OEM_MINUS,
     VK_OEM_PLUS,
@@ -201,6 +203,8 @@ from .town import (
     CHILLWIND_CAMP_REPAIR_MERCHANT,
     CHILLWIND_CAMP_VENDOR_SPEC,
     DEFAULT_FLIGHT_MASTER_SCAN_POINTS,
+    GADGETZAN_FM_TO_KRINKLE,
+    GADGETZAN_KRINKLE_NPC_XY,
     KURRAN_SCAN_POINTS,
     QUARTERMASTER_LEWIS_SCAN_POINTS,
     SELL_PROFILES,
@@ -685,6 +689,94 @@ def _build_stv_walk_segments(route_name):
     raise KeyError(route_name)
 
 
+def _plan_outdoor_walk_lead_in(
+    cur_st,
+    route_pts,
+    *,
+    nav3d,
+    zone_hash=None,
+    xy_ratio=None,
+    min_off_route_yd=12.0,
+    lookahead_candidates=3,
+):
+    """Build a 3D Detour lead-in onto `route_pts` when starting >12 yd off-route.
+
+    Returns `(effective_waypoints, trim_start_override, lead_in_info)`.
+    """
+    pts = tuple(route_pts or ())
+    if (
+        not pts
+        or nav3d is None
+        or not hasattr(nav3d, 'plan_path_norm')
+        or (hasattr(nav3d, 'available') and not nav3d.available())
+        or not isinstance(cur_st, dict)
+        or 'pos_x' not in cur_st
+        or 'pos_y' not in cur_st
+    ):
+        return pts, None, None
+
+    eff_zh = zone_hash if zone_hash is not None else cur_st.get('zone_hash')
+    if eff_zh not in ZONE_WORLD_MAP_BOUNDS or cur_st.get('zone_hash') != eff_zh:
+        return pts, None, None
+
+    ratio = float(xy_ratio) if xy_ratio is not None else float(zone_xy_ratio(eff_zh))
+    cur_n = xy(cur_st)
+    nearest_i = min(
+        range(len(pts)),
+        key=lambda idx: world_dist(cur_n, pts[idx], ratio),
+    )
+    cur_w = zone_norm_to_world(*cur_n, eff_zh)
+    near_w = zone_norm_to_world(*pts[nearest_i], eff_zh)
+    off_yd = math.hypot(cur_w[0] - near_w[0], cur_w[1] - near_w[1])
+    if off_yd <= float(min_off_route_yd):
+        return pts, None, None
+
+    cand_end = min(len(pts), nearest_i + max(1, int(lookahead_candidates)))
+    best_lead = None
+    best_idx = nearest_i
+    best_slope = 999.0
+    for slope_cap in (38.0, 48.0):
+        for cand_i in range(nearest_i, cand_end):
+            try:
+                lead = nav3d.plan_path_norm(
+                    cur_n, pts[cand_i], eff_zh, max_slope_deg=slope_cap,
+                )
+            except Exception:
+                lead = None
+            lwps = (
+                (lead.get('waypoints_norm') or ())[1:]
+                if isinstance(lead, dict) and lead.get('ok')
+                else ()
+            )
+            if lwps:
+                sl = float(lead.get('max_slope_deg') or slope_cap)
+                if sl < best_slope:
+                    best_slope = sl
+                    best_lead = tuple(lwps)
+                    best_idx = cand_i
+        if best_lead:
+            break
+
+    if best_lead:
+        merged = tuple(best_lead) + pts[best_idx + 1:]
+        return merged, False, dict(
+            used=True,
+            zone_hash=eff_zh,
+            off_route_yd=round(off_yd, 1),
+            nearest_idx=nearest_i,
+            join_idx=best_idx,
+            lead_waypoints=len(best_lead),
+            max_slope_deg=round(best_slope, 2),
+        )
+    return pts, None, dict(
+        used=False,
+        zone_hash=eff_zh,
+        off_route_yd=round(off_yd, 1),
+        nearest_idx=nearest_i,
+        reason='no_3d_lead_in_path',
+    )
+
+
 def cmd_walk(args):
     from .constants import HASH_ZONE_STORMWIND
     routes = {
@@ -772,6 +864,11 @@ def cmd_walk(args):
     if dustwallow_transit:
         bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
         heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=DUSTWALLOW_XY_RATIO)
+    tanaris_transit = getattr(args, 'zone', '') == 'tanaris'
+    if tanaris_transit:
+        tanaris_ratio = zone_xy_ratio(HASH_ZONE_TANARIS)
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_TANARIS
+        heading_fn = lambda s: heading_to(xy(s), route_pts[-1], xy_ratio=tanaris_ratio)
     if stv_multi:
         if args.route == 'darkshire-rebel-camp':
             dw_goal = stv_segments[0]['waypoints_norm'][-1]
@@ -1011,20 +1108,65 @@ def cmd_walk(args):
                     final=final_st,
                 )
             else:
+                eff_route_pts = route_pts
+                eff_trim_start = not args.no_trim and not wetlands_transit and not ironforge
+                eff_xy_ratio = (
+                    IRONFORGE_XY_RATIO if ironforge else
+                    zone_xy_ratio(HASH_ZONE_STORMWIND) if stormwind_transit else
+                    zone_xy_ratio(HASH_ZONE_DUSKWOOD) if duskwood_to_darkshire else
+                    zone_xy_ratio(HASH_ZONE_STRANGLETHORN) if getattr(args, 'zone', '') == 'stranglethorn' else
+                    zone_xy_ratio(HASH_ZONE_TANARIS) if tanaris_transit else
+                    DUSTWALLOW_XY_RATIO if dustwallow_transit else
+                    WETLANDS_XY_RATIO if (wetlands_transit or wetlands_highway or getattr(args, 'zone', '') == 'wetlands') else
+                    None
+                )
+                lead_in_info = None
+                if (
+                    nav_walk is not None
+                    and not is_indoor
+                    and not ironforge
+                    and not wetlands_transit
+                    and eff_route_pts
+                ):
+                    expected_zh = (
+                        HASH_ZONE_DUSTWALLOW if dustwallow_transit else
+                        HASH_ZONE_TANARIS if tanaris_transit else
+                        HASH_ZONE_WETLANDS if (wetlands_highway or getattr(args, 'zone', '') == 'wetlands') else
+                        HASH_ZONE_STRANGLETHORN if getattr(args, 'zone', '') == 'stranglethorn' else
+                        HASH_ZONE_STORMWIND if stormwind_transit else
+                        HASH_ZONE_DUSKWOOD if duskwood_to_darkshire else
+                        HASH_ZONE_ELWYNN_FOREST if (
+                            elwynn_to_duskwood
+                            or goldshire_to_sw
+                            or (not args.waypoints and args.route in (
+                                'eastvale-grass', 'eastvale-west-exit', 'eastvale-goldshire',
+                                'goldshire-tharynn', 'tharynn-road',
+                            ))
+                        ) else None
+                    )
+                    try:
+                        cur_lead_st = rt.wait_ready()
+                        eff_route_pts, lead_trim, lead_in_info = _plan_outdoor_walk_lead_in(
+                            cur_lead_st,
+                            eff_route_pts,
+                            nav3d=nav_walk,
+                            zone_hash=expected_zh,
+                            xy_ratio=eff_xy_ratio,
+                        )
+                        if lead_trim is not None:
+                            eff_trim_start = lead_trim
+                    except Exception:
+                        lead_in_info = None
                 rec = walk_route_guarded(
                     rt,
-                    route_pts,
+                    eff_route_pts,
                     cast_armor=not is_indoor and not ironforge and not stormwind_transit,
                     arrival_radius=0.0025 if ironforge else (0.0012 if stormwind_transit else (0.00042 if is_indoor else (0.0022 if (elwynn_to_duskwood or duskwood_to_darkshire) else 0.00095))),
                     max_step_s=0.55 if stormwind_transit else (0.42 if is_indoor else 0.85),
                     detour_strafe=not is_indoor and not ironforge and not stormwind_transit,
-                    trim_start=not args.no_trim and not wetlands_transit and not ironforge,
+                    trim_start=eff_trim_start,
                     **(dict(leg_guard=ironforge_street_leg_avoids_nw_grate, xy_ratio=IRONFORGE_XY_RATIO, max_stalls=0) if ironforge else {}),
-                    **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STORMWIND)) if stormwind_transit else {}),
-                    **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_DUSKWOOD)) if duskwood_to_darkshire else {}),
-                    **(dict(xy_ratio=zone_xy_ratio(HASH_ZONE_STRANGLETHORN)) if getattr(args, 'zone', '') == 'stranglethorn' else {}),
-                    **(dict(xy_ratio=DUSTWALLOW_XY_RATIO) if dustwallow_transit else {}),
-                    **(dict(xy_ratio=WETLANDS_XY_RATIO) if (wetlands_transit or wetlands_highway or getattr(args, 'zone', '') == 'wetlands') else {}),
+                    **(dict(xy_ratio=eff_xy_ratio) if (not ironforge and eff_xy_ratio is not None) else {}),
                     allow_water_transit=eff_allow_water,
                     nav3d=nav_walk,
                     stop_if=stop_if,
@@ -1032,11 +1174,13 @@ def cmd_walk(args):
                     timeout=args.timeout,
                     in_bounds=bounds_fn,
                 )
+                if lead_in_info is not None and isinstance(rec, dict):
+                    rec['lead_in_3d'] = lead_in_info
             rt.report['walk'] = rec
             rt.io.capture(rt.telemetry.capture, 'walk_final.png')
         finally:
             if rec is not None:
-                rt.report['boat'] = rec
+                rt.report['walk'] = rec
             fin = _run_safe_finish(
                 rt,
                 args,
@@ -1045,8 +1189,8 @@ def cmd_walk(args):
             )
             if rec is not None:
                 rec['safe_finish'] = fin
-            elif isinstance(rt.report.get('boat'), dict):
-                rt.report['boat']['safe_finish'] = fin
+            elif isinstance(rt.report.get('walk'), dict):
+                rt.report['walk']['safe_finish'] = fin
         _emit(rec, args.out)
         ok_res = {'completed', 'stop_condition'} if eff_stop_zone is not None else {'completed'}
         return 0 if rec and rec['result'] in ok_res else 1
@@ -1681,6 +1825,9 @@ def cmd_bind_hearthstone(args):
     elif zone_mode == 'dustwallow':
         bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
         xy_ratio = DUSTWALLOW_XY_RATIO
+    elif zone_mode == 'tanaris':
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_TANARIS
+        xy_ratio = TANARIS_XY_RATIO
     elif zone_mode == 'westfall':
         bounds_fn = westfall_open_bounds
         xy_ratio = None
@@ -2115,6 +2262,8 @@ def cmd_sell_junk(args):
         ),
         'piter': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
         'theramore': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
+        'krinkle': ('Krinkle Goodsteel', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'tanaris'),
+        'gadgetzan': ('Krinkle Goodsteel', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'tanaris'),
     }
     npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
     if args.npc:
@@ -2130,6 +2279,9 @@ def cmd_sell_junk(args):
     elif zone_mode == 'dustwallow':
         bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
         heading_fn = lambda s: heading_to(xy(s), (0.67476, 0.51301), xy_ratio=DUSTWALLOW_XY_RATIO)
+    elif zone_mode == 'tanaris':
+        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_TANARIS
+        heading_fn = lambda s: heading_to(xy(s), GADGETZAN_KRINKLE_NPC_XY, xy_ratio=TANARIS_XY_RATIO)
     elif zone_mode == 'western-plaguelands':
         wpl_ratio = zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS)
         chillwind_anchor = CHILLWIND_CAMP_VENDOR_SPEC['stand_xy']
@@ -2251,10 +2403,40 @@ def cmd_sell_junk(args):
                     rt.report['sell_junk'] = rec
                     _emit(rec, args.out)
                     return 1
+            if getattr(args, 'walk_to_vendor', False) and not args.already_open and args.merchant in ('krinkle', 'gadgetzan'):
+                cur_st = rt.wait_ready()
+                if cur_st.get('zone_hash') != HASH_ZONE_TANARIS:
+                    rec = dict(result='wrong_zone_for_gadgetzan_vendor_walk', final=cur_st)
+                    rt.report['sell_junk'] = rec
+                    _emit(rec, args.out)
+                    return 1
+                walk_rec = walk_route_guarded(
+                    rt,
+                    GADGETZAN_FM_TO_KRINKLE,
+                    cast_armor=False,
+                    arrival_radius=0.00080,
+                    max_step_s=0.50,
+                    detour_strafe=True,
+                    trim_start=True,
+                    timeout=min(120.0, float(args.budget)),
+                    exit_heading_fn=heading_fn,
+                    in_bounds=bounds_fn,
+                    nav3d=build_town_nav3d(zone_hash=HASH_ZONE_TANARIS, zone='tanaris'),
+                    xy_ratio=TANARIS_XY_RATIO,
+                )
+                if walk_rec.get('result') != 'completed':
+                    rec = dict(result='walk_to_vendor_' + str(walk_rec.get('result')), walk=walk_rec, final=walk_rec.get('final'))
+                    rt.report['sell_junk'] = rec
+                    _emit(rec, args.out)
+                    return 1
             if args.face_heading is None and args.merchant in ('piter', 'theramore') and not args.already_open:
                 st_face = rt.wait_ready()
                 if st_face.get('zone_hash') == HASH_ZONE_DUSTWALLOW:
                     face_heading = heading_to(xy(st_face), THERAMORE_PITER_NPC_XY, xy_ratio=DUSTWALLOW_XY_RATIO)
+            if args.face_heading is None and args.merchant in ('krinkle', 'gadgetzan') and not args.already_open:
+                st_face = rt.wait_ready()
+                if st_face.get('zone_hash') == HASH_ZONE_TANARIS:
+                    face_heading = heading_to(xy(st_face), GADGETZAN_KRINKLE_NPC_XY, xy_ratio=TANARIS_XY_RATIO)
             if args.face_heading is None and args.merchant in ('chillwind', 'leonard') and not args.already_open:
                 st_face = rt.wait_ready()
                 if st_face.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS:
@@ -3848,7 +4030,7 @@ def build_parser():
     p_walk.add_argument('--stop-zone', type=int, default=None, help='Stop cleanly as soon as zone_hash equals this value')
     p_walk.add_argument('--snap-every', type=int, default=0, help='Capture wp_NN.png every N reached waypoints')
     p_walk.add_argument('--no-trim', action='store_true', help='Do not trim prefix waypoints')
-    p_walk.add_argument('--zone', choices=('', 'wetlands', 'stranglethorn', 'dustwallow'), default='', help='Optional zone context for custom waypoints')
+    p_walk.add_argument('--zone', choices=('', 'wetlands', 'stranglethorn', 'dustwallow', 'tanaris'), default='', help='Optional zone context for custom waypoints')
     p_walk.add_argument('--allow-water', action='store_true', help='Allow shallow water crossing during guarded walk')
     p_walk.add_argument('--timeout', type=float, default=120.0)
     p_walk.set_defaults(func=cmd_walk)
@@ -4027,10 +4209,10 @@ def build_parser():
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard', 'edwina', 'piter', 'theramore'), default='kurran')
+    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard', 'edwina', 'piter', 'theramore', 'krinkle', 'gadgetzan'), default='kurran')
     p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
     p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
-    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands', 'wetlands', 'dustwallow'), default='', help='Zone context for safe finish')
+    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands', 'wetlands', 'dustwallow', 'tanaris'), default='', help='Zone context for safe finish')
     p_sell.add_argument('--walk-to-vendor', action='store_true', help='Walk 3D guarded route from WPL field to Chillwind Camp merchant before selling')
     p_sell.add_argument('--return-via-entry', action='store_true', help='Force reverse-entry return route (patrol -> entry end -> reversed entry with water transit -> Chillwind Camp)')
     p_sell.add_argument('--already-open', action='store_true', help='Skip NPC interact if MerchantFrame is already open')
@@ -4278,7 +4460,54 @@ def build_parser():
     p_camp.add_argument('--last-trained-level', type=int, default=None)
     p_camp.add_argument('--from-hub', default=None, help='Current flight master hub key')
     p_camp.set_defaults(func=cmd_campaign_plan)
+
+    p_d2g = sub.add_parser(
+        'dustwallow-to-gadgetzan',
+        help='Lv42 Theramore/Dustwallow -> Great Lift (with GY revive) -> Gadgetzan Bera Stonehammer transit',
+    )
+    p_d2g.add_argument(
+        '--start-mode',
+        default='auto',
+        choices=('auto', 'theramore_inn', 'theramore_fm', 'entry_route_1', 'dustwallow_ooze', 'main_route', 'post_lift'),
+    )
+    p_d2g.add_argument('--max-deaths', type=int, default=4)
+    p_d2g.add_argument('--no-unlock-flight', action='store_true', help='Skip HR-026 Bera Stonehammer flight unlock on arrival')
+    p_d2g.set_defaults(func=cmd_dustwallow_to_gadgetzan)
     return parser
+
+
+def cmd_dustwallow_to_gadgetzan(args):
+    from .kalimdor_transit import run_dustwallow_to_gadgetzan_transit
+
+    with ClientRuntime.live(
+        run_prefix='dustwallow_to_gadgetzan',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(result='init', start_mode=args.start_mode)
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                _emit(entry, args.out)
+                return 1
+            unlock_fn = None
+            if not getattr(args, 'no_unlock_flight', False):
+                gad_fm = get_flight_master_profile('gadgetzan')
+                unlock_fn = lambda r: unlock_flight_master(r, spec=gad_fm, close_after=True, audit_taxi=True)
+            rec = run_dustwallow_to_gadgetzan_transit(
+                rt,
+                start_mode=args.start_mode,
+                max_deaths=args.max_deaths,
+                unlock_flight_fn=unlock_fn,
+            )
+            rt.report['dustwallow_to_gadgetzan'] = rec
+        finally:
+            fin = _run_safe_finish(rt, args)
+            rt.report['dustwallow_to_gadgetzan_safe_finish'] = fin
+            rt.persist(force=True)
+        _emit(rt.report, args.out)
+        return 0 if rec.get('ok') else 1
 
 
 def cmd_zones(args):

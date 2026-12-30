@@ -773,5 +773,168 @@ class TestMandatoryFlightMasterUnlockHR026(unittest.TestCase):
         self.assertNotIn((VK_W, True), keys2)
 
 
+class TestFlightUnlockTrackerGuidIsolationP04(unittest.TestCase):
+    def test_default_path_constant_and_guid_normalization(self):
+        from wowclient.town_service import (
+            DEFAULT_FLIGHT_UNLOCKS_PATH,
+            FlightUnlockTracker,
+            normalize_player_guid,
+        )
+
+        self.assertEqual(DEFAULT_FLIGHT_UNLOCKS_PATH.name, 'flight_unlocks.json')
+        self.assertEqual(DEFAULT_FLIGHT_UNLOCKS_PATH.parent.name, 'wowclient')
+        self.assertEqual(DEFAULT_FLIGHT_UNLOCKS_PATH.parent.parent.name, '.cache')
+
+        # Canonical hex normalization across int, lowercase, short hex, uppercase hex
+        self.assertEqual(normalize_player_guid(8), '0x0000000000000008')
+        self.assertEqual(normalize_player_guid('0x8'), '0x0000000000000008')
+        self.assertEqual(normalize_player_guid('0x000000000000000f'), '0x000000000000000F')
+        self.assertEqual(normalize_player_guid('  0x000000000000000F  '), '0x000000000000000F')
+        self.assertEqual(normalize_player_guid('custom_char'), 'custom_char')
+
+        # Reject missing / zero / mock GUIDs so they never collapse onto a shared bucket
+        for bad in (None, False, True, 0, -1, '', '   ', '0', '0x0', '0x0000000000000000', 'None', '<mock>'):
+            self.assertIsNone(normalize_player_guid(bad), f'expected None for {bad!r}')
+            with self.assertRaises(ValueError):
+                FlightUnlockTracker.for_player(bad)
+
+    def test_per_guid_isolation_prevents_third_character_inheriting_asf_or_probehuman(self):
+        import json
+        import tempfile
+        from wowclient.constants import HASH_ZONE_TANARIS, PLAYER_GUID_PROBEHUMAN
+        from wowclient.town_service import (
+            FlightUnlockTracker,
+            check_mandatory_flight_unlock,
+            enforce_flight_master_unlock_first,
+        )
+
+        guid_probe = PLAYER_GUID_PROBEHUMAN          # 0x0000000000000008 (Probehuman)
+        guid_asf = '0x000000000000000F'              # Asf
+        guid_char3 = '0x0000000000000010'            # Brand-new 3rd character
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = Path(tmpdir) / 'flight_unlocks.json'
+
+            # 1. Probehuman unlocks Stormwind, Ironforge, Theramore, Gadgetzan
+            t_probe = FlightUnlockTracker.for_player(guid_probe, path=store)
+            self.assertEqual(t_probe.player_guid, '0x0000000000000008')
+            for node in ('stormwind', 'ironforge', 'theramore', 'gadgetzan'):
+                t_probe.mark_unlocked(node)
+
+            # 2. Asf (using lowercase hex alias) unlocks Stormwind, Darkshire, Theramore ONLY
+            t_asf = FlightUnlockTracker.for_player('0x000000000000000f', path=store)
+            self.assertEqual(t_asf.player_guid, guid_asf)
+            self.assertEqual(len(t_asf), 0)  # Must NOT inherit Probehuman!
+            for node in ('stormwind', 'duskwood', 'theramore'):
+                t_asf.mark_unlocked(node)
+
+            # 3. Verify v2 JSON structure preserves BOTH buckets independently
+            raw = json.loads(store.read_text(encoding='utf-8'))
+            self.assertEqual(raw['version'], 2)
+            self.assertIn('by_guid', raw)
+            self.assertEqual(
+                raw['by_guid'][guid_probe]['unlocked_flight_masters'],
+                ['gadgetzan', 'ironforge', 'stormwind', 'theramore'],
+            )
+            self.assertEqual(
+                raw['by_guid'][guid_asf]['unlocked_flight_masters'],
+                ['darkshire', 'stormwind', 'theramore'],
+            )
+            self.assertEqual(FlightUnlockTracker.list_known_guids(store), (guid_probe, guid_asf))
+
+            # 4. Asf arriving in Tanaris still MUST unlock Bera Stonehammer (gadgetzan) #1!
+            asf_gate = check_mandatory_flight_unlock(HASH_ZONE_TANARIS, t_asf)
+            self.assertTrue(asf_gate['unlock_required'])
+            self.assertEqual(asf_gate['flight_master_key'], 'gadgetzan')
+            res_asf = enforce_flight_master_unlock_first(
+                HASH_ZONE_TANARIS,
+                t_asf,
+                unlock_fn=lambda spec: {'ok': True, 'npc': spec.npc_name},
+            )
+            self.assertTrue(res_asf['ok'])
+            self.assertTrue(res_asf['unlocked_now'])
+            self.assertTrue(FlightUnlockTracker.for_player(guid_asf, path=store).is_unlocked('gadgetzan'))
+
+            # 5. Brand-new 3rd character MUST start completely empty — NEVER inherits Asf or Probehuman!
+            t_char3 = FlightUnlockTracker.for_player(guid_char3, path=store)
+            self.assertEqual(len(t_char3), 0)
+            for node in ('stormwind', 'ironforge', 'darkshire', 'theramore', 'gadgetzan'):
+                self.assertFalse(t_char3.is_unlocked(node), f'3rd char leaked {node}')
+            char3_gate = check_mandatory_flight_unlock(HASH_ZONE_TANARIS, t_char3)
+            self.assertTrue(char3_gate['unlock_required'])
+            self.assertEqual(char3_gate['reason'], 'hr026_unlock_flight_first:gadgetzan')
+
+            # Saving char3 unlocks does NOT clobber Probehuman or Asf
+            t_char3.mark_unlocked('stormwind')
+            self.assertEqual(
+                FlightUnlockTracker.for_player(guid_probe, path=store).unlocked_keys(),
+                frozenset({'gadgetzan', 'ironforge', 'stormwind', 'theramore'}),
+            )
+            self.assertEqual(
+                FlightUnlockTracker.for_player(guid_asf, path=store).unlocked_keys(),
+                frozenset({'darkshire', 'gadgetzan', 'stormwind', 'theramore'}),
+            )
+            self.assertEqual(
+                FlightUnlockTracker.for_player(guid_char3, path=store).unlocked_keys(),
+                frozenset({'stormwind'}),
+            )
+
+    def test_legacy_v1_flat_schema_backward_compat_and_safe_auto_migration(self):
+        import json
+        import tempfile
+        from wowclient.town_service import FlightUnlockTracker, LEGACY_DEFAULT_GUID_BUCKET
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Case A: Legacy v1 dict schema
+            v1_path = Path(tmpdir) / 'legacy_v1.json'
+            v1_path.write_text(
+                json.dumps({
+                    'schema_version': 1,
+                    'unlocked_flight_masters': ['stormwind', 'menethil'],
+                }),
+                encoding='utf-8',
+            )
+
+            # Unscoped load(path) preserves 100% backward compat with legacy flat records
+            unscoped = FlightUnlockTracker.load(v1_path)
+            self.assertIsNone(unscoped.player_guid)
+            self.assertEqual(unscoped.unlocked_keys(), frozenset({'stormwind', 'menethil'}))
+
+            # New GUID-scoped character MUST NOT inherit legacy flat records!
+            new_char = FlightUnlockTracker.for_player('0x0000000000000010', path=v1_path)
+            self.assertEqual(len(new_char), 0)
+            self.assertFalse(new_char.is_unlocked('stormwind'))
+            self.assertFalse(new_char.is_unlocked('menethil'))
+
+            # Marking unlock on new_char migrates file to v2 while preserving legacy bucket separately
+            new_char.mark_unlocked('gadgetzan')
+            migrated = json.loads(v1_path.read_text(encoding='utf-8'))
+            self.assertEqual(migrated['version'], 2)
+            self.assertEqual(
+                migrated['by_guid'][LEGACY_DEFAULT_GUID_BUCKET]['unlocked_flight_masters'],
+                ['menethil', 'stormwind'],
+            )
+            self.assertEqual(
+                migrated['by_guid']['0x0000000000000010']['unlocked_flight_masters'],
+                ['gadgetzan'],
+            )
+            # Re-reading unscoped still sees legacy unlocks; re-reading char3 still sees ONLY gadgetzan
+            self.assertEqual(
+                FlightUnlockTracker.load(v1_path).unlocked_keys(),
+                frozenset({'stormwind', 'menethil'}),
+            )
+            self.assertEqual(
+                FlightUnlockTracker.for_player('0x0000000000000010', path=v1_path).unlocked_keys(),
+                frozenset({'gadgetzan'}),
+            )
+
+            # Case B: Ultra-legacy bare JSON list
+            list_path = Path(tmpdir) / 'legacy_list.json'
+            list_path.write_text(json.dumps(['ironforge', 'duskwood']), encoding='utf-8')
+            reloaded_list = FlightUnlockTracker.load(list_path)
+            self.assertEqual(reloaded_list.unlocked_keys(), frozenset({'ironforge', 'darkshire'}))
+            self.assertEqual(len(FlightUnlockTracker.for_player('0x0000000000000011', path=list_path)), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

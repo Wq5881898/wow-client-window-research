@@ -1588,7 +1588,60 @@ class TestTaskBLiveCharacterParityAndBootstrapCli(unittest.TestCase):
     def test_field_session_records_live_char_parity_without_blocking_nonfatal_warnings(self):
         prof = load_field_profile('wetlands-greenbelt')
         wp0 = prof['points'][0]
-        init_frame = {
+
+        def _run_with_frame(frame):
+            rt = SimpleNamespace(
+                running=True,
+                clock=lambda: 100.0,
+                sleep=lambda _dt: None,
+                wait_ready=lambda **_kw: dict(frame),
+                report={},
+                persist=lambda **_kw: None,
+                allow_live_window_ops=False,
+                run_name='live_parity_report_test',
+            )
+            nav = mock.Mock()
+            nav.available.return_value = True
+            nav.estimate_ground_z.return_value = 10.0
+            patrol_called = [0]
+
+            def fake_patrol(_rt, _cfg, **_kw):
+                patrol_called[0] += 1
+                return {'result': 'completed', 'final': dict(frame)}
+
+            prev_ctrl = get_active_turn_controller()
+            set_active_turn_controller(TurnController(mode='mouse_rmb'))
+            try:
+                with mock.patch('wowclient.field_session.run_patrol', side_effect=fake_patrol), \
+                     mock.patch('wowclient.field_session.ensure_safe_finish', return_value={'result': 'guard_completed', 'final': {'combat': False, 'dead': False, 'speed': 0}}):
+                    rep = run_field_session(
+                        rt, prof, budget_s=120.0, max_laps=1, after='guard',
+                        navigator=nav, expected_max_health=548, baseline_store_path=None,
+                    )
+            finally:
+                set_active_turn_controller(prev_ctrl)
+            return rep, patrol_called[0]
+
+        # 1) Non-fatal warnings only (e.g. ~12.4% durability health dip): must NOT block grinding
+        warn_frame = {
+            'pos_x': wp0[0], 'pos_y': wp0[1], 'facing': 0.0, 'speed': 0.0,
+            'zone_hash': prof['zone_hash'], 'map_id': 0, 'dead': False, 'combat': False,
+            'level': 24, 'health': 480, 'max_health': 480, 'mana': 1000, 'max_mana': 1000,
+            'nameplate_cvar_telemetry': True, 'enemy_nameplates_on': True,
+            'extra_buff_telemetry': True, 'has_unspent_talents': False,
+            'spell_bits': 0x00FF,
+            'known_spells': (116, 122, 133, 168, 1459, 1463, 1953, 2136, 7302, 12051, 12472),
+            'chat_open': False, 'game_menu': False,
+        }
+        rep_warn, patrol_warn = _run_with_frame(warn_frame)
+        self.assertEqual(patrol_warn, 1, 'Warnings-only live_char_parity must not block grinding')
+        self.assertIsNotNone(rep_warn.get('live_char_parity'))
+        self.assertTrue(rep_warn['live_char_parity']['ok'], rep_warn['live_char_parity'])
+        warn_codes = {w['code'] for w in rep_warn['live_char_parity']['warnings']}
+        self.assertIn('durability_max_health_degraded', warn_codes)
+
+        # 2) P0 hard parity errors while OOC & alive: must Fail-Fast with live_char_parity_failed
+        err_frame = {
             'pos_x': wp0[0], 'pos_y': wp0[1], 'facing': 0.0, 'speed': 0.0,
             'zone_hash': prof['zone_hash'], 'map_id': 0, 'dead': False, 'combat': False,
             'level': 24, 'health': 548, 'max_health': 548, 'mana': 1000, 'max_mana': 1000,
@@ -1597,41 +1650,12 @@ class TestTaskBLiveCharacterParityAndBootstrapCli(unittest.TestCase):
             'spell_bits': 0x00FF, 'known_spells': (116, 133, 168, 1459),
             'chat_open': False, 'game_menu': False,
         }
-        rt = SimpleNamespace(
-            running=True,
-            clock=lambda: 100.0,
-            sleep=lambda _dt: None,
-            wait_ready=lambda **_kw: dict(init_frame),
-            report={},
-            persist=lambda **_kw: None,
-            allow_live_window_ops=False,
-            run_name='live_parity_report_test',
-        )
-        nav = mock.Mock()
-        nav.available.return_value = True
-        nav.estimate_ground_z.return_value = 10.0
-        patrol_called = [0]
-
-        def fake_patrol(_rt, _cfg, **_kw):
-            patrol_called[0] += 1
-            return {'result': 'completed', 'final': dict(init_frame)}
-
-        prev_ctrl = get_active_turn_controller()
-        set_active_turn_controller(TurnController(mode='mouse_rmb'))
-        try:
-            with mock.patch('wowclient.field_session.run_patrol', side_effect=fake_patrol), \
-                 mock.patch('wowclient.field_session.ensure_safe_finish', return_value={'result': 'guard_completed', 'final': {'combat': False, 'dead': False, 'speed': 0}}):
-                rep = run_field_session(
-                    rt, prof, budget_s=120.0, max_laps=1, after='guard',
-                    navigator=nav, expected_max_health=548, baseline_store_path=None,
-                )
-        finally:
-            set_active_turn_controller(prev_ctrl)
-
-        self.assertEqual(patrol_called[0], 1, 'Non-fatal live_char_parity gaps must not silently block grinding')
-        self.assertIsNotNone(rep.get('live_char_parity'))
-        self.assertFalse(rep['live_char_parity']['ok'])
-        codes = {e['code'] for e in rep['live_char_parity']['errors']}
+        rep_err, patrol_err = _run_with_frame(err_frame)
+        self.assertEqual(patrol_err, 0, 'P0 live_char_parity errors must Fail-Fast before patrol when OOC & alive')
+        self.assertEqual(rep_err.get('task_result'), 'live_char_parity_failed')
+        self.assertIsNotNone(rep_err.get('live_char_parity'))
+        self.assertFalse(rep_err['live_char_parity']['ok'])
+        codes = {e['code'] for e in rep_err['live_char_parity']['errors']}
         self.assertIn('enemy_nameplates_off', codes)
         self.assertIn('unspent_talents', codes)
         self.assertIn('missing_icy_veins', codes)
@@ -2259,7 +2283,10 @@ class TestFourIronLawsAntiRegression(unittest.TestCase):
         from wowclient.nav3d import DEFAULT_BYPASS_SEED, Detour3DNavigator
 
         self.assertTrue(DEFAULT_BYPASS_SEED.is_file(), f'missing {DEFAULT_BYPASS_SEED}')
-        nav_isolated = Detour3DNavigator(bypass_cache_path=None)
+        nav_readonly_seed = Detour3DNavigator(bypass_cache_path=None)
+        self.assertGreaterEqual(len(nav_readonly_seed._learned), 100)
+
+        nav_isolated = Detour3DNavigator(bypass_cache_path=None, seed_bypass_path=None)
         self.assertEqual(nav_isolated._learned, {})
 
         with tempfile.TemporaryDirectory() as td:

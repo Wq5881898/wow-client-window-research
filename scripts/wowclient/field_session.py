@@ -1,7 +1,9 @@
 """Versioned field-route orchestration; UI and combat stay in shared primitives."""
 
+import hashlib
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -53,6 +55,70 @@ GRAVEYARD_EXIT_RING_ANGLES = 12
 GRAVEYARD_EXIT_STANDOFF_YD = 30.0
 HR028_DEATH_WINDOW_S = 900.0
 HR028_MAX_DEATHS_IN_WINDOW = 2
+DEFAULT_WOW_ADDON_DIR = Path(r'C:\Azerothcore\wowclient\WOW_3.3.5a\Interface\AddOns\WowProbeWotLK')
+DEFAULT_REPO_ADDON_DIR = Path(__file__).resolve().parents[2] / 'probes' / 'WowProbeWotLK'
+ADDON_SYNC_LUA_FILES = ('WowProbeLive.lua', 'WowProbeTown.lua')
+
+
+def check_addon_lua_sync(
+    *,
+    repo_addon_dir=None,
+    client_addon_dir=None,
+    files=ADDON_SYNC_LUA_FILES,
+):
+    """Non-blocking read-only SHA-256 sync check between repo and WoW client AddOns Lua files."""
+    repo_dir = Path(repo_addon_dir) if repo_addon_dir is not None else DEFAULT_REPO_ADDON_DIR
+    if client_addon_dir is not None:
+        client_dir = Path(client_addon_dir)
+    else:
+        env_dir = (os.environ.get('WOWCLIENT_ADDON_DIR') or '').strip()
+        client_dir = Path(env_dir) if env_dir else DEFAULT_WOW_ADDON_DIR
+
+    if not client_dir.is_dir():
+        return dict(
+            status='skipped',
+            ok=True,
+            warning_code=None,
+            reason='client_addon_dir_not_found',
+            client_dir=str(client_dir),
+            repo_dir=str(repo_dir),
+            warnings=[],
+            files={},
+        )
+
+    warnings = []
+    file_results = {}
+    for fname in files:
+        rp = repo_dir / fname
+        cp = client_dir / fname
+        r_sha = hashlib.sha256(rp.read_bytes()).hexdigest() if rp.is_file() else None
+        c_sha = hashlib.sha256(cp.read_bytes()).hexdigest() if cp.is_file() else None
+        matched = bool(r_sha and c_sha and r_sha == c_sha)
+        file_results[fname] = dict(
+            repo_sha256=r_sha,
+            client_sha256=c_sha,
+            matched=matched,
+        )
+        if not matched:
+            warnings.append(dict(
+                code='addon_lua_out_of_sync',
+                file=fname,
+                repo_sha256=r_sha,
+                client_sha256=c_sha,
+                message=(
+                    f"AddOn Lua out of sync ({fname}): repo={r_sha or 'missing'} "
+                    f"vs client={c_sha or 'missing'}"
+                ),
+            ))
+    return dict(
+        status=('warning' if warnings else 'ok'),
+        ok=(len(warnings) == 0),
+        warning_code=('addon_lua_out_of_sync' if warnings else None),
+        client_dir=str(client_dir),
+        repo_dir=str(repo_dir),
+        warnings=warnings,
+        files=file_results,
+    )
 HR028_MAX_HEALTH_DROP_RATIO = 0.18
 DEFAULT_CHAR_BASELINES_PATH = Path(__file__).resolve().parents[2] / '.cache' / 'wowclient' / 'char_baselines.json'
 _DEFAULT_BASELINE_STORE = object()
@@ -1693,11 +1759,23 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         if three_add_nova_kill_one_then_retreat is not None
         else bool(profile.get('three_add_nova_kill_one_then_retreat', False))
     )
+    try:
+        addon_sync_check = check_addon_lua_sync()
+    except Exception as exc:
+        addon_sync_check = dict(
+            status='error',
+            ok=False,
+            warning_code='addon_lua_sync_check_error',
+            error=str(exc),
+            warnings=[],
+            files={},
+        )
     marched = []
     report = dict(profile=profile['name'], route=profile['route'], task_result='not_started',
                   three_add_nova_kill_one_then_retreat=three_add_enabled,
                   parity_gate=parity_result,
                   live_char_parity=None,
+                  addon_sync_check=addon_sync_check,
                   durability_guard=durability_guard.snapshot(),
                   approach=[], patrol=[], recovery=None, safety=None, safe_terminal=False)
     if profile.get('withheld_route'):
@@ -2474,6 +2552,33 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 max_target_level_delta=profile['pull_delta']),
         )
 
+    last_reconciled_level = [0]
+
+    def _reconcile_bar_ooc(cur_st, *, reason):
+        nonlocal bar
+        if not isinstance(cur_st, dict) or cur_st.get('dead') or cur_st.get('combat'):
+            return
+        cur_lvl = int(cur_st.get('level') or 0)
+        if reason != 'startup' and cur_lvl <= last_reconciled_level[0]:
+            return
+        bar, _act = reconcile_action_bar_with_live_known_spells(
+            bar, cur_st, profile=profile,
+        )
+        if cur_lvl > last_reconciled_level[0]:
+            last_reconciled_level[0] = cur_lvl
+        rec_box = report.setdefault('live_ability_reconcile', dict(activated=[]))
+        existing = list(rec_box.get('activated') or ())
+        for field_name in _act:
+            if field_name not in existing:
+                existing.append(field_name)
+        rec_box['activated'] = existing
+        if reason != 'startup':
+            report.setdefault('live_ability_reconcile_events', []).append(dict(
+                level=cur_lvl,
+                reason=reason,
+                activated=list(_act),
+            ))
+
     def patrol(points, bounds, laps, *, approach=False, route_leg_allowed=None, arrival_radius=None,
                bounds_exclusions=None):
         try:
@@ -2499,6 +2604,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             # The patrol has released its input leases and persisted its partial
             # receipt. Only retry after live observation is restored.
             result = dict(runtime.report.get('patrol', {}), result='observation_retry', error=str(exc))
+        pat_final_st = result.get('final') if isinstance(result, dict) else None
+        if isinstance(pat_final_st, dict) and int(pat_final_st.get('level') or 0) > last_reconciled_level[0]:
+            _reconcile_bar_ooc(pat_final_st, reason='level_up')
         report['approach' if approach else 'patrol'].append(result)
         if eff_atlas_reporter is not None and hasattr(eff_atlas_reporter, 'stats'):
             report['atlas_hazards'] = eff_atlas_reporter.stats()
@@ -2523,6 +2631,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             bar, _activated_spells = reconcile_action_bar_with_live_known_spells(
                 bar, initial_state, profile=profile,
             )
+            _init_lvl = int(initial_state.get('level') or 0)
+            if _init_lvl > last_reconciled_level[0]:
+                last_reconciled_level[0] = _init_lvl
             report['live_ability_reconcile'] = dict(activated=list(_activated_spells))
             eff_expected_hp = (
                 expected_max_health
@@ -2586,7 +2697,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                             not initial_state.get('dead')
                             and is_under_attack(initial_state, prev_hp=initial_prev_hp)
                         )
-            report['live_char_parity'] = validate_live_character_parity(
+            live_parity = validate_live_character_parity(
                 initial_state,
                 profile_name=profile['name'],
                 expected_max_health=eff_expected_hp,
@@ -2594,6 +2705,7 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 baseline_store_path=durability_guard.baseline_store_path,
                 observed_action_slots=_observed_action_slots,
             )
+            report['live_char_parity'] = live_parity
             if _under_attack_initial:
                 guard_rec = finish('guard', transition=True)
                 report['initial_combat_guard'] = guard_rec
@@ -2601,6 +2713,17 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 initial_state = None
                 if guard_rec.get('result') not in ('guard_completed', 'player_dead'):
                     return 'approach_combat_unresolved'
+            elif (
+                enforce_parity_gate
+                and not recovery_only
+                and not initial_state.get('dead')
+                and not initial_state.get('combat')
+                and isinstance(live_parity, dict)
+                and live_parity.get('ok') is False
+            ):
+                if isinstance(getattr(runtime, 'report', None), dict):
+                    runtime.persist(force=True)
+                return 'live_char_parity_failed'
         if not nav.available():
             return 'navigation_unavailable'
         # C1-8: Pre-warm Detour3DNavigator._z_cache for retreat anchors while OOC so the

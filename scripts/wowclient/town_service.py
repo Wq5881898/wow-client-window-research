@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -21,6 +22,11 @@ from .town_registry import (
 
 
 DEFAULT_MAGE_TRAIN_MILESTONES: tuple[int, ...] = (4, 6, 10, 14, 20, 26, 30, 36, 40, 46, 50, 56, 58)
+DEFAULT_FLIGHT_UNLOCKS_PATH: Path = (
+    Path(__file__).resolve().parents[2] / '.cache' / 'wowclient' / 'flight_unlocks.json'
+)
+FLIGHT_UNLOCKS_SCHEMA_VERSION: int = 2
+LEGACY_DEFAULT_GUID_BUCKET: str = '__default__'
 
 # HR-021 / HR-026 atomic town pit-stop order:
 #   #1 unlock_flight (HR-026 mandatory first priority on every new zone/town)
@@ -82,8 +88,36 @@ def resolve_local_flight_master(zone_or_hub_or_hash) -> FlightMasterSpec | None:
         return None
 
 
+def normalize_player_guid(player_guid) -> str | None:
+    """Canonicalize a WoW player GUID (int or hex/string) for per-character isolation.
+
+    Returns canonical ``0x{val:016X}`` for positive integer or hex GUIDs, trimmed
+    non-empty string for non-hex custom IDs, or ``None`` for missing/zero/mock GUIDs.
+    """
+    if player_guid is None or isinstance(player_guid, bool):
+        return None
+    if isinstance(player_guid, int):
+        return f'0x{player_guid:016X}' if player_guid > 0 else None
+    if not isinstance(player_guid, str):
+        return None
+    text = player_guid.strip()
+    if not text or text in ('0', '0x0', '0x0000000000000000', 'None') or text.startswith('<'):
+        return None
+    if text.lower().startswith('0x'):
+        try:
+            val = int(text, 16)
+        except ValueError:
+            return None
+        return f'0x{val:016X}' if val > 0 else None
+    return text
+
+
 class FlightUnlockTracker:
-    """Persistent state tracker of unlocked Alliance Flight Masters (HR-026).
+    """Persistent state tracker of unlocked Alliance Flight Masters (HR-026, P0-4).
+
+    Persists unlocks in v2 ``player_guid``-isolated buckets
+    (``{"version": 2, "by_guid": {"0x...": {"unlocked_flight_masters": [...]}}}``)
+    while remaining 100% backward compatible with legacy v1 flat JSON files.
 
     Implements set-like containment/iteration so it can be passed directly into
     `plan_flight(..., unlocked_keys=tracker)`, `plan_next_campaign_action(...)`,
@@ -95,35 +129,159 @@ class FlightUnlockTracker:
         unlocked: Iterable = (),
         *,
         path: Path | str | None = None,
+        player_guid: str | int | None = None,
     ) -> None:
         self._path: Path | None = Path(path) if path is not None else None
+        if player_guid is not None:
+            norm_guid = normalize_player_guid(player_guid)
+            if norm_guid is None:
+                raise ValueError(f'invalid player_guid for FlightUnlockTracker: {player_guid!r}')
+            self._player_guid: str | None = norm_guid
+        else:
+            self._player_guid = None
         self._unlocked: set[str] = set()
         for item in unlocked:
             norm = _normalize_flight_key(item)
             if norm:
                 self._unlocked.add(norm)
 
+    @property
+    def player_guid(self) -> str | None:
+        return self._player_guid
+
+    @property
+    def path(self) -> Path | None:
+        return self._path
+
+    def bucket_key(self) -> str:
+        return self._player_guid if self._player_guid is not None else LEGACY_DEFAULT_GUID_BUCKET
+
+    @staticmethod
+    def _parse_store_buckets(raw: object) -> dict[str, set[str]]:
+        buckets: dict[str, set[str]] = {}
+        if isinstance(raw, dict):
+            by_guid = raw.get('by_guid')
+            if isinstance(by_guid, dict):
+                for raw_guid, entry in by_guid.items():
+                    if raw_guid == LEGACY_DEFAULT_GUID_BUCKET:
+                        bkey = LEGACY_DEFAULT_GUID_BUCKET
+                    else:
+                        bkey = normalize_player_guid(raw_guid)
+                        if bkey is None:
+                            continue
+                    items = (
+                        entry.get('unlocked_flight_masters')
+                        if isinstance(entry, dict)
+                        else entry
+                    )
+                    bucket_set = buckets.setdefault(bkey, set())
+                    if isinstance(items, (list, tuple, set)):
+                        for item in items:
+                            norm = _normalize_flight_key(item)
+                            if norm:
+                                bucket_set.add(norm)
+            legacy_items = raw.get('unlocked_flight_masters')
+            if isinstance(legacy_items, (list, tuple, set)) and LEGACY_DEFAULT_GUID_BUCKET not in buckets:
+                bucket_set = buckets.setdefault(LEGACY_DEFAULT_GUID_BUCKET, set())
+                for item in legacy_items:
+                    norm = _normalize_flight_key(item)
+                    if norm:
+                        bucket_set.add(norm)
+        elif isinstance(raw, (list, tuple)):
+            bucket_set = buckets.setdefault(LEGACY_DEFAULT_GUID_BUCKET, set())
+            for item in raw:
+                norm = _normalize_flight_key(item)
+                if norm:
+                    bucket_set.add(norm)
+        return buckets
+
     @classmethod
-    def load(cls, path: Path | str) -> 'FlightUnlockTracker':
-        """Load tracker state from a JSON file (returns empty tracker if file absent)."""
+    def load(
+        cls,
+        path: Path | str = DEFAULT_FLIGHT_UNLOCKS_PATH,
+        player_guid: str | int | None = None,
+    ) -> 'FlightUnlockTracker':
+        """Load tracker state from a v2 per-GUID (or legacy v1 flat) JSON file.
+
+        - When ``player_guid`` is provided, loads ONLY that character's bucket from
+          ``by_guid[player_guid]`` (never inherits legacy flat entries or sibling
+          characters such as ``Asf`` or ``Probehuman``).
+        - When ``player_guid`` is ``None``, loads the legacy/default bucket for
+          100% backward compatibility with unscoped callers and v1 flat files.
+        """
+        norm_guid: str | None = None
+        if player_guid is not None:
+            norm_guid = normalize_player_guid(player_guid)
+            if norm_guid is None:
+                raise ValueError(f'invalid player_guid for FlightUnlockTracker.load: {player_guid!r}')
         p = Path(path)
         if not p.exists():
-            return cls((), path=p)
+            return cls((), path=p, player_guid=norm_guid)
         raw = json.loads(p.read_text(encoding='utf-8'))
-        items = raw.get('unlocked_flight_masters') if isinstance(raw, dict) else raw
-        return cls(items or (), path=p)
+        buckets = cls._parse_store_buckets(raw)
+        bkey = norm_guid if norm_guid is not None else LEGACY_DEFAULT_GUID_BUCKET
+        return cls(buckets.get(bkey, ()), path=p, player_guid=norm_guid)
+
+    @classmethod
+    def for_player(
+        cls,
+        player_guid: str | int,
+        *,
+        path: Path | str = DEFAULT_FLIGHT_UNLOCKS_PATH,
+    ) -> 'FlightUnlockTracker':
+        """Load a ``player_guid``-isolated tracker (defaults to ``.cache/wowclient/flight_unlocks.json``)."""
+        norm_guid = normalize_player_guid(player_guid)
+        if norm_guid is None:
+            raise ValueError(f'invalid player_guid for FlightUnlockTracker.for_player: {player_guid!r}')
+        return cls.load(path, player_guid=norm_guid)
+
+    @classmethod
+    def list_known_guids(cls, path: Path | str = DEFAULT_FLIGHT_UNLOCKS_PATH) -> tuple[str, ...]:
+        """Return sorted normalized ``player_guid`` keys persisted in ``path``."""
+        p = Path(path)
+        if not p.exists():
+            return ()
+        raw = json.loads(p.read_text(encoding='utf-8'))
+        buckets = cls._parse_store_buckets(raw)
+        return tuple(sorted(k for k in buckets if k != LEGACY_DEFAULT_GUID_BUCKET))
 
     def save(self, path: Path | str | None = None) -> Path:
-        """Persist sorted unlocked Flight Master keys to JSON."""
+        """Persist unlocked Flight Master keys in v2 per-``player_guid`` JSON schema.
+
+        Reads any existing store (v2 or legacy v1 flat) before writing so sibling
+        characters' buckets are preserved and legacy v1 files migrate cleanly into ``by_guid``.
+        """
         target = Path(path) if path is not None else self._path
         if target is None:
             raise ValueError('no persistence path configured for FlightUnlockTracker')
         target.parent.mkdir(parents=True, exist_ok=True)
+        buckets: dict[str, set[str]] = {}
+        if target.exists():
+            try:
+                existing_raw = json.loads(target.read_text(encoding='utf-8'))
+                buckets = self._parse_store_buckets(existing_raw)
+            except Exception:
+                buckets = {}
+        buckets[self.bucket_key()] = set(self._unlocked)
         payload = {
-            'schema_version': 1,
-            'unlocked_flight_masters': sorted(self._unlocked),
+            'version': FLIGHT_UNLOCKS_SCHEMA_VERSION,
+            'schema_version': FLIGHT_UNLOCKS_SCHEMA_VERSION,
+            'by_guid': {
+                k: {'unlocked_flight_masters': sorted(v)}
+                for k, v in sorted(buckets.items())
+            },
         }
-        target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+        encoded = json.dumps(payload, indent=2, ensure_ascii=False) + '\n'
+        tmp_path = target.with_name(f'{target.name}.tmp.{os.getpid()}')
+        try:
+            tmp_path.write_text(encoded, encoding='utf-8')
+            os.replace(tmp_path, target)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
         return target
 
     def is_unlocked(self, key_or_zone) -> bool:
@@ -153,7 +311,11 @@ class FlightUnlockTracker:
         return frozenset(self._unlocked)
 
     def to_dict(self) -> dict:
-        return {'unlocked_flight_masters': sorted(self._unlocked)}
+        return {
+            'version': FLIGHT_UNLOCKS_SCHEMA_VERSION,
+            'player_guid': self._player_guid,
+            'unlocked_flight_masters': sorted(self._unlocked),
+        }
 
     def __contains__(self, item: object) -> bool:
         return self.is_unlocked(item)

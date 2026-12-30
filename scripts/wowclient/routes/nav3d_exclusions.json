@@ -6146,14 +6146,6 @@
       "model": "Swamptreelog01.m2"
     },
     {
-      "id": "vmap_tree_213053",
-      "map_id": 1,
-      "wx": -3330.9,
-      "wy": -3088.1,
-      "radius_yd": 8.3,
-      "model": "Dustwallowfootbridge.wmo"
-    },
-    {
       "id": "vmap_tree_213054",
       "map_id": 1,
       "wx": -3448.5,
@@ -7816,22 +7808,6 @@
       "wy": -4078.7,
       "radius_yd": 8.2,
       "model": "Swamptreelog01.m2"
-    },
-    {
-      "id": "vmap_tree_231900",
-      "map_id": 1,
-      "wx": -3290.2,
-      "wy": -4084.9,
-      "radius_yd": 8.5,
-      "model": "Dustwallowfootbridge.wmo"
-    },
-    {
-      "id": "vmap_tree_231901",
-      "map_id": 1,
-      "wx": -3317.3,
-      "wy": -4096.3,
-      "radius_yd": 8.7,
-      "model": "Dustwallowfootbridge.wmo"
     },
     {
       "id": "vmap_tree_241247",

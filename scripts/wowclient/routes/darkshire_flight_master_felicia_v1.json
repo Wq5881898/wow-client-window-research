@@ -1,0 +1,145 @@
+{
+  "name": "darkshire_flight_master_felicia_v1",
+  "route_library_map": "duskwood",
+  "route_library_name": "夜色镇_鸟点Felicia_3D",
+  "map_id": 0,
+  "zone": "duskwood",
+  "zone_hash": 16437,
+  "description": "3D .mmap verified Darkshire Town Road -> gentle winding hill road -> Flight Master Felicia Maline (TaxiNode 12, acore_world.creature guid=4209 entry=2409) approach and exit",
+  "loop": false,
+  "waypoint_count": 8,
+  "length_yd": 125.22,
+  "max_slope_deg": 11.5,
+  "z_range": [
+    27.58,
+    41.41
+  ],
+  "exclusion_hits": 0,
+  "waypoints_world": [
+    [
+      -10555.283,
+      -1186.976,
+      28.09
+    ],
+    [
+      -10557.748,
+      -1218.435,
+      27.58
+    ],
+    [
+      -10556.138,
+      -1235.428,
+      28.81
+    ],
+    [
+      -10553.698,
+      -1255.761,
+      32.65
+    ],
+    [
+      -10541.698,
+      -1264.761,
+      34.6
+    ],
+    [
+      -10526.698,
+      -1278.261,
+      38.51
+    ],
+    [
+      -10517.666,
+      -1268.887,
+      41.15
+    ],
+    [
+      -10515.794,
+      -1261.192,
+      41.41
+    ]
+  ],
+  "fm_approach_world": [
+    [
+      -10517.666,
+      -1268.887,
+      41.15
+    ],
+    [
+      -10515.794,
+      -1261.192,
+      41.41
+    ]
+  ],
+  "walk_out_world": [
+    [
+      -10515.794,
+      -1261.192,
+      41.41
+    ],
+    [
+      -10517.666,
+      -1268.887,
+      41.15
+    ],
+    [
+      -10526.698,
+      -1278.261,
+      38.51
+    ],
+    [
+      -10541.698,
+      -1264.761,
+      34.6
+    ],
+    [
+      -10553.698,
+      -1255.761,
+      32.65
+    ],
+    [
+      -10556.138,
+      -1235.428,
+      28.81
+    ],
+    [
+      -10557.748,
+      -1218.435,
+      27.58
+    ],
+    [
+      -10555.283,
+      -1186.976,
+      28.09
+    ]
+  ],
+  "npc": {
+    "name": "Felicia Maline",
+    "guid": 4209,
+    "entry": 2409,
+    "taxi_node_id": 12,
+    "world_xyz": [
+      -10513.8,
+      -1258.79,
+      41.514
+    ],
+    "source": "acore_world.creature"
+  },
+  "stand_world_xy": [
+    -10515.794,
+    -1261.192
+  ],
+  "stand_world_xyz": [
+    -10515.794,
+    -1261.192,
+    41.41
+  ],
+  "escape_world_xy": [
+    -10517.666,
+    -1268.887
+  ],
+  "route_library": {
+    "map": "duskwood",
+    "source": "duskwood",
+    "name": "夜色镇_鸟点Felicia_3D",
+    "loop": false
+  }
+}

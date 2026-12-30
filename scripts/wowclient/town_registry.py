@@ -473,7 +473,9 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             zone_hash=HASH_ZONE_TANARIS,
             map_id=1,
             can_repair=True,
+            stationary=True,
             world_xyz=(-7200.43, -3769.82, 8.5),
+            npc_xy=(0.51465, 0.28814),
             description='Gadgetzan repair & junk vendor',
         ),
         'leonard': VendorSpec(
@@ -654,6 +656,7 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             vendor_keys=('krinkle',),
             trainer_keys=(),
             mailbox_key='gadgetzan',
+            description='Kalimdor Lv40-50 Tanaris hub with Bera Stonehammer (FM #39), Krinkle Goodsteel repair vendor, and Inn mailbox',
         ),
         'chillwind_camp': TownHubSpec(
             key='chillwind_camp',

@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from wowclient.constants import HASH_ZONE_STORMWIND
 from wowclient.narrow_route import (
     IndoorRouteSpec,
     PortalEdge,
@@ -59,7 +60,7 @@ class TestIndoorRoutesRegistry(unittest.TestCase):
 
         sw_mage = get_indoor_route('stormwind_mage_tower')
         self.assertEqual(sw_mage.map_id, 0)
-        self.assertEqual(sw_mage.zone_hash, 1519)
+        self.assertEqual(sw_mage.zone_hash, HASH_ZONE_STORMWIND)
         self.assertEqual(len(sw_mage.waypoints_world), 22)
         self.assertAlmostEqual(sw_mage.default_arrival_radius_yd, 1.6)
         self.assertFalse(sw_mage.default_detour_strafe)
@@ -74,7 +75,7 @@ class TestIndoorRoutesRegistry(unittest.TestCase):
 
         sw_gryphon = get_indoor_route('stormwind_gryphon_tower')
         self.assertEqual(sw_gryphon.map_id, 0)
-        self.assertEqual(sw_gryphon.zone_hash, 1519)
+        self.assertEqual(sw_gryphon.zone_hash, HASH_ZONE_STORMWIND)
         self.assertEqual(len(sw_gryphon.waypoints_world), 12)
         self.assertAlmostEqual(sw_gryphon.default_arrival_radius_yd, 1.8)
         self.assertFalse(sw_gryphon.default_detour_strafe)

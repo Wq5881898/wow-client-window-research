@@ -58,6 +58,7 @@ from .constants import (
     WETLANDS_XY_RATIO,
     ZERO_GUID,
     ZONE_WORLD_MAP_BOUNDS,
+    reconcile_action_bar_with_live_known_spells,
     world_to_zone_norm,
     yards_to_norm_radius,
     zone_map_id,
@@ -1830,6 +1831,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     _sync_hazard_summary(started)
     pending_talent_spend_level = None
     last_talent_spend_attempt_mono = -1e9
+    prev_level = None
+    pending_action_bar_reconcile_level = None
     start_xp = None
     start_xp_max = None
     consecutive_stalls = 0
@@ -1934,11 +1937,17 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         return min(total_deadline, no_gain_deadline)
 
     def check_level_milestone(cur_state):
-        nonlocal start_level, pending_talent_spend_level
+        nonlocal start_level, prev_level, pending_talent_spend_level, pending_action_bar_reconcile_level
+        cur_lvl = int(cur_state.get('level') or 0)
         if start_level is None:
-            start_level = cur_state.get('level', 0)
+            start_level = cur_lvl
+            prev_level = cur_lvl
             return False
-        cur_lvl = cur_state.get('level', 0)
+        if prev_level is None:
+            prev_level = start_level
+        if cur_lvl > prev_level:
+            prev_level = cur_lvl
+            pending_action_bar_reconcile_level = cur_lvl
         if cur_lvl > start_level and not any(m['level'] == cur_lvl for m in summary['level_up_milestones']):
             milestone = dict(
                 level=cur_lvl,
@@ -1952,12 +1961,39 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             summary['level_up_milestones'].append(milestone)
             if cfg.auto_spend_talents:
                 pending_talent_spend_level = cur_lvl
+            pending_action_bar_reconcile_level = cur_lvl
             runtime.io.capture(runtime.telemetry.capture, f'level_{cur_lvl}_milestone.png')
             runtime.persist(force=True)
         return bool(cfg.stop_at_level is not None and cur_lvl >= cfg.stop_at_level)
 
+    def maybe_reconcile_action_bar_on_level_up(cur_state, *, reason='level_up'):
+        nonlocal prev_level, pending_action_bar_reconcile_level
+        if cur_state.get('combat') or cur_state.get('dead') or not runtime.running:
+            return
+        cur_lvl = int(cur_state.get('level') or 0)
+        if prev_level is None:
+            prev_level = start_level if start_level is not None else cur_lvl
+        if cur_lvl > prev_level:
+            prev_level = cur_lvl
+            pending_action_bar_reconcile_level = cur_lvl
+        if pending_action_bar_reconcile_level is None:
+            return
+        new_bar, activated = reconcile_action_bar_with_live_known_spells(
+            cfg.action_bar, cur_state,
+        )
+        cfg.action_bar = new_bar
+        summary.setdefault('level_up_ability_reconciles', []).append(dict(
+            level=cur_lvl,
+            reason=reason,
+            activated=list(activated),
+            elapsed_s=round(runtime.clock() - started, 2),
+        ))
+        pending_action_bar_reconcile_level = None
+        if activated:
+            runtime.persist(force=True)
+
     def maybe_auto_spend_talents(cur_state, *, reason='level_up'):
-        nonlocal pending_talent_spend_level, last_talent_spend_attempt_mono
+        nonlocal pending_talent_spend_level, last_talent_spend_attempt_mono, pending_action_bar_reconcile_level
         if not cfg.auto_spend_talents or cur_state.get('combat') or cur_state.get('dead') or not runtime.running:
             return cur_state
         now_t = runtime.clock()
@@ -1974,6 +2010,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         summary['talent_allocations'].append(dict(reason=reason, level=rec.get('level'), result=rec.get('result'), planned_count=rec.get('planned_count', 0), applied_count=rec.get('applied_count', 0), elapsed_s=round(runtime.clock() - started, 2)))
         if rec.get('result') in ('applied', 'already_up_to_date', 'no_unspent_talents'):
             pending_talent_spend_level = None
+        if rec.get('result') == 'applied':
+            pending_action_bar_reconcile_level = int(rec.get('level') or cur_state.get('level') or 0) or 1
         runtime.persist(force=True)
         return rec.get('final') or runtime.read()
 
@@ -2283,6 +2321,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         state = prep['after']
         if not state['combat'] and not state['dead']:
             state = maybe_auto_spend_talents(state, reason='startup')
+            maybe_reconcile_action_bar_on_level_up(state, reason='startup')
     if state['dead']:
         summary['result'] = 'player_dead'
         return finalize_metrics(state)
@@ -3725,6 +3764,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             reset_ambush_if_peaceful(state)
             cleared_trail.record(state, in_bounds=escape_bounds_fn)
             state = maybe_auto_spend_talents(state, reason='level_up')
+            maybe_reconcile_action_bar_on_level_up(state, reason='level_up')
             if should_cast_ice_barrier(state, max_power=effective_max_power(runtime, state), in_combat=False, action_bar=cfg.action_bar, min_cast_mana=150):
                 from .rotation import SkillCooldownTracker
                 ib_tr = session_cooldowns.setdefault('ice_barrier', SkillCooldownTracker(cfg.action_bar.ice_barrier_cooldown_s))

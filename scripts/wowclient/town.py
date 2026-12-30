@@ -1821,6 +1821,8 @@ class InnkeeperSpec:
     gossip_option_patterns: tuple = ('make this inn your home', 'bind', 'hearthstone')
     popup_candidates: tuple = DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES
     escape_target_xy: tuple = (0.430, 0.650)
+    world_xyz: tuple = ()
+    zone_hash: int = 0
 
 
 # Menethil Harbor Deepwater Tavern indoor scan points for Innkeeper Helbrek (all y <= 600).
@@ -1872,10 +1874,20 @@ MENETHIL_TOWN_ROUTE_ASSETS = {
     'fm_to_greenbelt': 'menethil_fm_to_greenbelt_v1.json',
 }
 
+# HR-038 versioned 3D route-library assets for Gadgetzan (map 1, Tanaris, zone_hash=40151).
+GADGETZAN_TOWN_ROUTE_ASSETS = {
+    'inn_fizzgrimble': 'gadgetzan_inn_fizzgrimble_v1.json',
+    'vendor_krinkle': 'gadgetzan_vendor_krinkle_v1.json',
+    'flight_master_bera': 'gadgetzan_flight_master_bera_v1.json',
+    'mailbox': 'gadgetzan_mailbox_v1.json',
+    'south_gate_corridor': 'gadgetzan_south_gate_corridor_v1.json',
+}
+
 TOWN_ROUTE_ASSETS = {
     'theramore': THERAMORE_TOWN_ROUTE_ASSETS,
     'goldshire': GOLDSHIRE_TOWN_ROUTE_ASSETS,
     'menethil': MENETHIL_TOWN_ROUTE_ASSETS,
+    'gadgetzan': GADGETZAN_TOWN_ROUTE_ASSETS,
 }
 
 
@@ -2151,6 +2163,34 @@ MENETHIL_PLAZA_TO_WETLANDS_GREENBELT = load_town_library_route_norm(
     fallback=_MENETHIL_PLAZA_TO_WETLANDS_GREENBELT_FALLBACK,
 )
 
+# Gadgetzan (map 1, Tanaris, zone_hash=40151) HR-038 versioned 3D route-library loaders.
+GADGETZAN_FM_TO_INN_DOOR = load_town_library_route_norm(
+    GADGETZAN_TOWN_ROUTE_ASSETS['inn_fizzgrimble'],
+    zone_hash=HASH_ZONE_TANARIS,
+    field='outdoor_approach_world',
+    fallback=(),
+)
+GADGETZAN_INN_DOOR_TO_FIZZGRIMBLE = load_town_library_route_norm(
+    GADGETZAN_TOWN_ROUTE_ASSETS['inn_fizzgrimble'],
+    zone_hash=HASH_ZONE_TANARIS,
+    field='indoor_approach_world',
+    fallback=(),
+)
+GADGETZAN_INN_FIZZGRIMBLE_TO_PLAZA = load_town_library_route_norm(
+    GADGETZAN_TOWN_ROUTE_ASSETS['inn_fizzgrimble'],
+    zone_hash=HASH_ZONE_TANARIS,
+    field='walk_out_world',
+    fallback=(),
+)
+GADGETZAN_FM_TO_KRINKLE = load_town_library_route_norm(
+    GADGETZAN_TOWN_ROUTE_ASSETS['vendor_krinkle'],
+    zone_hash=HASH_ZONE_TANARIS,
+    field='waypoints_world',
+    fallback=(),
+)
+GADGETZAN_FIZZGRIMBLE_NPC_XY = (0.52505, 0.27912)
+GADGETZAN_KRINKLE_NPC_XY = (0.51465, 0.28814)
+
 INNKEEPER_PROFILES = {
     'goldshire': InnkeeperSpec(
         key='goldshire',
@@ -2167,6 +2207,7 @@ INNKEEPER_PROFILES = {
         gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
         popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
         escape_target_xy=(0.430, 0.650),
+        zone_hash=HASH_ZONE_ELWYNN_FOREST,
     ),
     'menethil': InnkeeperSpec(
         key='menethil',
@@ -2183,6 +2224,7 @@ INNKEEPER_PROFILES = {
         gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
         popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
         escape_target_xy=(0.1010, 0.5962),
+        zone_hash=HASH_ZONE_WETLANDS,
     ),
     'theramore': InnkeeperSpec(
         key='theramore',
@@ -2199,6 +2241,25 @@ INNKEEPER_PROFILES = {
         gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
         popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
         escape_target_xy=(0.67476, 0.51301),
+        zone_hash=HASH_ZONE_DUSTWALLOW,
+    ),
+    'gadgetzan': InnkeeperSpec(
+        key='gadgetzan',
+        npc_name='Innkeeper Fizzgrimble',
+        inn_name='Gadgetzan Inn',
+        zone='tanaris',
+        stand_xy=GADGETZAN_FIZZGRIMBLE_NPC_XY,
+        face_heading=None,
+        scan_points=INNKEEPER_HELBREK_SCAN_POINTS,
+        outdoor_approach=GADGETZAN_FM_TO_INN_DOOR,
+        indoor_approach=GADGETZAN_INN_DOOR_TO_FIZZGRIMBLE,
+        walk_out=GADGETZAN_INN_FIZZGRIMBLE_TO_PLAZA,
+        gossip_candidates=DEFAULT_INNKEEPER_GOSSIP_CANDIDATES,
+        gossip_option_patterns=('make this inn your home', 'bind', 'hearthstone'),
+        popup_candidates=DEFAULT_STATIC_POPUP_ACCEPT_CANDIDATES,
+        escape_target_xy=GADGETZAN_KRINKLE_NPC_XY,
+        world_xyz=(-7158.96, -3841.61, 8.85),
+        zone_hash=HASH_ZONE_TANARIS,
     ),
 }
 
@@ -4717,7 +4778,7 @@ MAILBOX_PROFILES = {
         key='gadgetzan',
         world_xy=(-7154.40, -3829.52),
         stand_world_xy=(-7156.00, -3829.50),
-        zone_hash=0,
+        zone_hash=HASH_ZONE_TANARIS,
         scan_points=DEFAULT_MAILBOX_SCAN_POINTS,
         max_interact_yd=MAILBOX_INTERACT_MAX_YD,
         description='Gadgetzan mailbox outside the inn door',

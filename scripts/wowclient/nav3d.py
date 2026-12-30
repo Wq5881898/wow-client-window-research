@@ -270,8 +270,6 @@ class Detour3DNavigator:
         return self.nav_exe.is_file() and self.mmaps_dir.is_dir()
 
     def _load_cache(self):
-        if not self.bypass_cache_path:
-            return {}
         merged = {}
         for path in (self.seed_bypass_path, self.bypass_cache_path):
             if path and path.is_file():

@@ -1713,6 +1713,27 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     )
 
     _wand_cfg = load_live_wand_finisher_config() if wand_finisher_config is None else wand_finisher_config
+    _WAND_NO_DAMAGE_SESSION_BACKOFF_S = 600.0
+    _WAND_MIN_CHARACTER_LEVEL = 5
+
+    def _is_wand_session_blocked(cur_s):
+        raw_lvl = cur_s.get('level') if isinstance(cur_s, dict) else None
+        if raw_lvl is not None and not isinstance(raw_lvl, bool):
+            try:
+                lvl_i = int(raw_lvl)
+                if 0 < lvl_i < _WAND_MIN_CHARACTER_LEVEL:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        if isinstance(cooldowns, dict):
+            until = cooldowns.get('wand_no_damage_until')
+            if until is not None:
+                try:
+                    if clock() < float(until):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+        return False
     _cs_cfg = CounterspellConfig() if counterspell_config is None else counterspell_config
     _cs_tracker = cooldowns.get('counterspell')
     if _cs_tracker is None:
@@ -3460,6 +3481,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             _wand_cfg is not None
             and _wand_cfg.enabled
             and _wand_cfg.wand_key
+            and not _is_wand_session_blocked(state)
             and not two_mob_burst_active
             and not multiple(state, guid)
             and can_act(state)
@@ -3537,6 +3559,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     _wand_cfg is not None
                     and _wand_cfg.enabled
                     and _wand_cfg.wand_key
+                    and not _is_wand_session_blocked(state)
                     and not two_mob_burst_active
                     and not multiple(state, guid)
                     and can_act(state)
@@ -3586,6 +3609,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     session_cooldowns['observed_wand_dmg'] = (
                         _new_wdmg if not _obs_wand_dmg else round(0.6 * _new_wdmg + 0.4 * float(_obs_wand_dmg), 1)
                     )
+                    session_cooldowns.pop('wand_no_damage_until', None)
                 _wf_shots = int(_wf_res.get('shots') or 0)
                 _wf_killed = bool(_wf_res.get('killed'))
                 _wf_reason = _wf_res.get('reason')
@@ -3607,8 +3631,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 wand_shots_used += _wf_shots
                 if _wf_reason == 'wand_no_damage':
                     # Confirmed 0-damage wand fail-safe (unbound/no wand/blocked): exhaust fight budget
-                    # so we immediately fall back to spells instead of wasting a 2nd wand attempt.
+                    # and set session-level backoff so subsequent mobs don't waste 1.6s each retrying.
                     wand_shots_used = max(wand_shots_used, int(_wand_cfg.max_shots))
+                    if isinstance(cooldowns, dict):
+                        cooldowns['wand_no_damage_until'] = float(clock()) + _WAND_NO_DAMAGE_SESSION_BACKOFF_S
+                        cooldowns['wand_no_damage_count'] = int(cooldowns.get('wand_no_damage_count') or 0) + 1
+                elif _wf_killed and isinstance(cooldowns, dict):
+                    cooldowns.pop('wand_no_damage_until', None)
                 ctx.skill_counts['wand_finisher_attempts'] = ctx.skill_counts.get('wand_finisher_attempts', 0) + 1
                 ctx.skill_counts['wand_finisher_shots'] = ctx.skill_counts.get('wand_finisher_shots', 0) + _wf_shots
                 ctx.casts.append(dict(
@@ -3645,6 +3674,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             _wand_cfg is not None
             and _wand_cfg.enabled
             and _wand_cfg.wand_key
+            and not _is_wand_session_blocked(state)
             and not two_mob_burst_active
             and not multiple(state, guid)
             and can_act(state)
