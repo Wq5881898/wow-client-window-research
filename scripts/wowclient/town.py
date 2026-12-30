@@ -4594,11 +4594,47 @@ def open_bag_loot_containers(
         rec['elapsed_s'] = round(runtime.clock() - started, 2)
         return rec
 
+    # If a stale LootFrame is already open (e.g. from a prior partial run), drain or close it
+    # first so it cannot occlude ContainerFrame1 bag slots below it.
+    if state.get('loot_shown') and runtime.running:
+        pre_loot = _loot_open_loot_frame(
+            runtime,
+            budget=min(3.0, max(0.5, deadline - runtime.clock())),
+        )
+        if pre_loot.get('combat_or_dead'):
+            rec['result'] = 'combat_or_dead'
+            rec['status'] = 'aborted'
+            rec['stop_reason'] = 'combat_or_dead'
+            rec['final'] = _read_advancing(runtime)
+            rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            return rec
+        state = _read_advancing(runtime)
+        if state.get('loot_shown') and not state.get('game_menu') and not state.get('combat'):
+            _tap_key_unoccluded(runtime, VK_ESCAPE)
+            runtime.sleep(0.25)
+            state = _read_advancing(runtime)
+
+    # Right after `--enter-first` world entry, WoW 3.3.5a can report `bag_items == 0` for ~1s
+    # while initial container links sync from the server; wait briefly so bag scans aren't empty.
+    if int(state.get('bag_items', 0) or 0) == 0 and runtime.running:
+        bag_settle_deadline = min(deadline, runtime.clock() + 2.0)
+        while runtime.running and runtime.clock() < bag_settle_deadline:
+            runtime.sleep(0.20)
+            state = _read_advancing(runtime)
+            if state.get('dead') or state.get('combat') or state.get('game_menu'):
+                break
+            if int(state.get('bag_items', 0) or 0) > 0:
+                break
+
     rec['bag_items_before_open'] = int(state.get('bag_items', 0) or 0)
     rec['money_before_open'] = int(state.get('money', 0) or 0)
 
     own_scanner = scanner is None
-    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
+    sc = scanner or ReadOnlyLuaMerchantScanner(
+        runtime,
+        scanner_mode=scanner_mode,
+        builtin_detect_timeout=2.5,
+    )
     toggled_bag_for_probe = False
     bag_bar_coords = {}
     aborted_reason = None
@@ -4611,9 +4647,13 @@ def open_bag_loot_containers(
             # WowProbeTown.lua emits strip while any bag is open; tap 'B' (VK_B) zero-chat.
             _tap_key_unoccluded(runtime, VK_B)
             toggled_bag_for_probe = True
-            runtime.sleep(0.45)
+            runtime.sleep(0.65)
             setup_res = sc.setup()
         if not setup_res.get('ok'):
+            try:
+                runtime.io.capture(runtime.telemetry.capture, 'open_containers_setup_failed.png')
+            except Exception:
+                pass
             rec['result'] = 'scanner_' + setup_res.get('reason', 'setup_failed')
             rec['status'] = 'scanner_unavailable'
             rec['stop_reason'] = 'scanner_unavailable'
@@ -4880,6 +4920,25 @@ def open_bag_loot_containers(
                                 aborted_reason = 'combat_or_dead'
                                 break
                             if post_st.get('loot_shown'):
+                                # WoW 3.3.5a briefly shows LootFrame (~0.15-0.45s) even when
+                                # Shift+Right-Click auto-loot is draining items on the server.
+                                # Wait a short grace window before treating it as a stuck LootFrame
+                                # so native auto-loot never triggers a false Shift polarity flip.
+                                auto_grace_end = min(confirm_end, runtime.clock() + 0.55)
+                                while (
+                                    runtime.running
+                                    and post_st.get('loot_shown')
+                                    and runtime.clock() < auto_grace_end
+                                ):
+                                    runtime.sleep(0.08)
+                                    post_st = _read_advancing(runtime)
+                                    if post_st.get('dead') or post_st.get('combat'):
+                                        aborted_reason = 'combat_or_dead'
+                                        break
+                                if aborted_reason is not None:
+                                    break
+                                if not post_st.get('loot_shown'):
+                                    break
                                 loot_frame_used = True
                                 loot_res = _loot_open_loot_frame(
                                     runtime,
@@ -4888,7 +4947,11 @@ def open_bag_loot_containers(
                                 if loot_res.get('combat_or_dead'):
                                     aborted_reason = 'combat_or_dead'
                                     break
-                                if loot_res.get('closed') and not shift_flipped:
+                                if (
+                                    loot_res.get('closed')
+                                    and int(loot_res.get('looted_clicks', 0) or 0) > 0
+                                    and not shift_flipped
+                                ):
                                     effective_shift = not effective_shift
                                     shift_flipped = True
                                 if loot_res.get('loot_shown_after'):
@@ -4970,7 +5033,7 @@ def open_bag_loot_containers(
     finally:
         if close_bags_after and aborted_reason not in ('combat_or_dead', 'interrupted'):
             try:
-                if toggled_bag_for_probe or getattr(sc, '_installed', False):
+                if getattr(sc, '_installed', False):
                     ms_end = sc.read_merchant_status()
                     rem_mask = int(ms_end.get('open_bags_mask', 0) or 0)
                     if rem_mask != 0 and not ms_end.get('merchant_shown'):
@@ -4981,6 +5044,9 @@ def open_bag_loot_containers(
                                 elif b == 0:
                                     _tap_key_unoccluded(runtime, VK_B)
                                     runtime.sleep(0.20)
+                elif toggled_bag_for_probe:
+                    _tap_key_unoccluded(runtime, VK_B)
+                    runtime.sleep(0.20)
             except Exception:
                 pass
         if own_scanner and teardown_scanner:
@@ -5104,7 +5170,11 @@ def vendor_sell_junk(
         rec['elapsed_s'] = round(runtime.clock() - started, 2)
         return rec
 
-    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
+    sc = scanner or ReadOnlyLuaMerchantScanner(
+        runtime,
+        scanner_mode=scanner_mode,
+        builtin_detect_timeout=2.5,
+    )
 
     # Pre-merchant container-opening pass: MUST happen while MerchantFrame is closed
     # (otherwise right-clicking a bag/clam tries to sell it to the merchant instead of opening).
@@ -6855,7 +6925,11 @@ def free_bag_slot_destroy_grey(
         return rec
     rec['bag_items_before'] = int(state.get('bag_items', 0) or 0)
 
-    sc = scanner or ReadOnlyLuaMerchantScanner(runtime, scanner_mode=scanner_mode)
+    sc = scanner or ReadOnlyLuaMerchantScanner(
+        runtime,
+        scanner_mode=scanner_mode,
+        builtin_detect_timeout=2.5,
+    )
     toggled_bag_for_probe = False
     try:
         setup_res = sc.setup()

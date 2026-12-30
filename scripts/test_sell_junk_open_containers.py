@@ -682,6 +682,107 @@ class TestVendorSellJunkOpenContainersE2E(unittest.TestCase):
         self.assertEqual(res['result'], 'opened_containers', res)
         self.assertEqual([c['item_id'] for c in res['containers_opened']], [20768])
 
+    def test_scanner_setup_failure_never_calls_read_merchant_status_in_finally(self):
+        """Regression: if setup() fails even after VK_B, finally must NOT call read_merchant_status()."""
+        h = _make_stateful_town_harness(bags_by_idx={}, bag_slots=(16, 0, 0, 0, 0), bag_items_start=5)
+        merchant_status_calls = [0]
+
+        class _AlwaysFailScanner:
+            _installed = False
+            _builtin = False
+
+            def setup(self):
+                return dict(ok=False, mode='builtin_addon', reason='builtin_addon_strip_not_detected')
+
+            def read_merchant_status(self):
+                merchant_status_calls[0] += 1
+                raise AssertionError('read_merchant_status must not be called when scanner is not installed')
+
+            def teardown(self):
+                pass
+
+        res = open_bag_loot_containers(h.rt, scanner=_AlwaysFailScanner(), open_confirm_s=0.15)
+        self.assertEqual(res['result'], 'scanner_builtin_addon_strip_not_detected')
+        self.assertEqual(merchant_status_calls[0], 0)
+        # Tapped VK_B once to wake probe strip and once in finally to close Backpack cleanly.
+        self.assertEqual(h.tapped_keys.count(VK_B), 2)
+
+    def test_transient_autoloot_flash_never_flips_shift_polarity(self):
+        """Regression: WoW 3.3.5a briefly shows LootFrame while Shift+Right-Click auto-loots;
+        do NOT flip effective_shift when LootFrame closes on its own with 0 manual clicks."""
+        bags_init = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=20767, quality=1, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE),
+                dict(bag=0, slot=3, item_idx=14, raw_x=1275, raw_y=210, item_id=20766, quality=1, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE),
+            ],
+        }
+        h = _make_stateful_town_harness(
+            bags_by_idx=bags_init,
+            bag_slots=(16, 0, 0, 0, 0),
+        )
+        flash_remaining = [0]
+        orig_click = h.fake_click_named_button
+        orig_read = h.rt.read
+
+        def _click_with_transient_flash(runtime, target_xy, button_name, *, button='left', shift=False, **kw):
+            res = orig_click(runtime, target_xy, button_name, button=button, shift=shift, **kw)
+            if button == 'right' and shift and button_name.startswith('ContainerFrame'):
+                # Simulate 1 frame of LootFrame visibility while server auto-loots.
+                flash_remaining[0] = 1
+            return res
+
+        def _read_with_transient_flash(**kw):
+            st = orig_read(**kw)
+            if flash_remaining[0] > 0:
+                flash_remaining[0] -= 1
+                st['loot_shown'] = True
+            return st
+
+        h.rt.read = _read_with_transient_flash
+        with mock.patch('wowclient.town.click_named_button', side_effect=_click_with_transient_flash):
+            res = open_bag_loot_containers(h.rt, scanner=h.scanner, auto_loot=False, open_confirm_s=0.8)
+
+        self.assertEqual(res['result'], 'opened_containers', res)
+        self.assertEqual(len(res['containers_opened']), 2)
+        # Both containers MUST keep shift_used=True and loot_frame_used=False!
+        self.assertTrue(all(c['shift_used'] is True for c in res['containers_opened']), res['containers_opened'])
+        self.assertTrue(all(c['loot_frame_used'] is False for c in res['containers_opened']), res['containers_opened'])
+
+    def test_preexisting_stale_loot_frame_is_cleared_before_opening_containers(self):
+        """Regression: if a stale LootFrame is open when open_bag_loot_containers starts,
+        clear it before clicking bag slots so it cannot occlude ContainerFrame1."""
+        bags_init = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=20766, quality=1, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE),
+            ],
+        }
+        h = _make_stateful_town_harness(bags_by_idx=bags_init, bag_slots=(16, 0, 0, 0, 0))
+        stale_loot = [True]
+        orig_read = h.rt.read
+        orig_tap = h.rt.tap_key
+
+        def _read_stale(**kw):
+            st = orig_read(**kw)
+            if stale_loot[0]:
+                st['loot_shown'] = True
+            return st
+
+        def _tap_clear(vk, **kw):
+            from wowclient.constants import VK_ESCAPE
+            if vk == VK_ESCAPE and stale_loot[0]:
+                stale_loot[0] = False
+            return orig_tap(vk, **kw)
+
+        h.rt.read = _read_stale
+        h.rt.tap_key = _tap_clear
+
+        with mock.patch('wowclient.town.click_named_button', side_effect=h.fake_click_named_button):
+            res = open_bag_loot_containers(h.rt, scanner=h.scanner, open_confirm_s=0.15)
+
+        self.assertFalse(stale_loot[0])
+        self.assertEqual(res['result'], 'opened_containers', res)
+        self.assertEqual([c['item_id'] for c in res['containers_opened']], [20766])
+
 
 class TestWowProbeTownProtocolConsistency(unittest.TestCase):
     def test_binary_bag_page_decodes_lootable_and_lockbox_flags(self):

@@ -1124,6 +1124,10 @@
         }
       }
     },
+    "tanaris-40-43-loop2": {
+      "inherits": "tanaris-40-43",
+      "route": "tanaris_40_43_loop_v2.json"
+    },
     "tanaris-43-46": {
       "route": "tanaris_43_46_user_new_v1.json",
       "zone": "tanaris",

@@ -31,6 +31,7 @@ COASTAL_WATER_PROFILES = frozenset({
     'stv-nesingwary-34-36-new',
     'dustwallow-39-41-ooze',
     'tanaris-40-43',
+    'tanaris-40-43-loop2',
     'tanaris-43-46',
     'tanaris-47-49',
 })
