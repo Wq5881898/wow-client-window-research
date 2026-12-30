@@ -55,6 +55,7 @@ class WandFinisherConfig:
     fire_blast_on_cd: bool = True
     prefer_wand_over_fire_blast_in_two_shot: bool = False
     max_shots: int = 2
+    finish_extension_shots: int = 2
     shoot_wait_s: float = 1.6
     auto_repeat_shoot: bool = False
     projectile_wait_s: float = DEFAULT_PROJECTILE_WAIT_S
@@ -113,6 +114,10 @@ class WandFinisherConfig:
                 )
             ),
             max_shots=max(1, int(data.get('max_shots', defaults.max_shots))),
+            finish_extension_shots=max(
+                0,
+                int(data.get('finish_extension_shots', defaults.finish_extension_shots)),
+            ),
             shoot_wait_s=max(0.0, float(data.get('shoot_wait_s', defaults.shoot_wait_s))),
             auto_repeat_shoot=bool(data.get('auto_repeat_shoot', defaults.auto_repeat_shoot)),
             projectile_wait_s=max(0.0, float(data.get('projectile_wait_s', defaults.projectile_wait_s))),
@@ -585,6 +590,71 @@ def wait_for_projectile_landing(
     return dict(outcome='timeout', killed=False, damage_delta=0, waited_s=slept_s, state=cur)
 
 
+def _check_extension_gate(
+    cur: dict[str, Any],
+    cfg: WandFinisherConfig,
+    *,
+    start_xp: int,
+    start_level: int,
+    target_guid: Any,
+    attacker_count: int,
+    observed_shot_dmg: int | None,
+    consecutive_zero_dmg: int,
+) -> tuple[bool, str, bool]:
+    """Check whether bounded 1-shot finish extension may fire another wand shot.
+
+    Returns ``(allow, reason, killed)`` where ``allow`` is True only when every
+    safety guard passes, this call has already confirmed positive wand damage,
+    fewer than 2 consecutive rounds dealt zero damage, and the remaining target
+    HP is strictly inside the 1-shot finish window (``<= 1.35 * observed_shot_dmg``).
+    """
+    stop_reason, killed = _check_tick_termination(
+        cur,
+        cfg,
+        start_xp=start_xp,
+        start_level=start_level,
+        target_guid=target_guid,
+    )
+    if stop_reason is not None:
+        return False, stop_reason, killed
+
+    if cur.get('casting'):
+        return False, 'player_casting', False
+
+    eff_attackers = (
+        int(cur['attacker_count'])
+        if cur.get('attacker_count') is not None
+        else int(attacker_count)
+    )
+    if eff_attackers > int(cfg.max_attackers):
+        return False, 'too_many_attackers', False
+
+    player_hp_pct = _get_player_hp_pct(cur)
+    if player_hp_pct is None:
+        return False, 'unknown_player_hp', False
+    if player_hp_pct + 1e-9 < float(cfg.min_player_hp_pct):
+        return False, 'player_hp_too_low', False
+
+    if observed_shot_dmg is None or int(observed_shot_dmg) <= 0:
+        return False, 'max_shots_reached', False
+
+    if int(consecutive_zero_dmg) >= 2:
+        return False, 'wand_consecutive_no_damage', False
+
+    raw_t_hp = cur.get('target_health')
+    if raw_t_hp is None:
+        return False, 'max_shots_reached', False
+    t_hp = int(raw_t_hp)
+    if t_hp <= 0:
+        return False, 'target_killed', True
+
+    one_shot_limit = int(round(float(observed_shot_dmg) * 1.35))
+    if t_hp > one_shot_limit:
+        return False, 'max_shots_reached', False
+
+    return True, 'wand_extension_ok', False
+
+
 def try_wand_finish(
     state: dict[str, Any],
     cfg: WandFinisherConfig,
@@ -599,11 +669,13 @@ def try_wand_finish(
     observed_wand_dmg: float | None = None,
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
 ) -> dict[str, Any]:
-    """Bounded executor that fires up to ``cfg.max_shots`` wand shots.
+    """Bounded executor that fires up to ``cfg.max_shots`` wand shots plus optional 1-shot finish extensions.
 
-    Returns ``dict(used=bool, killed=bool, shots=int, reason=str, state=dict, observed_shot_dmg=int|None)``.
-    On every wait tick, checks player death, target death, combat exit,
-    player HP drop, range loss, UI block, and ``max_shots`` budget.
+    Returns ``dict(used=bool, killed=bool, shots=int, extension_shots=int, reason=str, state=dict, observed_shot_dmg=int|None)``.
+    Entry strictly honors ``should_use_wand_finisher`` (``cfg.max_shots``). After base
+    shots complete, if the mob survives within ``<= 1.35 * observed_shot_dmg`` HP and
+    all safety / confirmed-damage / consecutive-zero-damage guards pass, allows up to
+    ``cfg.finish_extension_shots`` bounded extra shots (hard cap ``max_shots + finish_extension_shots``).
     """
     ok, reason = should_use_wand_finisher(
         state,
@@ -614,7 +686,15 @@ def try_wand_finish(
         observed_wand_dmg=observed_wand_dmg,
     )
     if not ok:
-        return dict(used=False, killed=False, shots=0, reason=reason, state=state, observed_shot_dmg=None)
+        return dict(
+            used=False,
+            killed=False,
+            shots=0,
+            extension_shots=0,
+            reason=reason,
+            state=state,
+            observed_shot_dmg=None,
+        )
 
     wand_key = str(cfg.wand_key).strip()
     start_xp = int(state.get('xp') or 0)
@@ -623,13 +703,39 @@ def try_wand_finish(
     wait_s = max(0.0, float(cfg.shoot_wait_s))
     step_cap = max(0.01, float(poll_interval_s))
     remaining_budget = max(0, int(cfg.max_shots) - int(shots_used))
+    extension_budget = max(0, int(cfg.finish_extension_shots))
+    max_total_shots = remaining_budget + extension_budget
 
     cur = state
     shots_fired = 0
+    extension_shots_fired = 0
     observed_shot_dmg: int | None = None
+    consecutive_zero_dmg = 0
 
-    for shot_idx in range(remaining_budget):
-        if shot_idx > 0:
+    for shot_idx in range(max_total_shots):
+        in_extension = shot_idx >= remaining_budget
+        if in_extension:
+            ext_ok, ext_reason, ext_killed = _check_extension_gate(
+                cur,
+                cfg,
+                start_xp=start_xp,
+                start_level=start_level,
+                target_guid=target_guid,
+                attacker_count=attacker_count,
+                observed_shot_dmg=observed_shot_dmg,
+                consecutive_zero_dmg=consecutive_zero_dmg,
+            )
+            if not ext_ok:
+                return dict(
+                    used=shots_fired > 0,
+                    killed=ext_killed,
+                    shots=shots_fired,
+                    extension_shots=extension_shots_fired,
+                    reason=ext_reason,
+                    state=cur,
+                    observed_shot_dmg=observed_shot_dmg,
+                )
+        elif shot_idx > 0:
             eff_attackers = (
                 int(cur['attacker_count'])
                 if isinstance(cur, dict) and cur.get('attacker_count') is not None
@@ -644,14 +750,40 @@ def try_wand_finish(
                 observed_wand_dmg=(observed_shot_dmg if observed_shot_dmg is not None else observed_wand_dmg),
             )
             if not ok_next:
-                return dict(
-                    used=shots_fired > 0,
-                    killed=False,
-                    shots=shots_fired,
-                    reason=reason_next,
-                    state=cur,
-                    observed_shot_dmg=observed_shot_dmg,
-                )
+                # If a subsequent base shot only tripped the stricter remaining-shot HP/FireBlast
+                # threshold after a low roll on Shot 1, let the bounded 1-shot extension gate
+                # keep shooting when remaining HP is within 1.35x confirmed wand damage.
+                if extension_budget > 0 and reason_next in ('target_hp_pct_too_high', 'fire_blast_ready'):
+                    ext_ok, ext_reason, ext_killed = _check_extension_gate(
+                        cur,
+                        cfg,
+                        start_xp=start_xp,
+                        start_level=start_level,
+                        target_guid=target_guid,
+                        attacker_count=eff_attackers,
+                        observed_shot_dmg=observed_shot_dmg,
+                        consecutive_zero_dmg=consecutive_zero_dmg,
+                    )
+                    if not ext_ok:
+                        return dict(
+                            used=shots_fired > 0,
+                            killed=ext_killed,
+                            shots=shots_fired,
+                            extension_shots=extension_shots_fired,
+                            reason=(reason_next if ext_reason == 'max_shots_reached' else ext_reason),
+                            state=cur,
+                            observed_shot_dmg=observed_shot_dmg,
+                        )
+                else:
+                    return dict(
+                        used=shots_fired > 0,
+                        killed=False,
+                        shots=shots_fired,
+                        extension_shots=extension_shots_fired,
+                        reason=reason_next,
+                        state=cur,
+                        observed_shot_dmg=observed_shot_dmg,
+                    )
 
         # Wait out any residual GCD (e.g. after Fire Blast early-lead exit) before tapping wand_key,
         # so WoW never swallows Shot 1 with REASON_NOT_READY and triggers a false wand_no_damage.
@@ -684,6 +816,7 @@ def try_wand_finish(
                         used=shots_fired > 0,
                         killed=killed,
                         shots=shots_fired,
+                        extension_shots=extension_shots_fired,
                         reason=stop_reason,
                         state=cur,
                         observed_shot_dmg=observed_shot_dmg,
@@ -699,6 +832,8 @@ def try_wand_finish(
         if not skip_retap_auto_repeat:
             tap_key_fn(wand_key)
         shots_fired += 1
+        if in_extension:
+            extension_shots_fired += 1
 
         if wait_s <= 0.0:
             cur = read_fn()
@@ -708,7 +843,11 @@ def try_wand_finish(
                 if delta_hp > 0:
                     shot_first_dmg = delta_hp
                     if cur_hp > 0:
-                        observed_shot_dmg = delta_hp
+                        observed_shot_dmg = (
+                            max(observed_shot_dmg, delta_hp)
+                            if observed_shot_dmg is not None
+                            else delta_hp
+                        )
                     last_hp_seen = cur_hp
             stop_reason, killed = _check_tick_termination(
                 cur,
@@ -722,10 +861,15 @@ def try_wand_finish(
                     used=True,
                     killed=killed,
                     shots=shots_fired,
+                    extension_shots=extension_shots_fired,
                     reason=stop_reason,
                     state=cur,
                     observed_shot_dmg=observed_shot_dmg,
                 )
+            if shot_first_dmg is not None and shot_first_dmg > 0:
+                consecutive_zero_dmg = 0
+            elif hp_before_shot is not None:
+                consecutive_zero_dmg += 1
             continue
 
         t0 = float(clock_fn())
@@ -745,8 +889,12 @@ def try_wand_finish(
                 if delta_hp > 0:
                     if shot_first_dmg is None:
                         shot_first_dmg = delta_hp
-                        if cur_hp > 0:
-                            observed_shot_dmg = delta_hp
+                    if cur_hp > 0:
+                        observed_shot_dmg = (
+                            max(observed_shot_dmg, delta_hp)
+                            if observed_shot_dmg is not None
+                            else delta_hp
+                        )
                     last_hp_seen = cur_hp
             stop_reason, killed = _check_tick_termination(
                 cur,
@@ -760,10 +908,16 @@ def try_wand_finish(
                     used=True,
                     killed=killed,
                     shots=shots_fired,
+                    extension_shots=extension_shots_fired,
                     reason=stop_reason,
                     state=cur,
                     observed_shot_dmg=observed_shot_dmg,
                 )
+
+        if shot_first_dmg is not None and shot_first_dmg > 0:
+            consecutive_zero_dmg = 0
+        elif hp_before_shot is not None:
+            consecutive_zero_dmg += 1
 
         # Fail-safe: if first wand shot dealt 0 damage across full shoot_wait_s (e.g. Shoot unbound
         # or no wand equipped), fall back immediately to Frostbolt instead of wasting a 2nd GCD.
@@ -773,6 +927,7 @@ def try_wand_finish(
                     used=True,
                     killed=False,
                     shots=shots_fired,
+                    extension_shots=extension_shots_fired,
                     reason='wand_no_damage',
                     state=cur,
                     observed_shot_dmg=None,
@@ -782,6 +937,7 @@ def try_wand_finish(
         used=shots_fired > 0,
         killed=False,
         shots=shots_fired,
+        extension_shots=extension_shots_fired,
         reason='max_shots_reached',
         state=cur,
         observed_shot_dmg=observed_shot_dmg,

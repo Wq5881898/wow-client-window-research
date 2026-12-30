@@ -4829,6 +4829,7 @@ def drill_nova_escape(runtime, config=None, *, escape_goal=(0.690, 0.704),
     from client_facing_cast import cast_with_facing, turn_and_confirm
 
     cfg = config or PatrolConfig(time_budget_s=search_budget_s)
+    eff_rest_cfg = cfg.policy_config.rest if cfg.policy_config is not None else None
     in_field = make_box_bounds(cfg.bounds_box, exclusion_boxes=cfg.bounds_exclusions)
     nova = NovaTracker(cfg.action_bar.nova_cooldown_s)
     ambush = AmbushResponse(clock=runtime.clock)

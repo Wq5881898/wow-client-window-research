@@ -41,6 +41,7 @@ from .constants import (
     PLAYER_GUID_PROBEHUMAN,
     SCREEN_MAIN_MENU_BUTTON,
     SCREEN_MENU_RETURN_BUTTON,
+    VK_ESCAPE,
     VK_RETURN,
     VK_W,
     ZERO_GUID,
@@ -1043,7 +1044,8 @@ def recover_corpse_and_revive(runtime, *, waypoints=EASTVALE_GY_TO_GRASS_WAYPOIN
                               previous_corpse=None,
                               same_corpse_radius_yd=25.0,
                               pre_revive_clear_wait_s=0.0,
-                              pre_revive_abort_fn=None):
+                              pre_revive_abort_fn=None,
+                              lease_type=TimedKey):
     """End-to-end ghost corpse run -> pre-align -> closed-loop accept -> live exit -> 32s certify.
 
     Safe to call from ANY point along the ghost run — including standing directly in

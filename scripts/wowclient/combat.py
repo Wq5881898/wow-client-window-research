@@ -63,6 +63,7 @@ from .constants import (
     SPELL_ICY_VEINS,
     SPELL_MAGE_ARMOR,
     SPELL_MANA_SHIELD,
+    ZERO_GUID,
     VK_A,
     VK_D,
     VK_ESCAPE,
@@ -3611,6 +3612,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     )
                     session_cooldowns.pop('wand_no_damage_until', None)
                 _wf_shots = int(_wf_res.get('shots') or 0)
+                _wf_ext_shots = int(_wf_res.get('extension_shots') or 0)
                 _wf_killed = bool(_wf_res.get('killed'))
                 _wf_reason = _wf_res.get('reason')
                 if not _wf_killed and _wf_shots > 0 and not state.get('dead') and not state.get('combat'):
@@ -3640,10 +3642,15 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     cooldowns.pop('wand_no_damage_until', None)
                 ctx.skill_counts['wand_finisher_attempts'] = ctx.skill_counts.get('wand_finisher_attempts', 0) + 1
                 ctx.skill_counts['wand_finisher_shots'] = ctx.skill_counts.get('wand_finisher_shots', 0) + _wf_shots
+                if _wf_ext_shots > 0:
+                    ctx.skill_counts['wand_finisher_extension_shots'] = (
+                        ctx.skill_counts.get('wand_finisher_extension_shots', 0) + _wf_ext_shots
+                    )
                 ctx.casts.append(dict(
                     spell='wand_shoot',
                     result=_wf_reason,
                     shots=_wf_shots,
+                    extension_shots=_wf_ext_shots,
                     killed=_wf_killed,
                 ))
                 if _wf_killed:

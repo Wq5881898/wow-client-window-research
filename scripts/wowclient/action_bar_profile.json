@@ -31,6 +31,7 @@
     "fire_blast_on_cd": true,
     "prefer_wand_over_fire_blast_in_two_shot": true,
     "max_shots": 2,
+    "finish_extension_shots": 2,
     "auto_repeat_shoot": true
   },
   "keys": {

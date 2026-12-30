@@ -264,7 +264,7 @@ class TestTryWandFinishExecutor(unittest.TestCase):
         self.assertEqual(taps, ['F8'])
 
     def test_stops_cleanly_at_max_shots(self):
-        cfg = _enabled_cfg(wand_key='F8', max_shots=2, shoot_wait_s=1.0)
+        cfg = _enabled_cfg(wand_key='F8', max_shots=2, finish_extension_shots=0, shoot_wait_s=1.0)
         taps = []
         now = [0.0]
 
@@ -286,6 +286,7 @@ class TestTryWandFinishExecutor(unittest.TestCase):
         self.assertTrue(res['used'])
         self.assertFalse(res['killed'])
         self.assertEqual(res['shots'], 2)
+        self.assertEqual(res['extension_shots'], 0)
         self.assertEqual(res['reason'], 'max_shots_reached')
         self.assertEqual(taps, ['F8', 'F8'])
         self.assertAlmostEqual(now[0], 2.0, places=5)
@@ -335,10 +336,10 @@ class TestTryWandFinishExecutor(unittest.TestCase):
         self.assertEqual(res_blocked['reason'], 'fire_blast_ready')
         self.assertEqual(taps, [])
 
-        # Respects pre-existing shots_used=1 with max_shots=2 -> fires only 1 more shot
+        # Respects pre-existing shots_used=1 with max_shots=2 (extension disabled) -> fires only 1 more shot
         res_partial = try_wand_finish(
             _base_state(),
-            _enabled_cfg(max_shots=2, shoot_wait_s=0.4),
+            _enabled_cfg(max_shots=2, finish_extension_shots=0, shoot_wait_s=0.4),
             tap_key_fn=taps.append,
             read_fn=lambda: _base_state(target_health=40),
             sleep_fn=lambda _: None,
@@ -347,6 +348,7 @@ class TestTryWandFinishExecutor(unittest.TestCase):
         self.assertTrue(res_partial['used'])
         self.assertFalse(res_partial['killed'])
         self.assertEqual(res_partial['shots'], 1)
+        self.assertEqual(res_partial['extension_shots'], 0)
         self.assertEqual(res_partial['reason'], 'max_shots_reached')
         self.assertEqual(taps, ['F8'])
 
@@ -363,6 +365,7 @@ class TestWandFinisherConfigParsing(unittest.TestCase):
             require_in_range=True,
             fire_blast_on_cd=False,
             max_shots=3,
+            finish_extension_shots=1,
             shoot_wait_s=1.4,
         )
         as_dict = original.to_dict()
@@ -390,7 +393,11 @@ class TestWandFinisherConfigParsing(unittest.TestCase):
         self.assertEqual(cfg.target_hp_pct_max, 5.0)
         self.assertEqual(cfg.min_player_hp_pct, 50.0)
         self.assertEqual(cfg.max_shots, 2)
+        self.assertEqual(cfg.finish_extension_shots, 2)
         self.assertEqual(cfg.shoot_wait_s, 1.6)
+
+        self.assertEqual(WandFinisherConfig.from_dict({'finish_extension_shots': 0}).finish_extension_shots, 0)
+        self.assertEqual(WandFinisherConfig.from_dict({'finish_extension_shots': -3}).finish_extension_shots, 0)
 
         blank = WandFinisherConfig.from_dict({'enabled': True, 'wand_key': '  '})
         self.assertIsNone(blank.wand_key)
@@ -1350,6 +1357,453 @@ class TestPreferWandOverFireBlastAndProjectileWait(unittest.TestCase):
         self.assertEqual(res.skill_stats.get('fire_blast_attempts'), 0)
         self.assertEqual(res.skill_stats.get('wand_finisher_kills'), 1)
         self.assertNotIn(fb_key, keys_pressed)
+
+
+class TestWandFinishExtension(unittest.TestCase):
+    def test_entry_threshold_remains_strictly_unchanged_with_finish_extension_shots(self):
+        cfg_ext = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=5.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            max_shots=2,
+            finish_extension_shots=2,
+        )
+        cfg_no_ext = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=5.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            max_shots=2,
+            finish_extension_shots=0,
+        )
+        # Level 37 estimate = 70 -> 2-shot budget = 140 HP.
+        # 145 HP (> 140 and > 5% of 1400 = 70) MUST still be rejected on entry regardless of finish_extension_shots!
+        st_above = _base_state(level=37, target_health=145, target_max_health=1400)
+        self.assertEqual(
+            should_use_wand_finisher(st_above, cfg_ext, fire_blast_ready=False, attacker_count=1),
+            should_use_wand_finisher(st_above, cfg_no_ext, fire_blast_ready=False, attacker_count=1),
+        )
+        ok, reason = should_use_wand_finisher(st_above, cfg_ext, fire_blast_ready=False, attacker_count=1)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'target_hp_pct_too_high')
+
+    def test_extension_finishes_sliver_mob_on_shot_3_and_4(self):
+        # Sub-case A: auto_repeat_shoot=True, max_shots=2, finish_extension_shots=2.
+        # Shot 1 hits for 70 (140->70), Shot 2 misses/resists (70->70), Shot 3 auto-fires and kills!
+        cfg_auto = _enabled_cfg(
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            max_shots=2,
+            finish_extension_shots=2,
+            shoot_wait_s=1.6,
+            auto_repeat_shoot=True,
+        )
+        now = [0.0]
+        taps = []
+
+        def read_auto():
+            if len(taps) == 1:
+                if now[0] >= 3.59:  # Shot 3 lands during extension window (3.2..4.8)
+                    return _base_state(
+                        level=37, target_health=0, target_dead=True, combat=False, xp=1250,
+                        target_max_health=1400,
+                    )
+                if now[0] >= 0.39:  # Shot 1 hit (140->70), Shot 2 (1.6..3.2) misses -> stays 70
+                    return _base_state(level=37, target_health=70, target_max_health=1400)
+            return _base_state(level=37, target_health=140, target_max_health=1400)
+
+        res_a = try_wand_finish(
+            _base_state(level=37, target_health=140, target_max_health=1400),
+            cfg_auto,
+            tap_key_fn=taps.append,
+            read_fn=read_auto,
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res_a['used'])
+        self.assertTrue(res_a['killed'])
+        self.assertEqual(res_a['shots'], 3)
+        self.assertEqual(res_a['extension_shots'], 1)
+        self.assertEqual(res_a['reason'], 'target_killed')
+        self.assertEqual(res_a['observed_shot_dmg'], 70)
+        self.assertEqual(taps, ['Shift+1'])  # Never toggles Auto-Shoot OFF!
+
+        # Sub-case B: manual tap (auto_repeat_shoot=False), partial resist on Shot 2 leaves
+        # 75 HP <= 1.35 * 60 = 81 -> fires Shot 3 (75->20) and Shot 4 (20->0 kill).
+        cfg_manual = _enabled_cfg(
+            wand_key='F8',
+            target_hp_pct_max=12.0,
+            max_shots=2,
+            finish_extension_shots=2,
+            shoot_wait_s=1.0,
+            auto_repeat_shoot=False,
+        )
+        now_b = [0.0]
+        taps_b = []
+        hp_seq = [165, 105, 75, 20, 0]
+
+        def read_b():
+            idx = min(len(taps_b), len(hp_seq) - 1)
+            hp_val = hp_seq[idx]
+            dead = hp_val <= 0
+            return _base_state(
+                level=37,
+                target_health=hp_val,
+                target_max_health=1500,
+                target_dead=dead,
+                combat=not dead,
+                xp=1250 if dead else 1000,
+            )
+
+        res_b = try_wand_finish(
+            _base_state(level=37, target_health=165, target_max_health=1500),
+            cfg_manual,
+            tap_key_fn=taps_b.append,
+            read_fn=read_b,
+            sleep_fn=lambda dt: now_b.__setitem__(0, now_b[0] + dt),
+            clock_fn=lambda: now_b[0],
+        )
+        self.assertTrue(res_b['used'])
+        self.assertTrue(res_b['killed'])
+        self.assertEqual(res_b['shots'], 4)
+        self.assertEqual(res_b['extension_shots'], 2)
+        self.assertEqual(res_b['reason'], 'target_killed')
+        self.assertEqual(res_b['observed_shot_dmg'], 60)
+        self.assertEqual(len(taps_b), 4)
+
+    def test_extension_does_not_trigger_when_remaining_hp_exceeds_one_shot_threshold(self):
+        # Mob starts at 160/2000 (8% <= 12%), level=48 (estimate=91, 1.35x=123),
+        # but actual observed wand damage is only 30/shot -> after 2 shots mob has 100 HP
+        # (> 30 * 1.35 = 40.5). MUST exit cleanly at max_shots=2 without extending!
+        cfg = _enabled_cfg(
+            wand_key='F8',
+            target_hp_pct_max=12.0,
+            max_shots=2,
+            finish_extension_shots=2,
+            shoot_wait_s=1.0,
+        )
+        taps = []
+        now = [0.0]
+
+        def read():
+            hp = max(10, 160 - 30 * len(taps))
+            return _base_state(level=48, target_health=hp, target_max_health=2000)
+
+        res = try_wand_finish(
+            _base_state(level=48, target_health=160, target_max_health=2000),
+            cfg,
+            tap_key_fn=taps.append,
+            read_fn=read,
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res['used'])
+        self.assertFalse(res['killed'])
+        self.assertEqual(res['shots'], 2)
+        self.assertEqual(res['extension_shots'], 0)
+        self.assertEqual(res['reason'], 'max_shots_reached')
+        self.assertEqual(len(taps), 2)
+
+    def test_extension_aborts_immediately_on_add_low_hp_and_two_consecutive_zero_dmg(self):
+        cfg = _enabled_cfg(
+            wand_key='F8',
+            target_hp_pct_max=12.0,
+            min_player_hp_pct=50.0,
+            max_attackers=1,
+            max_shots=2,
+            finish_extension_shots=2,
+            shoot_wait_s=1.0,
+        )
+
+        # Sub-case A: ADD appears right as base shots finish (remaining HP 30 <= 60 * 1.35)
+        taps_add = []
+        now_add = [0.0]
+
+        def read_add():
+            n = len(taps_add)
+            hp = 150 - 60 * n
+            attackers = 2 if n >= 2 and now_add[0] >= 1.99 else 1
+            return _base_state(target_health=hp, target_max_health=2000, attacker_count=attackers)
+
+        res_add = try_wand_finish(
+            _base_state(target_health=150, target_max_health=2000, attacker_count=1),
+            cfg,
+            tap_key_fn=taps_add.append,
+            read_fn=read_add,
+            sleep_fn=lambda dt: now_add.__setitem__(0, now_add[0] + dt),
+            clock_fn=lambda: now_add[0],
+        )
+        self.assertFalse(res_add['killed'])
+        self.assertEqual(res_add['shots'], 2)
+        self.assertEqual(res_add['extension_shots'], 0)
+        self.assertEqual(res_add['reason'], 'too_many_attackers')
+
+        # Sub-case B: Player HP drops below min_player_hp_pct during extension Shot 3
+        taps_hp = []
+        now_hp = [0.0]
+
+        def read_hp():
+            n = len(taps_hp)
+            hp = max(20, 140 - 60 * min(n, 2))
+            p_hp = 800 if (n >= 3 and now_hp[0] >= 2.39) else 1600
+            return _base_state(health=p_hp, max_health=2000, target_health=hp, target_max_health=2000)
+
+        res_hp = try_wand_finish(
+            _base_state(health=1600, max_health=2000, target_health=140, target_max_health=2000),
+            cfg,
+            tap_key_fn=taps_hp.append,
+            read_fn=read_hp,
+            sleep_fn=lambda dt: now_hp.__setitem__(0, now_hp[0] + dt),
+            clock_fn=lambda: now_hp[0],
+        )
+        self.assertFalse(res_hp['killed'])
+        self.assertEqual(res_hp['shots'], 3)
+        self.assertEqual(res_hp['extension_shots'], 1)
+        self.assertEqual(res_hp['reason'], 'player_hp_too_low')
+
+        # Sub-case C: 2 consecutive 0-damage rounds (Shot 1 hits 120->60, Shot 2 misses, Shot 3 misses)
+        # MUST abort before Shot 4 with 'wand_consecutive_no_damage' (and NEVER 'wand_no_damage')!
+        taps_zero = []
+        now_zero = [0.0]
+
+        def read_zero():
+            hp = 60 if len(taps_zero) >= 1 else 120
+            return _base_state(target_health=hp, target_max_health=2000)
+
+        res_zero = try_wand_finish(
+            _base_state(target_health=120, target_max_health=2000),
+            cfg,
+            tap_key_fn=taps_zero.append,
+            read_fn=read_zero,
+            sleep_fn=lambda dt: now_zero.__setitem__(0, now_zero[0] + dt),
+            clock_fn=lambda: now_zero[0],
+        )
+        self.assertTrue(res_zero['used'])
+        self.assertFalse(res_zero['killed'])
+        self.assertEqual(res_zero['shots'], 3)
+        self.assertEqual(res_zero['extension_shots'], 1)
+        self.assertEqual(res_zero['reason'], 'wand_consecutive_no_damage')
+        self.assertEqual(len(taps_zero), 3)
+
+    def test_extension_respects_hard_cap_max_shots_plus_finish_extension_shots(self):
+        # max_shots=2 + finish_extension_shots=2 -> hard cap 4 shots.
+        # Mob takes 40, 40, 30, 15 (130->90->50->20->5); each post-base HP <= 40 * 1.35 = 54.
+        # MUST exit bounded at shots=4 with reason='max_shots_reached'.
+        cfg = _enabled_cfg(
+            wand_key='F8',
+            target_hp_pct_max=12.0,
+            max_shots=2,
+            finish_extension_shots=2,
+            shoot_wait_s=1.0,
+        )
+        taps = []
+        now = [0.0]
+        hp_seq = [130, 90, 50, 20, 5]
+
+        def read():
+            idx = min(len(taps), len(hp_seq) - 1)
+            return _base_state(target_health=hp_seq[idx], target_max_health=2000)
+
+        res = try_wand_finish(
+            _base_state(target_health=130, target_max_health=2000),
+            cfg,
+            tap_key_fn=taps.append,
+            read_fn=read,
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+            clock_fn=lambda: now[0],
+        )
+        self.assertTrue(res['used'])
+        self.assertFalse(res['killed'])
+        self.assertEqual(res['shots'], 4)
+        self.assertEqual(res['extension_shots'], 2)
+        self.assertEqual(res['reason'], 'max_shots_reached')
+        self.assertEqual(len(taps), 4)
+
+    def test_combat_hook_finishes_with_extension_without_frostbolt_and_falls_back_cleanly_when_stalled(self):
+        import contextlib
+        from wowclient.combat import engage_single_target
+        from wowclient.constants import ActionBarConfig, parse_key_spec
+        from wowclient.rotation import SkillCooldownTracker
+
+        fb_key = parse_key_spec('3')
+        wand_key = parse_key_spec('Shift+1')
+
+        @contextlib.contextmanager
+        def fake_lease(fn, _dur):
+            fn(True)
+            try:
+                yield
+            finally:
+                fn(False)
+
+        # Sub-case A: Mob starts at 140 HP, auto_repeat_shoot=True, max_shots=2, finish_extension_shots=2.
+        # Shot 1 hits 70 (140->70), Shot 2 misses, Shot 3 kills -> 0 Frostbolts cast!
+        guid_a = 0xF130000000000301
+        now_a = [10.0]
+        wand_started_at = [None]
+        bolt_casts_a = [0]
+
+        def read_a():
+            t = now_a[0]
+            hp = 140
+            dead = False
+            combat = True
+            if wand_started_at[0] is not None:
+                dt = t - wand_started_at[0]
+                if dt >= 3.59:
+                    hp = 0
+                    dead = True
+                    combat = False
+                elif dt >= 0.39:
+                    hp = 70
+            return dict(
+                protocol=22,
+                guid=1, target_guid=guid_a, health=1020, max_health=1020,
+                power=2000, max_power=2500, level=37, xp=1280 if dead else 1000, xp_max=50000,
+                combat=combat, dead=False, speed=0.0, casting=False,
+                cast_remaining_ms=0, gcd_remaining_ms=0,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=0,
+                target_exists=True, target_dead=dead, target_attackable=not dead,
+                target_health=hp, target_max_health=1400,
+                target_distance=22.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid_a if combat else 0,
+                game_ms=int(t * 1000), attacker_at=int(t * 1000) - 100,
+                cast_started=bolt_casts_a[0], cast_succeeded=0, cast_failed=0,
+                last_error_reason=0, event_serial=1, events=(), ui_errors=0,
+            )
+
+        wand_taps_a = []
+
+        def send_a(key, down):
+            if not down:
+                return
+            if key == wand_key:
+                wand_taps_a.append(now_a[0])
+                if wand_started_at[0] is None:
+                    wand_started_at[0] = now_a[0]
+            elif key == fb_key:
+                bolt_casts_a[0] += 1
+
+        fb_tr_a = SkillCooldownTracker(8.0)
+        fb_tr_a.record_success(now_a[0])
+        wf_cfg = WandFinisherConfig(
+            enabled=True,
+            wand_key='Shift+1',
+            target_hp_pct_max=12.0,
+            auto_two_shot_threshold=True,
+            two_shot_hp_pct_cap=20.0,
+            max_shots=2,
+            finish_extension_shots=2,
+            shoot_wait_s=1.6,
+            auto_repeat_shoot=True,
+        )
+        res_a = engage_single_target(
+            read_a(),
+            guid_a,
+            read=read_a,
+            send=send_a,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=fb_key, fire_blast_key=parse_key_spec('8'),
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=wf_cfg,
+            session_cooldowns={'fire_blast': fb_tr_a, 'observed_wand_dmg': 70.0, 'ema_frostbolt_dmg': 250.0},
+            budget_s=15.0,
+            clock=lambda: now_a[0],
+            sleep=lambda dt: now_a.__setitem__(0, now_a[0] + dt),
+            lease_type=fake_lease,
+        )
+        self.assertEqual(res_a.outcome, 'target_dead_or_gone')
+        self.assertEqual(res_a.skill_stats.get('frostbolt_started', 0), 0)
+        self.assertEqual(res_a.skill_stats.get('wand_finisher_kills'), 1)
+        self.assertEqual(res_a.skill_stats.get('wand_finisher_shots'), 3)
+        self.assertEqual(res_a.skill_stats.get('wand_finisher_extension_shots'), 1)
+        self.assertEqual(len(wand_taps_a), 1)
+
+        # Sub-case B: Shot 1 hits 60 (120->60), Shot 2 misses, Shot 3 misses -> exits extension
+        # on wand_consecutive_no_damage, falls back to Frostbolt cleanly, and does NOT set 600s
+        # session-level wand_no_damage_until backoff!
+        guid_b = 0xF130000000000302
+        now_b = [20.0]
+        hp_b = [120]
+        dead_b = [False]
+        combat_b = [True]
+        cast_end_b = [0.0]
+        bolt_casts_b = [0]
+        wand_hits_b = [0]
+        ev_ring_b = []
+
+        def read_b():
+            t = now_b[0]
+            casting = t < cast_end_b[0]
+            return dict(
+                protocol=22,
+                guid=1, target_guid=guid_b, health=1020, max_health=1020,
+                power=2000, max_power=2500, level=37, xp=1280 if dead_b[0] else 1000, xp_max=50000,
+                combat=combat_b[0], dead=False, speed=0.0, casting=casting,
+                cast_remaining_ms=0, gcd_remaining_ms=0,
+                chat_open=False, game_menu=False, spell_range=1,
+                fire_blast_in_range=0,
+                target_exists=True, target_dead=dead_b[0], target_attackable=not dead_b[0],
+                target_health=hp_b[0], target_max_health=1400,
+                target_distance=22.0, facing=0.0, known_spells=(116, 2136),
+                attacker_serial=1, attacker_guid=guid_b if combat_b[0] else 0,
+                game_ms=int(t * 1000), attacker_at=int(t * 1000) - 100,
+                cast_started=bolt_casts_b[0], cast_succeeded=0, cast_failed=0,
+                last_error_reason=0, event_serial=1 + bolt_casts_b[0],
+                events=tuple(ev_ring_b[-4:]), ui_errors=0,
+            )
+
+        def send_b(key, down):
+            if not down:
+                return
+            if key == wand_key:
+                wand_hits_b[0] += 1
+                if wand_hits_b[0] == 1:
+                    hp_b[0] = 60  # Only Shot 1 lands; Shots 2 & 3 deal 0 dmg
+            elif key == fb_key:
+                bolt_casts_b[0] += 1
+                ev_ring_b.append(dict(serial=1 + bolt_casts_b[0], kind=1, spell=116, reason=0))
+                cast_end_b[0] = now_b[0] + 0.25
+                hp_b[0] = 0
+                dead_b[0] = True
+                combat_b[0] = False
+
+        fb_tr_b = SkillCooldownTracker(8.0)
+        fb_tr_b.record_success(now_b[0])
+        cooldowns_b = {'fire_blast': fb_tr_b, 'ema_frostbolt_dmg': 250.0}
+        res_b = engage_single_target(
+            read_b(),
+            guid_b,
+            read=read_b,
+            send=send_b,
+            running=lambda: True,
+            multiple=lambda s, g: False,
+            action_bar=ActionBarConfig(
+                prefer_frostbolt=True, frostbolt_key=fb_key, fire_blast_key=parse_key_spec('8'),
+                icy_veins_key=None, ice_barrier_key=None,
+            ),
+            wand_finisher_config=WandFinisherConfig(
+                enabled=True, wand_key='Shift+1', target_hp_pct_max=12.0,
+                max_shots=2, finish_extension_shots=2, shoot_wait_s=0.4, auto_repeat_shoot=False,
+            ),
+            session_cooldowns=cooldowns_b,
+            budget_s=15.0,
+            clock=lambda: now_b[0],
+            sleep=lambda dt: now_b.__setitem__(0, now_b[0] + dt),
+            lease_type=fake_lease,
+        )
+        self.assertIn(res_b.outcome, ('target_dead_or_gone', 'out_of_combat'))
+        self.assertTrue(dead_b[0])
+        self.assertEqual(res_b.skill_stats.get('wand_finisher_attempts'), 1)
+        self.assertEqual(res_b.skill_stats.get('wand_finisher_shots'), 3)
+        self.assertEqual(res_b.skill_stats.get('wand_finisher_extension_shots'), 1)
+        self.assertEqual(res_b.skill_stats.get('frostbolt_started'), 1)
+        self.assertNotIn('wand_no_damage_until', cooldowns_b)
 
 
 if __name__ == '__main__':
