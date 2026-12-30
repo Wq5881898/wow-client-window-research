@@ -1878,7 +1878,7 @@ def _clear_displaced_cursor_zero_chat(runtime: Any, *, deadline: float) -> dict[
         click=lambda: runtime.click_mouse('left'),
         active=_active,
         focus_check=lambda s: (
-            _parse_int_safe(s.get('mouse_focus_hash'), 0) == 0
+            _parse_int_safe(s.get('mouse_focus_hash'), 0) in (0, 24312)
             and not s.get('combat')
             and not s.get('dead')
         ),
@@ -1934,7 +1934,7 @@ def _discover_bag_item_zero_chat(
         runtime,
         scanner_mode='builtin_addon',
         builtin_detect_timeout=min(2.5, rem),
-        builtin_accept_kinds=(
+        builtin_detect_kinds=(
             RO_STRIP_KIND_MERCHANT_STATUS,
             RO_STRIP_KIND_BAG_BAR,
             RO_STRIP_KIND_BAG_PAGE,
@@ -1962,16 +1962,20 @@ def _discover_bag_item_zero_chat(
     try:
         setup = scanner.setup()
         if not setup.get('ok'):
-            # WowProbeTown emits bag pages while any bag is open; open Backpack (bag 0) zero-chat.
-            toggle_bag(0)
+            # WowProbeTown emits bag pages while any bag is open; open Backpack (bag 0) via VK_B zero-chat.
+            from .constants import VK_B
+            try:
+                runtime.tap_key(VK_B, require_fresh=False)
+            except TypeError:
+                runtime.tap_key(VK_B)
             opened_bags.append(0)
-            sleep(0.28)
+            sleep(0.35)
             setup = scanner.setup()
             if not setup.get('ok'):
                 _cleanup()
                 return None
 
-        status = scanner.read_status()
+        status = scanner.read_merchant_status()
         bag_slots = status.get('bag_slots') or [16, 0, 0, 0, 0]
         open_mask = int(status.get('open_bags_mask', 0) or 0)
         found: dict[str, Any] | None = None

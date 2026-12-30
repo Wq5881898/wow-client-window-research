@@ -1938,7 +1938,7 @@ class TestPhase2P0(unittest.TestCase):
                 rt,
                 mailbox_world_xy=mb_world,
                 world_xy_fn=lambda _s: tuple(pos_world),
-                scan_points=((960, 680), (960, 440)),  # y=680 is strip band and must be filtered out!
+                scan_points=((960, 860), (960, 440)),  # y=860 exceeds MAILBOX_MAX_SCREEN_Y (820) and must be filtered out!
                 walk_fn=_fake_walk,
                 turn_fn=_fake_turn,
             )

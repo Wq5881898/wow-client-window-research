@@ -1256,7 +1256,14 @@ def cmd_hearth(args):
                 if not isinstance(st, dict) or st.get('dead'):
                     return False
                 if dest_hash is not None:
-                    return st.get('zone_hash') == dest_hash
+                    if st.get('zone_hash') != dest_hash:
+                        return False
+                    if start_zone == dest_hash:
+                        return (
+                            abs(float(st.get('pos_x', 0.0)) - start_xy[0]) > 0.05
+                            or abs(float(st.get('pos_y', 0.0)) - start_xy[1]) > 0.05
+                        )
+                    return True
                 if start_zone is not None and st.get('zone_hash') != start_zone:
                     return True
                 return (
@@ -1437,22 +1444,80 @@ def cmd_town(args):
                     )
                     tower_start = entry_plan['tower_start_idx']
                     if not entry_plan['skip_outdoor_walk']:
-                        rec['walk_to_tower'] = walk_route_guarded(
-                            rt,
-                            THERAMORE_FM_TO_TOWER,
-                            cast_armor=False,
-                            arrival_radius=0.0010,
-                            max_step_s=0.55,
-                            detour_strafe=True,
-                            trim_start=True,
-                            xy_ratio=DUSTWALLOW_XY_RATIO,
-                            nav3d=theramore_nav3d,
-                            timeout=args.walk_timeout,
-                            in_bounds=dw_bounds,
-                        )
-                        walk_ok = rec['walk_to_tower'].get('result') == 'completed'
-                        if not walk_ok:
-                            rec['result'] = 'walk_to_tower_' + str(rec['walk_to_tower'].get('result'))
+                        tower_outdoor_route = THERAMORE_FM_TO_TOWER
+                        tower_outdoor_trim = True
+                        if int(cur.get('subzone_hash') or 0) == 53274:
+                            # Inside Foothold Citadel (Piter Verance): exit along the exact live-verified
+                            # 0-detour reverse of `PLAZA_TO_PITER` straight out the archway to plaza (55929).
+                            citadel_exit = (
+                                (0.67732, 0.48130),
+                                (0.67834, 0.47962),
+                                (0.67679, 0.47535),
+                                (0.67524, 0.47108),
+                            )
+                            citadel_rec = walk_route_guarded(
+                                rt,
+                                citadel_exit,
+                                cast_armor=False,
+                                arrival_radius=yards_to_norm_radius(1.8, HASH_ZONE_DUSTWALLOW),
+                                max_step_s=0.45,
+                                detour_strafe=True,
+                                trim_start=True,
+                                xy_ratio=DUSTWALLOW_XY_RATIO,
+                                nav3d=theramore_nav3d,
+                                timeout=min(60.0, float(args.walk_timeout)),
+                                in_bounds=dw_bounds,
+                            )
+                            if citadel_rec.get('result') != 'completed':
+                                rec['walk_to_tower'] = citadel_rec
+                                rec['result'] = 'walk_to_tower_citadel_exit_' + str(citadel_rec.get('result'))
+                                walk_ok = False
+                            else:
+                                cur = citadel_rec.get('final') or rt.wait_ready()
+                                cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
+                        if walk_ok and theramore_nav3d is not None and THERAMORE_FM_TO_TOWER:
+                            best_i, best_d, best_w = min(
+                                (
+                                    (
+                                        i,
+                                        math.dist(cur_w, zone_norm_to_world(wx, wy, HASH_ZONE_DUSTWALLOW)),
+                                        zone_norm_to_world(wx, wy, HASH_ZONE_DUSTWALLOW),
+                                    )
+                                    for i, (wx, wy) in enumerate(THERAMORE_FM_TO_TOWER)
+                                ),
+                                key=lambda item: item[1],
+                            )
+                            if best_d > 12.0:
+                                lead_plan = theramore_nav3d.plan_path_world(
+                                    (cur_w[0], cur_w[1], 12.5),
+                                    (best_w[0], best_w[1], 12.5),
+                                    map_id=1,
+                                    epsilon_yd=0.5,
+                                )
+                                if lead_plan and lead_plan.get('ok') and lead_plan.get('waypoints_world'):
+                                    lead_norm = tuple(
+                                        world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW)
+                                        for p in lead_plan['waypoints_world']
+                                    )
+                                    tower_outdoor_route = lead_norm + tuple(THERAMORE_FM_TO_TOWER[best_i:])
+                                    tower_outdoor_trim = False
+                        if walk_ok:
+                            rec['walk_to_tower'] = walk_route_guarded(
+                                rt,
+                                tower_outdoor_route,
+                                cast_armor=False,
+                                arrival_radius=0.0010,
+                                max_step_s=0.55,
+                                detour_strafe=True,
+                                trim_start=tower_outdoor_trim,
+                                xy_ratio=DUSTWALLOW_XY_RATIO,
+                                nav3d=theramore_nav3d,
+                                timeout=args.walk_timeout,
+                                in_bounds=dw_bounds,
+                            )
+                            walk_ok = rec['walk_to_tower'].get('result') == 'completed'
+                            if not walk_ok:
+                                rec['result'] = 'walk_to_tower_' + str(rec['walk_to_tower'].get('result'))
                     if walk_ok:
                         # Ensure we step squarely onto tower_route.waypoints_world[tower_start] before following edges
                         start_wp = entry_plan['start_wp']
@@ -2384,9 +2449,53 @@ def cmd_sell_junk(args):
                     rt.report['sell_junk'] = rec
                     _emit(rec, args.out)
                     return 1
+                piter_nav = build_town_nav3d(zone_hash=HASH_ZONE_DUSTWALLOW, zone='dustwallow')
+                cur_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_DUSTWALLOW)
+                if -3645.0 <= cur_w[0] <= -3605.0 and -4478.0 <= cur_w[1] <= -4430.0:
+                    from .town import THERAMORE_INN_JANENE_TO_PLAZA
+                    inn_pts = []
+                    if cur_w[0] <= -3623.0 and cur_w[1] <= -4464.5:
+                        inn_pts.extend([
+                            world_to_zone_norm(-3628.27, -4464.27, HASH_ZONE_DUSTWALLOW),
+                            world_to_zone_norm(-3626.67, -4464.01, HASH_ZONE_DUSTWALLOW),
+                        ])
+                    inn_trim = cur_w[1] > -4445.0
+                    exit_route = tuple(inn_pts) + tuple(THERAMORE_INN_JANENE_TO_PLAZA)
+                    inn_rec = walk_route_guarded(
+                        rt,
+                        exit_route,
+                        cast_armor=False,
+                        arrival_radius=yards_to_norm_radius(1.8, HASH_ZONE_DUSTWALLOW),
+                        max_step_s=0.45,
+                        detour_strafe=False,
+                        trim_start=inn_trim,
+                        timeout=min(90.0, float(args.budget) * 0.5),
+                        exit_heading_fn=heading_fn,
+                        in_bounds=bounds_fn,
+                        nav3d=None,
+                        xy_ratio=DUSTWALLOW_XY_RATIO,
+                    )
+                    if inn_rec.get('result') != 'completed':
+                        rec = dict(result='walk_to_vendor_inn_exit_' + str(inn_rec.get('result')), walk=inn_rec, final=inn_rec.get('final'))
+                        rt.report['sell_junk'] = rec
+                        _emit(rec, args.out)
+                        return 1
+                    piter_w = zone_norm_to_world(*THERAMORE_FM_TO_PITER[-1], HASH_ZONE_DUSTWALLOW)
+                    plaza_plan = (
+                        piter_nav.plan_path_world((-3669.34, -4465.62, 12.04), (piter_w[0], piter_w[1], 12.1), map_id=1)
+                        if piter_nav is not None
+                        else None
+                    )
+                    piter_route = (
+                        tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in plaza_plan['waypoints_world'])
+                        if (plaza_plan and plaza_plan.get('ok') and plaza_plan.get('waypoints_world'))
+                        else THERAMORE_FM_TO_PITER
+                    )
+                else:
+                    piter_route = THERAMORE_FM_TO_PITER
                 walk_rec = walk_route_guarded(
                     rt,
-                    THERAMORE_FM_TO_PITER,
+                    piter_route,
                     cast_armor=False,
                     arrival_radius=0.00080,
                     max_step_s=0.50,
@@ -2395,7 +2504,7 @@ def cmd_sell_junk(args):
                     timeout=min(120.0, float(args.budget)),
                     exit_heading_fn=heading_fn,
                     in_bounds=bounds_fn,
-                    nav3d=build_town_nav3d(zone_hash=HASH_ZONE_DUSTWALLOW, zone='dustwallow'),
+                    nav3d=piter_nav,
                     xy_ratio=DUSTWALLOW_XY_RATIO,
                 )
                 if walk_rec.get('result') != 'completed':
@@ -2511,6 +2620,45 @@ def _walk_to_mailbox_if_needed(rt, spec, *, walk_timeout=90.0):
     xy_ratio = zone_xy_ratio(zone_hash)
     inn_exit_rec = None
     nav3d = build_town_nav3d(zone_hash=zone_hash)
+
+    # Inside Theramore Inn (ground floor / Janene hearthstone spawn) -> exit through verified
+    # doorway `THERAMORE_INN_JANENE_TO_PLAZA[:6]` with `nav3d=None` so 2D Detour never snaps to roof Z=31.7!
+    if (
+        spec.key == 'theramore'
+        and zone_hash == HASH_ZONE_DUSTWALLOW
+        and -3632.0 <= cur_w[0] <= -3605.0
+        and -4475.0 <= cur_w[1] <= -4446.5
+    ):
+        from .town import THERAMORE_INN_JANENE_TO_PLAZA
+        inn_exit_rec = walk_route_guarded(
+            rt,
+            THERAMORE_INN_JANENE_TO_PLAZA[:6],
+            cast_armor=False,
+            arrival_radius=yards_to_norm_radius(1.6, zone_hash),
+            max_step_s=0.45,
+            detour_strafe=False,
+            trim_start=False,
+            nav3d=None,
+            timeout=min(float(walk_timeout), 60.0),
+            in_bounds=bounds_fn,
+            xy_ratio=xy_ratio,
+        )
+        if inn_exit_rec.get('result') != 'completed':
+            return dict(
+                ok=False,
+                result='inn_exit_' + str(inn_exit_rec.get('result')),
+                inn_exit=inn_exit_rec,
+            )
+        cur = inn_exit_rec.get('final') or rt.wait_ready()
+        cur_w = zone_norm_to_world(*xy(cur), zone_hash)
+        dist_yd = math.dist(cur_w, spec.stand_world_xy)
+        if dist_yd <= 3.5:
+            return dict(
+                ok=True,
+                result='reached_after_inn_exit',
+                dist_yd=round(dist_yd, 2),
+                inn_exit=inn_exit_rec,
+            )
 
     # Inside Goldshire Lion's Pride Inn (ground floor lobby, hearthstone spawn ~0.6578, or upstairs trainer) -> exit door first!
     if (

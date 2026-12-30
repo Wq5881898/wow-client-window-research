@@ -4728,7 +4728,7 @@ def vendor_sell_junk(
 #      `EquipPendingItem(0)` and `StaticPopup1Button1:Click()`, and verifies worn slots 1..19.
 
 MAILBOX_INTERACT_MAX_YD = 4.0
-MAILBOX_MAX_SCREEN_Y = 600
+MAILBOX_MAX_SCREEN_Y = 820
 WOW_CHAT_MAX_BYTES = 255
 DEFAULT_BATCH_EQUIP_CHUNK_SIZE = 64
 VALID_PAPERDOLL_SLOTS = frozenset(range(1, 20))
@@ -4788,7 +4788,19 @@ MAILBOX_PROFILES = {
         world_xy=(-3618.42, -4437.94),
         stand_world_xy=(-3616.0, -4437.5),
         zone_hash=HASH_ZONE_DUSTWALLOW,
-        scan_points=DEFAULT_MAILBOX_SCAN_POINTS,
+        scan_points=(
+            (1080, 680),
+            (1070, 740),
+            (1050, 630),
+            (1020, 660),
+            (960, 640),
+            (960, 720),
+            (960, 560),
+            (960, 480),
+            (960, 440),
+            (920, 460),
+            (1000, 460),
+        ),
         max_interact_yd=MAILBOX_INTERACT_MAX_YD,
         description='Theramore Inn front-door mailbox (acore_world.gameobject guid=7555 entry=142095)',
     ),

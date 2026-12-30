@@ -2697,6 +2697,25 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                             not initial_state.get('dead')
                             and is_under_attack(initial_state, prev_hp=initial_prev_hp)
                         )
+            if (
+                not _under_attack_initial
+                and not initial_state.get('dead')
+                and not initial_state.get('combat')
+                and initial_state.get('nameplate_cvar_telemetry')
+                and not initial_state.get('enemy_nameplates_on')
+                and hasattr(runtime, 'tap_key')
+                and getattr(runtime, 'allow_live_window_ops', True)
+            ):
+                from .constants import VK_V
+                try:
+                    runtime.tap_key(VK_V, duration=0.06)
+                    runtime.sleep(0.25)
+                    healed_np = runtime.wait_ready(timeout=2.0)
+                    if isinstance(healed_np, dict) and healed_np:
+                        initial_state = healed_np
+                        report['startup_nameplate_v_auto_healed'] = bool(healed_np.get('enemy_nameplates_on'))
+                except Exception:
+                    pass
             live_parity = validate_live_character_parity(
                 initial_state,
                 profile_name=profile['name'],

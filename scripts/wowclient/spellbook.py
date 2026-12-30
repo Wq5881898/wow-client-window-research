@@ -542,11 +542,20 @@ def bind_spells_to_bar(runtime, bindings, *, action_bar=None, allow_ghost=False)
             ))
             if not drag_res.ok:
                 all_ok = False
+            else:
+                st_post = runtime.read(allow_ui_open=True)
+                if st_post.get('cursor_busy'):
+                    from .action_bar_sync import _clear_displaced_cursor_zero_chat
+                    _clear_displaced_cursor_zero_chat(runtime, deadline=runtime.clock() + 3.0)
     finally:
         try:
             if runtime.can_send_input(require_fresh=False):
                 runtime.tap_key(VK_P, require_fresh=False)
                 runtime.sleep(0.20)
+                st_cur = runtime.read(allow_ui_open=True)
+                if st_cur.get('cursor_busy'):
+                    from .action_bar_sync import _clear_displaced_cursor_zero_chat
+                    _clear_displaced_cursor_zero_chat(runtime, deadline=runtime.clock() + 3.0)
         except Exception:
             pass
 
