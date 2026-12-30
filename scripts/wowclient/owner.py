@@ -222,6 +222,26 @@ def has_active_or_pending_combat(state):
     return False
 
 
+def compute_xp_gain(before, after):
+    """Compute net positive XP delta between two telemetry states, handling level-up xp_max wrap."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return 0
+    try:
+        before_lvl = int(before.get('level') or 0)
+        after_lvl = int(after.get('level') or 0)
+        before_xp = int(before.get('xp') or 0)
+        after_xp = int(after.get('xp') or 0)
+        before_max = int(before.get('xp_max') or 0)
+    except (TypeError, ValueError):
+        return 0
+    if before_lvl > 0 and after_lvl > before_lvl:
+        carry = max(0, before_max - before_xp) if before_max > 0 else 0
+        return max(0, carry + max(0, after_xp))
+    if after_lvl == before_lvl:
+        return max(0, after_xp - before_xp)
+    return 0
+
+
 class ControlServer:
     """Local HTTP control surface (/status, /run, /pause, /stop) compatible with existing watchers."""
 
@@ -307,6 +327,19 @@ class ClientRuntime:
         self._last_ui_dismiss_mono = -1e9
         self._in_ui_dismiss = False
         self.last_gain = None
+        self._live_metrics_lock = threading.RLock()
+        self._live_metrics = dict(
+            kills_with_xp=0,
+            fights=0,
+            xp_total_gain=0,
+            retreats=0,
+            laps=0,
+            wand_finisher_attempts=0,
+            wand_finisher_kills=0,
+        )
+        self._xp_last_obs = None
+        self._xp_last_gain_obs = None
+        self._observed_xp_total_gain = 0
         self.alerts = []
         self.errors = []
         self.report = dict(
@@ -508,6 +541,7 @@ class ClientRuntime:
 
         if state.get('power', 0) > self.observed_max_power:
             self.observed_max_power = int(state['power'])
+        self._observe_xp_state(state)
         t_guid = state.get('target_guid', ZERO_GUID)
         if t_guid and t_guid != ZERO_GUID and state.get('target_dead'):
             if t_guid in self.attackers or t_guid not in self._recently_killed:
@@ -754,6 +788,135 @@ class ClientRuntime:
                 pass
             self._rmb_held_by_turn = False
 
+    def _observe_xp_state(self, state):
+        if not isinstance(state, dict):
+            return
+        try:
+            lvl = int(state.get('level') or 0)
+            xp = int(state.get('xp') or 0)
+            xp_max = int(state.get('xp_max') or 0)
+        except (TypeError, ValueError):
+            return
+        if lvl <= 0 or xp_max <= 0 or xp < 0:
+            return
+        with self._live_metrics_lock:
+            prev = self._xp_last_obs
+            if prev is None:
+                self._xp_last_obs = (lvl, xp, xp_max)
+                if self._xp_last_gain_obs is None:
+                    self._xp_last_gain_obs = (lvl, xp, xp_max)
+                return
+            prev_lvl, prev_xp, prev_max = prev
+            if lvl == prev_lvl:
+                if xp > prev_xp:
+                    self._observed_xp_total_gain += (xp - prev_xp)
+                    self._xp_last_obs = (lvl, xp, xp_max)
+            elif lvl > prev_lvl:
+                carry = max(0, prev_max - prev_xp) if prev_max > 0 else 0
+                self._observed_xp_total_gain += max(0, carry + xp)
+                self._xp_last_obs = (lvl, xp, xp_max)
+
+    def record_gain(self, xp=None, *, guid=None, at=None, before=None, after=None, count_kill=True):
+        """Record an XP gain event and update real-time kill/XP counters for /status."""
+        if before is not None:
+            with self._live_metrics_lock:
+                if self._xp_last_obs is None:
+                    self._observe_xp_state(before)
+        if xp is None:
+            if before is not None and after is not None:
+                xp_delta = compute_xp_gain(before, after)
+            elif after is not None:
+                with self._live_metrics_lock:
+                    prev = self._xp_last_gain_obs or self._xp_last_obs
+                if prev is not None:
+                    prev_state = dict(level=prev[0], xp=prev[1], xp_max=prev[2])
+                    xp_delta = compute_xp_gain(prev_state, after)
+                else:
+                    xp_delta = 0
+            else:
+                xp_delta = 0
+        else:
+            try:
+                xp_delta = max(0, int(xp))
+            except (TypeError, ValueError):
+                xp_delta = 0
+
+        if after is not None:
+            self._observe_xp_state(after)
+
+        if xp_delta <= 0:
+            return None
+
+        entry = dict(
+            at=time.time() if at is None else at,
+            xp=xp_delta,
+            guid=guid,
+        )
+        with self._live_metrics_lock:
+            self.last_gain = entry
+            self._live_metrics['xp_total_gain'] += xp_delta
+            if count_kill:
+                self._live_metrics['kills_with_xp'] += 1
+            if isinstance(after, dict):
+                try:
+                    a_lvl = int(after.get('level') or 0)
+                    a_xp = int(after.get('xp') or 0)
+                    a_max = int(after.get('xp_max') or 0)
+                except (TypeError, ValueError):
+                    a_lvl, a_xp, a_max = 0, 0, 0
+                if a_lvl > 0 and a_max > 0 and a_xp >= 0:
+                    self._xp_last_gain_obs = (a_lvl, a_xp, a_max)
+            elif self._xp_last_obs is not None:
+                self._xp_last_gain_obs = self._xp_last_obs
+        return entry
+
+    def record_live_metrics(self, *, fights=0, retreats=0, laps=0,
+                            wand_finisher_attempts=0, wand_finisher_kills=0,
+                            kills_with_xp=0, xp_total_gain=0):
+        """Increment real-time patrol/combat counters exposed by /status (zero IO overhead)."""
+        deltas = (
+            ('fights', fights),
+            ('retreats', retreats),
+            ('laps', laps),
+            ('wand_finisher_attempts', wand_finisher_attempts),
+            ('wand_finisher_kills', wand_finisher_kills),
+            ('kills_with_xp', kills_with_xp),
+            ('xp_total_gain', xp_total_gain),
+        )
+        with self._live_metrics_lock:
+            for key, delta in deltas:
+                if delta:
+                    val = int(delta)
+                    if val > 0:
+                        self._live_metrics[key] += val
+
+    def live_metrics(self, *, now=None):
+        """Return lightweight real-time leveling metrics snapshot for /status (zero IO)."""
+        ts = self.clock() if now is None else now
+        elapsed = max(0.0, float(ts - self.started))
+        with self._live_metrics_lock:
+            kills_with_xp = int(self._live_metrics['kills_with_xp'])
+            fights = int(self._live_metrics['fights'])
+            xp_total_gain = int(max(self._live_metrics['xp_total_gain'], self._observed_xp_total_gain))
+            retreats = int(self._live_metrics['retreats'])
+            laps = int(self._live_metrics['laps'])
+            wand_finisher_attempts = int(self._live_metrics['wand_finisher_attempts'])
+            wand_finisher_kills = int(self._live_metrics['wand_finisher_kills'])
+        kpm = round(kills_with_xp / (elapsed / 60.0), 3) if elapsed > 0.0 else 0.0
+        xp_per_hour = round(xp_total_gain / (elapsed / 3600.0), 1) if elapsed > 0.0 else 0.0
+        return dict(
+            kills_with_xp=kills_with_xp,
+            fights=fights,
+            elapsed_s=round(elapsed, 2),
+            kpm=kpm,
+            xp_total_gain=xp_total_gain,
+            xp_per_hour=xp_per_hour,
+            retreats=retreats,
+            laps=laps,
+            wand_finisher_attempts=wand_finisher_attempts,
+            wand_finisher_kills=wand_finisher_kills,
+        )
+
     def status(self):
         now = self.clock()
         durations = dict(self.phase_seconds)
@@ -786,6 +949,7 @@ class ClientRuntime:
                 and (now - changed) < 1.5
             ),
             report=str(self.io.directory / 'report.json'),
+            live_metrics=self.live_metrics(now=now),
         )
 
     def persist(self, force=False):

@@ -1365,6 +1365,8 @@ def run_patrol(runtime, config=None, *, escape_heading_fn=eastvale_safe_escape_h
             combat_frame_read_retries=0,
             combat_frame_read_recoveries=0,
             combat_frame_read_failures=0,
+            wand_finisher_attempts=0,
+            wand_finisher_kills=0,
         ),
         talent_allocations=[],
         cast_timer={},
@@ -2990,6 +2992,15 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 **bev,
             ))
         summary['ambush_fights'] += 1
+        if hasattr(runtime, 'record_live_metrics'):
+            _amb_sk_live = (getattr(ambush_fight, 'skill_stats', None) or {}) if ambush_fight is not None else {}
+            _amb_retreated = bool(ret_info or any('retreat' in str(a) for a in (out.get('actions') or ())))
+            runtime.record_live_metrics(
+                fights=(1 if ambush_fight is not None else 0),
+                retreats=(1 if _amb_retreated else 0),
+                wand_finisher_attempts=int(_amb_sk_live.get('wand_finisher_attempts', 0) or 0),
+                wand_finisher_kills=int(_amb_sk_live.get('wand_finisher_kills', 0) or 0),
+            )
         if after.get('level', 0) == before_lvl:
             xp_gain = max(0, after.get('xp', 0) - before_xp)
         else:
@@ -3043,7 +3054,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             )
             entry = dict(guid=guid, xp=xp_gain, outcome='ambush_' + str(out.get('decision')), at_mono=now)
             summary['gains'].append(entry)
-            runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=guid)
+            if hasattr(runtime, 'record_gain'):
+                runtime.record_gain(xp_gain, guid=guid, before=cur_state, after=after)
+            else:
+                runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=guid)
             if cfg.enable_loot and guid != ZERO_GUID and not after['combat'] and not after['dead'] and runtime.running:
                 entry['loot'], after = safe_loot_after_kill(guid, after)
         ambush_primary_killed = bool(xp_gain > 0 or after.get('target_dead'))
@@ -3415,6 +3429,12 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         for sk_k, sk_v in skill_stats.items():
             if sk_k in summary['combat_skills'] and isinstance(sk_v, (int, float)):
                 summary['combat_skills'][sk_k] += sk_v
+        if hasattr(runtime, 'record_live_metrics'):
+            runtime.record_live_metrics(
+                fights=1,
+                wand_finisher_attempts=int(skill_stats.get('wand_finisher_attempts', 0) or 0),
+                wand_finisher_kills=int(skill_stats.get('wand_finisher_kills', 0) or 0),
+            )
         ttk_s = round(runtime.clock() - began, 2)
         fight_rec = dict(
             guid=guid,
@@ -3499,7 +3519,10 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 at_mono=now,
             )
             summary['gains'].append(entry)
-            runtime.last_gain = dict(at=time.time(), xp=res.xp_gain, guid=guid)
+            if hasattr(runtime, 'record_gain'):
+                runtime.record_gain(res.xp_gain, guid=guid, before=cur_state, after=after)
+            else:
+                runtime.last_gain = dict(at=time.time(), xp=res.xp_gain, guid=guid)
             if cfg.enable_loot and not after['combat'] and not after['dead'] and runtime.running:
                 loot_status, after = safe_loot_after_kill(guid, after)
                 entry['loot'] = loot_status
@@ -3861,6 +3884,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 single_pt_done = bool(cfg.slow_push_clear and len(corners) == 1 and cfg.max_laps == 1)
                 if single_pt_done or (advances > 1 and (advances - 1) % len(corners) == 0):
                     summary['laps'] += 1
+                    if hasattr(runtime, 'record_live_metrics'):
+                        runtime.record_live_metrics(laps=1)
                     lap_el = max(1e-3, runtime.clock() - started)
                     lap_kills = len(summary['gains'])
                     summary['lap_milestones'].append(dict(

@@ -2608,8 +2608,20 @@ def _drain_combat_first(runtime, *, ambush_state, nova_tracker, action_bar,
             )
             if killed_guid and killed_guid != ZERO_GUID:
                 runtime.remove_attacker(killed_guid)
+        if hasattr(runtime, 'record_live_metrics'):
+            _rec_sk = (getattr(fight_obj, 'skill_stats', None) or {}) if fight_obj is not None else {}
+            _rec_retreated = bool(ret_info or any('retreat' in str(a) for a in (out.get('actions') or ())))
+            runtime.record_live_metrics(
+                fights=(1 if fight_obj is not None else 0),
+                retreats=(1 if _rec_retreated else 0),
+                wand_finisher_attempts=int(_rec_sk.get('wand_finisher_attempts', 0) or 0),
+                wand_finisher_kills=int(_rec_sk.get('wand_finisher_kills', 0) or 0),
+            )
         if xp_gain > 0:
-            runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=state.get('attacker_guid'))
+            if hasattr(runtime, 'record_gain'):
+                runtime.record_gain(xp_gain, guid=state.get('attacker_guid'), after=state)
+            else:
+                runtime.last_gain = dict(at=time.time(), xp=xp_gain, guid=state.get('attacker_guid'))
         ambushes.append(out)
         if state['dead']:
             if session_cooldowns is not None:
