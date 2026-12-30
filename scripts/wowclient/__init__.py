@@ -669,6 +669,14 @@ __all__ = [
     'is_lv20_plus_profile',
     'validate_field_session_parity',
     'validate_live_character_parity',
+    'action_bar_sync',
+    'PROTECTED_COMBAT_SLOTS',
+    'audit_observed_action_slots',
+    'check_action_bar_alignment_safety',
+    'check_slot_overwrite_safety',
+    'collect_live_action_slot_snapshot',
+    'execute_action_bar_alignment',
+    'plan_action_bar_alignment',
 ]
 
 from .campaign import (
@@ -747,6 +755,16 @@ from .zone_registry import (
     get_zone_spec,
     list_zones,
     next_zone_for_level,
+)
+from . import action_bar_sync
+from .action_bar_sync import (
+    PROTECTED_COMBAT_SLOTS,
+    audit_observed_action_slots,
+    check_action_bar_alignment_safety,
+    check_slot_overwrite_safety,
+    collect_live_action_slot_snapshot,
+    execute_action_bar_alignment,
+    plan_action_bar_alignment,
 )
 from . import transit_guard
 from .transit_guard import (

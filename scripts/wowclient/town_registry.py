@@ -641,8 +641,8 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             flight_master_key='theramore',
             vendor_keys=('piter',),
             trainer_keys=('horace',),
-            mailbox_key=None,
-            description='Kalimdor Alliance hub with Mage Tower trainer Horace Alder',
+            mailbox_key='theramore',
+            description='Kalimdor Alliance hub with Mage Tower trainer Horace Alder and Inn front-door mailbox',
         ),
         'gadgetzan': TownHubSpec(
             key='gadgetzan',

@@ -16,9 +16,13 @@ from wowclient.action_bar_sync import (
     ACTION_KIND_OTHER,
     ACTION_KIND_SPELL,
     KEY_SLOT_EXPECTATIONS,
+    PROTECTED_COMBAT_SLOTS,
     V22_PROBE_SLOTS,
     audit_observed_action_slots,
+    check_action_bar_alignment_safety,
+    check_slot_overwrite_safety,
     collect_live_action_slot_snapshot,
+    execute_action_bar_alignment,
     extract_probe_slot_from_state,
     key_spec_to_action_slot,
     load_action_bar_slot_expectations,
@@ -444,6 +448,330 @@ class TestCollectLiveActionSlotSnapshot(unittest.TestCase):
         self.assertFalse(snap['v22_telemetry'])
         self.assertEqual(snap['observed_slots'], {})
         self.assertLessEqual(snap['reads'], 70)
+
+
+class _FakeAlignmentRuntime:
+    """Deterministic offline runtime simulating Protocol v22 carousel + zero-chat drags/hotkeys."""
+
+    def __init__(self, *, level=40, slots=None, state_overrides=None, gem_known_mask=0b000010, gem_stock_mask=0):
+        self.running = True
+        self.now = 100.0
+        self.seq = 1
+        self.slots = dict(slots or {})
+        self.carousel = tuple(sorted(self.slots.keys())) or V22_PROBE_SLOTS
+        self._carousel_idx = 0
+        self.level = level
+        self.gem_known_mask = gem_known_mask
+        self.gem_stock_mask = gem_stock_mask
+        self.casting = False
+        self.cast_ticks_left = 0
+        self.pending_gem_stock_mask = None
+        self.state_overrides = dict(state_overrides or {})
+        self.tapped_keys = []
+        self.events = []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, dt):
+        self.now += float(dt)
+        if self.cast_ticks_left > 0:
+            self.cast_ticks_left -= 1
+            if self.cast_ticks_left == 0:
+                self.casting = False
+                if self.pending_gem_stock_mask is not None:
+                    self.gem_stock_mask |= self.pending_gem_stock_mask
+                    self.pending_gem_stock_mask = None
+
+    def phase(self, name):
+        self.events.append(('phase', name))
+
+    def read(self, allow_ui_open=True):
+        self.seq = (self.seq + 1) % 65536
+        slot = self.carousel[self._carousel_idx % len(self.carousel)]
+        self._carousel_idx += 1
+        kind, aid = self.slots.get(slot, (ACTION_KIND_EMPTY, 0))
+        st = {
+            'sequence': self.seq,
+            'level': self.level,
+            'dead': False,
+            'combat': False,
+            'speed': 0.0,
+            'cursor_busy': False,
+            'game_menu': False,
+            'chat_open': False,
+            'popup_shown': False,
+            'corpse_popup_state': 0,
+            'casting': self.casting,
+            'consumable_sync_telemetry': True,
+            'gem_known_mask': self.gem_known_mask,
+            'gem_stock_mask': self.gem_stock_mask,
+            'has_mana_gem': self.gem_stock_mask != 0,
+            'action_slot_probe_slot': slot,
+            'action_slot_probe_kind': kind,
+            'action_slot_probe_id': aid,
+        }
+        st.update(self.state_overrides)
+        return st
+
+    def tap_key(self, vk, **_kw):
+        self.tapped_keys.append(vk)
+        self.events.append(('tap_key', vk))
+        # Simulate F7 conjuring Mana Emerald (bit 1 -> 22044) when slot 67 holds 27101
+        if self.slots.get(67) == (ACTION_KIND_SPELL, 27101):
+            self.casting = True
+            self.cast_ticks_left = 2
+            self.pending_gem_stock_mask = 0b000010
+
+
+class TestExecuteActionBarAlignment(unittest.TestCase):
+    def test_asf_incident_allow_overwrite_binds_f7_conjures_emerald_drags_slot6_and_verifies_green(self):
+        """Asf live scenario: F7 empty + slot 6 holds Conjure Water (6127).
+        With allow_overwrite_non_empty=True and WOWCLIENT_NO_CHAT_TYPING=1:
+        Step 2 binds F7 (67) -> Step 3 conjures Mana Emerald (22044) -> Step 4 drags Emerald to slot 6 -> Step 5 v22 readback all green.
+        """
+        import os
+        from unittest import mock
+
+        rt = _FakeAlignmentRuntime(
+            level=40,
+            slots={
+                67: (ACTION_KIND_EMPTY, 0),
+                6: (ACTION_KIND_SPELL, 6127),  # Misbound Conjure Water R4
+            },
+            gem_known_mask=0b000010,  # Conjure Mana Emerald (27101 -> 22044)
+            gem_stock_mask=0,
+        )
+        bar = load_live_action_bar_config()
+
+        def fake_bind_spells(runtime, bindings, *, action_bar=None):
+            runtime.events.append(('bind_spells', [b['slot'] for b in bindings]))
+            rows = []
+            for b in bindings:
+                runtime.slots[int(b['slot'])] = (ACTION_KIND_SPELL, int(b['spell_id']))
+                rows.append({'item': b, 'ok': True, 'reason': 'ok'})
+            return {'result': 'bound', 'bindings': rows}
+
+        def fake_discover_bag(runtime, item_id, *, slot=None, deadline=None):
+            runtime.events.append(('discover_bag', item_id))
+            self.assertEqual(item_id, 22044)
+            # Must only happen AFTER conjure completed and Emerald is in stock!
+            self.assertNotEqual(runtime.gem_stock_mask & 0b000010, 0)
+            return {'bag': 0, 'slot': 5, 'frame_idx': 1, 'item_idx': 12, 'raw_xy': (1420, 320)}
+
+        def fake_drag_bag(runtime, step, bag_loc, *, deadline=None):
+            runtime.events.append(('drag_bag', step['slot'], step['item_id']))
+            runtime.slots[int(step['slot'])] = (ACTION_KIND_ITEM, int(step['item_id']))
+            return {'ok': True, 'reason': 'ok', 'slot': step['slot'], 'item_id': step['item_id']}
+
+        with mock.patch.dict(os.environ, {'WOWCLIENT_NO_CHAT_TYPING': '1'}):
+            res = execute_action_bar_alignment(
+                rt,
+                target_slots=(67, 6),
+                allow_overwrite_non_empty=True,
+                action_bar=bar,
+                spellbook_entries=[{'spell_id': 27101, 'tab': 2, 'spell_button': 7}],
+                bind_spells_fn=fake_bind_spells,
+                discover_bag_item_fn=fake_discover_bag,
+                drag_bag_item_fn=fake_drag_bag,
+            )
+
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['result'], 'aligned')
+        self.assertTrue(res['zero_typing'])
+        self.assertEqual(res['remaining_mismatches'], [])
+        self.assertEqual(res['before']['observed_slots'], {67: (0, 0), 6: (2, 6127)})
+        self.assertEqual(res['after']['observed_slots'], {67: (2, 27101), 6: (1, 22044)})
+
+        # Verify strict execution order: bind F7 -> tap F7 conjure -> discover bag -> drag to slot 6
+        op_order = [e[0] for e in rt.events if e[0] != 'phase']
+        self.assertEqual(op_order, ['bind_spells', 'tap_key', 'discover_bag', 'drag_bag'])
+        self.assertEqual(
+            [s['action'] for s in res['executed_steps']],
+            ['bind_spell_via_spellbook_drag', 'conjure_item_via_hotkey', 'bind_bag_item_via_drag'],
+        )
+        self.assertTrue(all(s['ok'] for s in res['executed_steps']))
+
+    def test_default_disallows_overwrite_non_empty_slot6_while_safely_binding_empty_f7(self):
+        rt = _FakeAlignmentRuntime(
+            level=40,
+            slots={
+                67: (ACTION_KIND_EMPTY, 0),
+                6: (ACTION_KIND_SPELL, 6127),
+            },
+            gem_known_mask=0b000010,
+            gem_stock_mask=0,
+        )
+        bar = load_live_action_bar_config()
+
+        def fake_bind_spells(runtime, bindings, *, action_bar=None):
+            for b in bindings:
+                runtime.slots[int(b['slot'])] = (ACTION_KIND_SPELL, int(b['spell_id']))
+            return {'result': 'bound', 'bindings': [{'item': b, 'ok': True, 'reason': 'ok'} for b in bindings]}
+
+        drag_called = []
+
+        res = execute_action_bar_alignment(
+            rt,
+            target_slots=(67, 6),
+            allow_overwrite_non_empty=False,
+            action_bar=bar,
+            spellbook_entries=[{'spell_id': 27101, 'tab': 2, 'spell_button': 7}],
+            bind_spells_fn=fake_bind_spells,
+            drag_bag_item_fn=lambda *a, **kw: drag_called.append((a, kw)) or {'ok': True},
+        )
+
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['result'], 'skipped_non_empty')
+        self.assertEqual(drag_called, [])
+        self.assertEqual(rt.tapped_keys, [])  # Paired conjure also skipped when slot 6 skipped!
+        self.assertEqual(res['after']['observed_slots'][67], (ACTION_KIND_SPELL, 27101))
+        self.assertEqual(res['after']['observed_slots'][6], (ACTION_KIND_SPELL, 6127))
+        self.assertEqual([m['slot'] for m in res['remaining_mismatches']], [6])
+        skipped_by_slot = {s.get('slot', s.get('for_slot')): s['reason'] for s in res['skipped_steps']}
+        self.assertIn(6, skipped_by_slot)
+
+    def test_hard_refuses_combat_slots_macros_hearthstone_and_combat_spells_even_with_allow_overwrite(self):
+        # 1. Direct overwrite safety checks
+        self.assertEqual(check_slot_overwrite_safety(7, (0, 0), allow_overwrite_non_empty=True), (False, 'protected_combat_slot'))
+        self.assertEqual(check_slot_overwrite_safety(6, (ACTION_KIND_OTHER, 1), allow_overwrite_non_empty=True), (False, 'forbidden_macro_or_other'))
+        self.assertEqual(check_slot_overwrite_safety(6, (ACTION_KIND_ITEM, 6948), allow_overwrite_non_empty=True), (False, 'forbidden_unknown_or_protected_item'))
+        self.assertEqual(check_slot_overwrite_safety(6, (ACTION_KIND_SPELL, 122), allow_overwrite_non_empty=True), (False, 'forbidden_combat_spell'))
+        self.assertEqual(check_slot_overwrite_safety(6, (ACTION_KIND_SPELL, 6127), allow_overwrite_non_empty=False), (False, 'requires_overwrite_confirm'))
+        self.assertEqual(check_slot_overwrite_safety(6, (ACTION_KIND_SPELL, 6127), allow_overwrite_non_empty=True), (True, 'allowed_non_empty_overwrite'))
+
+        # 2. End-to-end executor refuses to overwrite macro/Hearthstone in slot 6 AND refuses combat slot 7
+        for bad_obs in ((ACTION_KIND_OTHER, 5), (ACTION_KIND_ITEM, 6948), (ACTION_KIND_SPELL, 122)):
+            rt = _FakeAlignmentRuntime(
+                level=40,
+                slots={6: bad_obs},
+                gem_known_mask=0b000010,
+                gem_stock_mask=0b000010,
+            )
+            drag_called = []
+            res = execute_action_bar_alignment(
+                rt,
+                target_slots=(7, 6),
+                allow_overwrite_non_empty=True,
+                drag_bag_item_fn=lambda *a, **kw: drag_called.append(True) or {'ok': True},
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(drag_called, [])
+            self.assertEqual(res['protected_slots_refused'], (7,))
+            self.assertEqual(res['after']['observed_slots'][6], bad_obs)
+            self.assertTrue(any(s['reason'].startswith('forbidden_') for s in res['skipped_steps']))
+
+    def test_hard_refuses_unsafe_states_combat_dead_moving_popup_cursor_busy(self):
+        cases = [
+            ({'combat': True}, 'in_combat'),
+            ({'dead': True}, 'player_dead'),
+            ({'speed': 7.0}, 'player_moving'),
+            ({'popup_shown': True}, 'popup_open'),
+            ({'corpse_popup_state': 1}, 'popup_open'),
+            ({'cursor_busy': True}, 'cursor_busy'),
+            ({'game_menu': True}, 'game_menu_open'),
+        ]
+        for overrides, expected_reason in cases:
+            self.assertEqual(check_action_bar_alignment_safety(overrides), expected_reason)
+            rt = _FakeAlignmentRuntime(
+                level=40,
+                slots={67: (ACTION_KIND_EMPTY, 0), 6: (ACTION_KIND_SPELL, 6127)},
+                state_overrides=overrides,
+            )
+            called = []
+            res = execute_action_bar_alignment(
+                rt,
+                target_slots=(67, 6),
+                allow_overwrite_non_empty=True,
+                bind_spells_fn=lambda *a, **kw: called.append('bind') or {'result': 'bound'},
+                drag_bag_item_fn=lambda *a, **kw: called.append('drag') or {'ok': True},
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['result'], 'blocked_unsafe_state')
+            self.assertEqual(res['blocked_reason'], expected_reason)
+            self.assertEqual(called, [])
+            self.assertEqual(rt.tapped_keys, [])
+
+    def test_dry_run_plans_without_mutating_and_cli_sync_action_bar_wiring(self):
+        from unittest import mock
+        import wowclient
+        from wowclient.cli import _parse_action_bar_slot_args, build_parser, cmd_sync_action_bar
+
+        # Exports in wowclient.__init__
+        self.assertIn('execute_action_bar_alignment', wowclient.__all__)
+        self.assertIs(wowclient.execute_action_bar_alignment, execute_action_bar_alignment)
+        self.assertIs(wowclient.PROTECTED_COMBAT_SLOTS, PROTECTED_COMBAT_SLOTS)
+
+        # Dry run produces plan with zero mutations
+        rt = _FakeAlignmentRuntime(
+            level=40,
+            slots={67: (ACTION_KIND_EMPTY, 0), 6: (ACTION_KIND_SPELL, 6127)},
+            gem_known_mask=0b000010,
+            gem_stock_mask=0,
+        )
+        res = execute_action_bar_alignment(
+            rt,
+            target_slots=(67, 6),
+            allow_overwrite_non_empty=True,
+            dry_run=True,
+        )
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['result'], 'dry_run')
+        self.assertEqual(res['executed_steps'], [])
+        self.assertEqual(len(res['remaining_mismatches']), 2)
+        self.assertEqual(rt.tapped_keys, [])
+
+        # CLI parser & slot spec parser
+        self.assertEqual(_parse_action_bar_slot_args('F7,6,F2,2,5,9,0'), (67, 6, 62, 2, 5, 9, 10))
+        parser = build_parser()
+        args = parser.parse_args([
+            'sync-action-bar',
+            '--slots', 'F7,6',
+            '--allow-overwrite-non-empty',
+            '--dry-run',
+            '--enter-first',
+            '--timeout', '30',
+        ])
+        self.assertEqual(args.slots, 'F7,6')
+        self.assertTrue(args.allow_overwrite_non_empty)
+        self.assertTrue(args.dry_run)
+        self.assertTrue(args.enter_first)
+        self.assertEqual(args.timeout, 30.0)
+        self.assertIs(args.func, cmd_sync_action_bar)
+
+        # cmd_sync_action_bar strictly runs ClientRuntime.live + execute_action_bar_alignment + _run_safe_finish
+        class _FakeLiveCtx:
+            def __init__(self):
+                self.report = {}
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        fake_ctx = _FakeLiveCtx()
+        safe_called = []
+        exec_kwargs = {}
+
+        def _fake_exec(runtime, **kw):
+            exec_kwargs.update(kw)
+            return {'ok': True, 'result': 'dry_run', 'zero_typing': True, 'executed_steps': [], 'remaining_mismatches': []}
+
+        def _fake_safe(runtime, a, **_kw):
+            safe_called.append(True)
+            return {'result': 'guard_completed'}
+
+        with mock.patch('wowclient.cli.ClientRuntime.live', return_value=fake_ctx), \
+             mock.patch('wowclient.cli._maybe_enter_first', return_value={'result': 'entered_world'}), \
+             mock.patch('wowclient.action_bar_sync.execute_action_bar_alignment', side_effect=_fake_exec), \
+             mock.patch('wowclient.cli._run_safe_finish', side_effect=_fake_safe), \
+             mock.patch('wowclient.cli._emit'):
+            rc = cmd_sync_action_bar(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(safe_called, [True])
+        self.assertEqual(exec_kwargs['target_slots'], (67, 6))
+        self.assertTrue(exec_kwargs['allow_overwrite_non_empty'])
+        self.assertTrue(exec_kwargs['dry_run'])
+        self.assertEqual(exec_kwargs['timeout_s'], 30.0)
 
 
 if __name__ == '__main__':

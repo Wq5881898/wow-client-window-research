@@ -3504,6 +3504,75 @@ def cmd_patrol(args):
         return 0 if rec and rec['result'] in ok_results else 1
 
 
+def _parse_action_bar_slot_args(raw_slots):
+    """Parse `--slots` argument (comma-separated slot numbers 1..120 or key labels like F7,6,F2,0)."""
+    if raw_slots is None:
+        return None
+    text = str(raw_slots).strip()
+    if not text:
+        return None
+    from .action_bar_sync import key_spec_to_action_slot
+    slots = []
+    for tok in text.replace(';', ',').split(','):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok == '0':
+            slot_i = 10
+        elif tok.isdigit():
+            slot_i = int(tok)
+            if not (1 <= slot_i <= 120):
+                raise ValueError(f'action bar slot out of range 1..120: {tok!r}')
+        else:
+            slot_i = key_spec_to_action_slot(tok)
+            if slot_i is None:
+                raise ValueError(f'unrecognized action bar slot/key spec: {tok!r}')
+        if slot_i not in slots:
+            slots.append(slot_i)
+    return tuple(slots) if slots else None
+
+
+def cmd_sync_action_bar(args):
+    from .action_bar_sync import execute_action_bar_alignment
+    try:
+        target_slots = _parse_action_bar_slot_args(getattr(args, 'slots', None))
+    except ValueError as exc:
+        _emit(dict(ok=False, result='invalid_slots', error=str(exc)), args.out)
+        return 2
+    with ClientRuntime.live(
+        run_prefix='sync_action_bar',
+        expected_player_guid=args.player_guid,
+        port=args.port,
+        restore_foreground=args.restore_foreground,
+    ) as rt:
+        rec = dict(ok=False, result='not_started', zero_typing=True)
+        try:
+            entry = _maybe_enter_first(rt, args, expect_ghost=False)
+            if entry is not None and not entry['result'].startswith('entered_'):
+                rec = dict(ok=False, result='enter_failed', enter=entry, zero_typing=True)
+            else:
+                rec = execute_action_bar_alignment(
+                    rt,
+                    target_slots=target_slots,
+                    allow_overwrite_non_empty=bool(getattr(args, 'allow_overwrite_non_empty', False)),
+                    dry_run=bool(getattr(args, 'dry_run', False)),
+                    timeout_s=float(getattr(args, 'timeout', 45.0)),
+                )
+        except (ValueError, RuntimeError) as exc:
+            rec = dict(ok=False, result='sync_action_bar_error', error=str(exc), zero_typing=True)
+        finally:
+            fin = _run_safe_finish(rt, args)
+            rec['safe_finish'] = fin
+            rec['safety'] = fin
+            rt.report['sync_action_bar'] = rec
+    _emit(rec, args.out)
+    safe_ok = isinstance(rec.get('safe_finish'), dict) and rec['safe_finish'].get('result') in (
+        'character_selection_confirmed',
+        'guard_completed',
+    )
+    return 0 if rec.get('ok') and safe_ok else 2
+
+
 def cmd_sync_mana_gem(args):
     from .mana_gem import sync_mana_gem
     with ClientRuntime.live(run_prefix='sync_mana_gem', expected_player_guid=args.player_guid,
@@ -4097,6 +4166,38 @@ def build_parser():
     p_gem = sub.add_parser('sync-mana-gem', help='Refresh mana gem at 6 and F8 after training')
     p_gem.add_argument('--field-profile', choices=FIELD_PROFILES, help='Use the zone-specific escape anchor')
     p_gem.set_defaults(func=cmd_sync_mana_gem)
+
+    p_sab = sub.add_parser(
+        'sync-action-bar',
+        help='Zero-typing action-bar slot audit & alignment (spellbook drag -> conjure -> bag item drag -> v22 readback)',
+    )
+    p_sab.add_argument(
+        '--slots',
+        default=None,
+        help='Optional comma-separated slots or key labels to align (e.g. 67,6 or F7,6,F2,2,5,9,0)',
+    )
+    p_sab.add_argument(
+        '--allow-overwrite-non-empty',
+        action='store_true',
+        help='Allow overwriting known benign misplaced spells/items on managed slots (e.g. Conjure Water 6127 in slot 6); still hard-refuses combat slots, macros, combat spells, and unknown items',
+    )
+    p_sab.add_argument(
+        '--dry-run',
+        action='store_true',
+        help='Audit and plan alignment read-only without executing any drags or hotkeys',
+    )
+    p_sab.add_argument(
+        '--enter-first',
+        action='store_true',
+        help='Enter world from character selection before syncing action bar',
+    )
+    p_sab.add_argument(
+        '--timeout',
+        type=float,
+        default=45.0,
+        help='Overall execution timeout in seconds (default: 45.0)',
+    )
+    p_sab.set_defaults(func=cmd_sync_action_bar)
 
     p_field = sub.add_parser('field-session', help='Run a versioned field route')
     p_field.add_argument('--profile', required=True, choices=FIELD_PROFILES)

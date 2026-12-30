@@ -640,6 +640,84 @@ class TestTownRegistry(unittest.TestCase):
             )
             self.assertEqual(fb, ((0.2, 0.3),))
 
+    def test_theramore_mailbox_profile_hub_wiring_and_hr038_3d_route(self):
+        import json
+        import math
+        from wowclient.cli import build_parser
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW, world_to_zone_norm
+        from wowclient.nav3d import Detour3DNavigator, validate_execution_path
+        from wowclient.town import (
+            THERAMORE_FM_TO_MAILBOX,
+            THERAMORE_MAILBOX_TO_ROAD,
+            THERAMORE_TOWN_ROUTE_ASSETS,
+            get_mailbox_profile,
+            list_mailbox_profiles,
+            load_town_library_route_norm,
+            load_town_library_route_world,
+        )
+        from wowclient.town_service import build_town_visit_plan
+
+        # 1. MailboxSpec registered in MAILBOX_PROFILES & TOWN_HUBS['theramore']
+        self.assertIn('theramore', MAILBOX_PROFILES)
+        self.assertIn('theramore', list_mailbox_profiles())
+        mb = get_mailbox_profile('theramore')
+        self.assertEqual(mb.world_xy, (-3618.42, -4437.94))
+        self.assertEqual(mb.stand_world_xy, (-3616.0, -4437.5))
+        self.assertEqual(mb.zone_hash, HASH_ZONE_DUSTWALLOW)
+        dist_yd = math.hypot(mb.stand_world_xy[0] - mb.world_xy[0], mb.stand_world_xy[1] - mb.world_xy[1])
+        self.assertLessEqual(dist_yd, 4.0)
+        self.assertGreaterEqual(dist_yd, 1.5)
+
+        hub = get_town_hub('theramore')
+        self.assertEqual(hub.mailbox_key, 'theramore')
+
+        # Lv40 Theramore town plan includes BOTH train_mage (Horace Alder) and mailbox_loot_equip (theramore)
+        plan = build_town_visit_plan('theramore', needs_train=True, needs_mailbox=True)
+        steps_by_name = {s['step']: s for s in plan['steps']}
+        self.assertIn('train_mage', steps_by_name)
+        self.assertIn('mailbox_loot_equip', steps_by_name)
+        self.assertEqual(steps_by_name['mailbox_loot_equip']['mailbox_key'], 'theramore')
+
+        # CLI accepts `--mailbox theramore`
+        parser = build_parser()
+        a_mb = parser.parse_args(['mail-equip', '--mailbox', 'theramore'])
+        self.assertEqual(a_mb.mailbox, 'theramore')
+
+        # 2. HR-038 route JSON asset, metadata, and 3D geometry
+        self.assertEqual(THERAMORE_TOWN_ROUTE_ASSETS.get('mailbox'), 'theramore_mailbox_v1.json')
+        route_path = Path(__file__).resolve().parent / 'wowclient' / 'routes' / 'theramore_mailbox_v1.json'
+        self.assertTrue(route_path.is_file())
+        doc = json.loads(route_path.read_text(encoding='utf-8'))
+        self.assertEqual(doc['name'], 'theramore_mailbox_v1')
+        self.assertEqual(doc['map_id'], 1)
+        self.assertEqual(doc['zone'], 'dustwallow')
+        self.assertEqual(doc['zone_hash'], HASH_ZONE_DUSTWALLOW)
+        self.assertIs(doc['loop'], False)
+        self.assertEqual(doc['route_library_map'], 'dustwallow')
+        self.assertEqual(doc['route_library_name'], '塞拉摩_旅店门口邮箱_3D')
+        self.assertEqual(tuple(doc['mailbox_world_xy']), mb.world_xy)
+        self.assertEqual(tuple(doc['stand_world_xy']), mb.stand_world_xy)
+
+        wps = load_town_library_route_world('theramore_mailbox_v1.json')
+        out_wps = load_town_library_route_world('theramore_mailbox_v1.json', field='walk_out_world')
+        self.assertEqual(wps[-1][:2], mb.stand_world_xy)
+        self.assertEqual(out_wps[0][:2], mb.stand_world_xy)
+        self.assertEqual(THERAMORE_FM_TO_MAILBOX, load_town_library_route_norm('theramore_mailbox_v1.json'))
+        self.assertEqual(
+            THERAMORE_MAILBOX_TO_ROAD,
+            load_town_library_route_norm('theramore_mailbox_v1.json', field='walk_out_world'),
+        )
+        stand_norm = tuple(round(v, 5) for v in world_to_zone_norm(mb.stand_world_xy[0], mb.stand_world_xy[1], HASH_ZONE_DUSTWALLOW))
+        self.assertEqual(THERAMORE_FM_TO_MAILBOX[-1], stand_norm)
+
+        nav = Detour3DNavigator()
+        val_in = validate_execution_path(wps, 1, nav.exclusions, 44.0)
+        val_out = validate_execution_path(out_wps, 1, nav.exclusions, 44.0)
+        self.assertTrue(val_in['ok'], val_in)
+        self.assertEqual(val_in['exclusion_hits'], 0)
+        self.assertTrue(val_out['ok'], val_out)
+        self.assertEqual(val_out['exclusion_hits'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

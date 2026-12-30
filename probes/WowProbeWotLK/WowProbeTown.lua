@@ -226,6 +226,17 @@ local function build_bag_bar_payload()
   return p
 end
 
+-- Mana Gems & Conjured Water/Food (sell_val == 0, qual == 1): emit in KIND_BAG_PAGE
+-- so zero-chat action-bar alignment can locate them in bags 0..4 (still hard-protected
+-- from vendor selling by sell_val == 0, ITEM_CONJURED bound flag, and Python whitelist).
+local ACTION_BAR_CONSUMABLE_IDS = {
+  [5514] = true, [5513] = true, [8007] = true, [8008] = true, [22044] = true, [33312] = true,
+  [5350] = true, [2288] = true, [2136] = true, [3772] = true, [8077] = true, [8078] = true,
+  [8079] = true, [30703] = true, [22018] = true, [34062] = true, [43518] = true, [43523] = true,
+  [5349] = true, [1113] = true, [1114] = true, [1487] = true, [8075] = true, [8076] = true,
+  [22895] = true, [22019] = true,
+}
+
 local function build_bag_pages(bag)
   local pages = {}
   local f = open_bag_frame_index(bag)
@@ -245,7 +256,10 @@ local function build_bag_pages(bag)
       if link then
         local _, cnt, locked, _, readable = GetContainerItemInfo(bag, s)
         local _, _, qual, _, _, item_type, _, _, _, _, sell_val = GetItemInfo(link)
-        local pack_item = (qual ~= nil and qual <= 3 and (sell_val or 0) > 0) or (qual == 0)
+        local item_id = tonumber(link:match("item:(%d+)")) or 0
+        local pack_item = (qual ~= nil and qual <= 3 and (sell_val or 0) > 0)
+          or (qual == 0)
+          or (item_id > 0 and ACTION_BAR_CONSUMABLE_IDS[item_id])
         local fl = nil
         if pack_item then
           local item_idx = n + 1 - s
@@ -253,7 +267,6 @@ local function build_bag_pages(bag)
           if f > 0 then
             rx, ry = raw_center(_G["ContainerFrame" .. f .. "Item" .. item_idx])
           end
-          local item_id = tonumber(link:match("item:(%d+)")) or 0
           if fl == nil then
             fl = item_flags(bag, s, item_type, locked, readable)
           end
@@ -264,7 +277,7 @@ local function build_bag_pages(bag)
           push_int(p, item_id, 4)
           push_int(p, cnt or 1, 1)
           push_int(p, sell_val or 0, 4)
-          push_int(p, qual, 1)
+          push_int(p, qual or 1, 1)
           push_int(p, fl, 1)
           k = k + 1
           if k > 2 and s < n then

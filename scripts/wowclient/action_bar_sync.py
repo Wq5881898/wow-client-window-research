@@ -20,7 +20,12 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Iterable
 
-from .constants import DEFAULT_ACTION_BAR_PROFILE_PATH
+from .constants import (
+    DEFAULT_ACTION_BAR_PROFILE_PATH,
+    VK_ESCAPE,
+    load_live_action_bar_config,
+    parse_key_spec,
+)
 from .consumable_sync import (
     CONJURED_FOOD_RANKS,
     CONJURED_WATER_RANKS,
@@ -36,6 +41,7 @@ from .spellbook import (
     CONJURED_FOOD_ITEM_IDS,
     CONJURED_WATER_ITEM_IDS,
     action_bar_slot_target,
+    bind_spells_to_bar,
 )
 
 
@@ -1238,6 +1244,153 @@ def audit_observed_action_slots(
     }
 
 
+# Combat-critical action bar slots that `sync-action-bar` must NEVER overwrite,
+# even when `allow_overwrite_non_empty=True` (matches `action_bar_profile.json`).
+PROTECTED_COMBAT_SLOTS: frozenset[int] = frozenset((
+    1,   # Fireball
+    3,   # Frostbolt
+    4,   # Icy Veins
+    7,   # Frost Nova
+    8,   # Fire Blast
+    11,  # Blink ('-')
+    12,  # Cone of Cold ('=')
+    49,  # Wand Shoot ('Shift+1')
+    61,  # Evocation ('F1')
+    63,  # Arcane Intellect ('F3')
+    66,  # Mana Shield ('F6')
+    69,  # Counterspell ('F9')
+))
+
+# Combat-critical spells that must NEVER be overwritten if unexpectedly found in a slot,
+# even when `allow_overwrite_non_empty=True`.
+PROTECTED_COMBAT_SPELL_IDS: frozenset[int] = frozenset((
+    # Frostbolt (all ranks)
+    116, 205, 837, 7322, 8406, 8407, 8408, 10179, 10180, 10181, 25304, 27071, 27072, 38697, 42841, 42842,
+    # Fireball (all ranks)
+    133, 143, 145, 3140, 8400, 8401, 8402, 10148, 10149, 10150, 10151, 25306, 27070, 38692, 42832, 42833,
+    # Frost Nova (all ranks)
+    122, 865, 6131, 10230, 27088, 42917,
+    # Fire Blast (all ranks)
+    2136, 2137, 2138, 8412, 8413, 10197, 10199, 27078, 27079, 42872, 42873,
+    # Cone of Cold (all ranks)
+    120, 8492, 10159, 10160, 10161, 27087, 42930, 42931,
+    # Mana Shield (all ranks)
+    1463, 8494, 8495, 10191, 10192, 10193, 27131, 43020,
+    # Blink, Icy Veins, Evocation, Counterspell, Ice Block, Cold Snap, Shoot, Attack
+    1953, 12472, 12051, 2139, 45438, 11958, 5019, 6603,
+))
+
+# Known benign Mage utility / conjuration / armor spells safe to replace ONLY when
+# the caller explicitly sets `allow_overwrite_non_empty=True` (e.g. Asf's slot 6
+# holding Conjure Water 6127, or slot 2 holding Arcane Explosion 1449).
+SAFE_OVERWRITABLE_SPELL_IDS: frozenset[int] = frozenset((
+    # Conjure Water (all ranks) & Conjure Food (all ranks) & Conjure Refreshment
+    *(s for s, _, _ in CONJURED_WATER_RANKS),
+    *(s for s, _, _ in CONJURED_FOOD_RANKS),
+    42955, 42956,
+    # Conjure Mana Gem (all ranks)
+    *CONJURE_MANA_GEM_SPELL_IDS,
+    # Armor / Barrier / Arcane Explosion / Intellect / Utility
+    *FROST_ARMOR_SPELL_IDS,
+    *ICE_ARMOR_SPELL_IDS,
+    *MAGE_ARMOR_SPELL_IDS,
+    *ICE_BARRIER_SPELL_IDS,
+    1449, 8437, 8438, 8439, 10201, 10202, 27080, 27082, 42920, 42921,  # Arcane Explosion
+    1459, 1460, 1461, 10156, 10157, 27126, 42995,  # Arcane Intellect
+    604, 8450, 8451, 10173, 10174, 33944, 43015,   # Dampen Magic
+    1008, 8455, 10169, 10170, 27130, 33946, 43017, # Amplify Magic
+    130, 475, 543, 6143,                           # Slow Fall, Remove Curse, Fire/Frost Ward
+))
+
+# Known safe consumable / mana gem item IDs allowed to be replaced on managed slots.
+SAFE_OVERWRITABLE_ITEM_IDS: frozenset[int] = (
+    MANA_GEM_ITEM_IDS | ALL_WATER_ITEM_IDS | ALL_FOOD_ITEM_IDS
+)
+
+
+def _parse_float_safe(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def check_action_bar_alignment_safety(state: dict[str, Any] | None) -> str | None:
+    """Return a non-None blocking reason if `state` is unsafe for action-bar alignment.
+
+    Enforces strict pre-flight safety: not dead, not in combat, not moving,
+    cursor empty, no popup/game-menu/chat open.
+    """
+    st = state if isinstance(state, dict) else {}
+    if st.get('dead'):
+        return 'player_dead'
+    if st.get('combat'):
+        return 'in_combat'
+    if st.get('cursor_busy'):
+        return 'cursor_busy'
+    if _parse_float_safe(st.get('speed'), 0.0) > 0.0:
+        return 'player_moving'
+    if (
+        st.get('popup_shown')
+        or st.get('static_popup_shown')
+        or _parse_int_safe(st.get('corpse_popup_state'), 0) > 0
+    ):
+        return 'popup_open'
+    if st.get('game_menu'):
+        return 'game_menu_open'
+    if st.get('chat_open'):
+        return 'chat_open'
+    return None
+
+
+def check_slot_overwrite_safety(
+    slot: int,
+    observed: Any,
+    *,
+    allow_overwrite_non_empty: bool = False,
+    safe_auto_apply: bool = False,
+) -> tuple[bool, str]:
+    """Decide whether `slot` holding `observed` may be overwritten.
+
+    Rules:
+      1. Slots in `PROTECTED_COMBAT_SLOTS` are NEVER overwritten.
+      2. Empty slots and same-family rank upgrades (`safe_auto_apply=True`) are always allowed.
+      3. Macros/other (`ACTION_KIND_OTHER`), combat-critical spells (`PROTECTED_COMBAT_SPELL_IDS`),
+         and unknown/protected items (e.g. Hearthstone, potions, quest items) are NEVER overwritten,
+         even when `allow_overwrite_non_empty=True`.
+      4. Known benign misplaced Mage utility spells (e.g. `Conjure Water 6127` in slot 6,
+         `Arcane Explosion 1449` in slot 2) or known conjured items are skipped by default
+         (`allow_overwrite_non_empty=False`) and safely overwritten when
+         `allow_overwrite_non_empty=True`.
+    """
+    slot_int = int(slot)
+    if slot_int in PROTECTED_COMBAT_SLOTS:
+        return (False, 'protected_combat_slot')
+
+    obs_kind, obs_id = normalize_slot_observation(observed)
+    if obs_kind == ACTION_KIND_EMPTY or safe_auto_apply:
+        return (True, 'safe_auto_apply')
+
+    if obs_kind == ACTION_KIND_OTHER:
+        return (False, 'forbidden_macro_or_other')
+    if obs_kind == ACTION_KIND_SPELL:
+        if obs_id in PROTECTED_COMBAT_SPELL_IDS:
+            return (False, 'forbidden_combat_spell')
+        if obs_id not in SAFE_OVERWRITABLE_SPELL_IDS:
+            return (False, 'forbidden_unknown_spell')
+    elif obs_kind == ACTION_KIND_ITEM:
+        if obs_id not in SAFE_OVERWRITABLE_ITEM_IDS:
+            return (False, 'forbidden_unknown_or_protected_item')
+    else:
+        return (False, 'forbidden_unknown_action')
+
+    if not allow_overwrite_non_empty:
+        return (False, 'requires_overwrite_confirm')
+    return (True, 'allowed_non_empty_overwrite')
+
+
 def plan_action_bar_alignment(
     audit_or_mismatches: dict[str, Any] | Iterable[dict[str, Any]],
     *,
@@ -1262,15 +1415,7 @@ def plan_action_bar_alignment(
         raw_mismatches = list(audit_or_mismatches or ())
 
     st = state if isinstance(state, dict) else {}
-    blocked_reason: str | None = None
-    if st.get('dead'):
-        blocked_reason = 'player_dead'
-    elif st.get('combat'):
-        blocked_reason = 'in_combat'
-    elif st.get('cursor_busy'):
-        blocked_reason = 'cursor_busy'
-    elif _parse_int_safe(st.get('speed'), 0) > 0:
-        blocked_reason = 'player_moving'
+    blocked_reason = check_action_bar_alignment_safety(st)
 
     # Optional WowProbeTown lookup tables
     sb_by_spell_id: dict[int, dict[str, Any]] = {}
@@ -1301,8 +1446,16 @@ def plan_action_bar_alignment(
         if slot not in verify_slots:
             verify_slots.append(slot)
         dst_frame, dst_hash, dst_screen_xy = action_bar_slot_target(slot)
+        obs_pair = (m.get('observed_kind', 0), m.get('observed_id', 0))
         safe_auto = bool(m.get('safe_auto_apply', False))
-        requires_overwrite_confirm = (not safe_auto) and (not allow_overwrite_non_empty)
+        can_overwrite, overwrite_reason = check_slot_overwrite_safety(
+            slot,
+            obs_pair,
+            allow_overwrite_non_empty=allow_overwrite_non_empty,
+            safe_auto_apply=safe_auto,
+        )
+        overwrite_forbidden = overwrite_reason.startswith('forbidden_') or overwrite_reason == 'protected_combat_slot'
+        requires_overwrite_confirm = not can_overwrite
         if requires_overwrite_confirm and slot not in manual_review_slots:
             manual_review_slots.append(slot)
 
@@ -1335,9 +1488,11 @@ def plan_action_bar_alignment(
                     if sb_match and sb_match.get('spell_button') is not None
                     else None
                 ),
-                'observed': (m.get('observed_kind', 0), m.get('observed_id', 0)),
-                'safe_auto_apply': safe_auto or allow_overwrite_non_empty,
+                'observed': obs_pair,
+                'safe_auto_apply': can_overwrite,
                 'requires_overwrite_confirm': requires_overwrite_confirm,
+                'overwrite_policy_reason': overwrite_reason,
+                'overwrite_forbidden': overwrite_forbidden,
                 'verify_v22_observable': slot in V22_PROBE_SLOTS_SET,
             }
             steps.append(step)
@@ -1383,9 +1538,11 @@ def plan_action_bar_alignment(
                     if bag_match and 'bag' in bag_match and 'slot' in bag_match
                     else None
                 ),
-                'observed': (m.get('observed_kind', 0), m.get('observed_id', 0)),
-                'safe_auto_apply': safe_auto or allow_overwrite_non_empty,
+                'observed': obs_pair,
+                'safe_auto_apply': can_overwrite,
                 'requires_overwrite_confirm': requires_overwrite_confirm,
+                'overwrite_policy_reason': overwrite_reason,
+                'overwrite_forbidden': overwrite_forbidden,
                 'verify_v22_observable': slot in V22_PROBE_SLOTS_SET,
             })
 
@@ -1403,6 +1560,7 @@ def plan_action_bar_alignment(
             'not combat',
             'speed == 0',
             'not cursor_busy',
+            'no popup',
             'v22_readback_verify',
         ),
     }
@@ -1511,6 +1669,965 @@ def collect_live_action_slot_snapshot(
     }
 
 
+def _runtime_clock(runtime: Any) -> Callable[[], float]:
+    fn = getattr(runtime, 'clock', None)
+    return fn if callable(fn) else time.monotonic
+
+
+def _runtime_sleep(runtime: Any) -> Callable[[float], Any]:
+    fn = getattr(runtime, 'sleep', None)
+    return fn if callable(fn) else time.sleep
+
+
+def _runtime_running(runtime: Any) -> bool:
+    return bool(getattr(runtime, 'running', True))
+
+
+def _read_runtime_state(runtime: Any, *, timeout_s: float = 2.5) -> dict[str, Any]:
+    """Read a fresh telemetry state from `runtime`, retrying transient FrameGuard waits."""
+    clock = _runtime_clock(runtime)
+    sleep = _runtime_sleep(runtime)
+    deadline = float(clock()) + max(0.0, float(timeout_s))
+
+    def _call_read() -> dict[str, Any]:
+        try:
+            st = runtime.read(allow_ui_open=True)
+        except TypeError:
+            st = runtime.read()
+        return st if isinstance(st, dict) else {}
+
+    while _runtime_running(runtime) and float(clock()) < deadline:
+        try:
+            return _call_read()
+        except RuntimeError as exc:
+            if str(exc) == 'waiting for advancing game frames':
+                sleep(0.04)
+                continue
+            raise
+    return _call_read()
+
+
+def _resolve_conjure_vk(step: dict[str, Any], action_bar: Any) -> Any:
+    """Resolve the virtual-key/chord for a `conjure_item_via_hotkey` step."""
+    conjure_slot = _parse_int_safe(step.get('conjure_slot'), 0)
+    for_slot = _parse_int_safe(step.get('for_slot'), 0)
+    if action_bar is not None:
+        if conjure_slot == 67 or for_slot == 6:
+            vk = getattr(action_bar, 'conjure_mana_gem_key', None)
+            if vk is not None:
+                return vk
+        elif conjure_slot == 64 or for_slot == DEFAULT_WATER_SLOT:
+            vk = getattr(action_bar, 'conjure_water_key', None)
+            if vk is not None:
+                return vk
+        elif conjure_slot == 65 or for_slot == DEFAULT_FOOD_SLOT:
+            vk = getattr(action_bar, 'conjure_food_key', None)
+            if vk is not None:
+                return vk
+    raw_key = step.get('conjure_key')
+    if raw_key:
+        try:
+            return parse_key_spec(str(raw_key))
+        except Exception:
+            return None
+    return None
+
+
+def _item_in_stock_from_state(state: dict[str, Any], item_id: int) -> bool:
+    """Check Protocol v22 / live telemetry to see whether `item_id` is in bags."""
+    if not isinstance(state, dict) or item_id <= 0:
+        return False
+    if item_id in MANA_GEM_ITEM_IDS:
+        gem_stock_mask = _parse_int_safe(state.get('gem_stock_mask'), 0)
+        if item_id in MANA_GEM_ITEM_ORDER and gem_stock_mask > 0:
+            idx = MANA_GEM_ITEM_ORDER.index(item_id)
+            if (gem_stock_mask & (1 << idx)) != 0:
+                return True
+        if gem_stock_mask == 0 and state.get('has_mana_gem'):
+            return True
+        return False
+    if item_id in ALL_WATER_ITEM_IDS:
+        if _parse_int_safe(state.get('highest_water_count'), 0) > 0:
+            return True
+        if state.get('consumable_sync_telemetry') is not True and state.get('has_water'):
+            return True
+        return False
+    if item_id in ALL_FOOD_ITEM_IDS:
+        if _parse_int_safe(state.get('highest_food_count'), 0) > 0:
+            return True
+        if state.get('consumable_sync_telemetry') is not True and state.get('has_food'):
+            return True
+        return False
+    return False
+
+
+def _execute_conjure_step(
+    runtime: Any,
+    step: dict[str, Any],
+    action_bar: Any,
+    *,
+    deadline: float,
+) -> dict[str, Any]:
+    """Tap a conjure hotkey (`F7`/`F4`/`F5`) and wait for cast completion + stock arrival."""
+    clock = _runtime_clock(runtime)
+    sleep = _runtime_sleep(runtime)
+    cur = _read_runtime_state(runtime)
+    blocked = check_action_bar_alignment_safety(cur)
+    if blocked is not None:
+        return {
+            'ok': False,
+            'action': 'conjure_item_via_hotkey',
+            'for_slot': step.get('for_slot'),
+            'conjure_key': step.get('conjure_key'),
+            'expected_item_id': step.get('expected_item_id'),
+            'reason': f'blocked_{blocked}',
+        }
+
+    vk = _resolve_conjure_vk(step, action_bar)
+    if vk is None:
+        return {
+            'ok': False,
+            'action': 'conjure_item_via_hotkey',
+            'for_slot': step.get('for_slot'),
+            'conjure_key': step.get('conjure_key'),
+            'expected_item_id': step.get('expected_item_id'),
+            'reason': 'conjure_key_missing',
+        }
+
+    expected_item_id = _parse_int_safe(step.get('expected_item_id'), 0)
+    runtime.tap_key(vk)
+
+    cast_deadline = min(float(deadline), float(clock()) + 9.0)
+    saw_casting = False
+    cast_finished_at: float | None = None
+    last_state = cur
+    while _runtime_running(runtime) and float(clock()) < cast_deadline:
+        sleep(0.12)
+        st = _read_runtime_state(runtime)
+        last_state = st
+        if st.get('dead') or st.get('combat'):
+            return {
+                'ok': False,
+                'action': 'conjure_item_via_hotkey',
+                'for_slot': step.get('for_slot'),
+                'conjure_key': step.get('conjure_key'),
+                'expected_item_id': expected_item_id,
+                'reason': 'conjure_interrupted',
+            }
+        casting = bool(st.get('casting'))
+        if casting:
+            saw_casting = True
+            cast_finished_at = None
+            continue
+        if _item_in_stock_from_state(st, expected_item_id):
+            return {
+                'ok': True,
+                'action': 'conjure_item_via_hotkey',
+                'for_slot': step.get('for_slot'),
+                'conjure_key': step.get('conjure_key'),
+                'expected_item_id': expected_item_id,
+                'reason': 'conjured',
+            }
+        if saw_casting:
+            now_t = float(clock())
+            if cast_finished_at is None:
+                cast_finished_at = now_t
+            elif now_t - cast_finished_at >= 0.45:
+                break
+
+    in_stock = _item_in_stock_from_state(last_state, expected_item_id)
+    return {
+        'ok': bool(in_stock),
+        'action': 'conjure_item_via_hotkey',
+        'for_slot': step.get('for_slot'),
+        'conjure_key': step.get('conjure_key'),
+        'expected_item_id': expected_item_id,
+        'reason': 'conjured' if in_stock else 'conjure_item_not_in_stock',
+    }
+
+
+def _clear_displaced_cursor_zero_chat(runtime: Any, *, deadline: float) -> dict[str, Any]:
+    """Safely drop a displaced spell/action-bar reference off the cursor without chat typing."""
+    from .cursor import aim_and_click, screen_to_raw_ui
+
+    clock = _runtime_clock(runtime)
+    sleep = _runtime_sleep(runtime)
+    st = _read_runtime_state(runtime)
+    if not st.get('cursor_busy'):
+        return {'ok': True, 'cleared': False, 'reason': 'cursor_already_clear'}
+
+    if not hasattr(runtime, 'move_mouse_rel') or not hasattr(runtime, 'click_mouse'):
+        return {'ok': False, 'cleared': False, 'reason': 'cursor_clear_io_unavailable'}
+
+    rem = max(0.8, min(3.0, float(deadline) - float(clock())))
+
+    def _active() -> bool:
+        can_send = getattr(runtime, 'can_send_input', None)
+        return _runtime_running(runtime) and (can_send(require_fresh=False) if callable(can_send) else True)
+
+    def _move_rel(dx: int, dy: int) -> Any:
+        try:
+            return runtime.move_mouse_rel(dx, dy, require_fresh=False)
+        except TypeError:
+            return runtime.move_mouse_rel(dx, dy)
+
+    res = aim_and_click(
+        screen_to_raw_ui(960, 380),
+        read=lambda: _read_runtime_state(runtime),
+        move_rel=_move_rel,
+        click=lambda: runtime.click_mouse('left'),
+        active=_active,
+        focus_check=lambda s: (
+            _parse_int_safe(s.get('mouse_focus_hash'), 0) == 0
+            and not s.get('combat')
+            and not s.get('dead')
+        ),
+        tolerance=24.0,
+        budget=rem,
+        strip_nudge=_move_rel,
+        clock=clock,
+        sleep=sleep,
+    )
+    sleep(0.12)
+    after = _read_runtime_state(runtime)
+    # Never confirm any popup if an unexpected dialog ever appeared.
+    if after.get('popup_shown') or after.get('static_popup_shown'):
+        try:
+            runtime.tap_key(VK_ESCAPE, require_fresh=False)
+        except TypeError:
+            runtime.tap_key(VK_ESCAPE)
+        except Exception:
+            pass
+        return {'ok': False, 'cleared': False, 'reason': 'unexpected_popup_escaped'}
+    return {
+        'ok': not bool(after.get('cursor_busy')),
+        'cleared': bool(res.ok and not after.get('cursor_busy')),
+        'reason': 'cursor_cleared' if not after.get('cursor_busy') else 'cursor_still_busy',
+    }
+
+
+def _discover_bag_item_zero_chat(
+    runtime: Any,
+    item_id: int,
+    *,
+    deadline: float,
+) -> dict[str, Any] | None:
+    """Locate `item_id` across bags 0..4 using zero-chat `WowProbeTown` bag pages.
+
+    Opens the Backpack / target bag via `_make_zero_chat_bag_toggler` so the item's
+    live `ContainerFrame{f}Item{idx}` raw UI coordinates are populated, and attaches
+    a `_cleanup()` callable to close opened bags cleanly after dragging.
+    """
+    from .town import (
+        RO_STRIP_KIND_BAG_BAR,
+        RO_STRIP_KIND_BAG_PAGE,
+        RO_STRIP_KIND_MERCHANT_STATUS,
+        ReadOnlyLuaMerchantScanner,
+        _make_zero_chat_bag_toggler,
+    )
+
+    clock = _runtime_clock(runtime)
+    sleep = _runtime_sleep(runtime)
+    rem = max(1.0, float(deadline) - float(clock()))
+
+    scanner = ReadOnlyLuaMerchantScanner(
+        runtime,
+        scanner_mode='builtin_addon',
+        builtin_detect_timeout=min(2.5, rem),
+        builtin_accept_kinds=(
+            RO_STRIP_KIND_MERCHANT_STATUS,
+            RO_STRIP_KIND_BAG_BAR,
+            RO_STRIP_KIND_BAG_PAGE,
+        ),
+    )
+    toggle_bag = _make_zero_chat_bag_toggler(
+        runtime,
+        scanner,
+        deadline_fn=lambda: deadline,
+    )
+    opened_bags: list[int] = []
+
+    def _cleanup() -> None:
+        for b in reversed(opened_bags):
+            try:
+                toggle_bag(b)
+                sleep(0.18)
+            except Exception:
+                pass
+        try:
+            scanner.teardown()
+        except Exception:
+            pass
+
+    try:
+        setup = scanner.setup()
+        if not setup.get('ok'):
+            # WowProbeTown emits bag pages while any bag is open; open Backpack (bag 0) zero-chat.
+            toggle_bag(0)
+            opened_bags.append(0)
+            sleep(0.28)
+            setup = scanner.setup()
+            if not setup.get('ok'):
+                _cleanup()
+                return None
+
+        status = scanner.read_status()
+        bag_slots = status.get('bag_slots') or [16, 0, 0, 0, 0]
+        open_mask = int(status.get('open_bags_mask', 0) or 0)
+        found: dict[str, Any] | None = None
+
+        for bag_idx in range(5):
+            if bag_idx >= len(bag_slots) or int(bag_slots[bag_idx] or 0) <= 0:
+                continue
+            if float(clock()) >= float(deadline):
+                break
+            bag_data = scanner.scan_bag(bag_idx)
+            for it in (bag_data.get('items') or ()):
+                if _parse_int_safe(it.get('item_id'), 0) == int(item_id):
+                    found = dict(it)
+                    break
+            if found is not None:
+                break
+
+        if found is None:
+            _cleanup()
+            return None
+
+        target_bag = int(found['bag'])
+        rx = _parse_int_safe(found.get('raw_x'), 0)
+        ry = _parse_int_safe(found.get('raw_y'), 0)
+        if (rx <= 0 and ry <= 0) or not (open_mask & (1 << target_bag)):
+            toggle_bag(target_bag)
+            if target_bag not in opened_bags:
+                opened_bags.append(target_bag)
+            sleep(0.28)
+            refreshed = scanner.scan_bag(target_bag)
+            for it in (refreshed.get('items') or ()):
+                if _parse_int_safe(it.get('item_id'), 0) == int(item_id):
+                    found = dict(it)
+                    break
+
+        rx = _parse_int_safe(found.get('raw_x'), 0)
+        ry = _parse_int_safe(found.get('raw_y'), 0)
+        if rx <= 0 and ry <= 0:
+            _cleanup()
+            return None
+
+        return {
+            'bag': int(found['bag']),
+            'slot': int(found['slot']),
+            'frame_idx': _parse_int_safe(found.get('frame_idx'), 0),
+            'item_idx': _parse_int_safe(found.get('item_idx'), 0),
+            'raw_xy': (rx, ry),
+            '_cleanup': _cleanup,
+        }
+    except Exception:
+        _cleanup()
+        return None
+
+
+def _drag_bag_item_to_slot_zero_chat(
+    runtime: Any,
+    step: dict[str, Any],
+    bag_loc: dict[str, Any],
+    *,
+    deadline: float,
+) -> dict[str, Any]:
+    """Drag a discovered bag item onto `step['dst_frame']` via closed-loop `drag_ui_to_ui`."""
+    from client_live_state import name_hash
+    from .cursor import drag_ui_to_ui, raw_cursor_near_point, screen_to_raw_ui
+
+    clock = _runtime_clock(runtime)
+    sleep = _runtime_sleep(runtime)
+    raw_xy = bag_loc.get('raw_xy')
+    if not raw_xy or len(raw_xy) < 2 or (float(raw_xy[0]) <= 0.0 and float(raw_xy[1]) <= 0.0):
+        return {
+            'ok': False,
+            'action': 'bind_bag_item_via_drag',
+            'slot': step.get('slot'),
+            'item_id': step.get('item_id'),
+            'reason': 'invalid_bag_raw_xy',
+        }
+
+    src_raw_xy = (float(raw_xy[0]), float(raw_xy[1]))
+    dst_screen_xy = step.get('dst_screen_xy')
+    dst_raw_xy = screen_to_raw_ui(*dst_screen_xy)
+    dst_hash = int(step['dst_hash'])
+    frame_idx = _parse_int_safe(bag_loc.get('frame_idx'), 0)
+    item_idx = _parse_int_safe(bag_loc.get('item_idx'), 0)
+    src_hash = (
+        name_hash(f'ContainerFrame{frame_idx}Item{item_idx}')
+        if frame_idx > 0 and item_idx > 0
+        else None
+    )
+    near_src = raw_cursor_near_point(src_raw_xy, 8.0)
+
+    def _start_focus(s: dict[str, Any]) -> bool:
+        if s.get('combat') or s.get('dead'):
+            return False
+        if src_hash is not None and s.get('mouse_focus_hash') == src_hash:
+            return True
+        return bool(near_src(s))
+
+    def _end_focus(s: dict[str, Any]) -> bool:
+        return bool(
+            s.get('mouse_focus_hash') == dst_hash
+            and not s.get('combat')
+            and not s.get('dead')
+        )
+
+    def _active() -> bool:
+        can_send = getattr(runtime, 'can_send_input', None)
+        return _runtime_running(runtime) and (can_send(require_fresh=False) if callable(can_send) else True)
+
+    def _move_rel(dx: int, dy: int) -> Any:
+        try:
+            return runtime.move_mouse_rel(dx, dy, require_fresh=False)
+        except TypeError:
+            return runtime.move_mouse_rel(dx, dy)
+
+    rem = max(1.0, min(8.0, float(deadline) - float(clock())))
+    drag_res = drag_ui_to_ui(
+        src_raw_xy,
+        dst_raw_xy,
+        read=lambda: _read_runtime_state(runtime),
+        move_rel=_move_rel,
+        mouse_button=runtime.input_backend.mouse_button,
+        active=_active,
+        start_focus_check=_start_focus,
+        end_focus_check=_end_focus,
+        tolerance=12.0,
+        budget=rem,
+        strip_nudge=_move_rel,
+        clock=clock,
+        sleep=sleep,
+    )
+    cursor_cleanup = None
+    if drag_res.ok:
+        sleep(0.12)
+        cursor_cleanup = _clear_displaced_cursor_zero_chat(runtime, deadline=deadline)
+    return {
+        'ok': bool(drag_res.ok),
+        'action': 'bind_bag_item_via_drag',
+        'slot': step.get('slot'),
+        'key': step.get('key'),
+        'dst_frame': step.get('dst_frame'),
+        'item_id': step.get('item_id'),
+        'bag': bag_loc.get('bag'),
+        'bag_slot': bag_loc.get('slot'),
+        'reason': drag_res.reason,
+        'steps': drag_res.steps,
+        'cursor_cleanup': cursor_cleanup,
+    }
+
+
+def execute_action_bar_alignment(
+    runtime: Any,
+    *,
+    target_slots: Iterable[int] | None = None,
+    allow_overwrite_non_empty: bool = False,
+    dry_run: bool = False,
+    action_bar: Any = None,
+    timeout_s: float = 45.0,
+    spellbook_entries: Iterable[dict[str, Any]] | None = None,
+    bag_items: Iterable[dict[str, Any]] | None = None,
+    bind_spells_fn: Callable[..., dict[str, Any]] | None = None,
+    drag_bag_item_fn: Callable[..., dict[str, Any]] | None = None,
+    discover_bag_item_fn: Callable[..., dict[str, Any] | None] | None = None,
+    discover_spellbook_fn: Callable[..., list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Standard zero-typing Action Bar alignment executor (HR-004 / HR-029).
+
+    Strictly compatible with `WOWCLIENT_NO_CHAT_TYPING=1` (zero `/run`, zero `/cast`,
+    zero chat typing). Executes in 5 deterministic stages:
+      1. Pre-flight safety gate (`not dead`, `not combat`, `speed == 0`, `not cursor_busy`,
+         `no popup`, `not game_menu`) + Protocol v22 read-only snapshot
+         (`collect_live_action_slot_snapshot`) + audit + alignment plan.
+         Returns immediately when `dry_run=True` or already aligned.
+      2. Spellbook drag steps (`bind_spell_via_spellbook_drag`) FIRST via
+         `spellbook.bind_spells_to_bar`, ensuring slot 67 (`F7` Conjure Mana Gem) is
+         bound before any gem conjure step.
+      3. Hotkey conjure steps (`conjure_item_via_hotkey` for `F7`/`F4`/`F5`), waiting
+         for cast completion and item arrival in bags.
+      4. Bag item drag steps (`bind_bag_item_via_drag`) via zero-chat `WowProbeTown`
+         bag discovery + `drag_ui_to_ui` onto `ActionButton6`/`9`/`10`, honoring
+         `allow_overwrite_non_empty` while hard-refusing combat-critical slots,
+         macros/other, combat spells, and unknown/protected items.
+      5. Post-execution Protocol v22 readback via `collect_live_action_slot_snapshot`
+         + re-audit to verify every modified slot and report `remaining_mismatches`.
+    """
+    clock = _runtime_clock(runtime)
+    sleep = _runtime_sleep(runtime)
+    start_t = float(clock())
+    eff_timeout = max(1.0, float(timeout_s))
+    deadline = start_t + eff_timeout
+    bar = action_bar if action_bar is not None else load_live_action_bar_config()
+
+    if hasattr(runtime, 'phase'):
+        try:
+            runtime.phase('sync_action_bar')
+        except Exception:
+            pass
+
+    # --- Pre-flight safety gate BEFORE touching any UI or snapshot wait ---
+    initial_state = _read_runtime_state(runtime, timeout_s=min(2.5, eff_timeout))
+    initial_block = check_action_bar_alignment_safety(initial_state)
+    if initial_block is not None:
+        return {
+            'ok': False,
+            'result': 'blocked_unsafe_state',
+            'zero_typing': True,
+            'dry_run': bool(dry_run),
+            'allow_overwrite_non_empty': bool(allow_overwrite_non_empty),
+            'blocked_reason': initial_block,
+            'before': {'state': initial_state, 'observed_slots': {}, 'audit': None},
+            'after': {'state': initial_state, 'observed_slots': {}, 'audit': None},
+            'plan': None,
+            'executed_steps': [],
+            'skipped_steps': [],
+            'remaining_mismatches': [],
+            'elapsed_s': round(max(0.0, float(clock()) - start_t), 4),
+        }
+
+    # Resolve target slot scope and guard protected combat slots.
+    all_expectations = load_action_bar_slot_expectations()
+    protected_refused: list[int] = []
+    if target_slots is None:
+        effective_expectations = dict(all_expectations)
+        snapshot_slots = tuple(sorted(effective_expectations.keys()))
+    else:
+        req_slots: list[int] = []
+        for raw_s in target_slots:
+            if isinstance(raw_s, bool):
+                continue
+            s_int = int(raw_s)
+            if 1 <= s_int <= 120:
+                if s_int in PROTECTED_COMBAT_SLOTS:
+                    if s_int not in protected_refused:
+                        protected_refused.append(s_int)
+                elif s_int not in req_slots:
+                    req_slots.append(s_int)
+        effective_expectations = {
+            s: exp for s, exp in all_expectations.items() if s in set(req_slots)
+        }
+        snapshot_slots = tuple(sorted(effective_expectations.keys()))
+
+    # --- Stage 1: Snapshot + Audit + Plan ---
+    read_fn = lambda: _read_runtime_state(runtime, timeout_s=min(2.0, max(0.2, deadline - float(clock()))))
+    before_snap = collect_live_action_slot_snapshot(
+        read_fn,
+        snapshot_slots,
+        timeout_s=min(4.0, max(0.5, deadline - float(clock()))),
+        clock=clock,
+        sleep=sleep,
+    )
+    before_state = before_snap.get('latest_state') or initial_state
+    post_snap_block = check_action_bar_alignment_safety(before_state)
+    if post_snap_block is not None:
+        return {
+            'ok': False,
+            'result': 'blocked_unsafe_state',
+            'zero_typing': True,
+            'dry_run': bool(dry_run),
+            'allow_overwrite_non_empty': bool(allow_overwrite_non_empty),
+            'blocked_reason': post_snap_block,
+            'before': {
+                'state': before_state,
+                'snapshot': before_snap,
+                'observed_slots': dict(before_snap['observed_slots']),
+                'audit': None,
+            },
+            'after': {
+                'state': before_state,
+                'snapshot': before_snap,
+                'observed_slots': dict(before_snap['observed_slots']),
+                'audit': None,
+            },
+            'plan': None,
+            'executed_steps': [],
+            'skipped_steps': [],
+            'remaining_mismatches': [],
+            'elapsed_s': round(max(0.0, float(clock()) - start_t), 4),
+        }
+
+    before_audit = audit_observed_action_slots(
+        before_state,
+        before_snap['observed_slots'],
+        expectations=effective_expectations,
+        action_bar=bar,
+    )
+    plan = plan_action_bar_alignment(
+        before_audit,
+        state=before_state,
+        spellbook_entries=spellbook_entries,
+        bag_items=bag_items,
+        allow_overwrite_non_empty=allow_overwrite_non_empty,
+    )
+    before_bundle = {
+        'state': before_state,
+        'snapshot': before_snap,
+        'observed_slots': dict(before_snap['observed_slots']),
+        'audit': before_audit,
+    }
+
+    if dry_run:
+        return {
+            'ok': True,
+            'result': 'dry_run',
+            'zero_typing': True,
+            'dry_run': True,
+            'allow_overwrite_non_empty': bool(allow_overwrite_non_empty),
+            'blocked_reason': plan.get('blocked_reason'),
+            'target_slots': snapshot_slots,
+            'protected_slots_refused': tuple(sorted(protected_refused)),
+            'before': before_bundle,
+            'after': before_bundle,
+            'plan': plan,
+            'executed_steps': [],
+            'skipped_steps': [],
+            'remaining_mismatches': list(before_audit['mismatches']),
+            'elapsed_s': round(max(0.0, float(clock()) - start_t), 4),
+        }
+
+    if not before_audit['mismatches']:
+        return {
+            'ok': bool(before_snap['complete'] and not protected_refused),
+            'result': 'already_aligned' if before_snap['complete'] else 'snapshot_incomplete',
+            'zero_typing': True,
+            'dry_run': False,
+            'allow_overwrite_non_empty': bool(allow_overwrite_non_empty),
+            'blocked_reason': None,
+            'target_slots': snapshot_slots,
+            'protected_slots_refused': tuple(sorted(protected_refused)),
+            'before': before_bundle,
+            'after': before_bundle,
+            'plan': plan,
+            'executed_steps': [],
+            'skipped_steps': [],
+            'remaining_mismatches': [],
+            'elapsed_s': round(max(0.0, float(clock()) - start_t), 4),
+        }
+
+    # Partition planned steps into the 3 execution stages while enforcing overwrite policy.
+    spell_steps: list[dict[str, Any]] = []
+    conjure_steps: list[dict[str, Any]] = []
+    bag_drag_steps: list[dict[str, Any]] = []
+    skipped_steps: list[dict[str, Any]] = []
+    skipped_bag_slots: set[int] = set()
+
+    for step in plan['steps']:
+        act = step.get('action')
+        if act == 'bind_spell_via_spellbook_drag':
+            can_ow, ow_reason = check_slot_overwrite_safety(
+                int(step['slot']),
+                step.get('observed'),
+                allow_overwrite_non_empty=allow_overwrite_non_empty,
+                safe_auto_apply=(
+                    bool(step.get('safe_auto_apply'))
+                    and not bool(step.get('requires_overwrite_confirm'))
+                    and step.get('overwrite_policy_reason') == 'safe_auto_apply'
+                ),
+            )
+            if not can_ow:
+                skipped_steps.append({
+                    'action': act,
+                    'slot': int(step['slot']),
+                    'key': step.get('key'),
+                    'reason': ow_reason,
+                    'observed': step.get('observed'),
+                })
+                continue
+            spell_steps.append(dict(step))
+        elif act == 'bind_bag_item_via_drag':
+            can_ow, ow_reason = check_slot_overwrite_safety(
+                int(step['slot']),
+                step.get('observed'),
+                allow_overwrite_non_empty=allow_overwrite_non_empty,
+                safe_auto_apply=(
+                    bool(step.get('safe_auto_apply'))
+                    and not bool(step.get('requires_overwrite_confirm'))
+                    and step.get('overwrite_policy_reason') == 'safe_auto_apply'
+                ),
+            )
+            if not can_ow:
+                skipped_bag_slots.add(int(step['slot']))
+                skipped_steps.append({
+                    'action': act,
+                    'slot': int(step['slot']),
+                    'key': step.get('key'),
+                    'reason': ow_reason,
+                    'observed': step.get('observed'),
+                })
+                continue
+            bag_drag_steps.append(dict(step))
+        elif act == 'conjure_item_via_hotkey':
+            conjure_steps.append(dict(step))
+
+    executed_steps: list[dict[str, Any]] = []
+    had_step_error = False
+    bound_spell_slots_ok: set[int] = set()
+    attempted_spell_slots: set[int] = set()
+    modified_slots: set[int] = set()
+
+    # --- Stage 2: Execute ALL `bind_spell_via_spellbook_drag` steps FIRST (slot 67 before conjure) ---
+    if spell_steps:
+        cur_st = _read_runtime_state(runtime)
+        mid_block = check_action_bar_alignment_safety(cur_st)
+        if mid_block is not None:
+            had_step_error = True
+            skipped_steps.append({'action': 'bind_spell_via_spellbook_drag', 'reason': f'blocked_{mid_block}'})
+        else:
+            # Resolve missing spell_button entries via optional discover_spellbook_fn if provided.
+            unresolved = [s for s in spell_steps if s.get('spell_button') is None]
+            if unresolved and discover_spellbook_fn is not None:
+                discovered_sb = discover_spellbook_fn(runtime) or []
+                by_id = {
+                    _parse_int_safe(e.get('spell_id'), 0): e
+                    for e in discovered_sb
+                    if isinstance(e, dict) and e.get('spell_id') is not None
+                }
+                for s in unresolved:
+                    m_sb = by_id.get(_parse_int_safe(s.get('spell_id'), 0))
+                    if m_sb and m_sb.get('spell_button') is not None:
+                        s['spell_button'] = int(m_sb['spell_button'])
+                        if m_sb.get('tab') is not None:
+                            s['spellbook_tab'] = int(m_sb['tab'])
+
+            ready_spell_steps: list[dict[str, Any]] = []
+            for s in spell_steps:
+                attempted_spell_slots.add(int(s['slot']))
+                if s.get('spellbook_tab') is None or s.get('spell_button') is None:
+                    skipped_steps.append({
+                        'action': 'bind_spell_via_spellbook_drag',
+                        'slot': int(s['slot']),
+                        'key': s.get('key'),
+                        'spell_id': s.get('spell_id'),
+                        'reason': 'spellbook_button_unresolved',
+                    })
+                    had_step_error = True
+                else:
+                    ready_spell_steps.append(s)
+
+            if ready_spell_steps:
+                bindings_payload = [
+                    {
+                        'tab': int(s['spellbook_tab']),
+                        'spell_button': int(s['spell_button']),
+                        'slot': int(s['slot']),
+                        'bar': int(s['bar']),
+                        'spell_id': int(s['spell_id']),
+                        'spell_name': str(s.get('spell_name') or ''),
+                    }
+                    for s in ready_spell_steps
+                ]
+                eff_bind_fn = bind_spells_fn if bind_spells_fn is not None else bind_spells_to_bar
+                bind_res = eff_bind_fn(runtime, bindings_payload, action_bar=bar)
+                bind_rows = list(bind_res.get('bindings') or ()) if isinstance(bind_res, dict) else []
+                overall_bound = isinstance(bind_res, dict) and bind_res.get('result') == 'bound'
+                for idx, s in enumerate(ready_spell_steps):
+                    row = bind_rows[idx] if idx < len(bind_rows) else None
+                    step_ok = bool(row.get('ok')) if isinstance(row, dict) else overall_bound
+                    slot_i = int(s['slot'])
+                    executed_steps.append({
+                        'action': 'bind_spell_via_spellbook_drag',
+                        'slot': slot_i,
+                        'key': s.get('key'),
+                        'spell_id': s.get('spell_id'),
+                        'spell_name': s.get('spell_name'),
+                        'dst_frame': s.get('dst_frame'),
+                        'ok': step_ok,
+                        'reason': (row.get('reason') if isinstance(row, dict) else bind_res.get('result')) if isinstance(bind_res, dict) else 'unknown',
+                    })
+                    if step_ok:
+                        bound_spell_slots_ok.add(slot_i)
+                        modified_slots.add(slot_i)
+                    else:
+                        had_step_error = True
+                # If overwriting a non-empty spell slot left the displaced spell on cursor, clear it cleanly.
+                if float(clock()) < deadline:
+                    _clear_displaced_cursor_zero_chat(runtime, deadline=deadline)
+
+    # --- Stage 3: Execute `conjure_item_via_hotkey` steps (only when target slot will be bound) ---
+    conjure_ok_for_slot: dict[int, bool] = {}
+    for cstep in conjure_steps:
+        for_slot = int(cstep['for_slot'])
+        conjure_slot = _parse_int_safe(cstep.get('conjure_slot'), 0)
+        if for_slot in skipped_bag_slots:
+            skipped_steps.append({
+                'action': 'conjure_item_via_hotkey',
+                'for_slot': for_slot,
+                'conjure_key': cstep.get('conjure_key'),
+                'reason': 'target_slot_skipped',
+            })
+            continue
+        if conjure_slot in attempted_spell_slots and conjure_slot not in bound_spell_slots_ok:
+            skipped_steps.append({
+                'action': 'conjure_item_via_hotkey',
+                'for_slot': for_slot,
+                'conjure_slot': conjure_slot,
+                'conjure_key': cstep.get('conjure_key'),
+                'reason': 'conjure_slot_not_bound',
+            })
+            had_step_error = True
+            conjure_ok_for_slot[for_slot] = False
+            continue
+        if float(clock()) >= deadline:
+            skipped_steps.append({
+                'action': 'conjure_item_via_hotkey',
+                'for_slot': for_slot,
+                'reason': 'timeout_exceeded',
+            })
+            had_step_error = True
+            conjure_ok_for_slot[for_slot] = False
+            continue
+
+        cres = _execute_conjure_step(runtime, cstep, bar, deadline=deadline)
+        executed_steps.append(cres)
+        conjure_ok_for_slot[for_slot] = bool(cres.get('ok'))
+        if not cres.get('ok'):
+            had_step_error = True
+
+    # --- Stage 4: Execute `bind_bag_item_via_drag` steps (Mana Gem slot 6, Water 9, Food 10) ---
+    for bstep in bag_drag_steps:
+        slot_i = int(bstep['slot'])
+        item_id = _parse_int_safe(bstep.get('item_id'), 0)
+        if conjure_ok_for_slot.get(slot_i) is False:
+            skipped_steps.append({
+                'action': 'bind_bag_item_via_drag',
+                'slot': slot_i,
+                'item_id': item_id,
+                'reason': 'conjure_prerequisite_failed',
+            })
+            continue
+        if float(clock()) >= deadline:
+            skipped_steps.append({
+                'action': 'bind_bag_item_via_drag',
+                'slot': slot_i,
+                'item_id': item_id,
+                'reason': 'timeout_exceeded',
+            })
+            had_step_error = True
+            continue
+
+        cur_st = _read_runtime_state(runtime)
+        mid_block = check_action_bar_alignment_safety(cur_st)
+        if mid_block is not None:
+            skipped_steps.append({
+                'action': 'bind_bag_item_via_drag',
+                'slot': slot_i,
+                'item_id': item_id,
+                'reason': f'blocked_{mid_block}',
+            })
+            had_step_error = True
+            continue
+
+        bag_loc = bstep.get('bag_location')
+        cleanup_fn = None
+        try:
+            if not (
+                isinstance(bag_loc, dict)
+                and bag_loc.get('raw_xy') is not None
+                and len(bag_loc['raw_xy']) >= 2
+                and (float(bag_loc['raw_xy'][0]) > 0.0 or float(bag_loc['raw_xy'][1]) > 0.0)
+            ):
+                if discover_bag_item_fn is not None:
+                    bag_loc = discover_bag_item_fn(runtime, item_id, slot=slot_i, deadline=deadline)
+                else:
+                    bag_loc = _discover_bag_item_zero_chat(runtime, item_id, deadline=deadline)
+                if isinstance(bag_loc, dict) and callable(bag_loc.get('_cleanup')):
+                    cleanup_fn = bag_loc['_cleanup']
+
+            if not isinstance(bag_loc, dict):
+                executed_steps.append({
+                    'action': 'bind_bag_item_via_drag',
+                    'slot': slot_i,
+                    'key': bstep.get('key'),
+                    'item_id': item_id,
+                    'ok': False,
+                    'reason': 'bag_item_not_found',
+                })
+                had_step_error = True
+                continue
+
+            if drag_bag_item_fn is not None:
+                dres = drag_bag_item_fn(runtime, bstep, bag_loc, deadline=deadline)
+            else:
+                dres = _drag_bag_item_to_slot_zero_chat(runtime, bstep, bag_loc, deadline=deadline)
+            dres_rec = dict(dres) if isinstance(dres, dict) else {'ok': bool(dres)}
+            dres_rec.setdefault('action', 'bind_bag_item_via_drag')
+            dres_rec.setdefault('slot', slot_i)
+            dres_rec.setdefault('key', bstep.get('key'))
+            dres_rec.setdefault('item_id', item_id)
+            executed_steps.append(dres_rec)
+            if dres_rec.get('ok'):
+                modified_slots.add(slot_i)
+            else:
+                had_step_error = True
+        finally:
+            if callable(cleanup_fn):
+                try:
+                    cleanup_fn()
+                except Exception:
+                    pass
+
+    # --- Stage 5: Post-execution Protocol v22 readback verification ---
+    post_cur = _read_runtime_state(runtime)
+    post_seq = _parse_int_safe(post_cur.get('sequence'), 0)
+    verify_slots = tuple(sorted(set(snapshot_slots) | modified_slots))
+    after_snap = collect_live_action_slot_snapshot(
+        read_fn,
+        verify_slots,
+        timeout_s=min(4.0, max(0.5, deadline - float(clock()))),
+        clock=clock,
+        sleep=sleep,
+        min_sequence=post_seq if post_seq > 0 else None,
+    )
+    after_state = after_snap.get('latest_state') or post_cur
+    after_audit = audit_observed_action_slots(
+        after_state,
+        after_snap['observed_slots'],
+        expectations=effective_expectations,
+        action_bar=bar,
+    )
+    remaining_mismatches = list(after_audit['mismatches'])
+    all_clear = (
+        len(remaining_mismatches) == 0
+        and not had_step_error
+        and bool(after_snap['complete'])
+        and not protected_refused
+    )
+    if all_clear:
+        result_code = 'aligned'
+    elif skipped_steps and not had_step_error:
+        result_code = 'skipped_non_empty'
+    else:
+        result_code = 'alignment_incomplete'
+
+    return {
+        'ok': bool(all_clear),
+        'result': result_code,
+        'zero_typing': True,
+        'dry_run': False,
+        'allow_overwrite_non_empty': bool(allow_overwrite_non_empty),
+        'blocked_reason': None,
+        'target_slots': snapshot_slots,
+        'modified_slots': tuple(sorted(modified_slots)),
+        'protected_slots_refused': tuple(sorted(protected_refused)),
+        'before': before_bundle,
+        'after': {
+            'state': after_state,
+            'snapshot': after_snap,
+            'observed_slots': dict(after_snap['observed_slots']),
+            'audit': after_audit,
+        },
+        'plan': plan,
+        'executed_steps': executed_steps,
+        'skipped_steps': skipped_steps,
+        'remaining_mismatches': remaining_mismatches,
+        'elapsed_s': round(max(0.0, float(clock()) - start_t), 4),
+    }
+
+
 __all__ = [
     'ACTION_KIND_EMPTY',
     'ACTION_KIND_ITEM',
@@ -1537,6 +2654,10 @@ __all__ = [
     'MAGE_ARMOR_SPELL_IDS',
     'MAGE_ARMOR_SPELL_SET',
     'MANA_GEM_ITEM_ORDER',
+    'PROTECTED_COMBAT_SLOTS',
+    'PROTECTED_COMBAT_SPELL_IDS',
+    'SAFE_OVERWRITABLE_ITEM_IDS',
+    'SAFE_OVERWRITABLE_SPELL_IDS',
     'SPELLBOOK_TAB_ARCANE',
     'SPELLBOOK_TAB_FIRE',
     'SPELLBOOK_TAB_FROST',
@@ -1544,7 +2665,10 @@ __all__ = [
     'V22_PROBE_SLOTS',
     'V22_PROBE_SLOTS_SET',
     'audit_observed_action_slots',
+    'check_action_bar_alignment_safety',
+    'check_slot_overwrite_safety',
     'collect_live_action_slot_snapshot',
+    'execute_action_bar_alignment',
     'extract_probe_slot_from_state',
     'key_spec_to_action_slot',
     'load_action_bar_slot_expectations',

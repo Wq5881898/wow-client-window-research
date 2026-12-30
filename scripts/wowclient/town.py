@@ -1854,6 +1854,7 @@ THERAMORE_TOWN_ROUTE_ASSETS = {
     'vendor_piter': 'theramore_vendor_piter_v1.json',
     'flight_master_baldruc': 'theramore_flight_master_baldruc_v1.json',
     'fm_to_tower': 'theramore_fm_to_tower_v1.json',
+    'mailbox': 'theramore_mailbox_v1.json',
 }
 
 # HR-038 versioned 3D route-library assets for Goldshire (map 0, Elwynn Forest, zone_hash=48885).
@@ -2031,6 +2032,16 @@ THERAMORE_FM_TO_TOWER = load_town_library_route_norm(
     THERAMORE_TOWN_ROUTE_ASSETS['fm_to_tower'],
     field='waypoints_world',
     fallback=_THERAMORE_FM_TO_TOWER_FALLBACK,
+)
+THERAMORE_FM_TO_MAILBOX = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['mailbox'],
+    field='waypoints_world',
+    fallback=(),
+)
+THERAMORE_MAILBOX_TO_ROAD = load_town_library_route_norm(
+    THERAMORE_TOWN_ROUTE_ASSETS['mailbox'],
+    field='walk_out_world',
+    fallback=(),
 )
 THERAMORE_JANENE_NPC_XY = (0.66587, 0.45223)
 THERAMORE_PITER_NPC_XY = (0.67393, 0.47864)
@@ -4710,6 +4721,15 @@ MAILBOX_PROFILES = {
         scan_points=DEFAULT_MAILBOX_SCAN_POINTS,
         max_interact_yd=MAILBOX_INTERACT_MAX_YD,
         description='Gadgetzan mailbox outside the inn door',
+    ),
+    'theramore': MailboxSpec(
+        key='theramore',
+        world_xy=(-3618.42, -4437.94),
+        stand_world_xy=(-3616.0, -4437.5),
+        zone_hash=HASH_ZONE_DUSTWALLOW,
+        scan_points=DEFAULT_MAILBOX_SCAN_POINTS,
+        max_interact_yd=MAILBOX_INTERACT_MAX_YD,
+        description='Theramore Inn front-door mailbox (acore_world.gameobject guid=7555 entry=142095)',
     ),
 }
 
