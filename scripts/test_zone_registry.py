@@ -624,6 +624,527 @@ class TestZoneRegistry(unittest.TestCase):
         dry = run_boat_transit(None, direction='menethil_to_theramore', dry_run=True)
         self.assertEqual(dry['result'], 'dry_run_ok')
 
+    def test_boat_transit_gangplank_geometry_full_cycle_boarding_anti_drown_and_disembark(self):
+        from unittest import mock
+        from wowclient import boat_transit
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW, HASH_ZONE_WETLANDS, world_to_zone_norm
+        from wowclient.navigation import WalkResult
+
+        # 1. Verify dual-end gangplank alignment, deck classification, and mast-bypass disembark paths
+        m2t = boat_transit.build_boat_transit_plan('menethil_to_theramore')
+        t2m = boat_transit.build_boat_transit_plan('theramore_to_menethil')
+        for plan in (m2t, t2m):
+            self.assertEqual(len(plan.dest_disembark_path_world), 4)
+            self.assertEqual(plan.dest_disembark_path_world[-1], plan.dest_dock.pier_wait_world)
+            self.assertEqual(plan.origin_fm_to_pier_world[-1], plan.origin_dock.pier_wait_world)
+            self.assertEqual(plan.dest_pier_to_fm_world[0], plan.dest_dock.pier_wait_world)
+
+            # Pier wait spot is NOT on boat deck; dry board spot IS on boat deck; wet board spot is NOT
+            pw_nx, pw_ny = world_to_zone_norm(
+                plan.origin_dock.pier_wait_world[0],
+                plan.origin_dock.pier_wait_world[1],
+                plan.origin_dock.zone_hash,
+            )
+            bs_nx, bs_ny = world_to_zone_norm(
+                plan.origin_dock.board_step_world[0],
+                plan.origin_dock.board_step_world[1],
+                plan.origin_dock.zone_hash,
+            )
+            self.assertFalse(boat_transit.is_on_boat_deck(
+                {'zone_hash': plan.origin_dock.zone_hash, 'pos_x': pw_nx, 'pos_y': pw_ny, 'dead': False},
+                plan.origin_dock,
+            ))
+            self.assertTrue(boat_transit.is_on_boat_deck(
+                {'zone_hash': plan.origin_dock.zone_hash, 'pos_x': bs_nx, 'pos_y': bs_ny, 'dead': False},
+                plan.origin_dock,
+            ))
+            self.assertFalse(boat_transit.is_on_boat_deck(
+                {
+                    'zone_hash': plan.origin_dock.zone_hash,
+                    'pos_x': bs_nx,
+                    'pos_y': bs_ny,
+                    'dead': False,
+                    'water_breath_active': True,
+                },
+                plan.origin_dock,
+            ))
+
+        # Verify Menethil pier_wait shifted to gangplank (not old hull-wall coord [-3904.06, -605.16])
+        self.assertGreater(m2t.origin_dock.pier_wait_world[0], -3898.0)
+        self.assertGreater(m2t.origin_dock.pier_wait_world[1], -603.0)
+
+        def _make_state(zh, wx, wy, *, speed=0.0, water=False):
+            nx, ny = world_to_zone_norm(wx, wy, zh)
+            return {
+                'zone_hash': zh,
+                'pos_x': nx,
+                'pos_y': ny,
+                'facing': 1.5,
+                'speed': speed,
+                'dead': False,
+                'combat': False,
+                'water_breath_active': water,
+                'water_breath_telemetry': True,
+                'health': 1200,
+                'max_health': 1200,
+            }
+
+        # 2. Full-cycle boarding (>6 probes), live read()+persist() refresh, loading gap,
+        #    post-arrival ocean sail-in settle, and mast-bypass gangplank disembark.
+        class _FakeBoatRuntime:
+            def __init__(self, initial_state):
+                self.t = 0.0
+                self.running = True
+                self.state = dict(initial_state)
+                self.phases = []
+                self.persist_calls = 0
+                self.read_calls = 0
+                self.scripted_reads = []
+
+            def clock(self):
+                return self.t
+
+            def sleep(self, dt):
+                self.t += float(dt)
+
+            def phase(self, name):
+                self.phases.append(name)
+
+            def persist(self, force=False):
+                self.persist_calls += 1
+
+            def send_key(self, vk, down):
+                return None
+
+            def wait_ready(self):
+                return dict(self.state)
+
+            def read(self, *, allow_ui_open=False, retry_decode_s=0.0):
+                self.read_calls += 1
+                if self.scripted_reads:
+                    nxt = self.scripted_reads.pop(0)
+                    if isinstance(nxt, Exception):
+                        raise nxt
+                    self.state = dict(nxt)
+                return dict(self.state)
+
+        men_wait = m2t.origin_dock.pier_wait_world
+        men_board = m2t.origin_dock.board_step_world
+        th_wait = m2t.dest_dock.pier_wait_world
+        # Player boarded on +Y side at Menethil -> arrives at Theramore near (-4021.14, -4746.79)
+        th_arrived_on_deck = (-4021.14, -4746.79, 6.10)
+        th_ocean_entry = (-4350.0, -5050.0, 6.10)
+
+        rt = _FakeBoatRuntime(_make_state(HASH_ZONE_WETLANDS, men_wait[0], men_wait[1]))
+        board_probe_calls = []
+        disembark_goals = []
+
+        def _fake_walk_route(runtime, waypoints, **kwargs):
+            return {'result': 'completed', 'final': dict(runtime.state)}
+
+        def _fake_walk_to_wp(goal, state, **kwargs):
+            # Origin boarding probes: first 8 attempts blocked (boat not docked yet -> >6 cap!);
+            # attempt 9 boards cleanly onto Menethil boat deck!
+            if state['zone_hash'] == HASH_ZONE_WETLANDS:
+                board_probe_calls.append(rt.t)
+                if len(board_probe_calls) < 9:
+                    return WalkResult(reached=False, reason='stalled', state=dict(state))
+                boarded = _make_state(HASH_ZONE_WETLANDS, men_board[0], men_board[1])
+                rt.state = dict(boarded)
+                # After boarding, simulate 2 loading-screen gaps, then ocean sail-in at Theramore,
+                # then stationary dock settle at Theramore!
+                rt.scripted_reads = [
+                    ValueError('loading_screen_frame_1'),
+                    RuntimeError('waiting for advancing game frames'),
+                    _make_state(HASH_ZONE_DUSTWALLOW, th_ocean_entry[0], th_ocean_entry[1]),
+                    _make_state(HASH_ZONE_DUSTWALLOW, -4150.0, -4850.0),
+                    _make_state(HASH_ZONE_DUSTWALLOW, th_arrived_on_deck[0], th_arrived_on_deck[1]),
+                    _make_state(HASH_ZONE_DUSTWALLOW, th_arrived_on_deck[0], th_arrived_on_deck[1]),
+                    _make_state(HASH_ZONE_DUSTWALLOW, th_arrived_on_deck[0], th_arrived_on_deck[1]),
+                    _make_state(HASH_ZONE_DUSTWALLOW, th_arrived_on_deck[0], th_arrived_on_deck[1]),
+                    _make_state(HASH_ZONE_DUSTWALLOW, th_arrived_on_deck[0], th_arrived_on_deck[1]),
+                ]
+                return WalkResult(reached=True, reason='stop_condition', state=dict(boarded))
+            # Destination disembark legs
+            disembark_goals.append(goal)
+            dest_st = dict(state, pos_x=goal[0], pos_y=goal[1])
+            rt.state = dict(dest_st)
+            return WalkResult(reached=True, reason='arrived', state=dict(dest_st))
+
+        with mock.patch.object(boat_transit, 'walk_route_guarded', side_effect=_fake_walk_route), \
+             mock.patch.object(boat_transit, 'walk_to_waypoint', side_effect=_fake_walk_to_wp):
+            res = boat_transit.run_boat_transit(
+                rt,
+                direction='menethil_to_theramore',
+                board_timeout_s=360.0,
+                sail_timeout_s=240.0,
+                poll_interval_s=1.0,
+                board_probe_interval_s=12.0,
+                settle_stationary_s=3.0,
+            )
+
+        self.assertEqual(res['result'], 'completed', res)
+        self.assertEqual(len(board_probe_calls), 9)  # Must exceed legacy 6-attempt cap!
+        self.assertEqual(res['sailing']['board_attempts'], 9)
+        self.assertTrue(res['sailing']['on_board'])
+        self.assertGreaterEqual(res['sailing']['loading_gap_reads'], 2)
+        self.assertGreater(res['sailing']['telemetry_reads'], 10)
+        self.assertGreater(rt.persist_calls, 10)
+        self.assertTrue(res['disembark_settle']['settled'])
+        self.assertEqual(res['disembark']['status'], 'completed')
+        self.assertEqual(res['disembark']['start_idx'], 0)  # Started at foredeck mast-bypass waypoint
+        self.assertEqual(len(disembark_goals), 4)
+        self.assertEqual(
+            rt.phases,
+            [
+                'boat_walk_to_pier',
+                'boat_wait_and_board',
+                'boat_sailing',
+                'boat_disembark_wait',
+                'boat_disembark',
+                'boat_walk_to_fm',
+            ],
+        )
+
+        # 3. Anti-drown guard: water_breath_active=True during boarding probe immediately aborts
+        rt_wet = _FakeBoatRuntime(_make_state(HASH_ZONE_WETLANDS, men_wait[0], men_wait[1]))
+        wet_state = _make_state(HASH_ZONE_WETLANDS, men_board[0], men_board[1], water=True)
+
+        with mock.patch.object(boat_transit, 'walk_to_waypoint',
+                               return_value=WalkResult(reached=True, reason='stop_condition', state=wet_state)), \
+             mock.patch.object(boat_transit, 'surface_and_escape_water',
+                               return_value={'triggered': True, 'surfaced': True, 'state': wet_state}) as m_surf:
+            res_wet = boat_transit.run_boat_transit(
+                rt_wet,
+                direction='menethil_to_theramore',
+                walk_to_pier=False,
+                board_timeout_s=60.0,
+                poll_interval_s=1.0,
+            )
+
+        self.assertEqual(res_wet['result'], 'fell_into_water_during_boarding')
+        self.assertEqual(res_wet['sailing']['board_attempts'], 1)
+        m_surf.assert_called_once()
+
+        # 4. Passive departure drift detection: moving >= 2.5 yd with speed=0 marks on_board without extra probes
+        rt_drift = _FakeBoatRuntime(_make_state(HASH_ZONE_WETLANDS, men_wait[0], men_wait[1]))
+        rt_drift.scripted_reads = [
+            _make_state(HASH_ZONE_WETLANDS, men_wait[0], men_wait[1]),
+            _make_state(HASH_ZONE_WETLANDS, men_wait[0] + 4.0, men_wait[1] + 2.0, speed=0.0),
+            _make_state(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+            _make_state(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+            _make_state(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+            _make_state(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+            _make_state(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+        ]
+        with mock.patch.object(boat_transit, 'walk_to_waypoint') as m_walk_drift, \
+             mock.patch.object(boat_transit, 'walk_route_guarded', side_effect=_fake_walk_route):
+            res_drift = boat_transit.run_boat_transit(
+                rt_drift,
+                direction='menethil_to_theramore',
+                walk_to_pier=False,
+                attempt_board_step=True,
+                board_probe_interval_s=30.0,
+                poll_interval_s=1.0,
+                settle_stationary_s=3.0,
+            )
+            # Initial probe at t=0 didn't run because we set scripted_reads[0]=wait_ready,
+            # wait: probe runs at t=0 before drift if next_probe_at==0; verify drift still transitions!
+        self.assertEqual(res_drift['result'], 'completed', res_drift)
+        self.assertTrue(res_drift['sailing']['on_board'])
+        self.assertIn('boat_sailing', rt_drift.phases)
+
+    def test_boat_visual_dock_detection_moving_guard_and_harbor_water_escape(self):
+        from pathlib import Path
+        from unittest import mock
+        import numpy as np
+        from PIL import Image
+        from wowclient import boat_transit
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW, HASH_ZONE_WETLANDS, world_to_zone_norm
+        from wowclient.navigation import WalkResult
+        from wowclient.nav3d import Detour3DNavigator
+
+        repo_root = Path(__file__).resolve().parents[1]
+        docked_snap = repo_root / '.cache' / 'desktop-check' / 'menethil_pier_snap.png'
+        sea_snap = repo_root / '.cache' / 'desktop-check' / 'boat_v2_snap.png'
+
+        def _make_synthetic_hull(shift_px: int = 0) -> np.ndarray:
+            arr = np.zeros((360, 640, 3), dtype=np.uint8)
+            arr[:, :, 0] = 65
+            arr[:, :, 1] = 105
+            arr[:, :, 2] = 148
+            # Textured warm wooden ship hull + mast across the central ROI
+            xs = (np.arange(640) - int(shift_px)) % 640
+            planks = ((xs % 48) < 24).astype(np.uint8)
+            arr[40:230, :, 0] = 128 + planks * 45
+            arr[40:230, :, 1] = 88 + planks * 30
+            arr[40:230, :, 2] = 48 + planks * 15
+            return arr
+
+        def _make_synthetic_sea() -> np.ndarray:
+            arr = np.zeros((360, 640, 3), dtype=np.uint8)
+            arr[:, :, 0] = 55
+            arr[:, :, 1] = 95
+            arr[:, :, 2] = 145
+            return arr
+
+        if docked_snap.is_file() and sea_snap.is_file():
+            docked_arr = np.asarray(Image.open(docked_snap).convert('RGB'), dtype=np.uint8)
+            sea_arr = np.asarray(Image.open(sea_snap).convert('RGB'), dtype=np.uint8)
+        else:
+            docked_arr = _make_synthetic_hull(0)
+            sea_arr = _make_synthetic_sea()
+
+        # 1. Single-frame visual separation: docked ship vs open sea
+        d_on = boat_transit.detect_boat_docked(docked_arr)
+        d_off = boat_transit.detect_boat_docked(sea_arr)
+        self.assertTrue(d_on['boat_present'], d_on)
+        self.assertGreaterEqual(d_on['warm_wood_ratio'], 0.40)
+        self.assertLessEqual(d_on['blue_ratio'], 0.35)
+        self.assertGreaterEqual(d_on['mean_rb'], 15.0)
+
+        self.assertFalse(d_off['boat_present'], d_off)
+        self.assertLessEqual(d_off['warm_wood_ratio'], 0.25)
+        self.assertGreaterEqual(d_off['blue_ratio'], 0.65)
+        self.assertLessEqual(d_off['mean_rb'], -20.0)
+
+        # 2. Temporal steady detector: open sea -> moving/departing hull -> steady docked -> departing
+        det = boat_transit.BoatDockVisualDetector(steady_duration_s=2.0, min_steady_frames=2, max_steady_mad=7.5)
+        r0 = det.observe(sea_arr, now_s=0.0)
+        self.assertFalse(r0['docked_and_steady'])
+        self.assertEqual(r0['reason'], 'open_sea_no_boat')
+
+        # Moving ship (shifted textured hull across consecutive frames -> high MAD, must NOT board!)
+        hull_move_1 = np.roll(docked_arr, 90, axis=1)
+        hull_move_2 = np.roll(docked_arr, 180, axis=1)
+        r1 = det.observe(hull_move_1, now_s=1.0)
+        self.assertTrue(r1['boat_present'])
+        self.assertFalse(r1['docked_and_steady'])
+        r2 = det.observe(hull_move_2, now_s=2.0)
+        self.assertTrue(r2['boat_present'])
+        self.assertFalse(r2['docked_and_steady'])
+        self.assertEqual(r2['reason'], 'boat_moving')
+        self.assertGreater(r2['frame_mad'], 7.5)
+
+        # Ship settles and stays stationary for >= 2.0s across 3 frames (2 steady intervals)
+        r3 = det.observe(docked_arr, now_s=3.0)
+        self.assertFalse(r3['docked_and_steady'])  # jump from hull_move_2 -> docked_arr is still moving
+        r4 = det.observe(docked_arr, now_s=4.0)
+        self.assertFalse(r4['docked_and_steady'])  # only 1.0s steady so far
+        self.assertEqual(r4['reason'], 'boat_settling')
+        r5 = det.observe(docked_arr, now_s=5.0)
+        self.assertTrue(r5['docked_and_steady'], r5)
+        self.assertEqual(r5['reason'], 'boat_docked_steady')
+        self.assertGreaterEqual(r5['steady_s'], 2.0)
+
+        # Sudden departure immediately revokes docked_and_steady
+        r6 = det.observe(hull_move_1, now_s=6.0)
+        self.assertFalse(r6['docked_and_steady'])
+        self.assertEqual(r6['reason'], 'boat_moving')
+
+        # 3. Visual-guarded run_boat_transit: turn_to aligns facing, refuses to board while open sea / moving,
+        #    boards decisively (max_step_s in [0.45, 0.50]) once steady, handles WalkResult.steps list,
+        #    and attaches rt.report['boat'] on both normal and early-exit paths.
+        m2t = boat_transit.build_boat_transit_plan('menethil_to_theramore')
+        t2m = boat_transit.build_boat_transit_plan('theramore_to_menethil')
+        men_wait = m2t.origin_dock.pier_wait_world
+        men_board = m2t.origin_dock.board_step_world
+        th_wait = m2t.dest_dock.pier_wait_world
+
+        def _mk(zh, wx, wy, *, facing=0.2, water=False, speed=0.0):
+            nx, ny = world_to_zone_norm(wx, wy, zh)
+            return {
+                'zone_hash': zh,
+                'pos_x': nx,
+                'pos_y': ny,
+                'facing': facing,
+                'speed': speed,
+                'dead': False,
+                'combat': False,
+                'water_breath_active': water,
+                'water_breath_telemetry': True,
+                'health': 1107,
+                'max_health': 1107,
+            }
+
+        class _VisualBoatRuntime:
+            def __init__(self, initial_state, frames):
+                self.t = 0.0
+                self.running = True
+                self.state = dict(initial_state)
+                self.frames = list(frames)
+                self.last_image = self.frames[0] if self.frames else None
+                self.phases = []
+                self.report = {}
+                self.scripted_reads = []
+
+            def clock(self):
+                return self.t
+
+            def sleep(self, dt):
+                self.t += float(dt)
+
+            def phase(self, name):
+                self.phases.append(name)
+
+            def persist(self, force=False):
+                return None
+
+            def send_key(self, vk, down):
+                return None
+
+            def wait_ready(self):
+                return dict(self.state)
+
+            def capture(self):
+                return self.last_image
+
+            def read(self, *, allow_ui_open=False, retry_decode_s=0.0):
+                if self.frames:
+                    self.last_image = self.frames.pop(0)
+                if self.scripted_reads:
+                    self.state = dict(self.scripted_reads.pop(0))
+                return dict(self.state)
+
+        frame_seq = [
+            sea_arr,      # initial wait_ready / read
+            sea_arr,      # t=0 open sea
+            hull_move_1,  # t=1 arriving
+            hull_move_2,  # t=2 still moving
+            docked_arr,   # t=3 arrives at stop
+            docked_arr,   # t=4 settling (1.0s)
+            docked_arr,   # t=5 docked & steady (2.0s) -> BOARD NOW!
+            docked_arr,
+        ]
+        rt_vis = _VisualBoatRuntime(_mk(HASH_ZONE_WETLANDS, men_wait[0], men_wait[1]), frame_seq)
+        turn_calls = []
+        board_calls = []
+
+        def _fake_turn_to(goal_facing, state, **kwargs):
+            turn_calls.append(goal_facing)
+            st = dict(state, facing=goal_facing)
+            rt_vis.state = dict(st)
+            return st
+
+        def _fake_walk_vis(goal, state, **kwargs):
+            board_calls.append((rt_vis.t, kwargs.get('max_step_s')))
+            boarded = _mk(HASH_ZONE_WETLANDS, men_board[0], men_board[1])
+            rt_vis.state = dict(boarded)
+            rt_vis.scripted_reads = [
+                _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+                _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+                _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+                _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+            ]
+            # Non-empty list of steps (regression guard for WalkResult.steps list TypeError!)
+            return WalkResult(reached=True, reason='stop_condition', state=dict(boarded), steps=[{'i': 1}, {'i': 2}])
+
+        with mock.patch.object(boat_transit, 'turn_to', side_effect=_fake_turn_to), \
+             mock.patch.object(boat_transit, 'walk_to_waypoint', side_effect=_fake_walk_vis), \
+             mock.patch.object(boat_transit, 'walk_route_guarded',
+                               return_value={'result': 'completed', 'final': _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1])}):
+            res_vis = boat_transit.run_boat_transit(
+                rt_vis,
+                direction='menethil_to_theramore',
+                walk_to_pier=False,
+                board_timeout_s=60.0,
+                sail_timeout_s=60.0,
+                poll_interval_s=1.0,
+                settle_stationary_s=2.0,
+            )
+
+        self.assertEqual(res_vis['result'], 'completed', res_vis)
+        self.assertEqual(len(turn_calls), 1)
+        self.assertEqual(len(board_calls), 1)
+        self.assertGreaterEqual(board_calls[0][0], 5.0)  # Must NOT board during open sea or moving frames!
+        self.assertGreaterEqual(board_calls[0][1], 0.45)
+        self.assertLessEqual(board_calls[0][1], 0.50)
+        self.assertEqual(res_vis['board_step']['walk']['steps'], 2)
+        self.assertIs(rt_vis.report.get('boat'), res_vis)
+        self.assertTrue(res_vis['boat_visual']['docked_and_steady'])
+
+        # Early exit still populates rt.report['boat']
+        rt_early = _VisualBoatRuntime({'zone_hash': 99999, 'pos_x': 0.5, 'pos_y': 0.5, 'dead': False}, [])
+        res_early = boat_transit.run_boat_transit(rt_early, direction='menethil_to_theramore')
+        self.assertEqual(res_early['result'], 'wrong_origin_zone')
+        self.assertIs(rt_early.report.get('boat'), res_early)
+
+        # 4. Harbor water detection & automatic shore swim-out rescue (Menethil & Theramore)
+        nav = Detour3DNavigator()
+        nav_opt = nav if nav.available() else None
+        asf_water_st = {
+            'zone_hash': HASH_ZONE_WETLANDS,
+            'pos_x': 0.048722056916151675,
+            'pos_y': 0.6357671473258564,
+            'facing': 1.94,
+            'speed': 0.0,
+            'dead': False,
+            'combat': False,
+            'water_breath_active': False,
+            'water_breath_telemetry': True,
+            'health': 1107,
+            'max_health': 1107,
+        }
+        self.assertTrue(boat_transit.is_in_harbor_water(asf_water_st, m2t.origin_dock, nav3d=nav_opt))
+        self.assertFalse(boat_transit.is_in_harbor_water(
+            _mk(HASH_ZONE_WETLANDS, men_wait[0], men_wait[1]), m2t.origin_dock, nav3d=nav_opt,
+        ))
+        self.assertTrue(boat_transit.is_in_harbor_water(
+            _mk(HASH_ZONE_DUSTWALLOW, t2m.origin_dock.board_step_world[0], t2m.origin_dock.board_step_world[1]),
+            t2m.origin_dock,
+            nav3d=nav_opt,
+        ))
+        self.assertFalse(boat_transit.is_in_harbor_water(
+            _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]), t2m.origin_dock, nav3d=nav_opt,
+        ))
+
+        # Starting right at Asf's Menethil water position automatically swims ashore -> walks to pier -> boards!
+        rt_rescue = _VisualBoatRuntime(asf_water_st, [docked_arr] * 12)
+        rescue_wps = []
+
+        def _fake_walk_rescue(goal, state, **kwargs):
+            rescue_wps.append(goal)
+            nxt = dict(state, pos_x=goal[0], pos_y=goal[1])
+            rt_rescue.state = dict(nxt)
+            if goal == m2t.origin_board_step_norm:
+                rt_rescue.scripted_reads = [
+                    _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+                    _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+                    _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+                    _mk(HASH_ZONE_DUSTWALLOW, th_wait[0], th_wait[1]),
+                ]
+            return WalkResult(reached=True, reason='arrived', state=dict(nxt), steps=[{'s': 1}])
+
+        def _fake_route_rescue(runtime, waypoints, **kwargs):
+            end = waypoints[-1]
+            nxt = dict(runtime.state, pos_x=end[0], pos_y=end[1])
+            runtime.state = dict(nxt)
+            return {'result': 'completed', 'final': dict(nxt)}
+
+        with mock.patch.object(boat_transit, 'turn_to', side_effect=lambda gf, s, **kw: dict(s, facing=gf)), \
+             mock.patch.object(boat_transit, 'walk_to_waypoint', side_effect=_fake_walk_rescue), \
+             mock.patch.object(boat_transit, 'walk_route_guarded', side_effect=_fake_route_rescue):
+            res_rescue = boat_transit.run_boat_transit(
+                rt_rescue,
+                direction='menethil_to_theramore',
+                walk_to_pier=True,
+                walk_to_dest_fm=True,
+                board_timeout_s=60.0,
+                sail_timeout_s=60.0,
+                poll_interval_s=1.0,
+                settle_stationary_s=2.0,
+            )
+
+        self.assertEqual(res_rescue['result'], 'completed', res_rescue)
+        self.assertEqual(res_rescue['water_escape']['status'], 'completed')
+        self.assertEqual(res_rescue['water_escape']['waypoints_walked'], len(m2t.origin_water_escape_world))
+        self.assertEqual(rt_rescue.phases[0], 'boat_water_escape')
+        self.assertEqual(rt_rescue.phases[1], 'boat_walk_to_pier')
+        self.assertIn('boat_wait_and_board', rt_rescue.phases)
+        self.assertIn('boat_sailing', rt_rescue.phases)
+        # First N walk_to_waypoint goals must match Menethil water_escape_shore_world
+        self.assertEqual(tuple(rescue_wps[:len(m2t.origin_water_escape_norm)]), m2t.origin_water_escape_norm)
+
 
 if __name__ == '__main__':
     unittest.main()

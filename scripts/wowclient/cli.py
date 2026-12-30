@@ -1034,6 +1034,8 @@ def cmd_walk(args):
             rt.report['walk'] = rec
             rt.io.capture(rt.telemetry.capture, 'walk_final.png')
         finally:
+            if rec is not None:
+                rt.report['boat'] = rec
             fin = _run_safe_finish(
                 rt,
                 args,
@@ -1042,6 +1044,8 @@ def cmd_walk(args):
             )
             if rec is not None:
                 rec['safe_finish'] = fin
+            elif isinstance(rt.report.get('boat'), dict):
+                rt.report['boat']['safe_finish'] = fin
         _emit(rec, args.out)
         ok_res = {'completed', 'stop_condition'} if eff_stop_zone is not None else {'completed'}
         return 0 if rec and rec['result'] in ok_res else 1
@@ -1142,6 +1146,61 @@ def cmd_hearth(args):
         return 0 if rec.get('ok') else 1
 
 
+def _plan_theramore_tower_entry(cur_w, tower_route, tower_start_idx=0):
+    """Resolve Theramore Mage Tower entry plan from current world XY and optional `--tower-start-idx`.
+
+    When `tower_start_idx > 0`, the caller is explicitly resuming inside the tower, so
+    outdoor `walk_to_tower` is unconditionally skipped and the start index is clamped to
+    `[0, len(waypoints) - 1]`. When `tower_start_idx == 0`, checks proximity to any tower
+    waypoint (<= 22 yd) or the tower base (<= 75 yd) so standing anywhere inside the tower
+    never re-runs the outdoor flight-master approach.
+    """
+    wps = tower_route.waypoints_world
+    start_idx = max(0, min(int(tower_start_idx or 0), len(wps) - 1))
+    if start_idx > 0:
+        skip_outdoor = True
+    else:
+        base_d = math.hypot(cur_w[0] - wps[0][0], cur_w[1] - wps[0][1])
+        min_wp_d = min(math.hypot(cur_w[0] - wp[0], cur_w[1] - wp[1]) for wp in wps)
+        skip_outdoor = base_d <= 75.0 or min_wp_d <= 22.0
+    start_wp = wps[start_idx]
+    arr_yd, detour_strafe = resolve_step_constraints(tower_route, start_wp)
+    return dict(
+        tower_start_idx=start_idx,
+        skip_outdoor_walk=skip_outdoor,
+        start_wp=start_wp,
+        start_arrival_radius_yd=float(arr_yd),
+        start_detour_strafe=bool(detour_strafe),
+    )
+
+
+def _theramore_tower_step_params(start_xyz, end_xyz, *, arrival_radius_yd=1.65, detour_strafe=False):
+    """Compute tuned step parameters for Theramore Mage Tower climb & descent edges.
+
+    Uses tighter pulse bursts (`max_step_s=0.28`) on narrow short spiral-stair edges
+    (`31.8 < z < 55.8` and edge length < 6.5 yd) to avoid overshooting hairpin corners
+    into railings, and keeps `detour_strafe=False` on the top-floor ring (`z >= 55.8`)
+    with a forgiving `>= 1.9 yd` arrival radius so reverse descent (`30->24`) glides cleanly.
+    """
+    edge_d2 = math.hypot(end_xyz[0] - start_xyz[0], end_xyz[1] - start_xyz[1])
+    z = end_xyz[2] if len(end_xyz) >= 3 else None
+    eff_radius = float(arrival_radius_yd)
+    eff_strafe = bool(detour_strafe)
+    if z is not None and z >= 55.8:
+        eff_radius = max(eff_radius, 1.9)
+        eff_strafe = False
+        max_step_s = 0.36
+    elif z is not None and z > 31.8 and edge_d2 < 6.5:
+        max_step_s = 0.28
+    else:
+        max_step_s = 0.36
+    return dict(
+        arrival_radius_yd=eff_radius,
+        detour_strafe=eff_strafe,
+        max_step_s=max_step_s,
+    )
+
+
 def cmd_town(args):
     if getattr(args, 'theramore', False):
         if args.action != 'train-mage':
@@ -1165,6 +1224,7 @@ def cmd_town(args):
                 service=None,
                 descend_tower=None,
             )
+            rt.report['training'] = rec
             try:
                 entry = _maybe_enter_first(rt, args, expect_ghost=False)
                 if entry is not None and not entry['result'].startswith('entered_'):
@@ -1178,11 +1238,51 @@ def cmd_town(args):
                     _emit(rec, args.out)
                     return 1
                 walk_ok = True
+                def _make_tower_step():
+                    def _tower_step(from_idx, to_idx, start_xyz, end_xyz, *, arrival_radius_yd=1.5, detour_strafe=False):
+                        wp = end_xyz
+                        tuned = _theramore_tower_step_params(
+                            start_xyz,
+                            end_xyz,
+                            arrival_radius_yd=arrival_radius_yd,
+                            detour_strafe=detour_strafe,
+                        )
+                        tgt_norm = world_to_zone_norm(wp[0], wp[1], HASH_ZONE_DUSTWALLOW)
+                        arr_norm = yards_to_norm_radius(tuned['arrival_radius_yd'], HASH_ZONE_DUSTWALLOW)
+                        step_rec = walk_route_guarded(
+                            rt,
+                            (tgt_norm,),
+                            cast_armor=False,
+                            arrival_radius=arr_norm,
+                            max_step_s=tuned['max_step_s'],
+                            detour_strafe=tuned['detour_strafe'],
+                            trim_start=False,
+                            xy_ratio=DUSTWALLOW_XY_RATIO,
+                            timeout=min(25.0, float(args.walk_timeout)),
+                            in_bounds=dw_bounds,
+                        )
+                        return {'ok': step_rec.get('result') == 'completed', 'detail': step_rec}
+                    return _tower_step
+
+                def _sanitize_indoor_res(res):
+                    if isinstance(res, dict) and isinstance(res.get('attempts_by_step'), dict):
+                        out = dict(res)
+                        out['attempts_by_step'] = {
+                            (f'{k[0]}->{k[1]}' if isinstance(k, tuple) else str(k)): v
+                            for k, v in res['attempts_by_step'].items()
+                        }
+                        return out
+                    return res
+
                 if not args.skip_walk_in:
                     cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
-                    tower_base_w = tower_route.waypoints_world[0]
-                    near_tower = math.hypot(cur_w[0] - tower_base_w[0], cur_w[1] - tower_base_w[1]) <= 65.0
-                    if not near_tower:
+                    entry_plan = _plan_theramore_tower_entry(
+                        cur_w,
+                        tower_route,
+                        getattr(args, 'tower_start_idx', 0),
+                    )
+                    tower_start = entry_plan['tower_start_idx']
+                    if not entry_plan['skip_outdoor_walk']:
                         rec['walk_to_tower'] = walk_route_guarded(
                             rt,
                             THERAMORE_FM_TO_TOWER,
@@ -1199,55 +1299,127 @@ def cmd_town(args):
                         if not walk_ok:
                             rec['result'] = 'walk_to_tower_' + str(rec['walk_to_tower'].get('result'))
                     if walk_ok:
-                        def _tower_step(step_info):
-                            wp = step_info['target_world']
-                            tgt_norm = world_to_zone_norm(wp[0], wp[1], HASH_ZONE_DUSTWALLOW)
-                            arr_norm = yards_to_norm_radius(float(step_info['arrival_radius_yd']), HASH_ZONE_DUSTWALLOW)
-                            step_rec = walk_route_guarded(
-                                rt,
-                                (tgt_norm,),
-                                cast_armor=False,
-                                arrival_radius=arr_norm,
-                                max_step_s=0.40,
-                                detour_strafe=bool(step_info['detour_strafe']),
-                                trim_start=False,
-                                xy_ratio=DUSTWALLOW_XY_RATIO,
-                                timeout=min(25.0, float(args.walk_timeout)),
-                                in_bounds=dw_bounds,
-                            )
-                            return {'ok': step_rec.get('result') == 'completed', 'detail': step_rec}
-                        rec['climb_tower'] = follow_indoor_route(tower_route, _tower_step, direction='forward')
+                        # Ensure we step squarely onto tower_route.waypoints_world[tower_start] before following edges
+                        start_wp = entry_plan['start_wp']
+                        base_norm = world_to_zone_norm(start_wp[0], start_wp[1], HASH_ZONE_DUSTWALLOW)
+                        base_rec = walk_route_guarded(
+                            rt,
+                            (base_norm,),
+                            cast_armor=False,
+                            arrival_radius=yards_to_norm_radius(
+                                max(2.0, entry_plan['start_arrival_radius_yd']),
+                                HASH_ZONE_DUSTWALLOW,
+                            ),
+                            max_step_s=0.36,
+                            detour_strafe=entry_plan['start_detour_strafe'],
+                            trim_start=False,
+                            xy_ratio=DUSTWALLOW_XY_RATIO,
+                            timeout=min(30.0, float(args.walk_timeout)),
+                            in_bounds=dw_bounds,
+                        )
+                        walk_ok = base_rec.get('result') == 'completed'
+                        if not walk_ok:
+                            rec['result'] = 'walk_to_tower_base_' + str(base_rec.get('result'))
+                    if walk_ok:
+                        # Climb up to wp[30] (-3740.13, -4448.84, 2.36 yd from Horace Alder's patrol ring)
+                        top_idx = min(30, len(tower_route.waypoints_world) - 1)
+                        rec['climb_tower'] = _sanitize_indoor_res(follow_indoor_route(
+                            tower_route,
+                            _make_tower_step(),
+                            direction='forward',
+                            start_idx=tower_start,
+                            end_idx=top_idx,
+                            max_retries_per_step=3,
+                        ))
                         walk_ok = bool(rec['climb_tower'].get('ok'))
                         if not walk_ok:
                             rec['result'] = 'climb_tower_failed'
                 if walk_ok:
+                    # Step squarely onto Horace Alder's exact patrol turn-around node (-3738.56, -4442.27)
+                    # on the outer top-floor ring (15 yd away from center stairwell) so he passes within 0-2 yd.
+                    from .navigation import turn_to as _turn_to
+                    from .town_registry import get_trainer_profile as _get_trainer
+                    horace_spec = _get_trainer('horace')
+                    horace_w = horace_spec.world_xyz if (horace_spec and horace_spec.world_xyz) else (-3738.56, -4442.27, 56.36)
+                    horace_norm = world_to_zone_norm(horace_w[0], horace_w[1], HASH_ZONE_DUSTWALLOW)
+                    walk_route_guarded(
+                        rt,
+                        (horace_norm,),
+                        cast_armor=False,
+                        arrival_radius=yards_to_norm_radius(1.6, HASH_ZONE_DUSTWALLOW),
+                        max_step_s=0.30,
+                        detour_strafe=False,
+                        trim_start=False,
+                        xy_ratio=DUSTWALLOW_XY_RATIO,
+                        timeout=15.0,
+                        in_bounds=dw_bounds,
+                    )
+                    # Face along the wide northern/western outer corridor (wp[29]) so oncoming Horace is centered
+                    look_wp = tower_route.waypoints_world[min(29, len(tower_route.waypoints_world) - 1)]
+                    look_norm = world_to_zone_norm(look_wp[0], look_wp[1], HASH_ZONE_DUSTWALLOW)
+                    cur_top = rt.wait_ready()
+                    horace_heading = heading_to(xy(cur_top), look_norm, xy_ratio=DUSTWALLOW_XY_RATIO)
+                    try:
+                        _turn_to(
+                            horace_heading,
+                            cur_top,
+                            read=rt.read,
+                            send=rt.send_key,
+                            allowed=lambda s: rt.running and not s.get('dead') and not s.get('combat'),
+                            tolerance=0.14,
+                            timeout=2.5,
+                            clock=rt.clock,
+                        )
+                    except Exception:
+                        pass
                     rec['service'] = train_at_mage_trainer(
                         rt,
                         npc_name='Horace Alder',
+                        face_heading=horace_heading,
                         patrolling=True,
+                        patrol_wait_budget_s=85.0,
+                        patrol_click_y_offsets=(45, 95, 145),
+                        patrol_allow_close_in=False,
+                        patrol_look_around_interval_s=22.0,
                         max_trains=args.max_trains,
                     )
                     svc_ok = rec['service'].get('result') in ('trained', 'no_available_spells')
+                    if not svc_ok:
+                        rec['service_static_fallback'] = train_at_mage_trainer(
+                            rt,
+                            npc_name='Horace Alder',
+                            face_heading=horace_heading,
+                            patrolling=False,
+                            max_trains=args.max_trains,
+                        )
+                        if rec['service_static_fallback'].get('result') in ('trained', 'no_available_spells'):
+                            rec['service'] = rec['service_static_fallback']
+                            svc_ok = True
                     desc_ok = True
-                    if not args.skip_walk_out:
-                        def _tower_step_rev(step_info):
-                            wp = step_info['target_world']
-                            tgt_norm = world_to_zone_norm(wp[0], wp[1], HASH_ZONE_DUSTWALLOW)
-                            arr_norm = yards_to_norm_radius(float(step_info['arrival_radius_yd']), HASH_ZONE_DUSTWALLOW)
-                            step_rec = walk_route_guarded(
-                                rt,
-                                (tgt_norm,),
-                                cast_armor=False,
-                                arrival_radius=arr_norm,
-                                max_step_s=0.40,
-                                detour_strafe=bool(step_info['detour_strafe']),
-                                trim_start=False,
-                                xy_ratio=DUSTWALLOW_XY_RATIO,
-                                timeout=min(25.0, float(args.walk_timeout)),
-                                in_bounds=dw_bounds,
-                            )
-                            return {'ok': step_rec.get('result') == 'completed', 'detail': step_rec}
-                        rec['descend_tower'] = follow_indoor_route(tower_route, _tower_step_rev, direction='reverse')
+                    if not args.skip_walk_out and svc_ok:
+                        top_idx = min(30, len(tower_route.waypoints_world) - 1)
+                        # Re-center on wp[top_idx] with detour_strafe=False so we never strafe into the stairwell
+                        top_wp = tower_route.waypoints_world[top_idx]
+                        top_norm = world_to_zone_norm(top_wp[0], top_wp[1], HASH_ZONE_DUSTWALLOW)
+                        walk_route_guarded(
+                            rt,
+                            (top_norm,),
+                            cast_armor=False,
+                            arrival_radius=yards_to_norm_radius(2.0, HASH_ZONE_DUSTWALLOW),
+                            max_step_s=0.36,
+                            detour_strafe=False,
+                            trim_start=False,
+                            xy_ratio=DUSTWALLOW_XY_RATIO,
+                            timeout=15.0,
+                            in_bounds=dw_bounds,
+                        )
+                        rec['descend_tower'] = _sanitize_indoor_res(follow_indoor_route(
+                            tower_route,
+                            _make_tower_step(),
+                            direction='reverse',
+                            start_idx=top_idx,
+                            max_retries_per_step=3,
+                        ))
                         desc_ok = bool(rec['descend_tower'].get('ok'))
                     rec['result'] = (
                         rec['service']['result'] if (svc_ok and desc_ok)
@@ -3605,6 +3777,7 @@ def build_parser():
     p_town.add_argument('--max-trains', type=int, default=12)
     p_town.add_argument('--ironforge', action='store_true', help='Train at Juli in the Hall of Mysteries')
     p_town.add_argument('--theramore', action='store_true', help='Climb Theramore Mage Tower and train at Horace Alder (patrolling)')
+    p_town.add_argument('--tower-start-idx', type=int, default=0, help='Optional indoor route start waypoint index when resuming inside Theramore Mage Tower')
     p_town.set_defaults(func=cmd_town)
 
     p_mail = sub.add_parser(

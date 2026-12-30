@@ -719,6 +719,8 @@ def interact_patrolling_friendly_npc(
     click_y_offsets=DEFAULT_FRIENDLY_CLICK_Y_OFFSETS,
     toggle_friendly_nameplates=True,
     verify_dialog_via_ui_probe=True,
+    allow_close_in=True,
+    look_around_interval_s=8.0,
     scan_kwargs=None,
     lease_type=TimedKey,
 ):
@@ -729,13 +731,17 @@ def interact_patrolling_friendly_npc(
          nameplates (with a `finally` guard that ALWAYS sends `Shift+V` again to restore them OFF
          so subsequent combat enemy nameplate scans are never polluted).
       2. Bounded wait loop (`wait_budget_s`, default 55s): capture full-screen frames and run
-         `scan_friendly_nameplate_bars`.
-      3. On detecting green bars, move cursor to offsets below the bar (`+32 / +52 / +72` px)
-         and right-click: if `npc_name` is set, prioritize clicking when `cursor_name_hash`
-         matches `name_hash(npc_name)`, skip if hover explicitly names a different NPC, and still
-         try right-clicking below the bar when hover is empty/unmatched.
+         `scan_friendly_nameplate_bars`. When `look_around_interval_s > 0` and no green bar is
+         detected for that duration, perform a safe in-place right-turn (~75 deg, NO `W` press)
+         so the camera sweeps 360 deg instead of staring at a wall while the NPC patrols behind.
+      3. On detecting green bars, move cursor to offsets below the bar and right-click: if
+         `npc_name` is set, prioritize clicking when `cursor_name_hash` matches
+         `name_hash(npc_name)`, skip if hover explicitly names a different NPC (ignoring empty
+         djb2 hash `5381`), and still try right-clicking below the bar when hover is empty.
       4. Confirm NPC dialog / trainer frame opening (`npc_name_hash`, `gossip_open`/`trainer_open`,
          or Gossip/ClassTrainer focus probe) and return immediately for downstream training clicks.
+         Set `allow_close_in=False` on elevated towers/ledges (e.g. Theramore Mage Tower) so
+         out-of-range clicks never blindly walk forward into a stairwell drop.
     """
     runtime.phase('town_wait_patrolling_npc')
     expected_hash = name_hash(npc_name) if npc_name else None
@@ -747,6 +753,7 @@ def interact_patrolling_friendly_npc(
             npc_name=npc_name,
             polls=0,
             bars_seen=0,
+            look_around_turns=0,
             attempts=[],
             friendly_nameplates_toggled=False,
             friendly_nameplates_restored=False,
@@ -764,6 +771,7 @@ def interact_patrolling_friendly_npc(
             npc_name=npc_name,
             polls=0,
             bars_seen=0,
+            look_around_turns=0,
             attempts=[],
             friendly_nameplates_toggled=False,
             friendly_nameplates_restored=False,
@@ -774,9 +782,11 @@ def interact_patrolling_friendly_npc(
     friendly_restored = False
     started = runtime.clock()
     deadline = started + max(1.0, float(wait_budget_s))
+    last_bar_or_turn_t = started
     polls = 0
     bars_seen = 0
     close_in_steps = 0
+    look_around_turns = 0
     attempts = []
     res = None
 
@@ -811,6 +821,7 @@ def interact_patrolling_friendly_npc(
                     npc_name=npc_name,
                     polls=polls,
                     bars_seen=bars_seen,
+                    look_around_turns=look_around_turns,
                     attempts=attempts,
                     friendly_nameplates_toggled=friendly_toggled,
                     friendly_nameplates_restored=False,
@@ -827,12 +838,30 @@ def interact_patrolling_friendly_npc(
             ) if img is not None else []
 
             if not bars:
-                rem = deadline - runtime.clock()
+                now_t = runtime.clock()
+                rem = deadline - now_t
                 if rem <= 0:
                     break
+                if (
+                    look_around_interval_s
+                    and float(look_around_interval_s) > 0.0
+                    and (now_t - last_bar_or_turn_t) >= float(look_around_interval_s)
+                    and rem > 0.7
+                    and hasattr(runtime, 'send_key')
+                ):
+                    from .constants import VK_D
+                    # Safe in-place ~75 deg sweep (NO W press) to scan 360 deg on elevated floors.
+                    runtime.send_key(VK_D, True, require_fresh=False)
+                    runtime.sleep(0.42)
+                    runtime.send_key(VK_D, False, require_fresh=False)
+                    runtime.sleep(0.18)
+                    look_around_turns += 1
+                    last_bar_or_turn_t = runtime.clock()
+                    continue
                 runtime.sleep(min(float(poll_interval_s), rem))
                 continue
 
+            last_bar_or_turn_t = runtime.clock()
             bars_seen += len(bars)
             interacted = False
             for bar in bars:
@@ -853,8 +882,8 @@ def interact_patrolling_friendly_npc(
                         active=_active_ui(runtime),
                         focus_check=lambda s: _matched_hover(s) or raw_cursor_near_point(raw_pt, 6.0)(s),
                         tolerance=6.0,
-                        max_steps=20,
-                        budget=min(1.4, rem),
+                        max_steps=16,
+                        budget=min(0.90, rem),
                         strip_nudge=_strip_nudge(runtime),
                         clock=runtime.clock,
                         sleep=runtime.sleep,
@@ -867,6 +896,7 @@ def interact_patrolling_friendly_npc(
                             npc_name=npc_name,
                             polls=polls,
                             bars_seen=bars_seen,
+                            look_around_turns=look_around_turns,
                             attempts=attempts,
                             friendly_nameplates_toggled=friendly_toggled,
                             friendly_nameplates_restored=False,
@@ -877,10 +907,11 @@ def interact_patrolling_friendly_npc(
 
                     hover_matched = _matched_hover(aim_st)
                     obs_hover_hash = aim_st.get('cursor_name_hash')
+                    empty_hash = name_hash('')
                     wrong_npc = bool(
                         expected_hash is not None
                         and not hover_matched
-                        and obs_hover_hash not in (None, 0, expected_hash)
+                        and obs_hover_hash not in (None, 0, empty_hash, expected_hash)
                     )
                     if wrong_npc:
                         attempts.append(dict(
@@ -895,7 +926,7 @@ def interact_patrolling_friendly_npc(
 
                     ui_errors_before = int(aim_st.get('ui_errors', 0) or 0)
                     runtime.click_mouse('right', hold_s=0.05)
-                    runtime.sleep(0.35)
+                    runtime.sleep(0.35 if hover_matched else 0.22)
                     after = _read_advancing(runtime)
                     run_ui_probe = bool(
                         verify_dialog_via_ui_probe
@@ -929,6 +960,7 @@ def interact_patrolling_friendly_npc(
                             hover_matched=hover_matched,
                             polls=polls,
                             bars_seen=bars_seen,
+                            look_around_turns=look_around_turns,
                             attempts=attempts,
                             elapsed_s=round(runtime.clock() - started, 2),
                             friendly_nameplates_toggled=friendly_toggled,
@@ -938,7 +970,8 @@ def interact_patrolling_friendly_npc(
                         interacted = True
                         break
                     # If right-clicking the matched NPC fired a UI error ("You need to be closer
-                    # to interact with that target."), turn toward the green bar and step ~3-4 yd closer.
+                    # to interact with that target."), either step closer (when `allow_close_in=True`)
+                    # or stay safely on the tower ring and wait for the NPC to patrol closer.
                     target_matched = bool(
                         expected_hash is not None
                         and after.get('target_exists')
@@ -947,26 +980,25 @@ def interact_patrolling_friendly_npc(
                     if (
                         (hover_matched or target_matched)
                         and int(after.get('ui_errors', 0) or 0) > ui_errors_before
-                        and close_in_steps < 3
-                        and hasattr(runtime, 'send_key')
                     ):
-                        from .constants import VK_A, VK_D, VK_W
-                        bar_cx = int(bar['x'])
-                        if bar_cx < 860:
-                            turn_s = min(0.45, max(0.12, (960 - bar_cx) / 1700.0))
-                            runtime.send_key(VK_A, True, require_fresh=False)
-                            runtime.sleep(turn_s)
-                            runtime.send_key(VK_A, False, require_fresh=False)
-                        elif bar_cx > 1060:
-                            turn_s = min(0.45, max(0.12, (bar_cx - 960) / 1700.0))
-                            runtime.send_key(VK_D, True, require_fresh=False)
-                            runtime.sleep(turn_s)
-                            runtime.send_key(VK_D, False, require_fresh=False)
-                        runtime.send_key(VK_W, True, require_fresh=False)
-                        runtime.sleep(0.55)
-                        runtime.send_key(VK_W, False, require_fresh=False)
-                        runtime.sleep(0.20)
-                        close_in_steps += 1
+                        if allow_close_in and close_in_steps < 3 and hasattr(runtime, 'send_key'):
+                            from .constants import VK_A, VK_D, VK_W
+                            bar_cx = int(bar['x'])
+                            if bar_cx < 860:
+                                turn_s = min(0.45, max(0.12, (960 - bar_cx) / 1700.0))
+                                runtime.send_key(VK_A, True, require_fresh=False)
+                                runtime.sleep(turn_s)
+                                runtime.send_key(VK_A, False, require_fresh=False)
+                            elif bar_cx > 1060:
+                                turn_s = min(0.45, max(0.12, (bar_cx - 960) / 1700.0))
+                                runtime.send_key(VK_D, True, require_fresh=False)
+                                runtime.sleep(turn_s)
+                                runtime.send_key(VK_D, False, require_fresh=False)
+                            runtime.send_key(VK_W, True, require_fresh=False)
+                            runtime.sleep(0.55)
+                            runtime.send_key(VK_W, False, require_fresh=False)
+                            runtime.sleep(0.20)
+                            close_in_steps += 1
                         break
                 if interacted:
                     break
@@ -984,6 +1016,7 @@ def interact_patrolling_friendly_npc(
                 npc_name=npc_name,
                 polls=polls,
                 bars_seen=bars_seen,
+                look_around_turns=look_around_turns,
                 attempts=attempts,
                 elapsed_s=round(runtime.clock() - started, 2),
                 friendly_nameplates_toggled=friendly_toggled,
@@ -1359,6 +1392,19 @@ IRONFORGE_TRAINER_GOSSIP = (
     + tuple(((101, y), 'GossipTitleButton1') for y in (248, 240, 255, 232, 261))
     + tuple(((101, y), 'GossipTitleButton4') for y in (315, 308, 322))
 )
+# Theramore Mage Tower trainer Horace Alder (entry=27704, gossip_menu_id=9580):
+# 0 quests; OptionID 0 = "I am interested in mage training." -> GossipTitleButton1.
+# Explicitly pin GossipTitleButton1 so OptionID 2 ("Learn about Dual Talent Specialization"
+# at Lv40+) on GossipTitleButton3 is never clicked by DEFAULT_TRAINER_GOSSIP_CANDIDATES.
+HORACE_TRAINER = 'Horace Alder'
+HORACE_TRAINER_GOSSIP = (
+    ((101, 276), 'GossipTitleButton1'),
+    ((101, 271), 'GossipTitleButton1'),
+    ((101, 282), 'GossipTitleButton1'),
+    (UIPARENT_GOSSIP_BTN_1, 'GossipTitleButton1'),
+    ((UIPARENT_GOSSIP_BTN_1[0], UIPARENT_GOSSIP_BTN_1[1] - 4), 'GossipTitleButton1'),
+    ((UIPARENT_GOSSIP_BTN_1[0], UIPARENT_GOSSIP_BTN_1[1] + 4), 'GossipTitleButton1'),
+)
 IRONFORGE_REPAIR_MERCHANT = ('Bingus', ((1025, 580), (1015, 548), (1033, 624)))
 
 # Chillwind Camp (Western Plaguelands) stationary repair+vendor NPC verified against
@@ -1486,6 +1532,8 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
                           patrol_click_y_offsets=DEFAULT_FRIENDLY_CLICK_Y_OFFSETS,
                           patrol_toggle_friendly_nameplates=True,
                           patrol_verify_dialog_via_ui_probe=True,
+                          patrol_allow_close_in=True,
+                          patrol_look_around_interval_s=8.0,
                           lease_type=TimedKey):
     """Train all available spells by default; specify a client-localized name to train just one.
 
@@ -1499,8 +1547,11 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
         if spell_name is None:
             raise ValueError('spell_rank requires spell_name')
         spell_rank = _trainer_term(spell_rank)
-    if npc_name.casefold() == IRONFORGE_TRAINER.casefold():
-        gossip_candidates = IRONFORGE_TRAINER_GOSSIP
+    if gossip_candidates is None:
+        if npc_name.casefold() == IRONFORGE_TRAINER.casefold():
+            gossip_candidates = IRONFORGE_TRAINER_GOSSIP
+        elif npc_name.casefold() == HORACE_TRAINER.casefold():
+            gossip_candidates = HORACE_TRAINER_GOSSIP
     rec = dict(result='init', npc_name=npc_name, interact=None, gossip=None, trained=[], queries=[], close=None)
     if patrolling:
         inter = rec['interact'] = interact_patrolling_friendly_npc(
@@ -1511,6 +1562,8 @@ def train_at_mage_trainer(runtime, *, npc_name='Zaldimar Wefhellt',
             click_y_offsets=patrol_click_y_offsets,
             toggle_friendly_nameplates=patrol_toggle_friendly_nameplates,
             verify_dialog_via_ui_probe=patrol_verify_dialog_via_ui_probe,
+            allow_close_in=patrol_allow_close_in,
+            look_around_interval_s=patrol_look_around_interval_s,
             lease_type=lease_type,
         )
     else:
@@ -1679,6 +1732,9 @@ INNKEEPER_FARLEY_SCAN_POINTS = (
 # when no quests precede it; candidates 2..4 cover quest/seasonal shifts cleanly.
 DEFAULT_INNKEEPER_GOSSIP_CANDIDATES = (
     (UIPARENT_GOSSIP_BTN_1, 'GossipTitleButton1'),
+    ((101, 276), 'GossipTitleButton1'),
+    ((101, 290), 'GossipTitleButton1'),
+    ((101, 248), 'GossipTitleButton1'),
     ((UIPARENT_GOSSIP_BTN_1[0], UIPARENT_GOSSIP_BTN_1[1] - 4), 'GossipTitleButton1'),
     (UIPARENT_GOSSIP_ROW_2, 'GossipTitleButton2'),
     (UIPARENT_GOSSIP_BTN_2, 'GossipTitleButton3'),
@@ -1762,17 +1818,31 @@ THERAMORE_FM_TO_INN_DOOR = (
     (0.66215, 0.46133),
     (0.66061, 0.45790),
 )
+# 3D `.mmap` + `.vmap` verified (0 M2/planter/table/chair/keg collisions, <=5.9 deg bidirectional):
+# clears Stormwindwindowplanterb.m2 (-3621.5..-3619.4), enters dead-center of the north doorway
+# (x=-3617..-3614 -> -3616.0), routes west of Duskwoodbookshelf01 partition & Inntable/chairs,
+# and stops at (-3615.65, -4465.30) right in front of Innkeeper Janene (5.54 yd, z=14.35).
 THERAMORE_INN_DOOR_TO_JANENE = (
     (0.66061, 0.45790),
-    (0.65995, 0.45318),
+    (0.65895, 0.45505),
+    (0.65895, 0.45048),
+    (0.65990, 0.45166),
+    (0.66132, 0.45242),
+    (0.66193, 0.45371),
     (0.66223, 0.45364),
-    (0.66450, 0.45198),
+    (0.66290, 0.45360),
+    (0.66460, 0.45300),
     (0.66520, 0.45210),
 )
 THERAMORE_INN_JANENE_TO_PLAZA = (
-    (0.66450, 0.45198),
+    (0.66460, 0.45300),
+    (0.66290, 0.45360),
     (0.66223, 0.45364),
-    (0.65995, 0.45318),
+    (0.66193, 0.45371),
+    (0.66132, 0.45242),
+    (0.65990, 0.45166),
+    (0.65895, 0.45048),
+    (0.65895, 0.45505),
     (0.66061, 0.45790),
     (0.66215, 0.46133),
     (0.66488, 0.46743),
@@ -1790,6 +1860,7 @@ THERAMORE_FM_TO_PITER = (
     (0.67834, 0.47962),
     (0.67641, 0.48175),
     (0.67428, 0.47962),
+    (0.67405, 0.47895),
 )
 THERAMORE_FM_TO_TOWER = (
     (0.67476, 0.51301),

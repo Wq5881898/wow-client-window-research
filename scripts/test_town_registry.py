@@ -112,6 +112,35 @@ class TestTownRegistry(unittest.TestCase):
         a_walk = parser.parse_args(['walk', '--route', 'theramore-dustwallow-36-38'])
         self.assertEqual(a_walk.route, 'theramore-dustwallow-36-38')
 
+    def test_theramore_inn_door_center_and_horace_gossip_pin(self):
+        import math
+        from wowclient.constants import HASH_ZONE_DUSTWALLOW, zone_norm_to_world
+        from wowclient.town import (
+            HORACE_TRAINER_GOSSIP,
+            INNKEEPER_PROFILES,
+            THERAMORE_INN_DOOR_TO_JANENE,
+            THERAMORE_INN_JANENE_TO_PLAZA,
+        )
+
+        # Horace Alder gossip pins GossipTitleButton1 (never Button3 Dual Talent Spec)
+        self.assertTrue(all(btn == 'GossipTitleButton1' for _, btn in HORACE_TRAINER_GOSSIP))
+
+        # Theramore Inn path enters through north doorway (x in [-3617, -3614]) and stands within 5.7 yd of Janene
+        pts_w = [zone_norm_to_world(x, y, HASH_ZONE_DUSTWALLOW) for x, y in THERAMORE_INN_DOOR_TO_JANENE]
+        door_pts = [p for p in pts_w if -3617.0 <= p[0] <= -3614.0 and -4448.0 <= p[1] <= -4439.0]
+        self.assertGreaterEqual(len(door_pts), 2, pts_w)
+        # Ensure outdoor leg clears Stormwindwindowplanterb.m2 (x=[-3621.5..-3619.4], y=[-4445.7..-4440.1])
+        self.assertGreater(pts_w[1][1], -4439.5)
+        # Final stand matches INNKEEPER_PROFILES['theramore'].stand_xy and sits within interact range of Janene
+        self.assertEqual(INNKEEPER_PROFILES['theramore'].stand_xy, THERAMORE_INN_DOOR_TO_JANENE[-1])
+        janene_w = (-3616.13, -4470.82)
+        d_jan = math.hypot(pts_w[-1][0] - janene_w[0], pts_w[-1][1] - janene_w[1])
+        self.assertLessEqual(d_jan, 5.7)
+        # Walk-out reverses cleanly through the same doorway
+        out_w = [zone_norm_to_world(x, y, HASH_ZONE_DUSTWALLOW) for x, y in THERAMORE_INN_JANENE_TO_PLAZA]
+        out_door = [p for p in out_w if -3617.0 <= p[0] <= -3614.0 and -4448.0 <= p[1] <= -4439.0]
+        self.assertGreaterEqual(len(out_door), 2, out_w)
+
 
 if __name__ == '__main__':
     unittest.main()

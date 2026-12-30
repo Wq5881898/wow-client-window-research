@@ -310,6 +310,55 @@ class TestRouteIterationAndExecutor(unittest.TestCase):
         self.assertEqual(res['last_idx'], 0)
         self.assertEqual(portal_seen, [(1, 2, 'reverse')])
 
+    def test_theramore_tower_entry_plan_and_tuned_step_params(self):
+        from wowclient.cli import _plan_theramore_tower_entry, _theramore_tower_step_params
+
+        theramore = get_indoor_route('theramore_mage_tower')
+
+        # Explicit --tower-start-idx > 0 ALWAYS skips outdoor walk_to_tower (even on far west side of tower).
+        plan_asf = _plan_theramore_tower_entry((-3760.01, -4437.87), theramore, tower_start_idx=3)
+        self.assertTrue(plan_asf['skip_outdoor_walk'])
+        self.assertEqual(plan_asf['tower_start_idx'], 3)
+        self.assertTrue(plan_asf['start_detour_strafe'])  # ground floor z=30.57 <= 31.8
+
+        plan_west = _plan_theramore_tower_entry((-3767.46, -4445.41), theramore, tower_start_idx=26)
+        self.assertTrue(plan_west['skip_outdoor_walk'])
+        self.assertEqual(plan_west['tower_start_idx'], 26)
+        self.assertFalse(plan_west['start_detour_strafe'])  # top floor z=56.25 > 31.8
+
+        # Clamps excessive start index safely.
+        plan_clamp = _plan_theramore_tower_entry((-3750.0, -4440.0), theramore, tower_start_idx=99)
+        self.assertEqual(plan_clamp['tower_start_idx'], 31)
+        self.assertTrue(plan_clamp['skip_outdoor_walk'])
+
+        # With tower_start_idx=0: far away at Flight Master -> walks outdoor approach;
+        # anywhere inside the tower (even wp[26], 69 yd from wp[0]) -> skips outdoor approach.
+        plan_fm = _plan_theramore_tower_entry((-3828.0, -4517.0), theramore, tower_start_idx=0)
+        self.assertFalse(plan_fm['skip_outdoor_walk'])
+        plan_inside_west = _plan_theramore_tower_entry((-3767.46, -4445.41), theramore, tower_start_idx=0)
+        self.assertTrue(plan_inside_west['skip_outdoor_walk'])
+
+        # Narrow spiral stair edges get tighter max_step_s=0.28 and detour_strafe=False.
+        p_spiral = _theramore_tower_step_params(
+            theramore.waypoints_world[6],
+            theramore.waypoints_world[7],
+            arrival_radius_yd=1.65,
+            detour_strafe=False,
+        )
+        self.assertAlmostEqual(p_spiral['max_step_s'], 0.28)
+        self.assertFalse(p_spiral['detour_strafe'])
+
+        # Top-floor ring edges (e.g. reverse 26->25) enforce detour_strafe=False and >=1.9 yd radius.
+        p_top = _theramore_tower_step_params(
+            theramore.waypoints_world[26],
+            theramore.waypoints_world[25],
+            arrival_radius_yd=1.65,
+            detour_strafe=True,
+        )
+        self.assertGreaterEqual(p_top['arrival_radius_yd'], 1.9)
+        self.assertFalse(p_top['detour_strafe'])
+        self.assertAlmostEqual(p_top['max_step_s'], 0.36)
+
 
 if __name__ == '__main__':
     unittest.main()

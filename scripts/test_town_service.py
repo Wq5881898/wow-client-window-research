@@ -633,6 +633,145 @@ class TestMandatoryFlightMasterUnlockHR026(unittest.TestCase):
         self.assertFalse(res2['unlocked_now'])
         self.assertEqual(unlocked_specs, ['menethil'])
 
+    def test_patrolling_npc_look_around_no_close_in_and_empty_hash_click(self):
+        from unittest import mock
+        import numpy as np
+        from wowclient import town
+        from wowclient.constants import CHORD_FRIENDLY_NAMEPLATES, VK_D, VK_W
+        from wowclient.town import name_hash
+
+        class _NoopLease:
+            def __init__(self, send_fn, hold_s=0.05):
+                self._send = send_fn
+                self._hold = hold_s
+
+            def __enter__(self):
+                self._send(True)
+                return self
+
+            def __exit__(self, *_a):
+                self._send(False)
+
+        # (1) Look-around performs safe in-place VK_D turns (ZERO VK_W) when no bars are seen.
+        now = [0.0]
+        keys = []
+        seq = [0]
+
+        class _LookAroundRT:
+            running = True
+            latest = None
+            io = mock.Mock()
+            telemetry = mock.Mock()
+            phase = mock.Mock()
+
+            def clock(self):
+                return now[0]
+
+            def sleep(self, dt):
+                now[0] += float(dt)
+
+            def send_key(self, vk, down, **_kw):
+                keys.append((vk, bool(down)))
+
+            def read(self, allow_ui_open=True):
+                seq[0] += 1
+                self.latest = dict(
+                    sequence=seq[0], game_ms=int(now[0] * 1000), protocol=22,
+                    dead=False, combat=False, game_menu=False,
+                    ui_width=1366, ui_height=768, ui_cursor_x=683.0, ui_cursor_y=384.0,
+                    mouse_focus_hash=0, cursor_name_hash=name_hash(''), npc_name_hash=name_hash(''),
+                    mouseover_exists=False, target_exists=False, ui_errors=0,
+                )
+                return self.latest
+
+        rt1 = _LookAroundRT()
+        rt1.telemetry.capture.return_value = np.full((1080, 1920, 3), 80, dtype=np.uint8)
+        res1 = town.interact_patrolling_friendly_npc(
+            rt1,
+            'Horace Alder',
+            wait_budget_s=18.0,
+            poll_interval_s=1.0,
+            allow_close_in=False,
+            look_around_interval_s=5.0,
+            lease_type=_NoopLease,
+        )
+        self.assertFalse(res1['ok'])
+        self.assertEqual(res1['reason'], 'patrol_wait_timeout')
+        self.assertGreaterEqual(res1['look_around_turns'], 2)
+        self.assertIn((VK_D, True), keys)
+        self.assertNotIn((VK_W, True), keys)
+        self.assertEqual(keys.count((CHORD_FRIENDLY_NAMEPLATES, True)), 2)
+
+        # (2) allow_close_in=False never presses VK_W even on out-of-range ui_errors,
+        # and empty hover hash (5381) is never skipped as wrong_npc_hover.
+        keys2 = []
+        clicks2 = []
+        now2 = [0.0]
+        seq2 = [0]
+        ui_errs = [0]
+        horace_h = name_hash('Horace Alder')
+        empty_h = name_hash('')
+
+        bar_img = np.full((1080, 1920, 3), 80, dtype=np.uint8)
+        bar_img[380:388, 900:1040] = (10, 210, 10)  # green friendly nameplate bar
+
+        class _NoCloseInRT:
+            running = True
+            latest = None
+            io = mock.Mock()
+            telemetry = mock.Mock()
+            phase = mock.Mock()
+
+            def can_send_input(self):
+                return True
+
+            def clock(self):
+                return now2[0]
+
+            def sleep(self, dt):
+                now2[0] += float(dt)
+
+            def send_key(self, vk, down, **_kw):
+                keys2.append((vk, bool(down)))
+
+            def move_mouse_rel(self, dx, dy, **_kw):
+                pass
+
+            def click_mouse(self, button='left', **_kw):
+                clicks2.append(button)
+                ui_errs[0] += 1  # simulate "You need to be closer"
+
+            def read(self, allow_ui_open=True):
+                seq2[0] += 1
+                self.latest = dict(
+                    sequence=seq2[0], game_ms=int(now2[0] * 1000), protocol=22,
+                    dead=False, combat=False, game_menu=False,
+                    ui_width=1366, ui_height=768, ui_cursor_x=690.0, ui_cursor_y=450.0,
+                    mouse_focus_hash=0,
+                    cursor_name_hash=empty_h if len(clicks2) == 0 else horace_h,
+                    npc_name_hash=empty_h,
+                    mouseover_exists=False, target_exists=(ui_errs[0] > 0),
+                    target_name_hash=horace_h if ui_errs[0] > 0 else 0,
+                    ui_errors=ui_errs[0],
+                )
+                return self.latest
+
+        rt2 = _NoCloseInRT()
+        rt2.telemetry.capture.return_value = bar_img
+        res2 = town.interact_patrolling_friendly_npc(
+            rt2,
+            'Horace Alder',
+            wait_budget_s=2.0,
+            poll_interval_s=0.5,
+            allow_close_in=False,
+            look_around_interval_s=0.0,
+            verify_dialog_via_ui_probe=False,
+            lease_type=_NoopLease,
+        )
+        self.assertGreaterEqual(len(clicks2), 1)
+        self.assertFalse(any(a.get('skipped') == 'wrong_npc_hover' for a in res2['attempts']))
+        self.assertNotIn((VK_W, True), keys2)
+
 
 if __name__ == '__main__':
     unittest.main()
