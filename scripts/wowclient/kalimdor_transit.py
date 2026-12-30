@@ -133,23 +133,36 @@ SPIRIT_HEALER_SCAN_POINTS: tuple[tuple[int, int], ...] = (
 )
 
 # Zero-chat GossipTitleButton1 UIParent candidates ("Return me to life.")
+# Covers 1-5 wrapped lines of Spirit Healer greeting text (strictly gated by GossipTitleButton1 hash).
 SPIRIT_HEALER_GOSSIP_CANDIDATES: tuple[tuple[tuple[int, int], str], ...] = (
     ((101, 248), 'GossipTitleButton1'),
     ((101, 276), 'GossipTitleButton1'),
-    ((101, 240), 'GossipTitleButton1'),
-    ((101, 258), 'GossipTitleButton1'),
-    ((101, 266), 'GossipTitleButton1'),
-    ((101, 232), 'GossipTitleButton1'),
+    ((101, 290), 'GossipTitleButton1'),
+    ((101, 304), 'GossipTitleButton1'),
+    ((101, 318), 'GossipTitleButton1'),
+    ((101, 332), 'GossipTitleButton1'),
+    ((101, 262), 'GossipTitleButton1'),
+    ((101, 236), 'GossipTitleButton1'),
 )
 
-# StaticPopup1Button1 ("Accept" XP_LOSS / Resurrection Sickness confirmation)
+# StaticPopup1Button1 ("Accept" XP_LOSS / Resurrection Sickness confirmation).
+# XP_LOSS is a 2-button popup (Accept + Cancel) with 4-5 wrapped warning lines, so Button1
+# sits left of center (x~874 on 1920x1080) and lower (y~268..372 screen px). Strictly gated
+# by `mouse_focus_hash == name_hash('StaticPopup1Button1')` so Cancel can never be clicked.
 SPIRIT_HEALER_POPUP_SCREEN_CANDIDATES: tuple[tuple[int, int], ...] = (
-    (960, 232),
+    (874, 296),
+    (874, 312),
+    (874, 328),
+    (874, 280),
+    (874, 344),
+    (874, 264),
+    (874, 360),
+    (874, 248),
+    (874, 376),
+    (874, 232),
+    (960, 296),
+    (960, 320),
     (960, 244),
-    (960, 252),
-    (960, 224),
-    (875, 232),
-    (875, 244),
 )
 
 RESURRECTION_SICKNESS_DURATION_S: float = 600.0
@@ -1017,6 +1030,10 @@ def _walk_world_waypoints(
                 if stop_on_combat and last_state.get('combat'):
                     return dict(ok=False, reason='combat', reached=reached, index=idx, state=last_state)
 
+            cur_pos_w = state_to_world_xyz(last_state)
+            leg_dist_yd = _dist2d(cur_pos_w, wp) if cur_pos_w is not None else 0.0
+            eff_timeout_s = max(float(timeout_s), leg_dist_yd / 4.5 + 25.0)
+
             wres = walk_to_waypoint(
                 target_norm,
                 last_state,
@@ -1029,7 +1046,7 @@ def _walk_world_waypoints(
                 steer_while_running=True,
                 nav3d=eff_nav3d,
                 zone_hash=zh,
-                timeout=float(timeout_s),
+                timeout=eff_timeout_s,
                 xy_ratio=xy_ratio,
                 ghost=is_ghost,
                 stop_if=_stop_if,
@@ -1239,16 +1256,17 @@ def resurrect_at_spirit_healer_ui(
         zone_hash=state.get('zone_hash'),
     )
 
-    # Walk ghost to Spirit Healer stand point if not already close (nav3d disabled in ghost state)
+    # Walk ghost right up to the Spirit Healer (<=4.5 yd interact range; nav3d disabled in ghost state)
     walk_to_sh_rec = None
-    if ghost_xyz is None or _dist2d(ghost_xyz, gy.spirit_healer_stand_world_xyz) > 6.0:
+    if ghost_xyz is None or _dist2d(ghost_xyz, gy.spirit_healer_world_xyz) > 4.5:
+        sh_walk_wps = tuple(gy.gy_to_sh_waypoints_world) + (gy.spirit_healer_world_xyz,)
         walk_to_sh_rec = _walk_world_waypoints(
             runtime,
-            gy.gy_to_sh_waypoints_world,
+            sh_walk_wps,
             read_fn=reader,
             stop_on_dead=False,
             stop_on_combat=False,
-            arrival_yd=5.0,
+            arrival_yd=3.2,
             use_nav3d=False,
             walk_step_fn=walk_step_fn,
             lease_type=lease_type,
@@ -1267,8 +1285,11 @@ def resurrect_at_spirit_healer_ui(
             )
 
     # Interact with Spirit Healer via zero-chat pure UI hover + right-click
+    # (Skip hover re-interact if StaticPopup1Button1 is already open & focused on screen.)
     interact_rec: dict[str, Any]
-    if hover_interact_fn is not None:
+    if state.get('mouse_focus_hash') == HASH_STATIC_POPUP_BUTTON1:
+        interact_rec = dict(ok=True, reason='popup_already_focused', state=state)
+    elif hover_interact_fn is not None:
         interact_rec = hover_interact_fn(runtime, gy, state)
         state = interact_rec.get('state') or reader()
     else:
@@ -1314,9 +1335,16 @@ def resurrect_at_spirit_healer_ui(
                 state = reader()
                 break
 
-    # Step 4b: Click StaticPopup1Button1 ("Accept" Spirit Healer resurrection with XP_LOSS/sickness)
+    # Step 4b: Click StaticPopup1Button1 ("Accept") up to 3 rounds.
+    # In WoW 3.3.5a (Lv11+), Spirit Healer opens TWO sequential StaticPopup1 confirmations:
+    #   Popup 1: XP_LOSS ("Return me to life" / Resurrection Sickness warning)
+    #   Popup 2: "Remember, if you find your corpse there is no penalty. Are you sure...?"
     popup_click_rec = None
-    if state.get('dead'):
+    popup_clicks: list[dict[str, Any]] = []
+    for _popup_round in range(3):
+        if not state.get('dead'):
+            break
+        clicked_this_round = False
         for cand_xy in SPIRIT_HEALER_POPUP_SCREEN_CANDIDATES:
             res = click_button_fn(
                 runtime,
@@ -1328,7 +1356,13 @@ def resurrect_at_spirit_healer_ui(
             )
             popup_click_rec = res
             if res.get('ok'):
+                popup_clicks.append(res)
+                clicked_this_round = True
+                sleep(0.55)
+                state = reader()
                 break
+        if not clicked_this_round or not state.get('dead'):
+            break
 
     # Step 5: Poll until alive (`not state['dead']`)
     alive_deadline = clock() + float(wait_alive_s)

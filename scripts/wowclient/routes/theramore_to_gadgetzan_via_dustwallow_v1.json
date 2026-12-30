@@ -1811,9 +1811,9 @@
         8.72
       ],
       [
-        -7193.87,
-        -3739.73,
-        9.21
+        -7194.0,
+        -3737.5,
+        8.86
       ],
       [
         -7226.48,
@@ -2510,9 +2510,9 @@
       8.72
     ],
     [
-      -7193.87,
-      -3739.73,
-      9.21
+      -7194.0,
+      -3737.5,
+      8.86
     ],
     [
       -7226.48,
@@ -2521,7 +2521,7 @@
     ]
   ],
   "waypoint_count": 138,
-  "length_yd": 7397.39,
+  "length_yd": 7398.72,
   "geometry_audit": {
     "entry_route_1": {
       "waypoint_count": 43,
@@ -2674,8 +2674,8 @@
     },
     "gadgetzan_north_gate_to_bera": {
       "waypoint_count": 6,
-      "length_yd": 165.54,
-      "max_slope_deg": 1.4,
+      "length_yd": 166.87,
+      "max_slope_deg": 0.9,
       "exclusion_hits": 0
     },
     "great_lift_gy_rejoin": {

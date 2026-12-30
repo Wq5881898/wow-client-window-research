@@ -38,6 +38,8 @@ from wowclient.kalimdor_transit import (
     HASH_ZONE_THOUSAND_NEEDLES,
     KALIMDOR_TRANSIT_ZONE_BOUNDS,
     RESURRECTION_SICKNESS_DURATION_S,
+    SPIRIT_HEALER_GOSSIP_CANDIDATES,
+    SPIRIT_HEALER_POPUP_SCREEN_CANDIDATES,
     detect_great_lift_drop_edge,
     handle_transit_combat_or_sickness,
     load_theramore_to_gadgetzan_route,
@@ -158,6 +160,9 @@ class TestDustwallowToGadgetzanRouteAsset(unittest.TestCase):
         self.assertEqual(val['gadgetzan_approach_exclusion_hits'], 0)
         self.assertEqual(val['primary_gy_rejoin_exclusion_hits'], 0)
         self.assertLessEqual(val['primary_gy_rejoin_max_slope_deg'], 25.0)
+        # WP[136] Gadgetzan SE archway center verified against .mmap (2.0 yd pillar clearance, 0 violations)
+        self.assertEqual(self.route_data.combined_waypoints_world[136], (-7194.0, -3737.5, 8.86))
+        self.assertEqual(self.route_data.gadgetzan_north_gate_to_bera_world[-2], (-7194.0, -3737.5, 8.86))
 
     def test_great_lift_drop_edge_and_valley_floor_graveyard_metadata(self):
         detected = detect_great_lift_drop_edge(self.route_data.main_route_world)
@@ -1156,6 +1161,315 @@ class TestLiveDefaultPathSignatureContracts(unittest.TestCase):
             max_deaths=4,
             unlock_flight_fn=lambda _r: {},
         )
+
+    def test_spirit_healer_ghost_at_9_3_yd_walks_close_to_sh_world_xyz(self):
+        """Fix (a): when ghost stands >4.5 yd (e.g. 9.3 yd) from `gy.spirit_healer_world_xyz`,
+        `resurrect_at_spirit_healer_ui` must walk all the way to `gy.spirit_healer_world_xyz`
+        with `arrival_yd=3.2` and `use_nav3d=False`; when <=4.5 yd it skips walking."""
+        from unittest import mock
+        import wowclient.kalimdor_transit as kt
+
+        pgy = self.route_data.primary_graveyard
+        sh_x, sh_y, sh_z = pgy.spirit_healer_world_xyz
+
+        # 1) Ghost at 9.3 yd away from Spirit Healer body (already released)
+        rt_far = _FakeRuntime(_make_state(
+            sh_x + 9.3, sh_y, sh_z,
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+            dead=True,
+            health=1,
+            max_health=1600,
+            corpse_exists=True,
+        ))
+        walked_wps: list[tuple[float, float, float]] = []
+        walk_wrapper_calls: list[dict] = []
+        orig_walk = kt._walk_world_waypoints
+
+        def spy_walk(runtime, waypoints, **kwargs):
+            walk_wrapper_calls.append({'waypoints': tuple(waypoints), 'kwargs': dict(kwargs)})
+            return orig_walk(runtime, waypoints, **kwargs)
+
+        def fake_walk_step(runtime, wp, st, **kwargs):
+            walked_wps.append(tuple(wp))
+            runtime.state = _make_state(
+                wp[0], wp[1], wp[2],
+                zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+                dead=True,
+                health=1,
+                max_health=1600,
+                corpse_exists=True,
+            )
+            return dict(ok=True, state=dict(runtime.state))
+
+        def fake_hover(runtime, gy, st):
+            # Must already be within 4.5 yd of Spirit Healer body before interacting
+            self.assertLessEqual(
+                math.hypot(st['world_x'] - sh_x, st['world_y'] - sh_y),
+                4.5,
+            )
+            runtime.state['mouse_focus_hash'] = HASH_GOSSIP_TITLE_BUTTON1
+            return dict(ok=True, state=dict(runtime.state))
+
+        def fake_click(runtime, xy_pt, btn_name, *, allow_ghost=False, **kwargs):
+            if btn_name == 'GossipTitleButton1':
+                runtime.state['mouse_focus_hash'] = HASH_STATIC_POPUP_BUTTON1
+                return dict(ok=True, button_name=btn_name, state=dict(runtime.state))
+            if btn_name == 'StaticPopup1Button1':
+                runtime.state.update(dead=False, corpse_exists=False, health=400, max_health=400)
+                return dict(ok=True, button_name=btn_name, state=dict(runtime.state))
+            return dict(ok=False, button_name=btn_name, state=dict(runtime.state))
+
+        with mock.patch.object(kt, '_walk_world_waypoints', side_effect=spy_walk):
+            res_far = resurrect_at_spirit_healer_ui(
+                rt_far,
+                self.route_data,
+                baseline_max_health=1600,
+                walk_step_fn=fake_walk_step,
+                hover_interact_fn=fake_hover,
+                click_button_fn=fake_click,
+            )
+
+        self.assertTrue(res_far['ok'], res_far)
+        self.assertEqual(len(walk_wrapper_calls), 1)
+        self.assertEqual(walk_wrapper_calls[0]['waypoints'][-1], pgy.spirit_healer_world_xyz)
+        self.assertAlmostEqual(walk_wrapper_calls[0]['kwargs']['arrival_yd'], 3.2)
+        self.assertFalse(walk_wrapper_calls[0]['kwargs']['use_nav3d'])
+        self.assertEqual(walked_wps[-1], pgy.spirit_healer_world_xyz)
+
+        # 2) Ghost already within <= 4.5 yd (3.0 yd) -> skips walking to Spirit Healer
+        rt_close = _FakeRuntime(_make_state(
+            sh_x + 3.0, sh_y, sh_z,
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+            dead=True,
+            health=1,
+            max_health=1600,
+            corpse_exists=True,
+        ))
+        walked_close: list = []
+        res_close = resurrect_at_spirit_healer_ui(
+            rt_close,
+            self.route_data,
+            baseline_max_health=1600,
+            walk_step_fn=lambda r, wp, st, **kw: walked_close.append(wp) or dict(ok=True, state=dict(r.state)),
+            hover_interact_fn=fake_hover,
+            click_button_fn=fake_click,
+        )
+        self.assertTrue(res_close['ok'], res_close)
+        self.assertIsNone(res_close['walk_to_sh'])
+        self.assertEqual(walked_close, [])
+
+    def test_spirit_healer_two_stage_static_popup_already_focused_and_candidates(self):
+        """Fix (b): WoW 3.3.5a Lv11+ two sequential `StaticPopup1Button1` confirmations,
+        skip hover+gossip when `mouse_focus_hash == HASH_STATIC_POPUP_BUTTON1`, candidate
+        coordinate coverage (`x=874, y=264..376` & gossip `y=236..332`), and 3-round cap."""
+        # 1) Candidate table coverage assertions
+        popup_x874_ys = [y for x, y in SPIRIT_HEALER_POPUP_SCREEN_CANDIDATES if x == 874]
+        self.assertGreaterEqual(len(popup_x874_ys), 8)
+        self.assertEqual(SPIRIT_HEALER_POPUP_SCREEN_CANDIDATES[0][0], 874)
+        self.assertLessEqual(min(popup_x874_ys), 264)
+        self.assertGreaterEqual(max(popup_x874_ys), 376)
+
+        gossip_ys = [xy_pt[1] for xy_pt, btn in SPIRIT_HEALER_GOSSIP_CANDIDATES if btn == 'GossipTitleButton1']
+        self.assertEqual(len(gossip_ys), len(SPIRIT_HEALER_GOSSIP_CANDIDATES))
+        self.assertLessEqual(min(gossip_ys), 236)
+        self.assertGreaterEqual(max(gossip_ys), 332)
+
+        pgy = self.route_data.primary_graveyard
+        sh_x, sh_y, sh_z = pgy.spirit_healer_world_xyz
+
+        # 2) Two sequential StaticPopup1Button1 confirmations (Popup 1 keeps dead=True, Popup 2 revives)
+        rt_two = _FakeRuntime(_make_state(
+            sh_x + 2.0, sh_y, sh_z,
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+            dead=True,
+            health=1,
+            max_health=1600,
+            corpse_exists=True,
+        ))
+        popup_clicks: list[tuple[tuple[int, int], str]] = []
+        gossip_clicks: list[tuple[int, int]] = []
+
+        def fake_hover(runtime, gy, st):
+            runtime.state['mouse_focus_hash'] = HASH_GOSSIP_TITLE_BUTTON1
+            return dict(ok=True, state=dict(runtime.state))
+
+        def fake_click_two_stage(runtime, xy_pt, btn_name, *, coord_space='screen', allow_ghost=False, **kwargs):
+            self.assertTrue(allow_ghost)
+            if btn_name == 'GossipTitleButton1':
+                if xy_pt == (101, 318):
+                    gossip_clicks.append(xy_pt)
+                    runtime.state['mouse_focus_hash'] = HASH_STATIC_POPUP_BUTTON1
+                    return dict(ok=True, button_name=btn_name, state=dict(runtime.state))
+                return dict(ok=False, button_name=btn_name, state=dict(runtime.state))
+            if btn_name == 'StaticPopup1Button1':
+                # Only match left-of-center x=874 candidate (realistic 2-button XP_LOSS popup)
+                if xy_pt == (874, 344):
+                    popup_clicks.append((xy_pt, coord_space))
+                    if len(popup_clicks) == 1:
+                        # Popup 1 accepted -> still dead, Popup 2 now open
+                        runtime.state['dead'] = True
+                        runtime.state['mouse_focus_hash'] = HASH_STATIC_POPUP_BUTTON1
+                    else:
+                        # Popup 2 accepted -> resurrected with Resurrection Sickness
+                        runtime.state.update(
+                            dead=False,
+                            corpse_exists=False,
+                            health=400,
+                            max_health=400,
+                            mouse_focus_hash=0,
+                        )
+                    return dict(ok=True, button_name=btn_name, state=dict(runtime.state))
+                return dict(ok=False, button_name=btn_name, state=dict(runtime.state))
+            return dict(ok=False, button_name=btn_name, state=dict(runtime.state))
+
+        res_two = resurrect_at_spirit_healer_ui(
+            rt_two,
+            self.route_data,
+            baseline_max_health=1600,
+            hover_interact_fn=fake_hover,
+            click_button_fn=fake_click_two_stage,
+        )
+        self.assertTrue(res_two['ok'], res_two)
+        self.assertEqual(res_two['result'], 'resurrected_at_spirit_healer')
+        self.assertTrue(res_two['resurrection_sickness_active'])
+        self.assertEqual(gossip_clicks, [(101, 318)])
+        self.assertEqual(len(popup_clicks), 2)
+        self.assertEqual(popup_clicks, [((874, 344), 'screen'), ((874, 344), 'screen')])
+
+        # 3) Already-focused StaticPopup1Button1 skips hover_interact_fn and GossipTitleButton1
+        rt_focused = _FakeRuntime(_make_state(
+            sh_x + 2.0, sh_y, sh_z,
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+            dead=True,
+            health=1,
+            max_health=1600,
+            corpse_exists=True,
+            mouse_focus_hash=HASH_STATIC_POPUP_BUTTON1,
+        ))
+        hover_called = [0]
+        btn_seen: list[str] = []
+
+        def forbid_hover(runtime, gy, st):
+            hover_called[0] += 1
+            return dict(ok=True, state=dict(runtime.state))
+
+        def click_focused(runtime, xy_pt, btn_name, *, allow_ghost=False, **kwargs):
+            btn_seen.append(btn_name)
+            if btn_name == 'StaticPopup1Button1' and xy_pt == (874, 296):
+                if btn_seen.count('StaticPopup1Button1') >= 2:
+                    runtime.state.update(dead=False, corpse_exists=False, health=400, max_health=400, mouse_focus_hash=0)
+                return dict(ok=True, button_name=btn_name, state=dict(runtime.state))
+            return dict(ok=False, button_name=btn_name, state=dict(runtime.state))
+
+        res_focused = resurrect_at_spirit_healer_ui(
+            rt_focused,
+            self.route_data,
+            baseline_max_health=1600,
+            hover_interact_fn=forbid_hover,
+            click_button_fn=click_focused,
+        )
+        self.assertTrue(res_focused['ok'], res_focused)
+        self.assertEqual(hover_called[0], 0)
+        self.assertEqual(res_focused['interact']['reason'], 'popup_already_focused')
+        self.assertNotIn('GossipTitleButton1', btn_seen)
+        self.assertEqual(btn_seen.count('StaticPopup1Button1'), 2)
+
+        # 4) Caps StaticPopup1Button1 attempts at 3 rounds when player stays dead
+        rt_cap = _FakeRuntime(_make_state(
+            sh_x + 2.0, sh_y, sh_z,
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+            dead=True,
+            health=1,
+            max_health=1600,
+            corpse_exists=True,
+            mouse_focus_hash=HASH_STATIC_POPUP_BUTTON1,
+        ))
+        popup_ok_rounds = [0]
+
+        def click_never_revives(runtime, xy_pt, btn_name, **kwargs):
+            if btn_name == 'StaticPopup1Button1' and xy_pt == (874, 296):
+                popup_ok_rounds[0] += 1
+                return dict(ok=True, button_name=btn_name, state=dict(runtime.state))
+            return dict(ok=False, button_name=btn_name, state=dict(runtime.state))
+
+        res_cap = resurrect_at_spirit_healer_ui(
+            rt_cap,
+            self.route_data,
+            baseline_max_health=1600,
+            wait_alive_s=0.4,
+            hover_interact_fn=forbid_hover,
+            click_button_fn=click_never_revives,
+        )
+        self.assertFalse(res_cap['ok'])
+        self.assertEqual(res_cap['result'], 'spirit_healer_confirm_timeout')
+        self.assertEqual(popup_ok_rounds[0], 3)
+
+    def test_walk_world_waypoints_dynamic_timeout_for_1015_yd_shimmering_flats_leg(self):
+        """Fix (c): `_walk_world_waypoints` scales `timeout = max(timeout_s, leg_dist_yd / 4.5 + 25.0)`
+        so Shimmering Flats `WP[119->120]` (~1,015 yd) passes `timeout >= 250s` while short legs
+        preserve the `timeout_s` floor."""
+        import inspect
+        from unittest import mock
+        import wowclient.kalimdor_transit as kt
+        from wowclient.navigation import WalkResult, walk_to_waypoint
+
+        real_walk_sig = inspect.signature(walk_to_waypoint)
+        wp119 = self.route_data.combined_waypoints_world[119]
+        wp120 = self.route_data.combined_waypoints_world[120]
+        leg_dist = math.hypot(wp120[0] - wp119[0], wp120[1] - wp119[1])
+        self.assertGreaterEqual(leg_dist, 1010.0)
+
+        rt = _StrictClientRuntimeStub(_make_state(
+            wp119[0], wp119[1], wp119[2],
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+        ))
+        walk_calls: list[dict] = []
+
+        def checked_walk(*args, **kwargs):
+            bound = real_walk_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            walk_calls.append(dict(bound.arguments))
+            goal = bound.arguments['goal']
+            zh = bound.arguments['zone_hash']
+            wx, wy = transit_norm_to_world(goal[0], goal[1], zh)
+            rt.state.update(pos_x=goal[0], pos_y=goal[1], world_x=wx, world_y=wy)
+            return WalkResult(reached=True, reason='arrived', state=dict(rt.state))
+
+        with mock.patch.object(kt, 'walk_to_waypoint', side_effect=checked_walk):
+            res_long = kt._walk_world_waypoints(
+                rt,
+                [wp120],
+                read_fn=rt.read,
+                timeout_s=45.0,
+                use_nav3d=False,
+                lease_type=_InstantLease,
+            )
+
+        self.assertTrue(res_long['ok'], res_long)
+        self.assertEqual(len(walk_calls), 1)
+        expected_long_timeout = leg_dist / 4.5 + 25.0
+        self.assertGreaterEqual(walk_calls[0]['timeout'], 250.0)
+        self.assertAlmostEqual(walk_calls[0]['timeout'], expected_long_timeout, delta=0.5)
+
+        # Short 20 yd leg must preserve the 45.0s floor
+        walk_calls.clear()
+        rt_short = _StrictClientRuntimeStub(_make_state(
+            wp119[0], wp119[1], wp119[2],
+            zone_hash=HASH_ZONE_THOUSAND_NEEDLES,
+        ))
+        short_wp = (wp119[0] - 20.0, wp119[1], wp119[2])
+        with mock.patch.object(kt, 'walk_to_waypoint', side_effect=checked_walk):
+            res_short = kt._walk_world_waypoints(
+                rt_short,
+                [short_wp],
+                read_fn=rt_short.read,
+                timeout_s=45.0,
+                use_nav3d=False,
+                lease_type=_InstantLease,
+            )
+        self.assertTrue(res_short['ok'], res_short)
+        self.assertEqual(len(walk_calls), 1)
+        self.assertAlmostEqual(walk_calls[0]['timeout'], 45.0, places=3)
 
 
 if __name__ == '__main__':

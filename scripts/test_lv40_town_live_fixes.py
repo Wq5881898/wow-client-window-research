@@ -47,7 +47,9 @@ from wowclient.field_session import load_field_profile, run_field_session
 from wowclient.turning import TurnController, get_active_turn_controller, set_active_turn_controller
 from wowclient.recovery import cast_hearthstone_guarded
 from wowclient.spellbook import VK_P, bind_spells_to_bar
+from wowclient.narrow_route import get_indoor_route
 from wowclient.town import (
+    DEFAULT_FLIGHT_MASTER_SCAN_POINTS,
     MAILBOX_MAX_SCREEN_Y,
     MAILBOX_PROFILES,
     RO_STRIP_KIND_BAG_BAR,
@@ -1191,6 +1193,234 @@ class TestFix6FieldSessionNameplateVAutoHeal(unittest.TestCase):
         ])
         self.assertEqual(tap4, [])
         self.assertNotIn('startup_nameplate_v_auto_healed', rep4)
+
+
+# ---------------------------------------------------------------------------
+# 7. Gadgetzan Krinkle low-Y goblin scan points & Theramore descend-tower
+# ---------------------------------------------------------------------------
+class TestFix7GadgetzanKrinkleScanAndDescendTower(unittest.TestCase):
+    def _make_sell_junk_args(self, **overrides):
+        base = dict(
+            merchant='krinkle',
+            npc=None,
+            face_heading=None,
+            zone=None,
+            player_guid=None,
+            port=None,
+            restore_foreground=False,
+            walk_to_vendor=False,
+            already_open=False,
+            no_repair=False,
+            keep_open=False,
+            max_sales=12,
+            budget=120.0,
+            include_common=False,
+            max_sell_quality=None,
+            sell_profile=None,
+            scanner_mode='builtin_addon',
+            out=None,
+            enter_first=False,
+            after='none',
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def _make_descend_args(self, **overrides):
+        base = dict(
+            theramore=True,
+            action='descend-tower',
+            player_guid=None,
+            port=None,
+            restore_foreground=False,
+            skip_walk_in=False,
+            skip_walk_out=False,
+            tower_start_idx=0,
+            walk_timeout=90.0,
+            max_trains=5,
+            out=None,
+            enter_first=False,
+            after='none',
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def test_sell_junk_krinkle_and_gadgetzan_prepend_low_y_goblin_scan_points(self):
+        """Both `--merchant krinkle` and `--merchant gadgetzan` must prepend low-Y
+        (y in [600..690]) hover scan points ahead of DEFAULT_FLIGHT_MASTER_SCAN_POINTS
+        so short goblin Krinkle Goodsteel is hovered instead of taller NPCs behind him."""
+        expected_low_y_prefix = (
+            (1015, 650),
+            (960, 650),
+            (910, 650),
+            (1015, 600),
+            (960, 600),
+            (910, 600),
+            (1040, 680),
+            (960, 690),
+        )
+        tanaris_st = {
+            'zone_hash': HASH_ZONE_TANARIS,
+            'pos_x': 0.5142,
+            'pos_y': 0.2879,
+            'facing': 0.0,
+            'dead': False,
+            'combat': False,
+        }
+        for merchant_key in ('krinkle', 'gadgetzan'):
+            with self.subTest(merchant=merchant_key):
+                rt = _base_cli_runtime([tanaris_st, tanaris_st])
+                captured = {}
+
+                def fake_vendor_sell_junk(runtime, **kwargs):
+                    captured.update(kwargs)
+                    return {'result': 'sold_junk', 'sold': 1}
+
+                args = self._make_sell_junk_args(merchant=merchant_key)
+                with mock.patch('wowclient.cli.ClientRuntime.live', side_effect=_make_live_runtime_ctx(rt)), \
+                     mock.patch('wowclient.cli._maybe_enter_first', return_value=None), \
+                     mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'none'}), \
+                     mock.patch('wowclient.cli._emit'), \
+                     mock.patch('wowclient.cli.vendor_sell_junk', side_effect=fake_vendor_sell_junk):
+                    rc = cli.cmd_sell_junk(args)
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(captured['npc_name'], 'Krinkle Goodsteel')
+                scan_pts = tuple(captured['scan_points'])
+                self.assertEqual(
+                    scan_pts[: len(expected_low_y_prefix)],
+                    expected_low_y_prefix,
+                )
+                self.assertTrue(
+                    all(y >= 600 for _x, y in scan_pts[: len(expected_low_y_prefix)]),
+                    f'Prepended goblin scan points must all have y>=600: {scan_pts[:8]}',
+                )
+                self.assertEqual(
+                    scan_pts[len(expected_low_y_prefix) :],
+                    tuple(DEFAULT_FLIGHT_MASTER_SCAN_POINTS),
+                )
+
+    def test_cli_parser_town_theramore_descend_tower_and_breakpoint_idx(self):
+        """CLI parser accepts `town --theramore --action descend-tower` with default
+        and explicit `--tower-start-idx`."""
+        parser = cli.build_parser()
+        args_default = parser.parse_args(['town', '--theramore', '--action', 'descend-tower'])
+        self.assertTrue(args_default.theramore)
+        self.assertEqual(args_default.action, 'descend-tower')
+        self.assertEqual(args_default.tower_start_idx, 0)
+        self.assertIs(args_default.func, cli.cmd_town)
+
+        args_resume = parser.parse_args([
+            'town',
+            '--theramore',
+            '--action',
+            'descend-tower',
+            '--tower-start-idx',
+            '14',
+        ])
+        self.assertTrue(args_resume.theramore)
+        self.assertEqual(args_resume.action, 'descend-tower')
+        self.assertEqual(args_resume.tower_start_idx, 14)
+        self.assertIs(args_resume.func, cli.cmd_town)
+
+    def test_cmd_town_theramore_descend_tower_auto_nearest_and_explicit_breakpoint(self):
+        """`town --theramore --action descend-tower` centers onto the nearest (or explicit
+        `--tower-start-idx`) tower waypoint with nav3d=None & 0.9 yd radius, descends in
+        reverse via `follow_indoor_route` without calling trainer, and sanitizes tuple keys."""
+        tower_route = get_indoor_route('theramore_mage_tower')
+        auto_idx = min(14, len(tower_route.waypoints_world) - 1)
+        wp_auto = tower_route.waypoints_world[auto_idx]
+        nx, ny = world_to_zone_norm(wp_auto[0], wp_auto[1], HASH_ZONE_DUSTWALLOW)
+        mid_st = {
+            'zone_hash': HASH_ZONE_DUSTWALLOW,
+            'subzone_hash': 55929,
+            'pos_x': nx,
+            'pos_y': ny,
+            'facing': 0.0,
+            'dead': False,
+            'combat': False,
+        }
+
+        # 1) Auto-nearest breakpoint (`tower_start_idx=0`) -> succeeds and sanitizes tuple keys
+        rt_auto = _base_cli_runtime([mid_st])
+        walk_calls = []
+        indoor_calls = []
+
+        def fake_walk(runtime, waypoints, **kwargs):
+            walk_calls.append((tuple(waypoints), dict(kwargs)))
+            return {'result': 'completed', 'final': dict(mid_st)}
+
+        def fake_follow(route, step_fn, **kwargs):
+            indoor_calls.append((route, dict(kwargs)))
+            return {
+                'ok': True,
+                'steps': auto_idx,
+                'attempts_by_step': {(auto_idx, auto_idx - 1): 1},
+            }
+
+        with mock.patch('wowclient.cli.ClientRuntime.live', side_effect=_make_live_runtime_ctx(rt_auto)), \
+             mock.patch('wowclient.cli._maybe_enter_first', return_value=None), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'none'}), \
+             mock.patch('wowclient.cli._emit'), \
+             mock.patch('wowclient.cli.build_town_nav3d', return_value=None), \
+             mock.patch('wowclient.cli.walk_route_guarded', side_effect=fake_walk), \
+             mock.patch('wowclient.cli.follow_indoor_route', side_effect=fake_follow), \
+             mock.patch('wowclient.cli.train_at_mage_trainer') as m_train:
+            rc_auto = cli.cmd_town(self._make_descend_args(tower_start_idx=0))
+
+        self.assertEqual(rc_auto, 0)
+        m_train.assert_not_called()
+        self.assertEqual(len(walk_calls), 1)
+        expected_center_norm = world_to_zone_norm(wp_auto[0], wp_auto[1], HASH_ZONE_DUSTWALLOW)
+        self.assertEqual(walk_calls[0][0], (expected_center_norm,))
+        self.assertIsNone(walk_calls[0][1]['nav3d'])
+        self.assertFalse(walk_calls[0][1]['detour_strafe'])
+        self.assertFalse(walk_calls[0][1]['trim_start'])
+        self.assertAlmostEqual(walk_calls[0][1]['max_step_s'], 0.25)
+        self.assertAlmostEqual(
+            walk_calls[0][1]['arrival_radius'],
+            yards_to_norm_radius(0.9, HASH_ZONE_DUSTWALLOW),
+        )
+        self.assertEqual(len(indoor_calls), 1)
+        self.assertEqual(indoor_calls[0][0].waypoints_world, tower_route.waypoints_world)
+        self.assertEqual(indoor_calls[0][1]['direction'], 'reverse')
+        self.assertEqual(indoor_calls[0][1]['start_idx'], auto_idx)
+        self.assertEqual(indoor_calls[0][1]['max_retries_per_step'], 5)
+        self.assertEqual(rt_auto.report['training']['result'], 'descended')
+        self.assertEqual(
+            rt_auto.report['training']['descend_tower']['attempts_by_step'],
+            {f'{auto_idx}->{auto_idx - 1}': 1},
+        )
+
+        # 2) Explicit breakpoint (`tower_start_idx=10`) + failure propagation -> rc=1
+        explicit_idx = min(10, len(tower_route.waypoints_world) - 1)
+        wp_exp = tower_route.waypoints_world[explicit_idx]
+        rt_exp = _base_cli_runtime([mid_st])
+        walk_calls.clear()
+        indoor_calls.clear()
+
+        def fake_follow_fail(route, step_fn, **kwargs):
+            indoor_calls.append((route, dict(kwargs)))
+            return {'ok': False, 'reason': 'stuck_on_spiral_rail'}
+
+        with mock.patch('wowclient.cli.ClientRuntime.live', side_effect=_make_live_runtime_ctx(rt_exp)), \
+             mock.patch('wowclient.cli._maybe_enter_first', return_value=None), \
+             mock.patch('wowclient.cli._run_safe_finish', return_value={'result': 'none'}), \
+             mock.patch('wowclient.cli._emit'), \
+             mock.patch('wowclient.cli.build_town_nav3d', return_value=None), \
+             mock.patch('wowclient.cli.walk_route_guarded', side_effect=fake_walk), \
+             mock.patch('wowclient.cli.follow_indoor_route', side_effect=fake_follow_fail), \
+             mock.patch('wowclient.cli.train_at_mage_trainer') as m_train2:
+            rc_exp = cli.cmd_town(self._make_descend_args(tower_start_idx=explicit_idx))
+
+        self.assertEqual(rc_exp, 1)
+        m_train2.assert_not_called()
+        self.assertEqual(
+            walk_calls[0][0],
+            (world_to_zone_norm(wp_exp[0], wp_exp[1], HASH_ZONE_DUSTWALLOW),),
+        )
+        self.assertEqual(indoor_calls[0][1]['direction'], 'reverse')
+        self.assertEqual(indoor_calls[0][1]['start_idx'], explicit_idx)
+        self.assertEqual(rt_exp.report['training']['result'], 'descend_tower_failed')
 
 
 if __name__ == '__main__':

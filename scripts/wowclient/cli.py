@@ -2385,8 +2385,20 @@ def cmd_sell_junk(args):
         ),
         'piter': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
         'theramore': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
-        'krinkle': ('Krinkle Goodsteel', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'tanaris'),
-        'gadgetzan': ('Krinkle Goodsteel', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'tanaris'),
+        'krinkle': (
+            'Krinkle Goodsteel',
+            None,
+            ((1015, 650), (960, 650), (910, 650), (1015, 600), (960, 600), (910, 600), (1040, 680), (960, 690))
+            + tuple(DEFAULT_FLIGHT_MASTER_SCAN_POINTS),
+            'tanaris',
+        ),
+        'gadgetzan': (
+            'Krinkle Goodsteel',
+            None,
+            ((1015, 650), (960, 650), (910, 650), (1015, 600), (960, 600), (910, 600), (1040, 680), (960, 690))
+            + tuple(DEFAULT_FLIGHT_MASTER_SCAN_POINTS),
+            'tanaris',
+        ),
     }
     npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
     if args.npc:
