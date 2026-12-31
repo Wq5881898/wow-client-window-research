@@ -895,6 +895,66 @@ class TestCastHearthstoneZeroChatRealScannerContract(unittest.TestCase):
         self.assertIn('town_service_degraded_no_progress', res['reason'])
         self.assertEqual(calls[0], 2)
 
+    def test_discover_flight_path_theramore_exits_citadel_and_passes_eff_walk_nav3d(self):
+        from wowclient.town import discover_flight_path
+
+        citadel_state = {
+            'zone_hash': HASH_ZONE_DUSTWALLOW,
+            'subzone_hash': 53274,
+            'pos_x': 0.67515,
+            'pos_y': 0.48028,
+            'facing': 0.4,
+            'dead': False,
+            'combat': False,
+        }
+        courtyard_state = {
+            'zone_hash': HASH_ZONE_DUSTWALLOW,
+            'subzone_hash': 5194,
+            'pos_x': 0.67168,
+            'pos_y': 0.47352,
+            'facing': 0.4,
+            'dead': False,
+            'combat': False,
+        }
+        baldruc_state = {
+            'zone_hash': HASH_ZONE_DUSTWALLOW,
+            'subzone_hash': 5194,
+            'pos_x': 0.67500,
+            'pos_y': 0.51300,
+            'facing': 0.4,
+            'dead': False,
+            'combat': False,
+        }
+        rt = _StubRuntime(citadel_state)
+        sentinel_nav = object()
+        seen_navs: list[object] = []
+
+        def _fake_cit_walk(runtime, wps, **kw):
+            self.assertLessEqual(kw.get('max_step_s', 9.0), 0.5)
+            self.assertFalse(kw.get('trim_start', True))
+            runtime.state.update(courtyard_state)
+            return {'result': 'completed', 'final': dict(courtyard_state)}
+
+        def _fake_plan(cur_xy, *, nav3d=None, arrival_yd=3.0):
+            seen_navs.append(nav3d)
+            return [(baldruc_state['pos_x'], baldruc_state['pos_y'])]
+
+        class _FakeWalkRes:
+            reached = True
+            reason = 'reached'
+            state = baldruc_state
+
+        with mock.patch('wowclient.recovery.walk_route_guarded', side_effect=_fake_cit_walk), \
+             mock.patch('wowclient.town.build_town_nav3d', return_value=sentinel_nav), \
+             mock.patch('wowclient.town.plan_theramore_approach_to_baldruc', side_effect=_fake_plan), \
+             mock.patch('wowclient.town.walk_to_waypoint', return_value=_FakeWalkRes()), \
+             mock.patch('wowclient.town.unlock_flight_master', return_value={'result': 'unlocked', 'final': dict(baldruc_state)}):
+            rec = discover_flight_path(rt, 'theramore', walk_to_npc=True, close_after=False)
+
+        self.assertTrue(rec['ok'], rec)
+        self.assertTrue(rec.get('citadel_exit', {}).get('exited'))
+        self.assertEqual(seen_navs, [sentinel_nav])
+
 
 if __name__ == '__main__':
     unittest.main()

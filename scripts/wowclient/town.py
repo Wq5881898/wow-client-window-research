@@ -2221,6 +2221,67 @@ def maybe_exit_theramore_inn(
     )
 
 
+def maybe_exit_theramore_citadel(
+    runtime,
+    *,
+    state=None,
+    walk_fn=None,
+    timeout=60.0,
+    in_bounds=None,
+):
+    """Exit Theramore Foothold Citadel (Piter Verance's room, subzone_hash=53274) cleanly.
+
+    Uses short indoor step sizes (`max_step_s=0.42`, `arrival_radius=1.6 yd`, `trim_start=False`)
+    so the character threads the weaponsmith counter and stone archway without sprinting into
+    racks or doorframes. Returns `{'ok': True, 'exited': False, ...}` when already outdoors.
+    """
+    st = dict(state) if isinstance(state, dict) else _read_advancing(runtime)
+    if st.get('zone_hash') != HASH_ZONE_DUSTWALLOW or int(st.get('subzone_hash') or 0) != 53274:
+        return dict(ok=True, exited=False, reason='outside_theramore_citadel', final=st)
+    if st.get('pos_x') is None or st.get('pos_y') is None:
+        return dict(ok=True, exited=False, reason='missing_position', final=st)
+
+    cur_w = zone_norm_to_world(float(st['pos_x']), float(st['pos_y']), HASH_ZONE_DUSTWALLOW)
+    if math.dist(cur_w, (-3709.658, -4513.762)) > 25.0:
+        return dict(ok=True, exited=False, reason='outside_piter_wing', final=st)
+
+    from .recovery import walk_route_guarded
+
+    eff_walk = walk_fn or walk_route_guarded
+    eff_bounds = in_bounds or (lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW)
+    # If wedged west/south of Piter's counter (e.g. near (-3713.6, -4521.8)), step back into
+    # Piter's open floor (0.67428, 0.47962) first before threading the stone archway outward.
+    citadel_exit = (
+        (0.67428, 0.47962),
+        (0.67641, 0.48175),
+        (0.67834, 0.47962),
+        (0.67719, 0.47610),
+        (0.67468, 0.47131),
+        (0.67168, 0.47352),
+    )
+    walk_rec = eff_walk(
+        runtime,
+        citadel_exit,
+        cast_armor=False,
+        arrival_radius=yards_to_norm_radius(1.6, HASH_ZONE_DUSTWALLOW),
+        max_step_s=0.42,
+        detour_strafe=True,
+        trim_start=False,
+        xy_ratio=zone_xy_ratio(HASH_ZONE_DUSTWALLOW),
+        nav3d=None,
+        timeout=min(60.0, float(timeout)),
+        in_bounds=eff_bounds,
+    )
+    ok = isinstance(walk_rec, dict) and walk_rec.get('result') == 'completed'
+    return dict(
+        ok=ok,
+        exited=ok,
+        reason='completed' if ok else str((walk_rec or {}).get('result') or 'citadel_exit_failed'),
+        walk=walk_rec,
+        final=(walk_rec.get('final') if isinstance(walk_rec, dict) else None) or st,
+    )
+
+
 def plan_theramore_approach_to_baldruc(
     cur_xy,
     *,
@@ -2867,6 +2928,20 @@ def discover_flight_path(
                     rec['inn_exit'] = inn_exit
                     rec['walked'] = True
                     st = inn_exit.get('final') or _read_advancing(runtime)
+                cit_exit = maybe_exit_theramore_citadel(
+                    runtime,
+                    state=st,
+                    timeout=min(60.0, float(walk_timeout)),
+                )
+                if not cit_exit.get('ok'):
+                    rec['citadel_exit'] = cit_exit
+                    rec['result'] = 'walk_failed_' + str(cit_exit.get('reason') or 'citadel_exit_failed')
+                    rec['final'] = cit_exit.get('final') or st
+                    return rec
+                if cit_exit.get('exited'):
+                    rec['citadel_exit'] = cit_exit
+                    rec['walked'] = True
+                    st = cit_exit.get('final') or _read_advancing(runtime)
 
             eff_walk_nav3d = build_town_nav3d(zone_hash=zh, zone=spec.zone, nav3d=nav3d)
             if (
@@ -2878,7 +2953,7 @@ def discover_flight_path(
             ):
                 wps = plan_theramore_approach_to_baldruc(
                     xy(st),
-                    nav3d=nav3d,
+                    nav3d=eff_walk_nav3d,
                     arrival_yd=arrival_yd,
                 )
             else:
@@ -2937,6 +3012,7 @@ def discover_flight_path(
                         send=runtime.send_key,
                         allowed=lambda s: runtime.running and not s.get('dead') and not s.get('combat'),
                         arrival_radius=arr_r,
+                        max_step_s=(0.55 if hop_yd < 12.0 else 2.0),
                         xy_ratio=zone_xy_ratio(zh),
                         timeout=walk_timeout,
                         detour_strafe=True,
