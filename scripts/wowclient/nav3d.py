@@ -517,6 +517,7 @@ class Detour3DNavigator:
         allow_lateral_bypass=True,
         lateral_offsets=(90.0, 180.0, 300.0),
         extra_exclusions=None,
+        exclusions_override=None,
         query_timeout=None,
         _depth=0,
         _max_depth=1,
@@ -525,15 +526,18 @@ class Detour3DNavigator:
 
         `extra_exclusions` optionally appends temporary dynamic exclusion circles
         (e.g. active blocking-mob hazard zones) without mutating `self.exclusions`.
+        `exclusions_override` optionally replaces `self.exclusions` for this single
+        call (e.g. stepping outward from an exclusion circle `start_xyz` already sits in).
 
         Returns dict with keys: `ok`, `waypoints_world`, `max_slope_deg`, `length_yd`,
         `bypass_used`, `slope_ok`, `bad_edge_count`.
         """
         slope_limit = self.max_slope_deg if max_slope_deg is None else float(max_slope_deg)
+        base_exclusions = self.exclusions if exclusions_override is None else list(exclusions_override)
         eff_exclusions = (
-            list(self.exclusions) + list(extra_exclusions)
+            list(base_exclusions) + list(extra_exclusions)
             if extra_exclusions
-            else self.exclusions
+            else base_exclusions
         )
         eff_lateral_offsets = lateral_offsets
         if extra_exclusions and lateral_offsets == (90.0, 180.0, 300.0):
@@ -734,6 +738,7 @@ class Detour3DNavigator:
         epsilon_yd=2.0,
         allow_lateral_bypass=True,
         extra_exclusions=None,
+        exclusions_override=None,
     ):
         """Plan a slope-validated 3D Detour route in normalized zone coordinates."""
         if zone_hash not in ZONE_WORLD_MAP_BOUNDS:
@@ -757,6 +762,7 @@ class Detour3DNavigator:
             epsilon_yd=epsilon_yd,
             allow_lateral_bypass=allow_lateral_bypass,
             extra_exclusions=extra_exclusions,
+            exclusions_override=exclusions_override,
         )
         if not res.get('ok'):
             # Guard against multi-layer .mmap canopy/root traps (e.g. giant tree canopy polygon
@@ -773,6 +779,7 @@ class Detour3DNavigator:
                     epsilon_yd=epsilon_yd,
                     allow_lateral_bypass=allow_lateral_bypass,
                     extra_exclusions=extra_exclusions,
+                    exclusions_override=exclusions_override,
                 )
                 if alt_res.get('ok'):
                     self._z_cache[(int(mid), int(round(sx / 5.0)), int(round(sy / 5.0)))] = alt_sz
@@ -788,6 +795,7 @@ class Detour3DNavigator:
                         epsilon_yd=epsilon_yd,
                         allow_lateral_bypass=allow_lateral_bypass,
                         extra_exclusions=extra_exclusions,
+                        exclusions_override=exclusions_override,
                     )
                     if alt_res.get('ok'):
                         self._z_cache[(int(mid), int(round(gx / 5.0)), int(round(gy / 5.0)))] = alt_gz

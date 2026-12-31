@@ -363,15 +363,49 @@ def _load_optional_reference_images(logout_reference: str = '') -> Any:
     return imgs[0] if len(imgs) == 1 else imgs
 
 
-def _tap_runtime_key(rt: Any, vk: int, *, hold_s: float = 0.05, wait_s: float = 0.15) -> bool:
-    """Tap a single virtual key via `ClientRuntime` external input primitives (HR-004)."""
+def _tap_runtime_key(
+    rt: Any,
+    vk: int,
+    *,
+    hold_s: float = 0.05,
+    wait_s: float = 0.15,
+    require_fresh: bool = True,
+) -> bool:
+    """Tap a single virtual key via `ClientRuntime` external input primitives (HR-004).
+
+    When `require_fresh=False`, follows `town._tap_key_unoccluded` so open UI panels
+    (e.g. Backpack occluding the telemetry strip) do not block toggling bags cleanly,
+    while preserving compatibility with minimal mocked runtimes.
+    """
     tap_fn = getattr(rt, 'tap_key', None)
+    send_fn = getattr(rt, 'send_key', None)
     sleep_fn = getattr(rt, 'sleep', time.sleep)
+    if not require_fresh:
+        if callable(tap_fn):
+            try:
+                tap_fn(vk, duration=hold_s, require_fresh=False)
+                sleep_fn(wait_s)
+                return True
+            except TypeError:
+                try:
+                    tap_fn(vk, require_fresh=False)
+                    sleep_fn(wait_s)
+                    return True
+                except TypeError:
+                    pass
+        if callable(send_fn):
+            try:
+                send_fn(vk, True, require_fresh=False)
+                sleep_fn(hold_s)
+                send_fn(vk, False, require_fresh=False)
+                sleep_fn(wait_s)
+                return True
+            except TypeError:
+                pass
     if callable(tap_fn):
         tap_fn(vk)
         sleep_fn(wait_s)
         return True
-    send_fn = getattr(rt, 'send_key', None)
     if callable(send_fn):
         send_fn(vk, True)
         sleep_fn(hold_s)
@@ -533,10 +567,24 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
 
     Uses the live-verified `ReadOnlyLuaMerchantScanner` (`scan_bag` -> `frame_idx`, `item_idx`,
     `raw_x`, `raw_y`) + `click_named_button(..., button='right', coord_space='raw')` primitives
-    from `wowclient.town`. Zero chat typing (`/use` / `/run` is NEVER invoked), and NEVER sends
-    `VK_ESCAPE` in cleanup so an active 10s Hearthstone cast is never cancelled.
+    from `wowclient.town`. Zero chat typing (`/use` / `/run` is NEVER invoked), uses unoccluded
+    `VK_B` taps (`require_fresh=False`), catches `builtin_town_strip_timeout` / scanner
+    `RuntimeError` cleanly, and NEVER sends `VK_ESCAPE` in cleanup so an active 10s Hearthstone
+    cast is never cancelled.
     """
-    from .town import ReadOnlyLuaMerchantScanner, _toggle_bag_via_bar, click_named_button
+    from .town import (
+        ReadOnlyLuaMerchantScanner,
+        _is_builtin_strip_timeout_error,
+        _toggle_bag_via_bar,
+        click_named_button,
+    )
+
+    latest = getattr(rt, 'latest', None)
+    if isinstance(latest, Mapping):
+        if latest.get('dead'):
+            return {'ok': False, 'reason': 'hearth_player_dead'}
+        if latest.get('combat'):
+            return {'ok': False, 'reason': 'hearth_in_combat'}
 
     sleep_fn = getattr(rt, 'sleep', time.sleep)
     scanner = ReadOnlyLuaMerchantScanner(rt, scanner_mode='builtin_addon', builtin_detect_timeout=2.5)
@@ -544,18 +592,79 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
     opened_extra_bag: int | None = None
     bag_bar_coords: dict[int, tuple[int, int]] = {}
     try:
-        setup_res = scanner.setup()
-        if not setup_res.get('ok'):
-            _tap_runtime_key(rt, VK_B, wait_s=0.65)
-            toggled_bag0 = True
+        try:
             setup_res = scanner.setup()
+        except RuntimeError as exc:
+            return {
+                'ok': False,
+                'reason': (
+                    'hearth_scanner_strip_timeout'
+                    if _is_builtin_strip_timeout_error(exc)
+                    else 'hearth_scanner_setup_error'
+                ),
+                'error': str(exc),
+            }
+        if not setup_res.get('ok'):
+            _tap_runtime_key(rt, VK_B, wait_s=0.65, require_fresh=False)
+            toggled_bag0 = True
+            try:
+                setup_res = scanner.setup()
+            except RuntimeError as exc:
+                return {
+                    'ok': False,
+                    'reason': (
+                        'hearth_scanner_strip_timeout'
+                        if _is_builtin_strip_timeout_error(exc)
+                        else 'hearth_scanner_setup_error'
+                    ),
+                    'error': str(exc),
+                }
+        if not setup_res.get('ok'):
+            # Recovery tap in case Backpack was already open during initial lag and tap #1 closed it.
+            _tap_runtime_key(rt, VK_B, wait_s=0.65, require_fresh=False)
+            toggled_bag0 = not toggled_bag0
+            try:
+                setup_res = scanner.setup()
+            except RuntimeError as exc:
+                return {
+                    'ok': False,
+                    'reason': (
+                        'hearth_scanner_strip_timeout'
+                        if _is_builtin_strip_timeout_error(exc)
+                        else 'hearth_scanner_setup_error'
+                    ),
+                    'error': str(exc),
+                }
         if not setup_res.get('ok'):
             return {'ok': False, 'reason': 'hearth_scanner_' + str(setup_res.get('reason', 'setup_failed'))}
-        mstatus = scanner.read_merchant_status()
+
+        try:
+            mstatus = scanner.read_merchant_status()
+        except RuntimeError as exc:
+            return {
+                'ok': False,
+                'reason': (
+                    'hearth_scanner_strip_timeout'
+                    if _is_builtin_strip_timeout_error(exc)
+                    else 'hearth_scanner_status_error'
+                ),
+                'error': str(exc),
+            }
         open_mask = int(mstatus.get('open_bags_mask', 0) or 0)
         bag_slots = mstatus.get('bag_slots', [16, 0, 0, 0, 0]) or [16, 0, 0, 0, 0]
         if hasattr(scanner, 'read_bag_bar_coords'):
-            bag_bar_coords = scanner.read_bag_bar_coords() or {}
+            try:
+                bag_bar_coords = scanner.read_bag_bar_coords() or {}
+            except RuntimeError as exc:
+                return {
+                    'ok': False,
+                    'reason': (
+                        'hearth_scanner_strip_timeout'
+                        if _is_builtin_strip_timeout_error(exc)
+                        else 'hearth_scanner_bag_bar_error'
+                    ),
+                    'error': str(exc),
+                }
 
         target_bag: int | None = None
         target_item: dict[str, Any] | None = None
@@ -563,7 +672,19 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
         for bag_idx in range(min(5, len(bag_slots))):
             if int(bag_slots[bag_idx] or 0) <= 0:
                 continue
-            scan = scanner.scan_bag(bag_idx)
+            try:
+                scan = scanner.scan_bag(bag_idx)
+            except RuntimeError as exc:
+                return {
+                    'ok': False,
+                    'reason': (
+                        'hearth_scanner_strip_timeout'
+                        if _is_builtin_strip_timeout_error(exc)
+                        else 'hearth_scanner_bag_error'
+                    ),
+                    'bag': bag_idx,
+                    'error': str(exc),
+                }
             for item in (scan.get('items', ()) or ()):
                 if int(item.get('item_id', 0) or 0) == HEARTHSTONE_ITEM_ID:
                     target_bag = bag_idx
@@ -585,10 +706,19 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
         if not frame_idx or (raw_x == 0 and raw_y == 0) or not (open_mask & (1 << target_bag)):
             if not (open_mask & (1 << target_bag)):
                 if target_bag == 0:
-                    _tap_runtime_key(rt, VK_B, wait_s=0.45)
+                    _tap_runtime_key(rt, VK_B, wait_s=0.45, require_fresh=False)
                     toggled_bag0 = not toggled_bag0
                 elif bag_bar_coords.get(target_bag) and bag_bar_coords[target_bag] != (0, 0):
-                    open_res = _toggle_bag_via_bar(rt, target_bag, bag_bar_coords, budget=4.5)
+                    try:
+                        open_res = _toggle_bag_via_bar(rt, target_bag, bag_bar_coords, budget=4.5)
+                    except RuntimeError as exc:
+                        return {
+                            'ok': False,
+                            'reason': 'hearthstone_bag_open_error',
+                            'bag': target_bag,
+                            'slot': target_slot,
+                            'error': str(exc),
+                        }
                     if not open_res or not open_res.get('ok'):
                         return {
                             'ok': False,
@@ -605,7 +735,20 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
                         'slot': target_slot,
                     }
                 sleep_fn(0.20)
-            target_scan = scanner.scan_bag(target_bag)
+            try:
+                target_scan = scanner.scan_bag(target_bag)
+            except RuntimeError as exc:
+                return {
+                    'ok': False,
+                    'reason': (
+                        'hearth_scanner_strip_timeout'
+                        if _is_builtin_strip_timeout_error(exc)
+                        else 'hearth_scanner_bag_error'
+                    ),
+                    'bag': target_bag,
+                    'slot': target_slot,
+                    'error': str(exc),
+                }
             frame_idx = int((target_scan or {}).get('frame_idx', 0) or 0)
             target_item = next(
                 (
@@ -630,15 +773,25 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
             }
 
         btn_name = f'ContainerFrame{frame_idx}Item{item_idx}'
-        click_res = click_named_button(
-            rt,
-            (raw_x, raw_y),
-            btn_name,
-            button='right',
-            coord_space='raw',
-            budget=4.5,
-            tolerance=5.0,
-        )
+        try:
+            click_res = click_named_button(
+                rt,
+                (raw_x, raw_y),
+                btn_name,
+                button='right',
+                coord_space='raw',
+                budget=4.5,
+                tolerance=5.0,
+            )
+        except RuntimeError as exc:
+            return {
+                'ok': False,
+                'reason': 'hearthstone_click_error',
+                'bag': target_bag,
+                'slot': target_slot,
+                'button': btn_name,
+                'error': str(exc),
+            }
         if not click_res or not click_res.get('ok'):
             return {
                 'ok': False,
@@ -662,7 +815,10 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
             except Exception:
                 pass
         if toggled_bag0:
-            _tap_runtime_key(rt, VK_B, wait_s=0.15)
+            try:
+                _tap_runtime_key(rt, VK_B, wait_s=0.15, require_fresh=False)
+            except Exception:
+                pass
 
 
 _EXTRA_OVERLAND_ZONE_BOUNDS: dict[int, tuple[float, float, float, float]] = {
@@ -2235,7 +2391,12 @@ def _execute_live_with_runtime(
         reason_s = str(res.get('reason') or '')
         if res.get('ok') or (
             not res.get('dead')
-            and ('cooldown' in reason_s or 'cast_not_started' in reason_s or 'no_cast' in reason_s)
+            and reason_s not in (
+                'stopped',
+                'player_dead',
+                'player_dead_before_cast',
+                'player_dead_in_ambush',
+            )
         ):
             hearth_cooldown_state['cooldown_until'] = float(eff_clock()) + 1800.0
 
@@ -2388,7 +2549,18 @@ def _execute_live_with_runtime(
         'allow_zone_transition': bool(cfg.allow_zone_transition),
     })
 
+    def _safe_read_snap() -> dict[str, Any]:
+        try:
+            snap_val = _read_snap()
+            if isinstance(snap_val, Mapping) and snap_val:
+                return dict(snap_val)
+        except Exception:
+            pass
+        latest_val = getattr(rt, 'latest', None)
+        return dict(latest_val) if isinstance(latest_val, Mapping) else {}
+
     loop_res: dict[str, Any] | None = None
+    loop_exc: BaseException | None = None
     safety_res: dict[str, Any] | None = None
     try:
         # Pass `travel_fn` & `return_to_hub_fn` (leaving `transit_handlers=None`) so EVERY
@@ -2412,9 +2584,11 @@ def _execute_live_with_runtime(
             budget_s=effective_work_budget_s,
             clock=eff_clock,
         )
+    except Exception as exc:
+        loop_exc = exc
     finally:
         # HR-036: Always drain any active/pending combat and leave character safely guarded/parked.
-        final_pre_snap = _read_snap() or {}
+        final_pre_snap = _safe_read_snap()
         heading_fn, bounds_fn = _escape_context_for_snapshot(final_pre_snap)
         eff_after = str(cfg.after or 'guard')
         rem_for_guard = max(0.0, _remaining_total_budget() - 5.0)
@@ -2445,7 +2619,11 @@ def _execute_live_with_runtime(
 
     loop_res = loop_res or {
         'ok': False,
-        'reason': 'campaign_loop_aborted',
+        'reason': (
+            f'campaign_loop_exception:{type(loop_exc).__name__}'
+            if loop_exc is not None
+            else 'campaign_loop_aborted'
+        ),
         'terminal_state': TerminalState.BLOCKED.value,
         'steps': 0,
         'history': (),
@@ -2454,7 +2632,7 @@ def _execute_live_with_runtime(
         'consecutive_failures': 0,
     }
 
-    post_snap = _read_snap() or {}
+    post_snap = _safe_read_snap()
     final_guid = normalize_player_guid(
         active_guid
         or post_snap.get('player_guid')
@@ -2505,16 +2683,19 @@ def _execute_live_with_runtime(
 
     # Persist final terminal_state & snapshot atomically to CharacterProgressStore.
     if store is not None and final_guid is not None:
-        state_update: dict[str, Any] = {'last_terminal_state': terminal_state}
-        for int_key in ('level', 'xp', 'xp_max', 'zone_hash'):
-            val = eff_final_snap.get(int_key)
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                state_update[int_key] = int(val)
-        store.update(
-            final_guid,
-            state=state_update,
-            auto_save=bool(store.path is not None),
-        )
+        try:
+            state_update: dict[str, Any] = {'last_terminal_state': terminal_state}
+            for int_key in ('level', 'xp', 'xp_max', 'zone_hash'):
+                val = eff_final_snap.get(int_key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    state_update[int_key] = int(val)
+            store.update(
+                final_guid,
+                state=state_update,
+                auto_save=bool(store.path is not None),
+            )
+        except Exception as exc:
+            ledger_errors.append(f'progress_store_update_error:{exc!r}')
 
     history = loop_res.get('history') or ()
     total_kills, total_xp, total_deaths = _aggregate_history_totals(history)
@@ -2581,6 +2762,8 @@ def _execute_live_with_runtime(
         'allow_unverified': bool(cfg.allow_unverified),
         'handed_off': handed_off,
     }
+    if loop_exc is not None:
+        report['loop_error'] = repr(loop_exc)
     if gate_state:
         report['gate'] = _serialize_value(gate_state)
     if ledger_errors:
@@ -2588,6 +2771,12 @@ def _execute_live_with_runtime(
 
     if isinstance(getattr(rt, 'report', None), dict):
         rt.report['campaign_live'] = report
+        persist_fn = getattr(rt, 'persist', None)
+        if callable(persist_fn):
+            try:
+                persist_fn(force=True)
+            except Exception:
+                pass
 
     _emit_ledger({
         'event': 'campaign_finish',

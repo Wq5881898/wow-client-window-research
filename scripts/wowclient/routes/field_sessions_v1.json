@@ -1213,6 +1213,7 @@
         -7224.87,
         -3738.21
       ],
+      "entry_path_passive_transit": true,
       "entry_paths": [
         {
           "name": "tanaris_43_46_entry_corridor_v1",

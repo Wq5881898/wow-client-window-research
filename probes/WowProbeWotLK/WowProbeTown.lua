@@ -249,10 +249,12 @@ local function build_bag_bar_payload()
   return p
 end
 
--- Mana Gems & Conjured Water/Food (sell_val == 0, qual == 1): emit in KIND_BAG_PAGE
--- so zero-chat action-bar alignment can locate them in bags 0..4 (still hard-protected
--- from vendor selling by sell_val == 0, ITEM_CONJURED bound flag, and Python whitelist).
+-- Hearthstone (6948), Mana Gems & Conjured Water/Food (sell_val == 0, qual == 1): emit in
+-- KIND_BAG_PAGE so zero-chat Hearthstone casting & action-bar alignment can locate them in
+-- bags 0..4 (still hard-protected from vendor selling by sell_val == 0, ITEM_SOULBOUND /
+-- ITEM_CONJURED bound flag, and Python DEFAULT_PROTECTED_ITEM_IDS).
 local ACTION_BAR_CONSUMABLE_IDS = {
+  [6948] = true, -- Hearthstone
   [5514] = true, [5513] = true, [8007] = true, [8008] = true, [22044] = true, [33312] = true,
   [5350] = true, [2288] = true, [2136] = true, [3772] = true, [8077] = true, [8078] = true,
   [8079] = true, [30703] = true, [22018] = true, [34062] = true, [43518] = true, [43523] = true,

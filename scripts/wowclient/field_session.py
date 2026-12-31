@@ -783,10 +783,11 @@ def _find_exclusion_box_step_out_point(
     max_penetration_yd=18.0,
     max_step_yd=24.0,
 ):
-    """If `start_norm` drifted slightly inside the edge of a danger exclusion box (e.g., Blink
-    overshoot <= `max_penetration_yd`), find a 3D-Detour-verified shortest outward step-out point
-    strictly outside ALL `boxes` (without crossing any other exclusion box or steep slope) from
-    which normal loop rejoin succeeds. Refuses deep interior positions (`> max_penetration_yd`).
+    """If `start_norm` drifted inside the edge of a danger exclusion box (or overlapping
+    multi-box strategic circle-cover octagon, e.g. Broken Pillar perimeter), find a
+    3D-Detour-verified shortest outward step-out point strictly outside ALL `boxes` and
+    ALL static `exclusions` (without crossing any other exclusion box/circle or steep slope)
+    from which normal loop rejoin succeeds. Refuses deep interior positions (`> max_penetration_yd`).
     """
     if not start_norm or len(start_norm) < 2 or not boxes:
         return None
@@ -803,7 +804,57 @@ def _find_exclusion_box_step_out_point(
     other_boxes = tuple(b for i, b in enumerate(boxes) if i not in hit_set)
     yd1 = max(1e-7, yards_to_norm_radius(1.0, zone))
     start_w = zone_norm_to_world(sx, sy, zone)
+
+    base_ex = list(exclusions or ())
+    extra_ex = list(extra_exclusions or ())
+    all_ex = base_ex + extra_ex
+    start_hit_ex_indices = set()
+    start_hit_ex_entries = []
+    for idx_e, e in enumerate(base_ex):
+        if int(e.get('map_id', -1)) != int(map_id):
+            continue
+        r_e = float(e.get('radius_yd', 0.0))
+        if r_e <= 0.0:
+            continue
+        ex_w, ey_w = float(e['wx']), float(e['wy'])
+        if not (math.isfinite(ex_w) and math.isfinite(ey_w)):
+            continue
+        d_e = math.hypot(start_w[0] - ex_w, start_w[1] - ey_w)
+        if d_e < r_e:
+            start_hit_ex_indices.add(idx_e)
+            start_hit_ex_entries.append((r_e - d_e, d_e, ex_w, ey_w, r_e, e.get('id', 'exclusion')))
+    other_base_ex = (
+        [e for idx_e, e in enumerate(base_ex) if idx_e not in start_hit_ex_indices]
+        if start_hit_ex_indices
+        else base_ex
+    )
+    other_all_ex = other_base_ex + extra_ex
+
     raw_candidates = []
+
+    def _consider_candidate(pen_yd, step_yd, cand_pt):
+        if pen_yd > float(max_penetration_yd):
+            return
+        if step_yd <= 0.1 or step_yd > float(max_step_yd):
+            return
+        if _segment_hits_exclusion_boxes(cand_pt, cand_pt, boxes):
+            return
+        if other_boxes and _segment_hits_exclusion_boxes(start_norm, cand_pt, other_boxes):
+            return
+        cand_w = zone_norm_to_world(*cand_pt, zone)
+        if all_ex and path_exclusion_hits([cand_w, cand_w], map_id, all_ex):
+            return
+        if other_all_ex and path_exclusion_hits([start_w, cand_w], map_id, other_all_ex):
+            return
+        if hazards and point_in_any_hazard(cand_pt, hazards, ratio):
+            return
+        goal_d = (
+            world_dist(cand_pt, nearest_goal_norm, ratio) / yd1
+            if nearest_goal_norm is not None
+            else 0.0
+        )
+        raw_candidates.append((round(step_yd, 3), round(goal_d, 3), pen_yd, step_yd, cand_pt))
+
     for idx_b in hit_indices:
         bx0, bx1, by0, by1 = boxes[idx_b]
         for margin_yd in (2.5, 5.0):
@@ -817,28 +868,75 @@ def _find_exclusion_box_step_out_point(
             )
             for edge_pt, cand_pt in edge_specs:
                 pen_yd = world_dist(start_norm, edge_pt, ratio) / yd1
-                if pen_yd > float(max_penetration_yd):
-                    continue
                 step_yd = world_dist(start_norm, cand_pt, ratio) / yd1
-                if step_yd <= 0.1 or step_yd > float(max_step_yd):
+                _consider_candidate(pen_yd, step_yd, cand_pt)
+
+    # Radial multi-angle union-exit rays: essential for overlapping 3-box circle-cover
+    # octagons (e.g. `load_strategic_exclusion_boxes`), where cardinal steps out of one
+    # box land inside a sibling overlapping box.
+    if len(hit_indices) >= 2 or start_hit_ex_entries or not raw_candidates:
+        hit_world_boxes = []
+        cx_sum = 0.0
+        cy_sum = 0.0
+        for idx_b in hit_indices:
+            bx0, bx1, by0, by1 = boxes[idx_b]
+            wa = zone_norm_to_world(bx0, by0, zone)
+            wb = zone_norm_to_world(bx1, by1, zone)
+            wx0, wx1 = min(wa[0], wb[0]), max(wa[0], wb[0])
+            wy0, wy1 = min(wa[1], wb[1]), max(wa[1], wb[1])
+            hit_world_boxes.append((wx0, wx1, wy0, wy1))
+            cx_sum += 0.5 * (wx0 + wx1)
+            cy_sum += 0.5 * (wy0 + wy1)
+        if start_hit_ex_entries:
+            start_hit_ex_entries.sort(key=lambda item: (-item[0], item[1]))
+            ref_cx, ref_cy = start_hit_ex_entries[0][2], start_hit_ex_entries[0][3]
+        else:
+            ref_cx = cx_sum / len(hit_world_boxes)
+            ref_cy = cy_sum / len(hit_world_boxes)
+        dx_ref = start_w[0] - ref_cx
+        dy_ref = start_w[1] - ref_cy
+        base_angle = math.atan2(dy_ref, dx_ref) if math.hypot(dx_ref, dy_ref) > 1e-6 else 0.0
+        ray_angles = [base_angle + math.radians(deg) for deg in (0, 30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180)]
+        if nearest_goal_norm is not None:
+            gw = zone_norm_to_world(*nearest_goal_norm, zone)
+            if math.hypot(gw[0] - start_w[0], gw[1] - start_w[1]) > 1e-6:
+                ray_angles.insert(0, math.atan2(gw[1] - start_w[1], gw[0] - start_w[0]))
+
+        for theta in ray_angles:
+            ux, uy = math.cos(theta), math.sin(theta)
+            s_exit = 0.0
+            for wx0, wx1, wy0, wy1 in hit_world_boxes:
+                t_max = float('inf')
+                if abs(ux) > 1e-9:
+                    tx = (wx1 - start_w[0]) / ux if ux > 0.0 else (wx0 - start_w[0]) / ux
+                    if tx < t_max:
+                        t_max = tx
+                if abs(uy) > 1e-9:
+                    ty = (wy1 - start_w[1]) / uy if uy > 0.0 else (wy0 - start_w[1]) / uy
+                    if ty < t_max:
+                        t_max = ty
+                if math.isfinite(t_max) and t_max > s_exit:
+                    s_exit = t_max
+            for _, _, hx, hy, hr, _ in start_hit_ex_entries:
+                b_dot = (start_w[0] - hx) * ux + (start_w[1] - hy) * uy
+                dh2 = (start_w[0] - hx) ** 2 + (start_w[1] - hy) ** 2
+                disc = max(0.0, b_dot * b_dot + hr * hr - dh2)
+                s_circ = -b_dot + math.sqrt(disc)
+                if s_circ > s_exit:
+                    s_exit = s_circ
+            if s_exit <= 0.0 or s_exit > float(max_penetration_yd):
+                continue
+            for margin_yd in (2.5, 5.0):
+                step_yd = s_exit + margin_yd
+                if step_yd > float(max_step_yd):
                     continue
-                if _segment_hits_exclusion_boxes(cand_pt, cand_pt, boxes):
-                    continue
-                if other_boxes and _segment_hits_exclusion_boxes(start_norm, cand_pt, other_boxes):
-                    continue
-                if hazards and point_in_any_hazard(cand_pt, hazards, ratio):
-                    continue
-                goal_d = (
-                    world_dist(cand_pt, nearest_goal_norm, ratio) / yd1
-                    if nearest_goal_norm is not None
-                    else 0.0
-                )
-                raw_candidates.append((round(step_yd, 3), round(goal_d, 3), pen_yd, step_yd, cand_pt))
+                cand_w = (start_w[0] + step_yd * ux, start_w[1] + step_yd * uy)
+                cand_pt = world_to_zone_norm(cand_w[0], cand_w[1], zone)
+                _consider_candidate(s_exit, step_yd, cand_pt)
 
     if not raw_candidates:
         return None
     raw_candidates.sort(key=lambda item: (item[0], item[1]))
-    all_ex = list(exclusions or ()) + list(extra_exclusions or ())
     tol = yards_to_norm_radius(2.5, zone)
     seen = []
     for _, _, pen_yd, step_yd, cand_norm in raw_candidates:
@@ -847,15 +945,25 @@ def _find_exclusion_box_step_out_point(
         seen.append(cand_norm)
         if nav is None or not hasattr(nav, 'plan_path_norm'):
             continue
-        res = nav.plan_path_norm(
-            start_norm,
-            cand_norm,
-            zone,
+        plan_kw = dict(
             max_slope_deg=float(max_slope_deg),
             epsilon_yd=2.0,
             allow_lateral_bypass=True,
             extra_exclusions=extra_exclusions,
         )
+        if start_hit_ex_indices:
+            try:
+                res = nav.plan_path_norm(
+                    start_norm,
+                    cand_norm,
+                    zone,
+                    exclusions_override=other_base_ex,
+                    **plan_kw,
+                )
+            except TypeError:
+                res = nav.plan_path_norm(start_norm, cand_norm, zone, **plan_kw)
+        else:
+            res = nav.plan_path_norm(start_norm, cand_norm, zone, **plan_kw)
         pts = executable_waypoints(res)
         if not pts:
             continue
@@ -868,12 +976,14 @@ def _find_exclusion_box_step_out_point(
             for a, b in zip((start_norm,) + pts[:-1], pts)
         ):
             continue
-        if all_ex and path_exclusion_hits(
-            [zone_norm_to_world(*p, zone) for p in (start_norm,) + pts],
-            map_id,
-            all_ex,
-        ):
+        pts_world = [zone_norm_to_world(*p, zone) for p in (start_norm,) + pts]
+        if other_all_ex and path_exclusion_hits(pts_world, map_id, other_all_ex):
             continue
+        if start_hit_ex_entries:
+            # Ensure the outward step-out never dips deeper into the primary hit exclusion.
+            _, start_d_prim, pex, pey, _, _ = start_hit_ex_entries[0]
+            if any(math.hypot(pw[0] - pex, pw[1] - pey) < (start_d_prim - 2.5) for pw in pts_world[1:]):
+                continue
         if check_replan_fn is not None and not check_replan_fn(cand_norm):
             continue
         cand_w = zone_norm_to_world(*cand_norm, zone)
@@ -884,6 +994,8 @@ def _find_exclusion_box_step_out_point(
             start_world=[round(start_w[0], 3), round(start_w[1], 3)],
             hit_box_indices=sorted(hit_indices),
             other_boxes=other_boxes,
+            hit_exclusion_ids=[item[5] for item in start_hit_ex_entries],
+            other_exclusions=other_base_ex,
             penetration_yd=round(pen_yd, 3),
             step_yd=round(step_yd, 3),
             max_slope_deg=res.get('max_slope_deg'),
@@ -3696,6 +3808,16 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                 c_pts_g, _ = planned_leg(cand_norm, goal, bypass=True)
                                 return bool(c_pts_g)
 
+                            sx_b, sy_b = xy(state)
+                            hit_box_count = sum(
+                                1 for bx0, bx1, by0, by1 in boxes
+                                if bx0 <= sx_b <= bx1 and by0 <= sy_b <= by1
+                            )
+                            bso_kw = (
+                                dict(max_penetration_yd=60.0, max_step_yd=66.0)
+                                if hit_box_count >= 2
+                                else {}
+                            )
                             box_step_out = _find_exclusion_box_step_out_point(
                                 xy(state),
                                 boxes,
@@ -3709,18 +3831,24 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                 extra_exclusions=extra_ex_bso,
                                 check_replan_fn=_check_box_step_out_replan,
                                 nearest_goal_norm=nearest_route_pt,
+                                **bso_kw,
                             )
                             if box_step_out is not None:
                                 approach_box_step_outs += 1
                                 b_wps = tuple(box_step_out['waypoints'])
                                 b_other_boxes = box_step_out['other_boxes']
+                                b_other_ex = (
+                                    box_step_out['other_exclusions']
+                                    if box_step_out.get('other_exclusions') is not None
+                                    else profile['exclusions']
+                                )
                                 b_cand = box_step_out['cand_norm']
 
                                 def _box_step_out_leg_allowed(a, b, *, ghost=False):
                                     now_bl = runtime.clock()
                                     prune_dynamic_hazards(hazards, now_bl)
                                     ex_bl = (
-                                        profile['exclusions']
+                                        list(b_other_ex)
                                         + ([] if ghost else dynamic_hazards_to_nav3d_exclusions(hazards, zone))
                                         + _active_stall_exclusions(now_bl)
                                     )

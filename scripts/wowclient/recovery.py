@@ -4006,6 +4006,7 @@ def guarded_wait(runtime, duration_s, *, stop_if=None, poll_interval_s=0.20,
 
 def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
                              cast_wait_s=13.0, load_wait_s=25.0,
+                             cast_start_timeout_s=3.5,
                              poll_interval_s=0.20, action_bar=None,
                              escape_heading_fn=eastvale_safe_escape_heading,
                              escape_bounds_fn=eastvale_safe_escape_bounds,
@@ -4015,9 +4016,17 @@ def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
 
     Never blindly sleeps during the 10s Hearthstone cast:
       1. Before casting, clears any active combat via `handle_ambush` / `ensure_safe_finish`.
-      2. During the cast and post-cast load window, runs `guarded_wait(..., defend_on_combat=True)`
+      2. Captures `send_hearth_fn(runtime)` result in `rec['send_attempts']` and
+         `runtime.report['hearth_attempts']` (+ `runtime.persist(force=True)`). When
+         `send_hearth_fn` returns `{'ok': False, 'reason': ...}`, skips the 38s cast+load
+         sleep, failing fast on non-transient reasons (e.g. `hearthstone_not_found_in_bags`)
+         or pausing 0.5s before retrying transient errors.
+      3. During the cast and post-cast load window, runs `guarded_wait(..., defend_on_combat=True)`
          so any attack immediately triggers counterattack/defense instead of dying mid-cast.
-      3. Once the ambush is cleared, automatically re-casts Hearthstone (up to `max_attempts`).
+         Within the first `cast_start_timeout_s` (~3.5s) after a successful send, if `casting`
+         never becomes True, `cast_started` never increments, and `zone_hash` does not change
+         (e.g. Hearthstone is on cooldown), fails fast with `hearth_on_cooldown_or_cast_not_started`.
+      4. Once an ambush is cleared, automatically re-casts Hearthstone (up to `max_attempts`).
     """
     from .town import send_chat_command
 
@@ -4028,8 +4037,31 @@ def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
         reason='init',
         attempts=0,
         ambushes=[],
+        send_attempts=[],
         state=getattr(runtime, 'latest', None),
     )
+
+    def _persist_hearth_attempt(entry):
+        rec['send_attempts'].append(entry)
+        rt_rep = getattr(runtime, 'report', None)
+        if isinstance(rt_rep, dict):
+            rt_rep.setdefault('hearth_attempts', []).append(dict(entry))
+            persist_fn = getattr(runtime, 'persist', None)
+            if callable(persist_fn):
+                try:
+                    persist_fn(force=True)
+                except Exception:
+                    pass
+
+    def _is_non_transient_send_failure(reason_text):
+        r = str(reason_text or '').strip().lower()
+        if r in (
+            'hearthstone_not_found_in_bags',
+            'hearthstone_bag_bar_coord_unavailable',
+            'hearth_player_dead',
+        ):
+            return True
+        return ('not_found' in r) or ('cooldown' in r)
 
     st = runtime.read(allow_ui_open=True)
     rec['state'] = st
@@ -4040,7 +4072,11 @@ def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
         rec.update(ok=True, reason='already_arrived', state=st)
         return rec
 
-    for attempt in range(1, max(1, int(max_attempts)) + 1):
+    last_send_fail_reason = None
+    eff_cast_start_timeout_s = max(0.0, min(float(cast_start_timeout_s), float(cast_wait_s)))
+    eff_max_attempts = max(1, int(max_attempts))
+
+    for attempt in range(1, eff_max_attempts + 1):
         if not is_active():
             rec['reason'] = 'stopped'
             return rec
@@ -4088,16 +4124,94 @@ def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
 
         rec['attempts'] = attempt
         runtime.phase('hearth_cast_guarded')
-        if send_hearth_fn is not None:
-            send_hearth_fn(runtime)
-        else:
-            send_chat_command(runtime, '/use Hearthstone', chunk_size=64, wait_after_s=0.35)
+        pre_cast_started = st.get('cast_started')
+        pre_zone_hash = st.get('zone_hash')
+
+        try:
+            if send_hearth_fn is not None:
+                send_res = send_hearth_fn(runtime)
+            else:
+                send_res = send_chat_command(runtime, '/use Hearthstone', chunk_size=64, wait_after_s=0.35)
+        except Exception as exc:
+            send_res = {
+                'ok': False,
+                'reason': f'hearth_send_exception:{type(exc).__name__}',
+                'error': str(exc),
+            }
+
+        send_ok = not (isinstance(send_res, dict) and send_res.get('ok') is False)
+        send_reason = (
+            str(send_res.get('reason') or ('sent' if send_ok else 'hearth_send_failed'))
+            if isinstance(send_res, dict)
+            else 'sent'
+        )
+        attempt_entry = dict(
+            attempt=attempt,
+            ok=bool(send_ok),
+            reason=send_reason,
+            at=round(float(runtime.clock()), 3),
+        )
+        if isinstance(send_res, dict):
+            for k in ('bag', 'slot', 'button', 'error'):
+                if k in send_res and send_res[k] is not None:
+                    attempt_entry[k] = send_res[k]
+        _persist_hearth_attempt(attempt_entry)
+
+        if not send_ok:
+            last_send_fail_reason = send_reason
+            if _is_non_transient_send_failure(send_reason):
+                rec['reason'] = send_reason
+                return rec
+            if attempt < eff_max_attempts and is_active():
+                runtime.sleep(0.5)
+                continue
+            rec['reason'] = send_reason
+            return rec
 
         # Guarded 10s Hearthstone channel + immediate loading screen transition.
+        # Within the first ~3.5s, confirm the cast actually started (casting=True,
+        # cast_started incremented, or zone_hash changed); otherwise fail fast
+        # (e.g. Hearthstone on cooldown) instead of sleeping 38s x 3.
+        cast_phase_start = float(runtime.clock())
+        cast_confirmed = [False]
+        cast_start_failed = [False]
+
+        def _cast_stop_if(cur_st):
+            if not isinstance(cur_st, dict):
+                return False
+            if arrived_fn(cur_st):
+                cast_confirmed[0] = True
+                return True
+            if cur_st.get('casting'):
+                cast_confirmed[0] = True
+                return False
+            if (
+                pre_cast_started is not None
+                and cur_st.get('cast_started') is not None
+                and int(cur_st['cast_started']) > int(pre_cast_started)
+            ):
+                cast_confirmed[0] = True
+                return False
+            if (
+                pre_zone_hash is not None
+                and cur_st.get('zone_hash') is not None
+                and cur_st.get('zone_hash') != pre_zone_hash
+            ):
+                cast_confirmed[0] = True
+                return False
+            if (
+                not cast_confirmed[0]
+                and eff_cast_start_timeout_s > 0.0
+                and (float(runtime.clock()) - cast_phase_start) >= eff_cast_start_timeout_s
+            ):
+                cast_start_failed[0] = True
+                return True
+            return False
+
         w_cast = guarded_wait(
             runtime,
             cast_wait_s,
-            stop_if=arrived_fn,
+            stop_if=_cast_stop_if,
             poll_interval_s=poll_interval_s,
             defend_on_combat=True,
             action_bar=bar,
@@ -4111,6 +4225,21 @@ def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
         rec['ambushes'].extend(w_cast.get('ambushes') or [])
         if w_cast.get('state') is not None:
             rec['state'] = w_cast['state']
+        if rec['state'] and arrived_fn(rec['state']):
+            rec.update(ok=True, reason='arrived')
+            return rec
+        if cast_start_failed[0]:
+            cd_reason = 'hearth_on_cooldown_or_cast_not_started'
+            _persist_hearth_attempt(dict(
+                attempt=attempt,
+                ok=False,
+                reason=cd_reason,
+                phase='cast_start_check',
+                elapsed_s=round(float(runtime.clock()) - cast_phase_start, 3),
+                at=round(float(runtime.clock()), 3),
+            ))
+            rec['reason'] = cd_reason
+            return rec
         if w_cast.get('reason') == 'stop_condition':
             rec.update(ok=True, reason='arrived')
             return rec
@@ -4146,5 +4275,5 @@ def cast_hearthstone_guarded(runtime, *, arrived_fn, max_attempts=3,
             rec['reason'] = w_load['reason']
             return rec
 
-    rec['reason'] = 'hearth_not_arrived'
+    rec['reason'] = last_send_fail_reason or 'hearth_not_arrived'
     return rec
