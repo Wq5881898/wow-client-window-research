@@ -375,7 +375,7 @@ def _static_directed_edges() -> tuple[TransitLeg, ...]:
     add_overland_bi('darkshire', 'rebel_camp', 7.0, 'stv_darkshire_rebel_nesingwary_v1.json', notes='Darkshire <-> Rebel Camp (STV border)')
     add_overland_bi('rebel_camp', 'nesingwary', 6.0, 'stv_darkshire_rebel_nesingwary_v1.json', notes='Rebel Camp <-> Nesingwary (HR-031 swim)')
     add_overland_bi('ironforge', 'menethil', 10.0, 'ironforge_tram_to_menethil_v1.json', notes='Ironforge <-> Menethil Harbor overland')
-    add_overland_bi('ironforge', 'chillwind_camp', 14.0, 'wpl_chillwind_to_new2_v1.json', notes='Ironforge <-> Chillwind Camp overland')
+    add_overland_bi('menethil', 'chillwind_camp', 14.0, 'menethil_to_chillwind_v1.json', notes='Menethil Harbor <-> Chillwind Camp overland (Thandol Span/Arathi/Hillsbrad/Alterac)')
 
     # Kalimdor inter-zone overland corridors
     add_overland_bi('theramore', 'dustwallow', 5.0, 'theramore_to_dustwallow_v4_highway.json', notes='Theramore <-> Dustwallow Marsh')

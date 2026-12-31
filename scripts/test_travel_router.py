@@ -109,14 +109,22 @@ class TestTravelRouterPlanning(unittest.TestCase):
         ])
         self.assertEqual(p_wpl.legs[1].direction, 'theramore_to_menethil')
 
-        # First-time Lv50 to WPL (chillwind_camp NOT yet unlocked): flies Menethil -> IF, then overland IF -> Chillwind.
+        # First-time Lv50 to WPL (chillwind_camp NOT yet unlocked): takes real Menethil -> Chillwind Camp overland corridor directly (zero IF detour!).
         p_wpl_first = plan_transit('gadgetzan', 'chillwind', unlocked_flights=('theramore', 'menethil', 'ironforge'))
         self.assertTrue(p_wpl_first.ok)
         self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_wpl_first.legs], [
             ('flight', 'gadgetzan', 'theramore'),
             ('boat', 'theramore', 'menethil'),
-            ('flight', 'menethil', 'ironforge'),
-            ('overland', 'ironforge', 'chillwind_camp'),
+            ('overland', 'menethil', 'chillwind_camp'),
+        ])
+        self.assertEqual(p_wpl_first.legs[2].route_ref, 'menethil_to_chillwind_v1.json')
+
+        # Ironforge -> Chillwind Camp first-time (chillwind_camp NOT unlocked): flies IF -> Menethil, then overland Menethil -> Chillwind Camp.
+        p_if_wpl_first = plan_transit('ironforge', 'chillwind', unlocked_flights=('menethil', 'ironforge'))
+        self.assertTrue(p_if_wpl_first.ok)
+        self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_if_wpl_first.legs], [
+            ('flight', 'ironforge', 'menethil'),
+            ('overland', 'menethil', 'chillwind_camp'),
         ])
 
         # Theramore / Gadgetzan <-> Everlook (Winterspring).

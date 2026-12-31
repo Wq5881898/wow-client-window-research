@@ -542,10 +542,14 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
 
 
 _EXTRA_OVERLAND_ZONE_BOUNDS: dict[int, tuple[float, float, float, float]] = {
-    40915: (2622.9165, -7510.4165, 1612.4999, -5143.7500),  # The Barrens (map 1)
+    208: (-866.6666, -4466.6665, -133.3333, -2533.3333),     # Arathi Highlands (map 0)
+    13454: (1066.6666, -2133.3333, 400.0000, -1733.3333),    # Hillsbrad Foothills (map 0)
+    40915: (2622.9165, -7510.4165, 1612.4999, -5143.7500),   # The Barrens (map 1)
     30955: (-433.3333, -4833.3330, -3966.6665, -6899.9995),  # Thousand Needles (map 1)
 }
 _EXTRA_OVERLAND_ZONE_MAP_ID: dict[int, int] = {
+    208: 0,
+    13454: 0,
     40915: 1,
     30955: 1,
 }
@@ -1242,7 +1246,10 @@ def build_live_transit_handlers(
                 _overland_world_to_norm(pt[0], pt[1], cur_zh)
                 for pt in chunk_world
             )
-            has_more_after_chunk = chunk_end < total_pts
+            dest_zh = dest_node.zone_hash if dest_node is not None else None
+            has_more_after_chunk = (chunk_end < total_pts) or (
+                dest_zh is not None and int(dest_zh) != cur_zh
+            )
 
             def _stop_on_zone_change(st: Mapping[str, Any], _expected_zh: int = cur_zh) -> bool:
                 z = st.get('zone_hash')

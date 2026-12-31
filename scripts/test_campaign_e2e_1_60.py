@@ -54,8 +54,6 @@ from wowclient.zone_registry import get_zone_spec
 # to a local destination-zone corridor instead of a full cross-zone baked route.
 # Any NEW broken placeholder fails CI immediately; once baked, remove from this allowlist.
 PENDING_OVERLAND_BAKE_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ('ironforge', 'chillwind_camp'),
-    ('chillwind_camp', 'ironforge'),
     ('theramore', 'everlook'),
     ('everlook', 'theramore'),
     ('gadgetzan', 'everlook'),
@@ -74,6 +72,8 @@ TIGHT_HUB_CORRIDOR_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('nesingwary', 'rebel_camp'),
     ('ironforge', 'menethil'),
     ('menethil', 'ironforge'),
+    ('menethil', 'chillwind_camp'),
+    ('chillwind_camp', 'menethil'),
     ('theramore', 'dustwallow'),
     ('dustwallow', 'theramore'),
     ('tanaris_field', 'gadgetzan'),

@@ -3523,5 +3523,120 @@ class TestCampaignStagesSSOTParityGate(unittest.TestCase):
         self.assertTrue(res['ok'], res)
 
 
+class TestPhase4B1Lv47To60RouteHardeningParity(unittest.TestCase):
+    """Phase 4B-1 Lv47-60 field route, Winterspring .vmap exclusion, WPL new2 & Tanaris hygiene gates."""
+
+    def test_winterspring_vmap_exclusions_and_clean_profiles_parity(self):
+        from wowclient.constants import HASH_ZONE_WINTERSPRING, load_live_action_bar_config
+        from wowclient.field_session import load_field_profile
+        from wowclient.nav3d import path_exclusion_hits
+
+        routes_dir = Path(__file__).resolve().parent / 'wowclient' / 'routes'
+        excl_path = routes_dir / 'winterspring_vmap_exclusions.json'
+        self.assertTrue(excl_path.is_file(), 'winterspring_vmap_exclusions.json missing')
+        excl_doc = json.loads(excl_path.read_text(encoding='utf-8'))
+        self.assertEqual(excl_doc['map_id'], 1)
+        self.assertEqual(excl_doc['world_box'], [6500, 7900, -5200, -4300])
+        self.assertGreaterEqual(len(excl_doc['exclusions']), 1000)
+        self.assertTrue(all(str(e['id']).startswith('ws_vmap_') for e in excl_doc['exclusions']))
+
+        bar = load_live_action_bar_config()
+        p1_doc = json.loads((routes_dir / 'winterspring_fs_patrol1_draft_v1.json').read_text(encoding='utf-8'))
+        p58_doc = json.loads((routes_dir / 'winterspring_fs_patrol58_draft_v1.json').read_text(encoding='utf-8'))
+
+        for prof_name, doc, lib_name in (
+            ('winterspring-fs-1', p1_doc, 'winterspring_fs_patrol1_v1'),
+            ('winterspring-fs-58', p58_doc, 'winterspring_fs_patrol58_v1'),
+        ):
+            with self.subTest(profile=prof_name):
+                prof = load_field_profile(prof_name)
+                self.assertEqual(prof['zone_hash'], HASH_ZONE_WINTERSPRING)
+                self.assertEqual(len(prof['exclusions']), len(excl_doc['exclusions']))
+                self.assertTrue(all(str(e['id']).startswith('ws_vmap_') for e in prof['exclusions']))
+                self.assertTrue(prof['validation']['ok'], prof['validation'])
+                self.assertEqual(prof['validation']['exclusion_hits'], 0)
+                self.assertLessEqual(prof['validation']['max_slope_deg'], 24.0)
+                self.assertGreaterEqual(len(prof['entry_paths']), 1)
+                self.assertGreaterEqual(len(prof['escape_paths']), 1)
+                self.assertIsNotNone(prof['escape'])
+                gate = validate_field_session_parity(prof, action_bar=bar, turn_mode='mouse_rmb')
+                self.assertTrue(gate['ok'], gate)
+                self.assertEqual(gate['errors'], [])
+                self.assertEqual(gate['warnings'], [])
+                # Normalized escape_paths + zero .vmap hits on entry & escape rails
+                for ep in doc['escape_paths']:
+                    self.assertIn('waypoints_world', ep)
+                    self.assertNotIn('waypoints', ep)
+                    self.assertEqual(path_exclusion_hits(ep['waypoints_world'], 1, excl_doc['exclusions']), [])
+                for ep in doc['entry_paths']:
+                    self.assertEqual(path_exclusion_hits(ep['waypoints_world'], 1, excl_doc['exclusions']), [])
+                self.assertIn('safe_escape_anchor', doc)
+                self.assertEqual(doc['offline_audit']['vmap_hit_count'], 0)
+                self.assertEqual(doc['offline_audit']['detour_edges_over_24deg'], [])
+                self.assertEqual(doc['route_library_map'], 'winterspring')
+                self.assertEqual(doc['route_library_name'], lib_name)
+
+        # Patrol 1 escape anchor must be far away (>=250 yd) from patrol 58 mobs/loop
+        p1_esc_end = p1_doc['safe_escape_anchor']['world_xyz']
+        p58_wp0 = p58_doc['waypoints_world'][0]
+        self.assertGreaterEqual(math.hypot(p1_esc_end[0] - p58_wp0[0], p1_esc_end[1] - p58_wp0[1]), 250.0)
+        # Patrol 58 entry/escape paths must actually connect to Frostsaber Rock (patrol58), not patrol1
+        p58_esc_start = p58_doc['escape_paths'][0]['waypoints_world'][0]
+        min_d_p58 = min(math.hypot(p58_esc_start[0] - w[0], p58_esc_start[1] - w[1]) for w in p58_doc['waypoints_world'])
+        self.assertLessEqual(min_d_p58, 5.0)
+
+    def test_wpl_54_56_new2_hardened_and_tanaris_zones_hygiene(self):
+        from wowclient.constants import load_live_action_bar_config
+        from wowclient.field_session import load_field_profile
+        from wowclient.nav3d import DEFAULT_MMAPS_DIR, path_exclusion_hits
+        from wowclient.zone_registry import load_zone_registry
+
+        routes_dir = Path(__file__).resolve().parent / 'wowclient' / 'routes'
+        bar = load_live_action_bar_config()
+
+        # P0-5: wpl-54-56-new2 hardened entry_paths, escape_paths, near-loop safe_escape_anchor & mob_audit
+        wpl_doc = json.loads((routes_dir / 'wpl_54_56_new2_v1.json').read_text(encoding='utf-8'))
+        self.assertGreaterEqual(len(wpl_doc['entry_paths']), 1)
+        self.assertGreaterEqual(len(wpl_doc['escape_paths']), 1)
+        self.assertIn('safe_escape_anchor', wpl_doc)
+        self.assertIn('mob_audit', wpl_doc)
+        self.assertIn('min_obstacle_clearance_yd', wpl_doc)
+        self.assertGreater(float(wpl_doc['min_obstacle_clearance_yd']), 0.0)
+        anc_xyz = wpl_doc['safe_escape_anchor']['world_xyz']
+        wp0 = wpl_doc['waypoints_world'][0]
+        self.assertLessEqual(math.hypot(anc_xyz[0] - wp0[0], anc_xyz[1] - wp0[1]), 300.0)
+        self.assertEqual(wpl_doc['route_library_map'], 'western-plaguelands')
+        self.assertEqual(wpl_doc['route_library_name'], 'wpl_54_56_new2_v1')
+
+        if DEFAULT_MMAPS_DIR.with_name('vmaps').is_dir():
+            wpl_prof = load_field_profile('wpl-54-56-new2')
+            self.assertTrue(wpl_prof['validation']['ok'], wpl_prof['validation'])
+            self.assertEqual(wpl_prof['validation']['exclusion_hits'], 0)
+            self.assertGreaterEqual(len(wpl_prof['entry_paths']), 1)
+            self.assertGreaterEqual(len(wpl_prof['escape_paths']), 1)
+            self.assertIsNotNone(wpl_prof['escape'])
+            for ep in wpl_doc['entry_paths'] + wpl_doc['escape_paths']:
+                self.assertEqual(path_exclusion_hits(ep['waypoints_world'], 0, wpl_prof['exclusions']), [])
+            wpl_gate = validate_field_session_parity(wpl_prof, action_bar=bar, turn_mode='mouse_rmb')
+            self.assertTrue(wpl_gate['ok'], wpl_gate)
+
+        # P1-4: tanaris-47-49 clean entry_paths wired without breaking loop_v1
+        t47_prof = load_field_profile('tanaris-47-49')
+        self.assertTrue(t47_prof['validation']['ok'], t47_prof['validation'])
+        self.assertGreaterEqual(len(t47_prof['entry_paths']), 1)
+        self.assertEqual(t47_prof['entry_paths'][0]['name'], 'tanaris_47_49_entry_corridor_v1')
+        self.assertEqual(path_exclusion_hits(t47_prof['entry_paths'][0]['waypoints_world'], 1, t47_prof['exclusions']), [])
+        t47_gate = validate_field_session_parity(t47_prof, action_bar=bar, turn_mode='mouse_rmb')
+        self.assertTrue(t47_gate['ok'], t47_gate)
+
+        # P2-1: withheld tanaris_46_50_user_new_v1.json map_id fixed to 1 (Kalimdor)
+        t_withheld = json.loads((routes_dir / 'tanaris_46_50_user_new_v1.json').read_text(encoding='utf-8'))
+        self.assertEqual(t_withheld['map_id'], 1)
+
+        # P2-2: zones_v2.json winterspring.level_range aligned to [56, 60]
+        reg = load_zone_registry(force_reload=True)
+        self.assertEqual((reg['winterspring'].level_min, reg['winterspring'].level_max), (56, 60))
+
+
 if __name__ == '__main__':
     unittest.main()

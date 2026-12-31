@@ -1090,6 +1090,97 @@ class TestOverlandRouteLoaderAndMultiZoneExec(unittest.TestCase):
         self.assertEqual(walk_calls[0][0], HASH_ZONE_TANARIS)
         self.assertEqual(walk_calls[-1][0], HASH_ZONE_DUSTWALLOW)
 
+    def test_exec_overland_menethil_to_chillwind_multi_zone_chunking_and_audit_metadata(self):
+        import json
+        from wowclient.campaign_live import _ROUTES_DIR, classify_world_route_zones
+        from wowclient.constants import HASH_ZONE_WETLANDS, HASH_ZONE_WESTERN_PLAGUELANDS
+
+        doc = json.loads((_ROUTES_DIR / 'menethil_to_chillwind_v1.json').read_text(encoding='utf-8'))
+        self.assertEqual(doc['map_id'], 0)
+        self.assertEqual(doc['vmap_hit_count'], 0)
+        self.assertEqual(doc['detour_bad_edge_count'], 0)
+        self.assertLessEqual(doc['detour_fwd_max_slope_deg'], 44.0)
+        self.assertLessEqual(doc['detour_rev_max_slope_deg'], 44.0)
+        self.assertEqual(
+            doc['zone_sequence'],
+            ['Wetlands', 'Arathi Highlands', 'Hillsbrad Foothills', 'Alterac Mountains', 'Western Plaguelands'],
+        )
+        rl = doc.get('route_library') or {}
+        self.assertEqual(rl.get('map'), 'eastern-mainland')
+        self.assertIn('100.116.145.92:8817', str(rl.get('service_url', '')))
+        self.assertTrue(rl.get('revision'))
+
+        world_pts = load_overland_waypoints_world(
+            'menethil_to_chillwind_v1.json',
+            from_node='menethil',
+            to_node='chillwind_camp',
+        )
+        rev_pts = load_overland_waypoints_world(
+            'menethil_to_chillwind_v1.json',
+            from_node='chillwind_camp',
+            to_node='menethil',
+        )
+        self.assertGreater(len(world_pts), 300)
+        self.assertEqual(world_pts[0], rev_pts[-1])
+        self.assertEqual(world_pts[-1], rev_pts[0])
+
+        per_pt, unique_zones = classify_world_route_zones(
+            world_pts,
+            map_id=0,
+            initial_zone_hash=HASH_ZONE_WETLANDS,
+        )
+        self.assertNotIn(None, per_pt)
+        self.assertEqual(unique_zones[0], HASH_ZONE_WETLANDS)
+        self.assertIn(208, unique_zones)      # Arathi Highlands
+        self.assertIn(13454, unique_zones)    # Hillsbrad Foothills
+        self.assertIn(43775, unique_zones)    # Alterac Mountains
+
+        # Simulate full live zone transitions including Alterac -> Western Plaguelands at Chillwind Camp.
+        zone_seq = [HASH_ZONE_WETLANDS, 208, 13454, 43775, HASH_ZONE_WESTERN_PLAGUELANDS]
+        rt = _FakeRuntime({
+            'zone_hash': HASH_ZONE_WETLANDS,
+            'pos_x': 0.095,
+            'pos_y': 0.596,
+            'world_xyz': list(world_pts[0]),
+            'dead': False,
+            'combat': False,
+        })
+        handlers = build_live_transit_handlers(rt)
+        leg = TransitLeg(
+            kind='overland',
+            from_node='menethil',
+            to_node='chillwind_camp',
+            map_id=0,
+            route_ref='menethil_to_chillwind_v1.json',
+            forward_escape=True,
+        )
+        calls = []
+
+        def _fake_walk(runtime, waypoints, **kwargs):
+            cur_zh = runtime.state['zone_hash']
+            calls.append(cur_zh)
+            idx = zone_seq.index(cur_zh) if cur_zh in zone_seq else len(zone_seq) - 1
+            if idx + 1 < len(zone_seq) and kwargs.get('stop_if') is not None:
+                next_zh = zone_seq[idx + 1]
+                if next_zh == HASH_ZONE_WESTERN_PLAGUELANDS:
+                    first_next = world_pts[-5]
+                else:
+                    first_next = next(pt for pt, z in zip(world_pts, per_pt) if z == next_zh)
+                runtime.state['zone_hash'] = next_zh
+                runtime.state['world_xyz'] = list(first_next)
+                self.assertTrue(kwargs['stop_if'](runtime.state))
+                return {'result': 'stop_condition', 'final': dict(runtime.state)}
+            runtime.state['world_xyz'] = list(world_pts[-1])
+            return {'result': 'arrived', 'final': dict(runtime.state)}
+
+        with mock.patch('wowclient.campaign_live.walk_route_guarded', side_effect=_fake_walk):
+            out = handlers['overland'](leg)
+
+        self.assertTrue(out['ok'], out)
+        self.assertTrue(out.get('multi_zone'))
+        self.assertEqual(out['reason'], 'arrived')
+        self.assertEqual(calls, zone_seq)
+
 
 if __name__ == '__main__':
     unittest.main()
