@@ -86,6 +86,9 @@ from .town import (
     build_town_nav3d,
     get_innkeeper_profile,
     get_mailbox_profile,
+    is_inside_theramore_inn,
+    maybe_exit_theramore_inn,
+    plan_theramore_approach_to_baldruc,
     plan_wpl_to_chillwind_vendor_route,
     repair_and_audit_at_merchant,
     resolve_flight_master_profile,
@@ -639,36 +642,21 @@ def exec_vendor_sell_repair(
         if cur_st.get('zone_hash') != HASH_ZONE_DUSTWALLOW:
             return _walk_failed('wrong_zone_for_theramore_vendor_walk', final=cur_st)
         piter_nav = nav_fn(zone_hash=HASH_ZONE_DUSTWALLOW, zone='dustwallow')
-        cur_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_DUSTWALLOW)
-        if -3645.0 <= cur_w[0] <= -3605.0 and -4478.0 <= cur_w[1] <= -4430.0:
-            inn_pts = []
-            if cur_w[0] <= -3623.0 and cur_w[1] <= -4464.5:
-                inn_pts.extend([
-                    world_to_zone_norm(-3628.27, -4464.27, HASH_ZONE_DUSTWALLOW),
-                    world_to_zone_norm(-3626.67, -4464.01, HASH_ZONE_DUSTWALLOW),
-                ])
-            inn_trim = cur_w[1] > -4445.0
-            exit_route = tuple(inn_pts) + tuple(THERAMORE_INN_JANENE_TO_PLAZA)
-            inn_rec = walk_fn(
-                runtime,
-                exit_route,
-                cast_armor=False,
-                arrival_radius=yards_to_norm_radius(1.8, HASH_ZONE_DUSTWALLOW),
-                max_step_s=0.45,
-                detour_strafe=False,
-                trim_start=inn_trim,
-                timeout=min(90.0, float(budget_s) * 0.5),
-                exit_heading_fn=heading_fn,
-                in_bounds=bounds_fn,
-                nav3d=None,
-                xy_ratio=DUSTWALLOW_XY_RATIO,
+        inn_exit = maybe_exit_theramore_inn(
+            runtime,
+            state=cur_st,
+            walk_fn=walk_fn,
+            timeout=min(90.0, float(budget_s) * 0.5),
+            exit_heading_fn=heading_fn,
+            in_bounds=bounds_fn,
+        )
+        if not inn_exit.get('ok'):
+            return _walk_failed(
+                'walk_to_vendor_' + str(inn_exit.get('reason') or 'inn_exit_failed'),
+                walk=inn_exit.get('walk'),
+                final=inn_exit.get('final'),
             )
-            if inn_rec.get('result') != 'completed':
-                return _walk_failed(
-                    'walk_to_vendor_inn_exit_' + str(inn_rec.get('result')),
-                    walk=inn_rec,
-                    final=inn_rec.get('final'),
-                )
+        if inn_exit.get('exited'):
             piter_w = zone_norm_to_world(*THERAMORE_FM_TO_PITER[-1], HASH_ZONE_DUSTWALLOW)
             plaza_plan = (
                 piter_nav.plan_path_world((-3669.34, -4465.62, 12.04), (piter_w[0], piter_w[1], 12.1), map_id=1)
@@ -681,6 +669,7 @@ def exec_vendor_sell_repair(
                 else THERAMORE_FM_TO_PITER
             )
         else:
+            cur_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_DUSTWALLOW)
             min_fm_piter_d = min(
                 math.dist(cur_w, zone_norm_to_world(wx, wy, HASH_ZONE_DUSTWALLOW))
                 for wx, wy in THERAMORE_FM_TO_PITER
@@ -986,7 +975,23 @@ def exec_train_mage(
             if not entry_plan['skip_outdoor_walk']:
                 tower_outdoor_route = THERAMORE_FM_TO_TOWER
                 tower_outdoor_trim = True
-                if int(cur.get('subzone_hash') or 0) == 53274:
+                inn_exit = maybe_exit_theramore_inn(
+                    runtime,
+                    state=cur,
+                    walk_fn=walk_fn,
+                    timeout=min(90.0, float(walk_timeout)),
+                    in_bounds=dw_bounds,
+                )
+                if not inn_exit.get('ok'):
+                    rec['walk_to_tower'] = inn_exit.get('walk')
+                    rec['inn_exit'] = inn_exit
+                    rec['result'] = 'walk_to_tower_' + str(inn_exit.get('reason') or 'inn_exit_failed')
+                    walk_ok = False
+                elif inn_exit.get('exited'):
+                    rec['inn_exit'] = inn_exit
+                    cur = inn_exit.get('final') or _read_runtime_state(runtime)
+                    cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
+                if walk_ok and int(cur.get('subzone_hash') or 0) == 53274:
                     if math.dist(cur_w, (-3709.658, -4513.762)) <= 12.0 or theramore_nav3d is None:
                         citadel_exit = (
                             (0.67428, 0.47962),
@@ -2682,6 +2687,9 @@ __all__ = [
     'exec_sync_mana_gem',
     'exec_train_mage',
     'exec_vendor_sell_repair',
+    'is_inside_theramore_inn',
+    'maybe_exit_theramore_inn',
+    'plan_theramore_approach_to_baldruc',
     'plan_theramore_tower_entry',
     'resolve_zone_escape_context',
     'theramore_tower_step_params',

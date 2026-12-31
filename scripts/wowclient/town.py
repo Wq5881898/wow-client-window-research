@@ -2133,6 +2133,169 @@ THERAMORE_MAILBOX_TO_ROAD = load_town_library_route_norm(
 THERAMORE_JANENE_NPC_XY = (0.66587, 0.45223)
 THERAMORE_PITER_NPC_XY = (0.67393, 0.47864)
 
+# Verified Theramore Inn interior world bounding box (Dustwallow Marsh, map 1).
+THERAMORE_INN_INTERIOR_X_RANGE = (-3645.0, -3605.0)
+THERAMORE_INN_INTERIOR_Y_RANGE = (-4478.0, -4430.0)
+
+
+def is_inside_theramore_inn(world_xy) -> bool:
+    """Return True when a Dustwallow world `(x, y)` lies inside Theramore Inn."""
+    if not world_xy or len(world_xy) < 2:
+        return False
+    wx, wy = float(world_xy[0]), float(world_xy[1])
+    return (
+        THERAMORE_INN_INTERIOR_X_RANGE[0] <= wx <= THERAMORE_INN_INTERIOR_X_RANGE[1]
+        and THERAMORE_INN_INTERIOR_Y_RANGE[0] <= wy <= THERAMORE_INN_INTERIOR_Y_RANGE[1]
+    )
+
+
+def maybe_exit_theramore_inn(
+    runtime,
+    *,
+    state=None,
+    walk_fn=None,
+    timeout=60.0,
+    exit_heading_fn=None,
+    in_bounds=None,
+) -> dict:
+    """If currently inside Theramore Inn, walk out to Theramore Plaza with `nav3d=None`.
+
+    Shared reusable guard for Theramore vendor (`piter`), trainer (`horace`), and
+    flight departure (`baldruc` / `fly_to_taxi_node(..., from_node='theramore')`).
+    No-ops cleanly when already outdoors or outside Dustwallow Marsh.
+    """
+    cur_st = state if isinstance(state, dict) and state else _read_advancing(runtime)
+    if not isinstance(cur_st, dict) or cur_st.get('zone_hash') != HASH_ZONE_DUSTWALLOW:
+        return dict(ok=True, exited=False, reason='not_in_dustwallow', final=cur_st)
+    if cur_st.get('pos_x') is None or cur_st.get('pos_y') is None:
+        return dict(ok=True, exited=False, reason='missing_position', final=cur_st)
+    cur_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_DUSTWALLOW)
+    if not is_inside_theramore_inn(cur_w):
+        return dict(ok=True, exited=False, reason='not_inside_theramore_inn', final=cur_st)
+
+    inn_pts = []
+    if cur_w[0] <= -3623.0 and cur_w[1] <= -4464.5:
+        inn_pts.extend([
+            world_to_zone_norm(-3628.27, -4464.27, HASH_ZONE_DUSTWALLOW),
+            world_to_zone_norm(-3626.67, -4464.01, HASH_ZONE_DUSTWALLOW),
+        ])
+    inn_trim = cur_w[1] > -4445.0
+    exit_route = tuple(inn_pts) + tuple(THERAMORE_INN_JANENE_TO_PLAZA)
+    eff_walk_fn = walk_fn
+    if eff_walk_fn is None:
+        from .recovery import walk_route_guarded
+        eff_walk_fn = walk_route_guarded
+    eff_bounds = (
+        in_bounds
+        if in_bounds is not None
+        else (lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW)
+    )
+    inn_rec = eff_walk_fn(
+        runtime,
+        exit_route,
+        cast_armor=False,
+        arrival_radius=yards_to_norm_radius(1.8, HASH_ZONE_DUSTWALLOW),
+        max_step_s=0.45,
+        detour_strafe=False,
+        trim_start=inn_trim,
+        timeout=float(timeout),
+        exit_heading_fn=exit_heading_fn,
+        in_bounds=eff_bounds,
+        nav3d=None,
+        xy_ratio=zone_xy_ratio(HASH_ZONE_DUSTWALLOW),
+    )
+    if inn_rec.get('result') != 'completed':
+        return dict(
+            ok=False,
+            exited=False,
+            reason='inn_exit_' + str(inn_rec.get('result')),
+            walk=inn_rec,
+            final=inn_rec.get('final') or cur_st,
+        )
+    return dict(
+        ok=True,
+        exited=True,
+        reason='completed',
+        walk=inn_rec,
+        final=inn_rec.get('final') or cur_st,
+    )
+
+
+def plan_theramore_approach_to_baldruc(
+    cur_xy,
+    *,
+    nav3d=None,
+    arrival_yd=3.0,
+) -> list:
+    """Plan a 3D-safe outdoor approach from any Theramore spot (Tower/Plaza/Piter/Pier) to Baldruc.
+
+    Prefers verified 3D route rails when starting within 15 yd of:
+      - `reversed(THERAMORE_FM_TO_TOWER)` (Mage Tower base / bridge)
+      - `reversed(THERAMORE_FM_TO_PITER)` (Piter Verance / Citadel courtyard)
+      - `THERAMORE_PIER_TO_BALDRUC` (Theramore boat pier)
+    Otherwise (e.g. Theramore Plaza after Inn exit), plans a clean 3D Detour path via
+    `nav3d.plan_path_norm` directly to Baldruc's stand position without wall/bridge hangs.
+    """
+    zh = HASH_ZONE_DUSTWALLOW
+    ratio = zone_xy_ratio(zh)
+    cur_w = zone_norm_to_world(float(cur_xy[0]), float(cur_xy[1]), zh)
+    spec = FLIGHT_MASTER_PROFILES['theramore']
+    target_norm = spec.stand_xy or spec.npc_xy or world_to_zone_norm(spec.world_xyz[0], spec.world_xyz[1], zh)
+
+    candidates = [
+        tuple(reversed(THERAMORE_FM_TO_TOWER)),
+        tuple(reversed(THERAMORE_FM_TO_PITER)),
+        tuple(THERAMORE_PIER_TO_BALDRUC),
+    ]
+    best_rail = None
+    best_dist_yd = float('inf')
+    for rail in candidates:
+        if len(rail) < 2:
+            continue
+        # Measure distance to non-terminal points (avoid snapping to the shared Baldruc endpoint
+        # when we are actually far away in the Plaza or elsewhere).
+        d_min = min(
+            math.dist(cur_w, zone_norm_to_world(wx, wy, zh))
+            for wx, wy in rail[:-1]
+        )
+        if d_min < best_dist_yd:
+            best_dist_yd = d_min
+            best_rail = rail
+
+    if best_rail is not None and best_dist_yd <= 15.0:
+        trimmed = trim_waypoints_from_position(
+            best_rail,
+            cur_xy,
+            arrival_radius=yards_to_norm_radius(max(float(arrival_yd), 3.5), zh),
+            xy_ratio=ratio,
+        )
+        if trimmed:
+            return list(trimmed)
+
+    if nav3d is not None and zh in ZONE_WORLD_MAP_BOUNDS:
+        plan = nav3d.plan_path_norm(
+            cur_xy,
+            target_norm,
+            zh,
+            max_slope_deg=44.0,
+            epsilon_yd=0.8,
+        )
+        if isinstance(plan, dict) and plan.get('ok') and plan.get('waypoints_norm'):
+            pts = list(plan['waypoints_norm'][1:])
+            return pts or [target_norm]
+
+    fallback_rail = spec.approach_route or best_rail
+    if fallback_rail:
+        trimmed = trim_waypoints_from_position(
+            fallback_rail,
+            cur_xy,
+            arrival_radius=yards_to_norm_radius(max(float(arrival_yd), 3.5), zh),
+            xy_ratio=ratio,
+        )
+        if trimmed:
+            return list(trimmed)
+    return [target_norm]
+
 # Goldshire (map 0, Elwynn Forest, zone_hash=48885) & Menethil Harbor (map 0, Wetlands, zone_hash=27655)
 # HR-038 versioned 3D route-library loaders (JSON primary, `navigation.py` tuples fallback).
 GOLDSHIRE_ROAD_TO_INN_DOOR = load_town_library_route_norm(
@@ -2684,40 +2847,69 @@ def discover_flight_path(
 
         if need_walk:
             zh = st.get('zone_hash')
-            wps = list(approach_route or spec.approach_route or ())
-            if len(wps) > 1 and st.get('pos_x') is not None and st.get('pos_y') is not None:
-                trimmed = trim_waypoints_from_position(
-                    wps,
-                    xy(st),
-                    arrival_radius=yards_to_norm_radius(max(arrival_yd, 3.5), zh),
-                    xy_ratio=zone_xy_ratio(zh),
+            if spec.key == 'theramore' and zh == HASH_ZONE_DUSTWALLOW:
+                inn_exit = maybe_exit_theramore_inn(
+                    runtime,
+                    state=st,
+                    timeout=min(90.0, float(walk_timeout)),
                 )
-                if trimmed:
-                    wps = list(trimmed)
-            if not wps:
-                target_norm = spec.stand_xy or spec.npc_xy
-                if not target_norm and zh in ZONE_WORLD_MAP_BOUNDS and spec.world_xyz:
-                    target_norm = world_to_zone_norm(spec.world_xyz[0], spec.world_xyz[1], zh)
-                if target_norm:
-                    if nav3d is not None and zh in ZONE_WORLD_MAP_BOUNDS:
-                        plan = nav3d.plan_path_norm(
-                            xy(st),
-                            target_norm,
-                            zh,
-                            max_slope_deg=44.0,
-                            epsilon_yd=1.5,
-                        )
-                        if plan.get('ok') and plan.get('waypoints_norm'):
-                            wps = list(plan['waypoints_norm'][1:]) or [target_norm]
+                if not inn_exit.get('ok'):
+                    rec['inn_exit'] = inn_exit
+                    rec['result'] = 'walk_failed_' + str(inn_exit.get('reason') or 'inn_exit_failed')
+                    rec['final'] = inn_exit.get('final') or st
+                    return rec
+                if inn_exit.get('exited'):
+                    rec['inn_exit'] = inn_exit
+                    rec['walked'] = True
+                    st = inn_exit.get('final') or _read_advancing(runtime)
+
+            eff_walk_nav3d = build_town_nav3d(zone_hash=zh, zone=spec.zone, nav3d=nav3d)
+            if (
+                spec.key == 'theramore'
+                and zh == HASH_ZONE_DUSTWALLOW
+                and approach_route is None
+                and st.get('pos_x') is not None
+                and st.get('pos_y') is not None
+            ):
+                wps = plan_theramore_approach_to_baldruc(
+                    xy(st),
+                    nav3d=nav3d,
+                    arrival_yd=arrival_yd,
+                )
+            else:
+                wps = list(approach_route or spec.approach_route or ())
+                if len(wps) > 1 and st.get('pos_x') is not None and st.get('pos_y') is not None:
+                    trimmed = trim_waypoints_from_position(
+                        wps,
+                        xy(st),
+                        arrival_radius=yards_to_norm_radius(max(arrival_yd, 3.5), zh),
+                        xy_ratio=zone_xy_ratio(zh),
+                    )
+                    if trimmed:
+                        wps = list(trimmed)
+                if not wps:
+                    target_norm = spec.stand_xy or spec.npc_xy
+                    if not target_norm and zh in ZONE_WORLD_MAP_BOUNDS and spec.world_xyz:
+                        target_norm = world_to_zone_norm(spec.world_xyz[0], spec.world_xyz[1], zh)
+                    if target_norm:
+                        if eff_walk_nav3d is not None and zh in ZONE_WORLD_MAP_BOUNDS:
+                            plan = eff_walk_nav3d.plan_path_norm(
+                                xy(st),
+                                target_norm,
+                                zh,
+                                max_slope_deg=44.0,
+                                epsilon_yd=1.5,
+                            )
+                            if plan.get('ok') and plan.get('waypoints_norm'):
+                                wps = list(plan['waypoints_norm'][1:]) or [target_norm]
+                            else:
+                                wps = [target_norm]
                         else:
                             wps = [target_norm]
-                    else:
-                        wps = [target_norm]
 
             if wps:
                 rec['walked'] = True
                 runtime.phase('town_walk_to_flight_master')
-                eff_walk_nav3d = build_town_nav3d(zone_hash=zh, zone=spec.zone, nav3d=nav3d)
                 for idx, wp in enumerate(wps):
                     st = _read_advancing(runtime)
                     if st.get('dead') or st.get('combat'):

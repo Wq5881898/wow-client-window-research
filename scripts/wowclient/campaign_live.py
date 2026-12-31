@@ -253,6 +253,7 @@ def build_offline_snapshot(
     offline_level: int | None,
     offline_zone_hash: int | None = None,
     player_guid: str | int | None = None,
+    hearth_ready: bool = True,
 ) -> dict[str, Any]:
     """Construct a deterministic offline snapshot for `--dry-run --offline-level ...`."""
     level = int(offline_level) if offline_level is not None else 1
@@ -274,6 +275,7 @@ def build_offline_snapshot(
         'on_selection_screen': False,
         'has_unspent_talents': False,
         'min_durability_pct': 100.0,
+        'hearth_ready': bool(hearth_ready),
     }
     if offline_zone_hash is not None:
         snap['zone_hash'] = int(offline_zone_hash)
@@ -998,6 +1000,7 @@ def build_live_transit_handlers(
     action_bar: ActionBarConfig | None = None,
     combat_guard_fn: Callable[..., Any] | None = None,
     send_hearth_fn: Callable[[Any], Any] | None = None,
+    on_hearth_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Callable]:
     """Bind `travel.router.execute_transit_plan` legs onto ONE live `ClientRuntime`."""
     bar = action_bar if action_bar is not None else load_live_action_bar_config()
@@ -1033,12 +1036,18 @@ def build_live_transit_handlers(
             escape_bounds_fn=bounds_fn,
             send_hearth_fn=hearth_sender,
         )
-        return {
+        res = {
             'ok': bool(rec.get('ok')),
             'reason': str(rec.get('reason') or ('arrived' if rec.get('ok') else 'hearth_failed')),
             'dead': bool((rec.get('state') or {}).get('dead')),
             'raw': rec,
         }
+        if on_hearth_result is not None:
+            try:
+                on_hearth_result(res)
+            except Exception:
+                pass
+        return res
 
     def _exec_flight(leg: TransitLeg) -> dict[str, Any]:
         from .town import fly_to_taxi_node
@@ -1795,6 +1804,58 @@ def _is_cross_zone_decision(snap: Mapping[str, Any] | None, dec: CampaignDecisio
     return False
 
 
+def _resolve_sibling_flight_unlocks_path(
+    store: CharacterProgressStore | None,
+    progress_file: Path | str | None,
+) -> Path | None:
+    """Resolve the sibling `flight_unlocks.json` alongside a configured progress store."""
+    store_path = getattr(store, 'path', None) if store is not None else None
+    base = store_path if store_path is not None else progress_file
+    if base is None:
+        return None
+    return Path(base).parent / 'flight_unlocks.json'
+
+
+def _load_synced_unlocked_flights(
+    store: CharacterProgressStore | None,
+    guid: str | None,
+    *,
+    progress_file: Path | str | None = None,
+    bind_save_path: bool = False,
+) -> FlightUnlockTracker | None:
+    """Merge unlocked flight nodes from `CharacterProgressStore` and sibling `flight_unlocks.json`.
+
+    Returns `None` when neither source tracks any unlocks for `guid` so untracked
+    tests and characters keep existing behavior.
+    """
+    merged: set[str] = set()
+    if store is not None and guid is not None:
+        bucket = store.get(guid, create=False)
+        if bucket:
+            ms = bucket.get('milestones') or {}
+            for fk in (ms.get('unlocked_flights') or ()):
+                key = str(fk or '').strip().lower()
+                if key:
+                    merged.add(key)
+    fu_path = _resolve_sibling_flight_unlocks_path(store, progress_file)
+    if fu_path is not None and fu_path.is_file() and guid is not None:
+        try:
+            fu_tracker = FlightUnlockTracker.load(fu_path, player_guid=guid)
+            for fk in fu_tracker:
+                key = str(fk or '').strip().lower()
+                if key:
+                    merged.add(key)
+        except Exception:
+            pass
+    if not merged:
+        return None
+    return FlightUnlockTracker(
+        sorted(merged),
+        path=(fu_path if (bind_save_path and fu_path is not None) else None),
+        player_guid=guid,
+    )
+
+
 def _run_dry_run(
     cfg: LiveCampaignConfig,
     *,
@@ -1829,10 +1890,9 @@ def _run_dry_run(
             'decision': None,
         }
 
-    # Read-only hydration from persisted progress store (never writes on dry-run).
+    # Read-only hydration from persisted progress store + sibling flight_unlocks.json (never writes on dry-run).
     last_trained = None
     last_mail = None
-    unlocked_flights = None
     hearth_hub = None
     guid = normalize_player_guid(snap.get('player_guid') or cfg.player_guid)
     store = progress_store
@@ -1848,8 +1908,17 @@ def _run_dry_run(
             last_trained = ms.get('last_trained_level')
             last_mail = ms.get('last_mail_level')
             hearth_hub = ms.get('hearthstone_hub_key')
-            if ms.get('unlocked_flights'):
-                unlocked_flights = FlightUnlockTracker(ms['unlocked_flights'])
+    unlocked_flights = _load_synced_unlocked_flights(
+        store,
+        guid,
+        progress_file=cfg.progress_file,
+        bind_save_path=False,
+    )
+    eff_hearth_ready = (
+        bool(snap['hearth_ready'])
+        if 'hearth_ready' in snap
+        else (True if hearth_hub else None)
+    )
 
     camp_cfg = CampaignConfig(
         target_level=int(cfg.target_level),
@@ -1863,6 +1932,7 @@ def _run_dry_run(
         last_mail_level=last_mail,
         unlocked_flights=unlocked_flights,
         hearth_hub_key=hearth_hub,
+        hearth_ready=eff_hearth_ready,
     )
 
     level = int(snap.get('level', 0) or 0)
@@ -1997,11 +2067,32 @@ def _execute_live_with_runtime(
 
     run_ctx = ctx if ctx is not None else RunContext()
     action_bar = load_live_action_bar_config()
+    hearth_cooldown_state: dict[str, float | None] = {'cooldown_until': None}
 
     def _read_snap() -> dict[str, Any] | None:
-        if snapshot_fn is not None:
-            return _normalize_snapshot(snapshot_fn())
-        return read_live_snapshot(rt)
+        raw_snap = (
+            _normalize_snapshot(snapshot_fn())
+            if snapshot_fn is not None
+            else read_live_snapshot(rt)
+        )
+        if isinstance(raw_snap, dict) and 'hearth_ready' not in raw_snap:
+            known_hs_hub = getattr(run_ctx, 'hearthstone_hub_key', None)
+            if not known_hs_hub and store is not None:
+                snap_guid = normalize_player_guid(
+                    cfg.player_guid
+                    or raw_snap.get('player_guid')
+                    or getattr(run_ctx, 'player_guid', None)
+                )
+                if snap_guid is not None:
+                    b = store.get(snap_guid, create=False)
+                    if b:
+                        known_hs_hub = (b.get('milestones') or {}).get('hearthstone_hub_key')
+            if known_hs_hub:
+                cd_until = hearth_cooldown_state.get('cooldown_until')
+                raw_snap['hearth_ready'] = (
+                    cd_until is None or float(eff_clock()) >= float(cd_until)
+                )
+        return raw_snap
 
     initial_snap = _read_snap()
     active_guid = normalize_player_guid(
@@ -2009,6 +2100,22 @@ def _execute_live_with_runtime(
         or (initial_snap.get('player_guid') if isinstance(initial_snap, Mapping) else None)
         or getattr(run_ctx, 'player_guid', None)
     )
+    synced_unlocked_flights = _load_synced_unlocked_flights(
+        store,
+        active_guid,
+        progress_file=cfg.progress_file,
+        bind_save_path=bool(store is not None and store.path is not None),
+    )
+
+    def _on_hearth_result(res: dict[str, Any]) -> None:
+        if not isinstance(res, Mapping):
+            return
+        reason_s = str(res.get('reason') or '')
+        if res.get('ok') or (
+            not res.get('dead')
+            and ('cooldown' in reason_s or 'cast_not_started' in reason_s or 'no_cast' in reason_s)
+        ):
+            hearth_cooldown_state['cooldown_until'] = float(eff_clock()) + 1800.0
 
     default_hub_key = 'goldshire'
     if isinstance(initial_snap, Mapping) and initial_snap.get('zone_hash') is not None:
@@ -2054,6 +2161,7 @@ def _execute_live_with_runtime(
             action_bar=action_bar,
             combat_guard_fn=entry_handlers.get('combat_guard_fn'),
             send_hearth_fn=send_hearth_fn,
+            on_hearth_result=_on_hearth_result,
         )
     )
 
@@ -2174,6 +2282,7 @@ def _execute_live_with_runtime(
             return_to_hub_fn=_wrapped_return_to_hub_fn,
             transit_handlers=None,
             flight_handlers=None,
+            unlocked_flights=synced_unlocked_flights,
             progress_store=store,
             player_guid=active_guid,
             max_consecutive_failures=int(cfg.max_consecutive_failures),

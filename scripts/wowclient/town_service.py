@@ -446,6 +446,8 @@ class TownServiceTriggerPolicy:
     bag_sell_threshold: int = 75
     max_bag_slots: int = 80
     durability_repair_pct: float = 30.0
+    opportunistic_bag_sell_threshold: int = 45
+    opportunistic_durability_repair_pct: float = 90.0
     train_even_levels: bool = False
     train_milestones: tuple[int, ...] = DEFAULT_MAGE_TRAIN_MILESTONES
     mail_gear_milestones: tuple[int, ...] = (10, 20, 30, 40, 50)
@@ -541,6 +543,10 @@ def build_town_visit_plan(
     require_flight_unlock: bool = False,
     needs_sell: bool = False,
     needs_repair: bool = False,
+    bag_items: int | None = None,
+    min_durability_pct: float | None = None,
+    opportunistic_bag_sell_threshold: int = 45,
+    opportunistic_durability_repair_pct: float = 90.0,
     needs_bind_hearthstone: bool = False,
     inn_key: str | None = None,
     needs_train: bool = False,
@@ -557,6 +563,11 @@ def build_town_visit_plan(
     so every new zone/town ALWAYS unlocks its local Flight Master #1 before any
     vendoring, training, mailbox looting, or grinding, and full starter backpacks
     always clear junk BEFORE looting mailbox bags/gear.
+
+    When already visiting a hub with a registered vendor (`hub.vendor_keys`),
+    opportunistically includes `vendor_sell_repair` before `train_mage` whenever
+    `bag_items >= opportunistic_bag_sell_threshold` (default 45) OR
+    `min_durability_pct < opportunistic_durability_repair_pct` (default 90.0).
     """
     hub = get_town_hub(hub_key)
     steps: list[dict] = []
@@ -586,9 +597,20 @@ def build_town_visit_plan(
                 fm_step['rule'] = 'HR-026'
             steps.append(fm_step)
 
-    if (needs_sell or needs_repair) and hub.vendor_keys:
+    opp_sell = (
+        bag_items is not None
+        and int(bag_items) >= int(opportunistic_bag_sell_threshold)
+    )
+    opp_repair = (
+        min_durability_pct is not None
+        and float(min_durability_pct) < float(opportunistic_durability_repair_pct)
+    )
+    eff_needs_sell = bool(needs_sell or opp_sell)
+    eff_needs_repair = bool(needs_repair or opp_repair)
+
+    if (eff_needs_sell or eff_needs_repair) and hub.vendor_keys:
         vendor_key = None
-        if needs_repair:
+        if eff_needs_repair:
             vendor_key = next(
                 (vk for vk in hub.vendor_keys if get_vendor_profile(vk).can_repair),
                 hub.vendor_keys[0],
@@ -600,7 +622,7 @@ def build_town_visit_plan(
             step='vendor_sell_repair',
             vendor_key=vspec.key,
             npc_name=vspec.npc_name,
-            do_repair=bool(needs_repair and vspec.can_repair),
+            do_repair=bool(eff_needs_repair and vspec.can_repair),
             scanner_mode='builtin_addon',  # HR-004: zero-chat vendor scanning
             halt_on_failure=False,
         ))
