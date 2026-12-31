@@ -2242,6 +2242,23 @@ def plan_theramore_approach_to_baldruc(
     spec = FLIGHT_MASTER_PROFILES['theramore']
     target_norm = spec.stand_xy or spec.npc_xy or world_to_zone_norm(spec.world_xyz[0], spec.world_xyz[1], zh)
 
+    # Prefer real 3D Detour `.mmap` first so tight doorway/courtyard exits (e.g. Piter Verance's
+    # shop wall at (-3713.6, -4521.8) -> doorway (-3718.1, -4518.4)) are threaded with 0.5yd
+    # fidelity rather than clipped by coarse static rail segments.
+    if nav3d is not None and zh in ZONE_WORLD_MAP_BOUNDS:
+        plan = nav3d.plan_path_norm(
+            cur_xy,
+            target_norm,
+            zh,
+            max_slope_deg=44.0,
+            epsilon_yd=0.5,
+        )
+        if isinstance(plan, dict) and plan.get('ok') and plan.get('waypoints_norm'):
+            pts = list(plan['waypoints_norm'][1:])
+            if pts:
+                return pts
+            return [target_norm]
+
     candidates = [
         tuple(reversed(THERAMORE_FM_TO_TOWER)),
         tuple(reversed(THERAMORE_FM_TO_PITER)),
@@ -2271,18 +2288,6 @@ def plan_theramore_approach_to_baldruc(
         )
         if trimmed:
             return list(trimmed)
-
-    if nav3d is not None and zh in ZONE_WORLD_MAP_BOUNDS:
-        plan = nav3d.plan_path_norm(
-            cur_xy,
-            target_norm,
-            zh,
-            max_slope_deg=44.0,
-            epsilon_yd=0.8,
-        )
-        if isinstance(plan, dict) and plan.get('ok') and plan.get('waypoints_norm'):
-            pts = list(plan['waypoints_norm'][1:])
-            return pts or [target_norm]
 
     fallback_rail = spec.approach_route or best_rail
     if fallback_rail:
@@ -2917,7 +2922,14 @@ def discover_flight_path(
                         rec['final'] = st
                         return rec
                     is_last = (idx == len(wps) - 1)
-                    arr_r = yards_to_norm_radius(arrival_yd if is_last else max(arrival_yd, 3.5), zh)
+                    hop_yd = 999.0
+                    if not is_last and zh in ZONE_WORLD_MAP_BOUNDS and st.get('pos_x') is not None and st.get('pos_y') is not None:
+                        hop_yd = math.dist(
+                            zone_norm_to_world(float(st['pos_x']), float(st['pos_y']), zh),
+                            zone_norm_to_world(float(wp[0]), float(wp[1]), zh),
+                        )
+                    inter_yd = min(float(arrival_yd), 2.0) if hop_yd < 8.0 else max(float(arrival_yd), 3.5)
+                    arr_r = yards_to_norm_radius(arrival_yd if is_last else inter_yd, zh)
                     wres = walk_to_waypoint(
                         wp,
                         st,

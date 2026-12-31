@@ -551,6 +551,7 @@ class TestGap3TheramoreInnExitGuardAndBaldrucNav(unittest.TestCase):
             'tower_base': (-3711.128, -4405.612),
             'plaza': (-3669.34, -4465.62),
             'piter': (-3709.658, -4513.762),
+            'piter_stuck_corner': (-3713.65, -4521.85),
             'pier': (-4004.15, -4727.99),
         }
         baldruc_xy = (-3828.88, -4517.51)
