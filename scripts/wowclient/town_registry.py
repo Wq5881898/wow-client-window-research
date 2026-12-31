@@ -9,9 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .constants import (
+    HASH_ZONE_DARKSHORE,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_DUSTWALLOW,
     HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_FELWOOD,
     HASH_ZONE_IRONFORGE,
     HASH_ZONE_STORMWIND,
     HASH_ZONE_STRANGLETHORN,
@@ -66,6 +68,10 @@ _FLIGHT_MASTER_ALIASES = {
     'wpl': 'chillwind_camp',
     'chillwind': 'chillwind_camp',
     'winterspring': 'everlook',
+    'darkshore': 'auberdine',
+    'felwood': 'talonbranch_glade',
+    'talonbranch': 'talonbranch_glade',
+    'talonbranch-glade': 'talonbranch_glade',
 }
 
 
@@ -264,6 +270,38 @@ def build_default_flight_master_profiles(
             escape_target_xy=(),
             map_id=1,
             zone_hash=HASH_ZONE_WINTERSPRING,
+        ),
+        'auberdine': FlightMasterSpec(
+            key='auberdine',
+            npc_name='Caylais Moonfeather',
+            node_name='Auberdine, Darkshore',
+            taxi_node_id=26,
+            zone='darkshore',
+            world_xyz=(6343.2, 561.651, 16.1047),
+            npc_xy=(0.3634, 0.4558),
+            stand_xy=(0.3634, 0.4558),
+            face_heading=5.01,
+            scan_points=default_scan_points,
+            close_candidates=taxi_close_candidates,
+            escape_target_xy=(),
+            map_id=1,
+            zone_hash=HASH_ZONE_DARKSHORE,
+        ),
+        'talonbranch_glade': FlightMasterSpec(
+            key='talonbranch_glade',
+            npc_name='Mishellena',
+            node_name='Talonbranch Glade, Felwood',
+            taxi_node_id=65,
+            zone='felwood',
+            world_xyz=(6204.08, -1951.43, 571.581),
+            npc_xy=(0.6249, 0.2424),
+            stand_xy=(0.6249, 0.2424),
+            face_heading=0.66,
+            scan_points=default_scan_points,
+            close_candidates=taxi_close_candidates,
+            escape_target_xy=(),
+            map_id=1,
+            zone_hash=HASH_ZONE_FELWOOD,
         ),
     }
 
@@ -735,6 +773,7 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
                 ('inn', 'stormwind_inn_allison_v1.json'),
                 ('mailbox', 'stormwind_mage_quarter_mailbox_v1.json'),
                 ('mage_tower', 'stormwind_mage_tower_3d_v1.json'),
+                ('boat_auberdine', 'stormwind_auberdine_boat_v1.json'),
             ),
         ),
         'sentinel_hill': TownHubSpec(
@@ -878,6 +917,38 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             innkeeper_npc='Innkeeper Vizzie',
             route_assets=(
                 ('flight_master', 'winterspring_to_everlook_to_patrol1_v1.json'),
+                ('overland_auberdine', 'auberdine_to_everlook_v1.json'),
+            ),
+        ),
+        'auberdine': TownHubSpec(
+            key='auberdine',
+            display_name='Auberdine',
+            zone='darkshore',
+            zone_hash=HASH_ZONE_DARKSHORE,
+            map_id=1,
+            flight_master_key='auberdine',
+            vendor_keys=(),
+            trainer_keys=(),
+            mailbox_key=None,
+            description="Darkshore Alliance port hub with Caylais Moonfeather (FM #26), Stormwind Harbor boat ('The Bravery', TaxiPath 967), and Northern Kalimdor overland gateway to Felwood/Winterspring",
+            route_assets=(
+                ('boat', 'stormwind_auberdine_boat_v1.json'),
+                ('overland_everlook', 'auberdine_to_everlook_v1.json'),
+            ),
+        ),
+        'talonbranch_glade': TownHubSpec(
+            key='talonbranch_glade',
+            display_name='Talonbranch Glade',
+            zone='felwood',
+            zone_hash=HASH_ZONE_FELWOOD,
+            map_id=1,
+            flight_master_key='talonbranch_glade',
+            vendor_keys=(),
+            trainer_keys=(),
+            mailbox_key=None,
+            description='Felwood Alliance outpost with Mishellena (FM #65) bridging Auberdine and Timbermaw Hold Tunnel -> Everlook',
+            route_assets=(
+                ('overland_everlook', 'auberdine_to_everlook_v1.json'),
             ),
         ),
     }

@@ -26,9 +26,11 @@ import inspect
 from typing import Any, Callable, Iterable, Mapping
 
 from ..constants import (
+    HASH_ZONE_DARKSHORE,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_DUSTWALLOW,
     HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_FELWOOD,
     HASH_ZONE_IRONFORGE,
     HASH_ZONE_STORMWIND,
     HASH_ZONE_STRANGLETHORN,
@@ -177,6 +179,8 @@ TRANSIT_NODES: dict[str, TransitNode] = {
     'dustwallow': TransitNode('dustwallow', 1, HASH_ZONE_DUSTWALLOW, None, None, True),
     'tanaris_field': TransitNode('tanaris_field', 1, HASH_ZONE_TANARIS, None, None, True),
     'gadgetzan': TransitNode('gadgetzan', 1, HASH_ZONE_TANARIS, 'gadgetzan', 'gadgetzan', False),
+    'auberdine': TransitNode('auberdine', 1, HASH_ZONE_DARKSHORE, 'auberdine', 'auberdine', False),
+    'talonbranch_glade': TransitNode('talonbranch_glade', 1, HASH_ZONE_FELWOOD, 'talonbranch_glade', 'talonbranch_glade', False),
     'winterspring_field': TransitNode('winterspring_field', 1, HASH_ZONE_WINTERSPRING, None, None, True),
     'everlook': TransitNode('everlook', 1, HASH_ZONE_WINTERSPRING, 'everlook', 'everlook', False),
 }
@@ -216,6 +220,8 @@ _ZONE_HASH_TO_HUB_NODE: dict[int, str] = {
     HASH_ZONE_WESTERN_PLAGUELANDS: 'chillwind_camp',
     HASH_ZONE_DUSTWALLOW: 'theramore',
     HASH_ZONE_TANARIS: 'gadgetzan',
+    HASH_ZONE_DARKSHORE: 'auberdine',
+    HASH_ZONE_FELWOOD: 'talonbranch_glade',
     HASH_ZONE_WINTERSPRING: 'everlook',
 }
 
@@ -230,6 +236,8 @@ _ZONE_HASH_TO_FIELD_NODE: dict[int, str] = {
     HASH_ZONE_WESTERN_PLAGUELANDS: 'wpl_field',
     HASH_ZONE_DUSTWALLOW: 'dustwallow',
     HASH_ZONE_TANARIS: 'tanaris_field',
+    HASH_ZONE_DARKSHORE: 'auberdine',
+    HASH_ZONE_FELWOOD: 'talonbranch_glade',
     HASH_ZONE_WINTERSPRING: 'winterspring_field',
 }
 
@@ -244,6 +252,8 @@ _ZONE_HASH_TO_TOWN_HUB: dict[int, str] = {
     HASH_ZONE_WESTERN_PLAGUELANDS: 'chillwind_camp',
     HASH_ZONE_DUSTWALLOW: 'theramore',
     HASH_ZONE_TANARIS: 'gadgetzan',
+    HASH_ZONE_DARKSHORE: 'auberdine',
+    HASH_ZONE_FELWOOD: 'talonbranch_glade',
     HASH_ZONE_WINTERSPRING: 'everlook',
 }
 
@@ -315,6 +325,14 @@ _LOCATION_ALIASES: dict[str, str] = {
     'gadgetzan': 'gadgetzan',
     'tanaris-field': 'tanaris_field',
     'tanaris_field': 'tanaris_field',
+    # Darkshore / Auberdine
+    'darkshore': 'auberdine',
+    'auberdine': 'auberdine',
+    # Felwood / Talonbranch Glade
+    'felwood': 'talonbranch_glade',
+    'talonbranch': 'talonbranch_glade',
+    'talonbranch_glade': 'talonbranch_glade',
+    'talonbranch-glade': 'talonbranch_glade',
     # Winterspring / Everlook
     'winterspring': 'everlook',
     'everlook': 'everlook',
@@ -380,8 +398,9 @@ def _static_directed_edges() -> tuple[TransitLeg, ...]:
     # Kalimdor inter-zone overland corridors
     add_overland_bi('theramore', 'dustwallow', 5.0, 'theramore_to_dustwallow_v4_highway.json', notes='Theramore <-> Dustwallow Marsh')
     add_overland_bi('dustwallow', 'gadgetzan', 12.0, 'theramore_to_gadgetzan_via_dustwallow_v1.json', notes='Dustwallow Marsh <-> Gadgetzan via Great Lift (kalimdor_transit)')
-    add_overland_bi('theramore', 'everlook', 18.0, 'winterspring_to_everlook_to_patrol1_v1.json', notes='Theramore <-> Everlook overland')
-    add_overland_bi('gadgetzan', 'everlook', 20.0, 'winterspring_to_everlook_to_patrol1_v1.json', notes='Gadgetzan <-> Everlook overland')
+    add_overland_bi('auberdine', 'talonbranch_glade', 9.0, 'auberdine_to_everlook_v1.json', notes='Auberdine (Darkshore) <-> Talonbranch Glade (Felwood) overland via Ashenvale')
+    add_overland_bi('talonbranch_glade', 'everlook', 8.0, 'auberdine_to_everlook_v1.json', notes='Talonbranch Glade (Felwood) <-> Everlook (Winterspring) via Timbermaw Hold Tunnel (HR-037 sprint: ice_barrier_blink_nova, winterspring_gy_fallback)')
+    add_overland_bi('auberdine', 'everlook', 16.0, 'auberdine_to_everlook_v1.json', notes='Auberdine (Darkshore) <-> Everlook (Winterspring) Northern Kalimdor overland via Talonbranch Glade & Timbermaw Hold Tunnel (HR-037 sprint: ice_barrier_blink_nova, winterspring_gy_fallback)')
 
     # Deeprun Tram (Stormwind <-> Ironforge, map 369)
     edges.append(TransitLeg(
@@ -405,7 +424,8 @@ def _static_directed_edges() -> tuple[TransitLeg, ...]:
         cost=3.5,
     ))
 
-    # Cross-continent Boat (Menethil Harbor <-> Theramore Isle, solves flight_graph requires_boat=True)
+    # Cross-continent Boats (solves flight_graph requires_boat=True)
+    # 1. Menethil Harbor South Pier <-> Theramore Isle ('The Lady Mehley', entry=176231, TaxiPath=292)
     edges.append(TransitLeg(
         kind='boat',
         from_node='menethil',
@@ -424,6 +444,27 @@ def _static_directed_edges() -> tuple[TransitLeg, ...]:
         route_ref='menethil_theramore_boat_v1.json',
         direction='theramore_to_menethil',
         notes='Cross-continent boat Theramore Isle (Kalimdor) -> Menethil Harbor (EK)',
+        cost=6.0,
+    ))
+    # 2. Stormwind Harbor <-> Auberdine South Pier ('The Bravery', entry=176310, TaxiPath=967, WotLK 3.3.5a)
+    edges.append(TransitLeg(
+        kind='boat',
+        from_node='stormwind',
+        to_node='auberdine',
+        map_id=None,
+        route_ref='stormwind_auberdine_boat_v1.json',
+        direction='stormwind_to_auberdine',
+        notes="Cross-continent boat Stormwind Harbor (EK) -> Auberdine South Pier (Darkshore, Kalimdor; 'The Bravery' TaxiPath 967)",
+        cost=6.0,
+    ))
+    edges.append(TransitLeg(
+        kind='boat',
+        from_node='auberdine',
+        to_node='stormwind',
+        map_id=None,
+        route_ref='stormwind_auberdine_boat_v1.json',
+        direction='auberdine_to_stormwind',
+        notes="Cross-continent boat Auberdine South Pier (Darkshore, Kalimdor) -> Stormwind Harbor (EK; 'The Bravery' TaxiPath 967)",
         cost=6.0,
     ))
 
@@ -513,6 +554,11 @@ def _build_flight_edges(unlocked_set: set[str] | None) -> list[TransitLeg]:
                 if not fplan.get('ok') or not fplan.get('legs'):
                     continue
                 fleg = fplan['legs'][0]
+                via_count = len(fplan.get('via_nodes') or ())
+                src_unlock_penalty = (
+                    1.5 if (unlocked_set is not None and src.key not in unlocked_set) else 0.0
+                )
+                flight_cost = 2.0 + 1.5 * via_count + src_unlock_penalty
                 edges.append(TransitLeg(
                     kind='flight',
                     from_node=src.key,
@@ -521,7 +567,7 @@ def _build_flight_edges(unlocked_set: set[str] | None) -> list[TransitLeg]:
                     map_id=map_id,
                     flight_leg=fleg,
                     notes=f'Flight Master {src.key} -> {dst.key} ({fleg.node_name})',
-                    cost=2.0,
+                    cost=flight_cost,
                 ))
     return edges
 

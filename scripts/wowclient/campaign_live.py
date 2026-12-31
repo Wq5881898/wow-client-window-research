@@ -546,12 +546,20 @@ _EXTRA_OVERLAND_ZONE_BOUNDS: dict[int, tuple[float, float, float, float]] = {
     13454: (1066.6666, -2133.3333, 400.0000, -1733.3333),    # Hillsbrad Foothills (map 0)
     40915: (2622.9165, -7510.4165, 1612.4999, -5143.7500),   # The Barrens (map 1)
     30955: (-433.3333, -4833.3330, -3966.6665, -6899.9995),  # Thousand Needles (map 1)
+    12808: (2941.6665, -3608.3333, 8333.3330, 3966.6665),    # Darkshore (map 1)
+    31228: (1699.9999, -4066.6665, 4672.9165, 829.1666),     # Ashenvale (map 1)
+    49173: (1641.6666, -4108.3330, 7133.3330, 3299.9998),    # Felwood (map 1)
+    24859: (-1381.2500, -3689.5833, 8491.6660, 6952.0830),   # Moonglade (map 1)
 }
 _EXTRA_OVERLAND_ZONE_MAP_ID: dict[int, int] = {
     208: 0,
     13454: 0,
     40915: 1,
     30955: 1,
+    12808: 1,
+    31228: 1,
+    49173: 1,
+    24859: 1,
 }
 
 _NODE_FALLBACK_WORLD_XY: dict[str, tuple[float, float]] = {
@@ -794,6 +802,34 @@ def load_overland_waypoints_world(
     if not world_pts:
         return ()
 
+    # Slice corridor cleanly if `from_node` or `to_node` matches an explicit
+    # `start_anchor` / `intermediate_anchors` / `end_anchor` (e.g. Auberdine <->
+    # Talonbranch Glade <-> Everlook sharing `auberdine_to_everlook_v1.json`).
+    if from_node and to_node and len(world_pts) >= 2:
+        anchor_indices: dict[str, int] = {}
+        sa = raw.get('start_anchor')
+        if isinstance(sa, Mapping) and sa.get('node_key'):
+            anchor_indices[str(sa['node_key']).strip().lower()] = 0
+        ea = raw.get('end_anchor')
+        if isinstance(ea, Mapping) and ea.get('node_key'):
+            anchor_indices[str(ea['node_key']).strip().lower()] = len(world_pts) - 1
+        ia_list = raw.get('intermediate_anchors')
+        if isinstance(ia_list, list):
+            for entry in ia_list:
+                if isinstance(entry, Mapping) and entry.get('node_key') and entry.get('waypoint_index') is not None:
+                    idx_val = max(0, min(len(world_pts) - 1, int(entry['waypoint_index'])))
+                    anchor_indices[str(entry['node_key']).strip().lower()] = idx_val
+        fn_key = str(from_node).strip().lower()
+        tn_key = str(to_node).strip().lower()
+        if fn_key in anchor_indices and tn_key in anchor_indices and fn_key != tn_key:
+            i_from = anchor_indices[fn_key]
+            i_to = anchor_indices[tn_key]
+            if i_from < i_to:
+                world_pts = world_pts[i_from : i_to + 1]
+            else:
+                world_pts = list(reversed(world_pts[i_to : i_from + 1]))
+            return tuple(world_pts)
+
     if reverse_hint:
         world_pts.reverse()
     elif from_node and to_node and len(world_pts) >= 2:
@@ -812,6 +848,34 @@ def load_overland_waypoints_world(
                 world_pts.reverse()
 
     return tuple(world_pts)
+
+
+def load_overland_timbermaw_policy(route_ref: str | None) -> dict[str, Any] | None:
+    """Return Timbermaw Hold tunnel sprint/GY fallback metadata if present on an overland route."""
+    if not route_ref:
+        return None
+    route_path = Path(route_ref)
+    if not route_path.is_absolute():
+        route_path = _ROUTES_DIR / route_ref
+    if not route_path.is_file():
+        return None
+    try:
+        raw = json.loads(route_path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    seg = raw.get('timbermaw_tunnel_segment') if isinstance(raw, Mapping) else None
+    if not isinstance(seg, Mapping):
+        return None
+    return {
+        'sprint_mode': str(seg.get('sprint_mode') or 'ice_barrier_blink_nova'),
+        'forward_escape': bool(seg.get('forward_escape', True)),
+        'winterspring_gy_fallback': bool(seg.get('winterspring_gy_fallback', True)),
+        'winterspring_gy_world': list(seg.get('winterspring_gy_world') or ()),
+        'entry_world': list(seg.get('entry_world') or ()),
+        'exit_world': list(seg.get('exit_world') or ()),
+        'start_index': seg.get('start_index'),
+        'end_index': seg.get('end_index'),
+    }
 
 
 def _point_inside_zone_bounds(wx: float, wy: float, zone_hash: int, *, margin: float = 0.0) -> bool:
@@ -1019,9 +1083,16 @@ def build_live_transit_handlers(
     def _exec_boat(leg: TransitLeg) -> dict[str, Any]:
         from .boat_transit import run_boat_transit
 
-        direction = leg.direction or (
-            'menethil_to_theramore' if leg.to_node == 'theramore' else 'theramore_to_menethil'
-        )
+        if leg.direction:
+            direction = leg.direction
+        elif leg.to_node == 'auberdine':
+            direction = 'stormwind_to_auberdine'
+        elif leg.from_node == 'auberdine':
+            direction = 'auberdine_to_stormwind'
+        elif leg.to_node == 'theramore':
+            direction = 'menethil_to_theramore'
+        else:
+            direction = 'theramore_to_menethil'
         rec = run_boat_transit(rt, direction=direction)
         ok = str(rec.get('result') or '') in ('completed', 'ok')
         return {
@@ -1078,6 +1149,7 @@ def build_live_transit_handlers(
             to_node=leg.to_node,
             reverse_hint=reverse_hint,
         )
+        timbermaw_policy = load_overland_timbermaw_policy(leg.route_ref)
 
         if not world_pts:
             # Pure normalized-only route fallback (no world_xyz data in JSON).
@@ -1183,7 +1255,7 @@ def build_live_transit_handlers(
 
         for _chunk_i in range(max_chunks):
             if wp_idx >= total_pts:
-                return {
+                out_ok = {
                     'ok': True,
                     'reason': 'arrived',
                     'dead': False,
@@ -1191,6 +1263,9 @@ def build_live_transit_handlers(
                     'zones_traversed': [c['zone_hash'] for c in chunk_records],
                     'chunks': chunk_records,
                 }
+                if timbermaw_policy is not None:
+                    out_ok['timbermaw_tunnel_policy'] = timbermaw_policy
+                return out_ok
 
             cur_snap = read_live_snapshot(rt) or {}
             if cur_snap.get('dead'):
@@ -1315,7 +1390,7 @@ def build_live_transit_handlers(
             if res_str in ('arrived', 'completed', 'ok'):
                 wp_idx = chunk_end
                 if wp_idx >= total_pts:
-                    return {
+                    out_done = {
                         'ok': True,
                         'reason': 'arrived',
                         'dead': False,
@@ -1324,6 +1399,9 @@ def build_live_transit_handlers(
                         'chunks': chunk_records,
                         'raw': rec,
                     }
+                    if timbermaw_policy is not None:
+                        out_done['timbermaw_tunnel_policy'] = timbermaw_policy
+                    return out_done
                 continue
 
             return {

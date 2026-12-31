@@ -50,15 +50,9 @@ from wowclient.travel.router import STATIC_TRANSIT_EDGES, TRANSIT_NODES, Transit
 from wowclient.zone_registry import get_zone_spec
 
 
-# Known Phase-4-pending overland placeholder edges whose route_ref currently points
-# to a local destination-zone corridor instead of a full cross-zone baked route.
-# Any NEW broken placeholder fails CI immediately; once baked, remove from this allowlist.
-PENDING_OVERLAND_BAKE_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ('theramore', 'everlook'),
-    ('everlook', 'theramore'),
-    ('gadgetzan', 'everlook'),
-    ('everlook', 'gadgetzan'),
-})
+# All 1-60 overland corridors are now baked & verified end-to-end (ZERO pending placeholders!).
+# Any NEW discontinuous placeholder added to STATIC_TRANSIT_EDGES fails CI immediately.
+PENDING_OVERLAND_BAKE_EDGES: frozenset[tuple[str, str]] = frozenset()
 
 # Tight hub-to-hub verified overland corridors expected to anchor within 600 yd.
 TIGHT_HUB_CORRIDOR_EDGES: frozenset[tuple[str, str]] = frozenset({
@@ -80,6 +74,12 @@ TIGHT_HUB_CORRIDOR_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('gadgetzan', 'tanaris_field'),
     ('wpl_field', 'chillwind_camp'),
     ('chillwind_camp', 'wpl_field'),
+    ('auberdine', 'talonbranch_glade'),
+    ('talonbranch_glade', 'auberdine'),
+    ('talonbranch_glade', 'everlook'),
+    ('everlook', 'talonbranch_glade'),
+    ('auberdine', 'everlook'),
+    ('everlook', 'auberdine'),
 })
 
 MAX_OVERLAND_ANCHOR_GAP_YD: float = 2000.0

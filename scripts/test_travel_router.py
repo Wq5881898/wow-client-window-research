@@ -134,17 +134,56 @@ class TestTravelRouterPlanning(unittest.TestCase):
         self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_ws.legs], [
             ('flight', 'theramore', 'everlook'),
         ])
-        # Without bridge node (`theramore`, `gadgetzan`, `everlook` only) -> disconnected network falls back to overland!
-        p_ws_disconnected = plan_transit('theramore', 'everlook', unlocked_flights=('theramore', 'gadgetzan', 'everlook'))
-        self.assertTrue(p_ws_disconnected.ok)
-        self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_ws_disconnected.legs], [
-            ('overland', 'theramore', 'everlook'),
+        # With Northern Kalimdor bridge (`auberdine` + `talonbranch_glade` + `everlook`) unlocked -> connected flight!
+        p_ws_north = plan_transit(
+            'theramore',
+            'everlook',
+            unlocked_flights=('theramore', 'auberdine', 'talonbranch_glade', 'everlook'),
+        )
+        self.assertTrue(p_ws_north.ok)
+        self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_ws_north.legs], [
+            ('flight', 'theramore', 'everlook'),
         ])
+        # First-time Lv56 WPL -> Winterspring (everlook NOT unlocked):
+        # Flies Chillwind -> Stormwind, boards Stormwind Harbor -> Auberdine boat ('The Bravery', TaxiPath 967),
+        # then takes baked Auberdine -> Everlook Northern Kalimdor overland corridor via Talonbranch & Timbermaw Tunnel!
+        p_wpl_ws_first = plan_transit(
+            'chillwind',
+            'everlook',
+            unlocked_flights=('chillwind_camp', 'ironforge', 'stormwind', 'menethil'),
+        )
+        self.assertTrue(p_wpl_ws_first.ok)
+        self.assertTrue(p_wpl_ws_first.cross_continent)
+        self.assertTrue(p_wpl_ws_first.uses_boat)
+        self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_wpl_ws_first.legs], [
+            ('flight', 'chillwind_camp', 'stormwind'),
+            ('boat', 'stormwind', 'auberdine'),
+            ('overland', 'auberdine', 'everlook'),
+        ])
+        self.assertEqual(p_wpl_ws_first.legs[1].direction, 'stormwind_to_auberdine')
+        self.assertEqual(p_wpl_ws_first.legs[1].route_ref, 'stormwind_auberdine_boat_v1.json')
+        self.assertEqual(p_wpl_ws_first.legs[2].route_ref, 'auberdine_to_everlook_v1.json')
+        self.assertTrue(p_wpl_ws_first.legs[2].forward_escape)
+
+        # Without Northern Kalimdor bridge flights (`theramore`, `gadgetzan` only — everlook not unlocked),
+        # broken theramore/gadgetzan -> everlook placeholders are gone: routes cleanly via real boat + Auberdine corridor!
+        p_ws_disconnected = plan_transit('theramore', 'everlook', unlocked_flights=('theramore', 'gadgetzan'))
+        self.assertTrue(p_ws_disconnected.ok)
+        self.assertTrue(p_ws_disconnected.uses_boat)
+        self.assertEqual(p_ws_disconnected.legs[-1].kind, 'overland')
+        self.assertEqual((p_ws_disconnected.legs[-1].from_node, p_ws_disconnected.legs[-1].to_node), ('auberdine', 'everlook'))
+        self.assertEqual(p_ws_disconnected.legs[-1].route_ref, 'auberdine_to_everlook_v1.json')
+        # If everlook IS already unlocked but bridge is missing, Dijkstra walks Auberdine -> Talonbranch Glade
+        # and flies Talonbranch -> Everlook (smartly skipping hostile Timbermaw Hold Tunnel!).
+        p_ws_skip_tunnel = plan_transit('theramore', 'everlook', unlocked_flights=('theramore', 'gadgetzan', 'everlook'))
+        self.assertTrue(p_ws_skip_tunnel.ok)
+        self.assertEqual(
+            [(l.kind, l.from_node, l.to_node) for l in p_ws_skip_tunnel.legs[-2:]],
+            [('overland', 'auberdine', 'talonbranch_glade'), ('flight', 'talonbranch_glade', 'everlook')],
+        )
         p_ws_walk = plan_transit('gadgetzan', 'everlook', unlocked_flights=())
         self.assertTrue(p_ws_walk.ok)
-        self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_ws_walk.legs], [
-            ('overland', 'gadgetzan', 'everlook'),
-        ])
+        self.assertEqual(p_ws_walk.legs[-1].route_ref, 'auberdine_to_everlook_v1.json')
 
     def test_alliance_taxi_adjacency_bfs_and_disconnected_bridge_suggestions(self):
         from wowclient.travel.flight_graph import ALLIANCE_TAXI_ADJACENCY, plan_flight

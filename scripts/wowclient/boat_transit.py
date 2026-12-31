@@ -52,11 +52,23 @@ from .recovery import walk_route_guarded
 
 MENETHIL_THERAMORE_TRANSPORT_ENTRY: int = 176231
 MENETHIL_THERAMORE_TAXI_PATH_ID: int = 292
+STORMWIND_AUBERDINE_TRANSPORT_ENTRY: int = 176310
+STORMWIND_AUBERDINE_TAXI_PATH_ID: int = 967
 VALID_BOAT_DIRECTIONS: tuple[str, ...] = (
     'menethil_to_theramore',
     'theramore_to_menethil',
+    'stormwind_to_auberdine',
+    'auberdine_to_stormwind',
 )
-_DEFAULT_BOAT_ROUTE_PATH = Path(__file__).resolve().parent / 'routes' / 'menethil_theramore_boat_v1.json'
+_ROUTES_DIR = Path(__file__).resolve().parent / 'routes'
+_DEFAULT_BOAT_ROUTE_PATH = _ROUTES_DIR / 'menethil_theramore_boat_v1.json'
+_STORMWIND_AUBERDINE_BOAT_ROUTE_PATH = _ROUTES_DIR / 'stormwind_auberdine_boat_v1.json'
+_BOAT_DIRECTION_ROUTES: dict[str, tuple[Path, str, str]] = {
+    'menethil_to_theramore': (_DEFAULT_BOAT_ROUTE_PATH, 'menethil', 'theramore'),
+    'theramore_to_menethil': (_DEFAULT_BOAT_ROUTE_PATH, 'theramore', 'menethil'),
+    'stormwind_to_auberdine': (_STORMWIND_AUBERDINE_BOAT_ROUTE_PATH, 'stormwind', 'auberdine'),
+    'auberdine_to_stormwind': (_STORMWIND_AUBERDINE_BOAT_ROUTE_PATH, 'auberdine', 'stormwind'),
+}
 
 
 @dataclass(frozen=True)
@@ -123,9 +135,25 @@ def _pt3(raw) -> tuple[float, float, float]:
     return (float(raw[0]), float(raw[1]), float(raw[2]))
 
 
-def load_boat_route_data(path: Path | str | None = None) -> BoatRouteData:
-    """Load `menethil_theramore_boat_v1.json` into typed dataclasses."""
-    src = Path(path) if path is not None else _DEFAULT_BOAT_ROUTE_PATH
+def load_boat_route_data(
+    path: Path | str | None = None,
+    *,
+    direction: str | None = None,
+) -> BoatRouteData:
+    """Load a cross-continent boat route JSON into typed dataclasses.
+
+    Defaults to `menethil_theramore_boat_v1.json` for full backward compatibility,
+    or resolves the route asset matching `direction` (e.g. `stormwind_to_auberdine`).
+    """
+    if path is not None:
+        src = Path(path)
+    elif direction is not None:
+        norm_dir = str(direction or '').strip().lower().replace('-', '_')
+        if norm_dir not in _BOAT_DIRECTION_ROUTES:
+            raise ValueError(f'unsupported boat direction {direction!r}; expected one of {VALID_BOAT_DIRECTIONS}')
+        src = _BOAT_DIRECTION_ROUTES[norm_dir][0]
+    else:
+        src = _DEFAULT_BOAT_ROUTE_PATH
     doc = json.loads(src.read_text(encoding='utf-8'))
     tr = doc['transport']
     docks: dict[str, BoatDockSpec] = {}
@@ -179,17 +207,19 @@ def build_boat_transit_plan(
     *,
     data: BoatRouteData | None = None,
 ) -> BoatTransitPlan:
-    """Build a bidirectional Menethil Harbor <-> Theramore Isle boat transit plan."""
+    """Build a bidirectional cross-continent boat transit plan.
+
+    Supports both:
+      - `menethil_to_theramore` / `theramore_to_menethil` (The Lady Mehley, entry=176231, TaxiPath=292)
+      - `stormwind_to_auberdine` / `auberdine_to_stormwind` (The Bravery, entry=176310, TaxiPath=967)
+    """
     norm_dir = str(direction or '').strip().lower().replace('-', '_')
     if norm_dir not in VALID_BOAT_DIRECTIONS:
         raise ValueError(f'unsupported boat direction {direction!r}; expected one of {VALID_BOAT_DIRECTIONS}')
-    route_data = data or load_boat_route_data()
-    if norm_dir == 'menethil_to_theramore':
-        origin = route_data.docks['menethil']
-        dest = route_data.docks['theramore']
-    else:
-        origin = route_data.docks['theramore']
-        dest = route_data.docks['menethil']
+    route_path, origin_key, dest_key = _BOAT_DIRECTION_ROUTES[norm_dir]
+    route_data = data or load_boat_route_data(route_path)
+    origin = route_data.docks[origin_key]
+    dest = route_data.docks[dest_key]
     orig_norm = tuple(
         world_to_zone_norm(p[0], p[1], origin.zone_hash)
         for p in origin.fm_to_pier_world
@@ -259,10 +289,11 @@ def build_boat_transit_plan(
 def validate_boat_route_data(
     data: BoatRouteData | None = None,
     *,
+    direction: str | None = None,
     max_slope_deg: float = 44.0,
 ) -> dict[str, Any]:
-    """Offline 3D `.mmap` + `.vmap` validation for both Menethil & Theramore pier approaches."""
-    route_data = data or load_boat_route_data()
+    """Offline 3D `.mmap` + `.vmap` validation for cross-continent boat pier approaches."""
+    route_data = data or load_boat_route_data(direction=direction)
     dust_excl = []
     if DEFAULT_EXCLUSIONS_PATH.is_file():
         dust_excl = json.loads(DEFAULT_EXCLUSIONS_PATH.read_text(encoding='utf-8')).get('exclusions', [])
@@ -2078,6 +2109,8 @@ __all__ = (
     'DEFAULT_BOAT_ROI',
     'MENETHIL_THERAMORE_TAXI_PATH_ID',
     'MENETHIL_THERAMORE_TRANSPORT_ENTRY',
+    'STORMWIND_AUBERDINE_TAXI_PATH_ID',
+    'STORMWIND_AUBERDINE_TRANSPORT_ENTRY',
     'VALID_BOAT_DIRECTIONS',
     'BoatDockSpec',
     'BoatDockVisualDetector',

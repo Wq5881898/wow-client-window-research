@@ -1181,6 +1181,146 @@ class TestOverlandRouteLoaderAndMultiZoneExec(unittest.TestCase):
         self.assertEqual(out['reason'], 'arrived')
         self.assertEqual(calls, zone_seq)
 
+    def test_exec_overland_auberdine_to_everlook_multi_zone_timbermaw_and_boat_transit(self):
+        import json
+        from wowclient.boat_transit import (
+            STORMWIND_AUBERDINE_TAXI_PATH_ID,
+            STORMWIND_AUBERDINE_TRANSPORT_ENTRY,
+            VALID_BOAT_DIRECTIONS,
+            build_boat_transit_plan,
+            validate_boat_route_data,
+        )
+        from wowclient.campaign_live import (
+            _ROUTES_DIR,
+            classify_world_route_zones,
+            load_overland_timbermaw_policy,
+        )
+        from wowclient.constants import (
+            HASH_ZONE_ASHENVALE,
+            HASH_ZONE_DARKSHORE,
+            HASH_ZONE_FELWOOD,
+            HASH_ZONE_STORMWIND,
+            HASH_ZONE_WINTERSPRING,
+        )
+
+        # 1. Verify Stormwind Harbor <-> Auberdine boat route & boat_transit.py support
+        self.assertIn('stormwind_to_auberdine', VALID_BOAT_DIRECTIONS)
+        self.assertIn('auberdine_to_stormwind', VALID_BOAT_DIRECTIONS)
+        plan_sa = build_boat_transit_plan('stormwind_to_auberdine')
+        plan_as = build_boat_transit_plan('auberdine_to_stormwind')
+        self.assertEqual(plan_sa.transport_entry, STORMWIND_AUBERDINE_TRANSPORT_ENTRY)
+        self.assertEqual(plan_sa.origin_dock.zone_hash, HASH_ZONE_STORMWIND)
+        self.assertEqual(plan_sa.dest_dock.zone_hash, HASH_ZONE_DARKSHORE)
+        self.assertEqual(plan_as.origin_dock.zone_hash, HASH_ZONE_DARKSHORE)
+        self.assertEqual(plan_as.dest_dock.zone_hash, HASH_ZONE_STORMWIND)
+        val_sa = validate_boat_route_data(direction='stormwind_to_auberdine')
+        self.assertTrue(val_sa['ok'], val_sa)
+        self.assertEqual(val_sa['taxi_path_id'], STORMWIND_AUBERDINE_TAXI_PATH_ID)
+
+        # 2. Verify Auberdine -> Everlook corridor metadata, Timbermaw Tunnel policy, & slicing
+        doc = json.loads((_ROUTES_DIR / 'auberdine_to_everlook_v1.json').read_text(encoding='utf-8'))
+        self.assertEqual(doc['map_id'], 1)
+        self.assertEqual(doc['vmap_hit_count'], 0)
+        self.assertEqual(doc['detour_bad_edge_count'], 0)
+        self.assertLessEqual(doc['detour_fwd_max_slope_deg'], 44.0)
+        self.assertLessEqual(doc['detour_rev_max_slope_deg'], 44.0)
+        self.assertEqual(doc['zone_sequence'], ['Darkshore', 'Ashenvale', 'Felwood', 'Winterspring'])
+        rl = doc.get('route_library') or {}
+        self.assertEqual(rl.get('map'), 'kalimdor-mainland')
+        self.assertEqual(rl.get('schema'), 'route-plan/v2')
+        self.assertEqual(rl.get('route_type'), 'travel')
+        self.assertFalse(rl.get('loop'))
+        self.assertTrue(rl.get('revision'))
+
+        pol = load_overland_timbermaw_policy('auberdine_to_everlook_v1.json')
+        self.assertIsNotNone(pol)
+        self.assertEqual(pol['sprint_mode'], 'ice_barrier_blink_nova')
+        self.assertTrue(pol['winterspring_gy_fallback'])
+        self.assertTrue(pol['forward_escape'])
+
+        world_pts = load_overland_waypoints_world(
+            'auberdine_to_everlook_v1.json',
+            from_node='auberdine',
+            to_node='everlook',
+        )
+        rev_pts = load_overland_waypoints_world(
+            'auberdine_to_everlook_v1.json',
+            from_node='everlook',
+            to_node='auberdine',
+        )
+        leg_a = load_overland_waypoints_world(
+            'auberdine_to_everlook_v1.json',
+            from_node='auberdine',
+            to_node='talonbranch_glade',
+        )
+        leg_b = load_overland_waypoints_world(
+            'auberdine_to_everlook_v1.json',
+            from_node='talonbranch_glade',
+            to_node='everlook',
+        )
+        self.assertGreater(len(world_pts), 500)
+        self.assertEqual(world_pts[0], rev_pts[-1])
+        self.assertEqual(world_pts[-1], rev_pts[0])
+        self.assertEqual(leg_a[0], world_pts[0])
+        self.assertEqual(leg_a[-1], leg_b[0])
+        self.assertEqual(leg_b[-1], world_pts[-1])
+
+        per_pt, unique_zones = classify_world_route_zones(
+            world_pts,
+            map_id=1,
+            initial_zone_hash=HASH_ZONE_DARKSHORE,
+        )
+        self.assertNotIn(None, per_pt)
+        self.assertEqual(unique_zones[0], HASH_ZONE_DARKSHORE)
+        self.assertIn(HASH_ZONE_ASHENVALE, unique_zones)
+        self.assertIn(HASH_ZONE_FELWOOD, unique_zones)
+        self.assertIn(HASH_ZONE_WINTERSPRING, unique_zones)
+
+        # 3. Simulate full multi-zone chunked execution Darkshore -> Ashenvale -> Felwood -> Winterspring
+        zone_seq = [HASH_ZONE_DARKSHORE, HASH_ZONE_ASHENVALE, HASH_ZONE_FELWOOD, HASH_ZONE_WINTERSPRING]
+        rt = _FakeRuntime({
+            'zone_hash': HASH_ZONE_DARKSHORE,
+            'pos_x': 0.3634,
+            'pos_y': 0.4558,
+            'world_xyz': list(world_pts[0]),
+            'dead': False,
+            'combat': False,
+        })
+        handlers = build_live_transit_handlers(rt)
+        leg = TransitLeg(
+            kind='overland',
+            from_node='auberdine',
+            to_node='everlook',
+            map_id=1,
+            route_ref='auberdine_to_everlook_v1.json',
+            forward_escape=True,
+        )
+        calls = []
+
+        def _fake_walk(runtime, waypoints, **kwargs):
+            cur_zh = runtime.state['zone_hash']
+            calls.append(cur_zh)
+            idx = zone_seq.index(cur_zh) if cur_zh in zone_seq else len(zone_seq) - 1
+            if idx + 1 < len(zone_seq) and kwargs.get('stop_if') is not None:
+                next_zh = zone_seq[idx + 1]
+                first_next = next(pt for pt, z in zip(world_pts, per_pt) if z == next_zh)
+                runtime.state['zone_hash'] = next_zh
+                runtime.state['world_xyz'] = list(first_next)
+                self.assertTrue(kwargs['stop_if'](runtime.state))
+                return {'result': 'stop_condition', 'final': dict(runtime.state)}
+            runtime.state['world_xyz'] = list(world_pts[-1])
+            return {'result': 'arrived', 'final': dict(runtime.state)}
+
+        with mock.patch('wowclient.campaign_live.walk_route_guarded', side_effect=_fake_walk):
+            out = handlers['overland'](leg)
+
+        self.assertTrue(out['ok'], out)
+        self.assertTrue(out.get('multi_zone'))
+        self.assertEqual(out['reason'], 'arrived')
+        self.assertEqual(calls, zone_seq)
+        self.assertEqual(out['timbermaw_tunnel_policy']['sprint_mode'], 'ice_barrier_blink_nova')
+        self.assertTrue(out['timbermaw_tunnel_policy']['winterspring_gy_fallback'])
+
 
 if __name__ == '__main__':
     unittest.main()
