@@ -26,6 +26,7 @@ from .nav3d import (
     path_exclusion_hits, path_length_2d, validate_execution_path,
 )
 from .navigation import ClearedTrail, heading_to, world_dist, xy
+from .owner import has_active_or_pending_combat
 from .parity_gate import validate_field_session_parity, validate_live_character_parity
 from .patrol import (
     PatrolConfig, _segment_hits_exclusion_boxes, dynamic_hazards_to_nav3d_exclusions,
@@ -1654,6 +1655,41 @@ def plan_anchored_path(start, targets, plan_leg):
         merged.extend(points)
         start = points[-1]
     return tuple(merged), 'ok'
+
+
+def _runtime_in_active_combat(runtime):
+    """True when `runtime` has active or pending combat (HR-036 / HR-041)."""
+    latest = getattr(runtime, 'latest', None)
+    checker = getattr(runtime, 'has_active_or_pending_combat', None)
+    if callable(checker):
+        try:
+            return bool(checker(latest))
+        except TypeError:
+            return bool(checker())
+    return bool(has_active_or_pending_combat(latest))
+
+
+def _emergency_reclaim_foreground(runtime):
+    """Perform one bounded emergency foreground reclaim before safe-finish on fatal error."""
+    if bool(getattr(runtime, 'handed_off', False)) or getattr(runtime, 'command', None) == 'force_stop':
+        return False
+    if hasattr(runtime, '_fg_restore_fail_cooldown_until'):
+        try:
+            runtime._fg_restore_fail_cooldown_until = -1e9
+        except Exception:
+            pass
+    reclaim = getattr(runtime, 'maybe_restore_foreground', None)
+    if not callable(reclaim):
+        return False
+    try:
+        return bool(reclaim(force=True, max_attempts=3))
+    except TypeError:
+        try:
+            return bool(reclaim())
+        except Exception:
+            return False
+    except Exception:
+        return False
 
 
 def field_exit_code(report):
@@ -3992,18 +4028,62 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             return result['result']
         return 'transition_limit'
 
+    combat_error_recovery = None
     try:
         report['task_result'] = task()
-    except (RuntimeError, ValueError) as exc:
-        report.update(task_result='task_error', error=str(exc))
+    except Exception as exc:
+        err_text = str(exc) or repr(exc)
+        report.update(task_result='task_error', error=err_text)
+        # HR-036 / HR-041 Layer 2: NEVER abandon active/pending combat on capture or task errors!
+        handed_off_now = bool(getattr(runtime, 'handed_off', False))
+        force_stopped_now = (getattr(runtime, 'command', None) == 'force_stop')
+        if _runtime_in_active_combat(runtime) and not handed_off_now and not force_stopped_now:
+            fg_restored = _emergency_reclaim_foreground(runtime)
+            combat_error_recovery = dict(
+                triggered=True,
+                reason=err_text,
+                foreground_restored=bool(fg_restored),
+                safe_finish_result=None,
+            )
+            report['combat_error_recovery'] = combat_error_recovery
+            if hasattr(runtime, 'report') and isinstance(runtime.report, dict):
+                runtime.report.setdefault('alerts', []).append(
+                    dict(
+                        kind='combat_error_recovery_triggered',
+                        reason=err_text,
+                        foreground_restored=bool(fg_restored),
+                        at=round(runtime.clock() - getattr(runtime, 'started', runtime.clock()), 2),
+                    )
+                )
+        elif not handed_off_now and not force_stopped_now and err_text in (
+            'capture interrupted',
+            'waiting for advancing game frames',
+        ):
+            _emergency_reclaim_foreground(runtime)
     finally:
         report['durability_guard'] = durability_guard.snapshot()
         if eff_atlas_reporter is not None and hasattr(eff_atlas_reporter, 'stats'):
             report['atlas_hazards'] = eff_atlas_reporter.stats()
         try:
             report['safety'] = finish(after)
-        except (RuntimeError, ValueError) as exc:
+        except Exception as exc:
             report['safety'] = dict(result='safe_finish_error', error=str(exc))
+        if (combat_error_recovery is not None
+                and isinstance(report.get('safety'), dict)
+                and report['safety'].get('result') in ('telemetry_unavailable', 'safe_finish_error')
+                and not bool(getattr(runtime, 'handed_off', False))
+                and getattr(runtime, 'command', None) != 'force_stop'):
+            fg_retry = _emergency_reclaim_foreground(runtime)
+            if fg_retry:
+                combat_error_recovery['foreground_restored'] = True
+                try:
+                    report['safety'] = finish(after)
+                except Exception as exc:
+                    report['safety'] = dict(result='safe_finish_error', error=str(exc))
+        if combat_error_recovery is not None:
+            safety_now = report.get('safety') if isinstance(report.get('safety'), dict) else {}
+            combat_error_recovery['safe_finish_result'] = safety_now.get('result')
+            report['combat_error_recovery'] = combat_error_recovery
         safety = report['safety']
         final = safety.get('final') or {}
         handed_off = bool(getattr(runtime, 'handed_off', False))

@@ -348,6 +348,9 @@ class ClientRuntime:
         self.restore_foreground = bool(restore_foreground)
         self._restore_foreground_fn = restore_foreground_fn
         self._last_fg_restore_mono = -1e9
+        self._fg_restore_fail_streak = 0
+        self._fg_restore_fail_cooldown_until = -1e9
+        self._in_capture_recovery = False
 
         self.started = clock()
         self.started_wall = time.time()
@@ -552,6 +555,11 @@ class ClientRuntime:
             return has_active_or_pending_combat(self.latest)
         return False
 
+    def has_active_or_pending_combat(self, state=None):
+        """True when player is alive and in combat, under attack, or mid-cast on a live hostile target."""
+        sample = self.latest if state is None else state
+        return has_active_or_pending_combat(sample)
+
     @property
     def latest(self):
         return self.telemetry.latest
@@ -568,31 +576,104 @@ class ClientRuntime:
         self.report['phase'] = name
         self.io.event(name, 'transition')
 
-    def maybe_restore_foreground(self, disp=None):
-        """Restore Wow.exe to foreground when an external popup steals focus (throttled)."""
-        if not (self.restore_foreground and callable(self._restore_foreground_fn)) or self.handed_off:
+    def maybe_restore_foreground(self, disp=None, *, force=False, max_attempts=1):
+        """Restore Wow.exe to foreground when an external popup steals focus.
+
+        When `force=True` (e.g. first focus-steal during active `read()`), bypasses the 1.5s
+        normal throttle for immediate 0ms recovery while enforcing a bounded failure cooldown
+        and <= 2.5s retry budget so we never infinite-loop if the user holds focus away.
+        """
+        if not (self.restore_foreground and callable(self._restore_foreground_fn)):
+            return False
+        if self.handed_off or self.command == 'force_stop':
             return False
         now = self.clock()
-        if (now - self._last_fg_restore_mono) < 1.5:
-            return False
+        if force:
+            if now < self._fg_restore_fail_cooldown_until:
+                return False
+        else:
+            if (now - self._last_fg_restore_mono) < 1.5:
+                return False
         info = disp if isinstance(disp, dict) else self.telemetry.display_check()
         if info.get('ready'):
+            self._fg_restore_fail_streak = 0
+            self._fg_restore_fail_cooldown_until = -1e9
             return True
         game = info.get('game') if isinstance(info.get('game'), dict) else {}
         if game and (not game.get('visible', True) or game.get('iconic', False)):
             return False
-        self._last_fg_restore_mono = now
-        try:
-            self._restore_foreground_fn()
-            self.sleep(0.08)
-            rechk = self.telemetry.display_check()
-            if rechk.get('ready'):
+
+        fg = info.get('foreground') if isinstance(info.get('foreground'), dict) else {}
+        hits = info.get('hits') if isinstance(info.get('hits'), list) else []
+        game_hwnd = game.get('hwnd')
+        game_pid = game.get('pid')
+        fg_hwnd = fg.get('hwnd')
+        fg_cls = fg.get('cls')
+        fg_visible = fg.get('visible')
+        all_hits_game = bool(
+            hits
+            and game_pid is not None
+            and all(isinstance(h, dict) and h.get('pid') == game_pid for h in hits)
+        )
+        ghost_fg = bool(
+            fg
+            and game_hwnd is not None
+            and fg_hwnd != game_hwnd
+            and fg_visible is False
+            and all_hits_game
+        )
+
+        attempts_limit = max(1, min(int(max_attempts), 3))
+        t0 = now
+        deadline = t0 + 2.5
+        sleep_schedule = (0.06, 0.09, 0.12)
+
+        for attempt in range(1, attempts_limit + 1):
+            if self.handed_off or self.command == 'force_stop':
+                break
+            cur_now = self.clock()
+            if attempt > 1 and cur_now >= deadline:
+                break
+            self._last_fg_restore_mono = cur_now
+            try:
+                self._restore_foreground_fn()
+            except Exception:
+                pass
+            wait_s = sleep_schedule[min(attempt - 1, len(sleep_schedule) - 1)]
+            remaining = deadline - self.clock()
+            if remaining > 0.0:
+                self.sleep(min(wait_s, remaining))
+            try:
+                rechk = self.telemetry.display_check()
+            except Exception:
+                rechk = {}
+            if isinstance(rechk, dict) and rechk.get('ready'):
+                self._fg_restore_fail_streak = 0
+                self._fg_restore_fail_cooldown_until = -1e9
+                elapsed_ms = round(max(0.0, (self.clock() - t0) * 1000.0), 1)
                 self.report.setdefault('alerts', []).append(
-                    dict(kind='foreground_auto_restored', at=round(self.clock() - self.started, 2))
+                    dict(
+                        kind='foreground_auto_restored',
+                        fg_cls=fg_cls,
+                        fg_visible=fg_visible,
+                        ghost_fg=ghost_fg,
+                        attempts=attempt,
+                        elapsed_ms=elapsed_ms,
+                        in_combat=bool(has_active_or_pending_combat(self.latest)),
+                        at=round(self.clock() - self.started, 2),
+                    )
                 )
                 return True
-        except Exception:
-            pass
+            rechk_game = (
+                rechk.get('game')
+                if isinstance(rechk, dict) and isinstance(rechk.get('game'), dict)
+                else {}
+            )
+            if rechk_game and (not rechk_game.get('visible', True) or rechk_game.get('iconic', False)):
+                break
+
+        self._fg_restore_fail_streak += 1
+        self._fg_restore_fail_cooldown_until = self.clock() + min(2.0, 0.75 * self._fg_restore_fail_streak)
         return False
 
     def can_send_input(self, *, require_fresh=True):
@@ -610,20 +691,137 @@ class ClientRuntime:
             return False
         return True
 
+    def _telemetry_read_once(self, *, use_roi=False, defer_failure=False):
+        want_roi = bool(use_roi and getattr(self.telemetry, 'roi_capture', None) is not None)
+        can_defer = bool(defer_failure and hasattr(self.telemetry, 'commit_deferred_failure'))
+        if want_roi and can_defer:
+            return self.telemetry.read(use_roi=True, defer_failure=True)
+        if want_roi:
+            return self.telemetry.read(use_roi=True)
+        if can_defer:
+            return self.telemetry.read(defer_failure=True)
+        return self.telemetry.read()
+
+    def _commit_deferred_telemetry_failure(self):
+        commit_fn = getattr(self.telemetry, 'commit_deferred_failure', None)
+        if callable(commit_fn):
+            try:
+                commit_fn()
+            except Exception:
+                pass
+
+    def _clear_deferred_telemetry_failure(self):
+        clear_fn = getattr(self.telemetry, 'clear_deferred_failure', None)
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
+
+    def _reprime_telemetry_frame(self, *, use_roi=False, deadline, max_advancing_polls=12):
+        """Re-prime FrameGuard with advancing frames after foreground restore or transient blip."""
+        polls = 0
+        while (not self.handed_off
+               and self.command != 'force_stop'
+               and polls < max_advancing_polls
+               and self.clock() < deadline):
+            polls += 1
+            try:
+                return self._telemetry_read_once(use_roi=use_roi, defer_failure=True)
+            except RuntimeError as sub_exc:
+                if str(sub_exc) == 'waiting for advancing game frames':
+                    rem = deadline - self.clock()
+                    if rem <= 0.0:
+                        return None
+                    self.sleep(min(0.04, rem))
+                    continue
+                return None
+            except ValueError:
+                return None
+        return None
+
     def read(self, *, allow_ui_open=False, retry_decode_s=0.0, use_roi=False):
-        """Read one validated advancing frame and update attacker/death trackers."""
+        """Read one validated advancing frame and update attacker/death trackers.
+
+        HR-041 Layer 1: transparently recovers transient external-popup foreground steals
+        (including invisible/ghost windows like WindowsTerminal/OpenConsole) and single-frame
+        strip-occlusion blips without raising `RuntimeError('capture interrupted')` mid-combat.
+        """
         deadline = self.clock() + retry_decode_s
         while True:
+            can_recover = (
+                self.restore_foreground
+                and not self.handed_off
+                and self.command != 'force_stop'
+                and not self._in_capture_recovery
+            )
             try:
-                if use_roi and getattr(self.telemetry, 'roi_capture', None) is not None:
-                    state = self.telemetry.read(use_roi=True)
-                else:
-                    state = self.telemetry.read()
+                state = self._telemetry_read_once(use_roi=use_roi, defer_failure=can_recover)
                 break
             except ValueError:
                 if self.clock() >= deadline:
                     raise
                 self.sleep(0.04)
+            except RuntimeError as exc:
+                msg = str(exc)
+                if not (can_recover and msg in ('capture interrupted', 'waiting for advancing game frames')):
+                    self._commit_deferred_telemetry_failure()
+                    raise
+                self._in_capture_recovery = True
+                recovered_state = None
+                try:
+                    rec_deadline = self.clock() + 2.5
+                    disp = self.telemetry.display_check()
+                    disp_ready = bool(isinstance(disp, dict) and disp.get('ready'))
+                    if not disp_ready:
+                        if self.restore_foreground and self.maybe_restore_foreground(
+                            disp, force=True, max_attempts=3
+                        ):
+                            recovered_state = self._reprime_telemetry_frame(
+                                use_roi=use_roi,
+                                deadline=rec_deadline,
+                                max_advancing_polls=12,
+                            )
+                    elif msg == 'capture interrupted':
+                        cause = exc.__cause__
+                        is_identity_error = bool(
+                            cause is not None and 'unexpected player identity' in str(cause)
+                        )
+                        if not is_identity_error:
+                            mod_held_fn = getattr(self.input_backend, 'modifier_held', None)
+                            mod_held = bool(mod_held_fn()) if callable(mod_held_fn) else False
+                            if not mod_held:
+                                move_rel_fn = getattr(self.input_backend, 'move_mouse_rel', None)
+                                if callable(move_rel_fn):
+                                    try:
+                                        move_rel_fn(0, 180)
+                                    except Exception:
+                                        pass
+                                rem = rec_deadline - self.clock()
+                                if rem > 0.0:
+                                    self.sleep(min(0.05, rem))
+                                recovered_state = self._reprime_telemetry_frame(
+                                    use_roi=use_roi,
+                                    deadline=min(rec_deadline, self.clock() + 0.8),
+                                    max_advancing_polls=6,
+                                )
+                    elif msg == 'waiting for advancing game frames' and self.latest is not None:
+                        rem = rec_deadline - self.clock()
+                        if rem > 0.0:
+                            self.sleep(min(0.04, rem))
+                        recovered_state = self._reprime_telemetry_frame(
+                            use_roi=use_roi,
+                            deadline=min(rec_deadline, self.clock() + 0.4),
+                            max_advancing_polls=4,
+                        )
+                finally:
+                    self._in_capture_recovery = False
+                if recovered_state is not None:
+                    self._clear_deferred_telemetry_failure()
+                    state = recovered_state
+                    break
+                self._commit_deferred_telemetry_failure()
+                raise
 
         if state.get('power', 0) > self.observed_max_power:
             self.observed_max_power = int(state['power'])
@@ -702,7 +900,7 @@ class ClientRuntime:
                 if str(exc) == 'capture interrupted':
                     disp = self.telemetry.display_check()
                     if not disp['ready']:
-                        if self.maybe_restore_foreground(disp):
+                        if self.maybe_restore_foreground(disp, force=True, max_attempts=3):
                             return self.read(allow_ui_open=allow_ui_open)
                     elif not nudged[0]:
                         nudged[0] = True

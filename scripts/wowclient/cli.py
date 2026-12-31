@@ -124,7 +124,15 @@ from .navigation import (
     xy,
 )
 from .owner import ClientRuntime
-from .field_session import FIELD_PROFILES, field_exit_code, load_field_profile, run_field_session, save_char_baseline
+from .field_session import (
+    FIELD_PROFILES,
+    _emergency_reclaim_foreground,
+    _runtime_in_active_combat,
+    field_exit_code,
+    load_field_profile,
+    run_field_session,
+    save_char_baseline,
+)
 from .parity_gate import validate_live_character_parity
 from .patrol import (
     DUSKWOOD_NORTH_BOX,
@@ -168,7 +176,7 @@ from .patrol import (
     drill_nova_escape,
     run_patrol,
 )
-from .receipts import TerminalState
+from .receipts import TerminalState, classify_field_terminal_state
 from .recovery import (
     accept_corpse_popup_servo,
     cast_hearthstone_guarded,
@@ -2993,18 +3001,145 @@ def cmd_field_session(args):
             three_add_override = True
         elif getattr(args, 'no_three_add_kill_one', False):
             three_add_override = False
-        report = run_field_session(
-            rt, profile, budget_s=args.budget, max_laps=args.max_laps,
-            stop_at_level=args.stop_at_level, after=args.after, guard_duration_s=args.guard_seconds,
-            guard_no_logout=bool(getattr(args, 'guard_no_logout', False)),
-            selection_reference=_load_reference_image(args.logout_reference, 'park_before.png'),
-            recovery_only=args.recovery_only,
-            start_at_origin=getattr(args, 'start_at_origin', False),
-            three_add_nova_kill_one_then_retreat=three_add_override,
-            armor_mode=getattr(args, 'armor', None),
-            allow_keyboard_turn=(getattr(args, 'turn_mode', None) == 'keyboard'),
-            expected_max_health=getattr(args, 'expected_max_health', None),
+        try:
+            report = run_field_session(
+                rt, profile, budget_s=args.budget, max_laps=args.max_laps,
+                stop_at_level=args.stop_at_level, after=args.after, guard_duration_s=args.guard_seconds,
+                guard_no_logout=bool(getattr(args, 'guard_no_logout', False)),
+                selection_reference=_load_reference_image(args.logout_reference, 'park_before.png'),
+                recovery_only=args.recovery_only,
+                start_at_origin=getattr(args, 'start_at_origin', False),
+                three_add_nova_kill_one_then_retreat=three_add_override,
+                armor_mode=getattr(args, 'armor', None),
+                allow_keyboard_turn=(getattr(args, 'turn_mode', None) == 'keyboard'),
+                expected_max_health=getattr(args, 'expected_max_health', None),
+            )
+        except Exception as exc:
+            err_text = str(exc) or repr(exc)
+            handed_off_now = (getattr(rt, 'handed_off', False) is True)
+            force_stopped_now = (getattr(rt, 'command', None) == 'force_stop')
+            fg_restored = False
+            if not handed_off_now and not force_stopped_now:
+                fg_restored = _emergency_reclaim_foreground(rt)
+                try:
+                    safety_rec = _run_safe_finish(rt, args)
+                except Exception as fin_exc:
+                    safety_rec = dict(result='safe_finish_error', error=str(fin_exc))
+            else:
+                safety_rec = dict(result='skipped_stopped_or_handed_off')
+            final_snap = safety_rec.get('final') if isinstance(safety_rec, dict) else None
+            if not isinstance(final_snap, dict):
+                final_snap = {}
+            safe_term = bool(
+                isinstance(safety_rec, dict) and (
+                    safety_rec.get('result') in ('character_selection_confirmed', 'already_on_character_selection')
+                    or (
+                        safety_rec.get('result') == 'guard_completed'
+                        and bool(final_snap)
+                        and not final_snap.get('combat')
+                        and not final_snap.get('dead')
+                        and final_snap.get('speed') == 0
+                    )
+                )
+            )
+            report = dict(
+                profile=args.profile,
+                task_result='task_error',
+                error=err_text,
+                safety=safety_rec,
+                safe_terminal=safe_term,
+                combat_error_recovery=dict(
+                    triggered=bool(not handed_off_now and not force_stopped_now),
+                    reason=err_text,
+                    foreground_restored=bool(fg_restored),
+                    safe_finish_result=safety_rec.get('result') if isinstance(safety_rec, dict) else None,
+                ),
+            )
+            if handed_off_now:
+                report['handed_off'] = True
+            classify_payload = dict(report)
+            latest_snap = getattr(rt, 'latest', None)
+            if not final_snap and isinstance(latest_snap, dict):
+                classify_payload['final'] = latest_snap
+            report['terminal_state'] = classify_field_terminal_state(
+                classify_payload,
+                after=args.after,
+                handed_off=handed_off_now,
+            ).value
+
+        # HR-036 / HR-041 Layer 2: when --after guard is set and a transient task_error left
+        # safety without guard_standby while WoW is alive/recoverable, reclaim foreground and
+        # run ensure_safe_finish(..., after='guard') instead of exiting unprotected.
+        safety_now = report.get('safety') if isinstance(report.get('safety'), dict) else {}
+        handed_off_now = (getattr(rt, 'handed_off', False) is True)
+        force_stopped_now = (getattr(rt, 'command', None) == 'force_stop')
+        guard_missing_after_error = (
+            args.after == 'guard'
+            and report.get('task_result') == 'task_error'
+            and safety_now.get('guard') is None
+            and safety_now.get('result') not in (
+                'guard_completed',
+                'player_dead',
+                'character_selection_confirmed',
+                'already_on_character_selection',
+                'skipped_stopped_or_handed_off',
+            )
+            and not handed_off_now
+            and not force_stopped_now
         )
+        if guard_missing_after_error:
+            fg_restored = _emergency_reclaim_foreground(rt)
+            disp_ready = False
+            tel = getattr(rt, 'telemetry', None)
+            disp_fn = getattr(tel, 'display_check', None) if tel is not None else None
+            if callable(disp_fn):
+                try:
+                    disp_res = disp_fn()
+                    disp_ready = bool(isinstance(disp_res, dict) and disp_res.get('ready'))
+                except Exception:
+                    disp_ready = False
+            if fg_restored or disp_ready or _runtime_in_active_combat(rt):
+                try:
+                    safety_retry = _run_safe_finish(rt, args)
+                except Exception as fin_exc:
+                    safety_retry = dict(result='safe_finish_error', error=str(fin_exc))
+                report['safety'] = safety_retry
+                final_snap = safety_retry.get('final') if isinstance(safety_retry, dict) else None
+                if not isinstance(final_snap, dict):
+                    final_snap = {}
+                report['safe_terminal'] = bool(
+                    isinstance(safety_retry, dict) and (
+                        safety_retry.get('result') in ('character_selection_confirmed', 'already_on_character_selection')
+                        or (
+                            safety_retry.get('result') == 'guard_completed'
+                            and bool(final_snap)
+                            and not final_snap.get('combat')
+                            and not final_snap.get('dead')
+                            and final_snap.get('speed') == 0
+                        )
+                    )
+                )
+                rec_audit = report.get('combat_error_recovery')
+                if not isinstance(rec_audit, dict):
+                    rec_audit = dict(
+                        triggered=True,
+                        reason=str(report.get('error') or 'task_error'),
+                        foreground_restored=bool(fg_restored),
+                        safe_finish_result=None,
+                    )
+                else:
+                    rec_audit['foreground_restored'] = bool(rec_audit.get('foreground_restored') or fg_restored)
+                rec_audit['safe_finish_result'] = safety_retry.get('result') if isinstance(safety_retry, dict) else None
+                report['combat_error_recovery'] = rec_audit
+                classify_payload = dict(report)
+                latest_snap = getattr(rt, 'latest', None)
+                if not final_snap and isinstance(latest_snap, dict):
+                    classify_payload['final'] = latest_snap
+                report['terminal_state'] = classify_field_terminal_state(
+                    classify_payload,
+                    after=args.after,
+                    handed_off=handed_off_now,
+                ).value
         if entry is not None:
             report['entry'] = entry
         rt.report['field_session'] = report

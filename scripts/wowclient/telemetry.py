@@ -213,7 +213,27 @@ class TelemetryReader:
         self.roi_fallbacks = 0
         self.failure_open = False
         self.failure_count = 0
+        self._deferred_failure = None
         self.observed_at = 0.0
+
+    def commit_deferred_failure(self):
+        """Record a previously deferred capture failure if recovery did not succeed."""
+        pending = self._deferred_failure
+        if pending is None:
+            return False
+        self._deferred_failure = None
+        if not self.failure_open:
+            self.failure_open = True
+            self.failure_count += 1
+            if self.on_failure:
+                meta, before_img, failed_img = pending
+                self.on_failure(self.failure_count, meta, before_img, failed_img)
+            return True
+        return False
+
+    def clear_deferred_failure(self):
+        """Discard a deferred capture failure after transparent recovery succeeded."""
+        self._deferred_failure = None
 
     def is_fresh(self, max_age=0.7):
         return (
@@ -229,12 +249,17 @@ class TelemetryReader:
             and (self.clock() - self.last_image_at) <= max_age
         )
 
-    def read(self, *, use_roi=False):
+    def read(self, *, use_roi=False, defer_failure=False):
         """Capture one frame, validate display/checksum/identity/freshness, and return state dict.
 
         When `use_roi=True` and `self.roi_capture` is configured, captures only the 1920x48
         telemetry strip ROI for <5ms combat polling and transparently falls back to full-frame
         capture if ROI decoding fails.
+
+        When `defer_failure=True`, capture failures are buffered in `_deferred_failure` instead of
+        immediately incrementing `failure_count` / firing `on_failure`, allowing `ClientRuntime.read()`
+        to recover transient focus blips without exhausting the capture-failure evidence quota.
+        Callers MUST invoke `commit_deferred_failure()` if recovery fails.
         """
         image = None
         used_roi_frame = False
@@ -284,22 +309,26 @@ class TelemetryReader:
             if self.on_interrupt:
                 self.on_interrupt()
             if not self.failure_open:
-                self.failure_open = True
-                self.failure_count += 1
-                if self.on_failure:
-                    self.on_failure(
-                        self.failure_count,
-                        dict(
-                            error=repr(exc),
-                            wall=time.time(),
-                            display_before=before,
-                            display_after=after or self.display_check(),
-                            duration=self.clock() - started,
-                            last_state=self.latest,
-                        ),
-                        self.last_image,
-                        image,
-                    )
+                meta = dict(
+                    error=repr(exc),
+                    wall=time.time(),
+                    display_before=before,
+                    display_after=after or self.display_check(),
+                    duration=self.clock() - started,
+                    last_state=self.latest,
+                )
+                if defer_failure:
+                    self._deferred_failure = (meta, self.last_image, image)
+                else:
+                    self.failure_open = True
+                    self.failure_count += 1
+                    if self.on_failure:
+                        self.on_failure(
+                            self.failure_count,
+                            meta,
+                            self.last_image,
+                            image,
+                        )
             raise RuntimeError('capture interrupted') from exc
 
         now = self.clock()
@@ -309,6 +338,7 @@ class TelemetryReader:
             raise RuntimeError('waiting for advancing game frames')
 
         self.failure_open = False
+        self._deferred_failure = None
         self.latest = state
         if used_roi_frame:
             self.last_roi_image = image

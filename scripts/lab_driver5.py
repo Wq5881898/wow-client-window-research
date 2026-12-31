@@ -323,6 +323,85 @@ def is_fullscreen_dummy(hwnd):
     return (left < -10000 or top < -10000) and (right - left) < 400
 
 
+def _get_current_thread_id():
+    return int(ctypes.windll.kernel32.GetCurrentThreadId())
+
+
+def _try_set_foreground(hwnd):
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception as e:
+        log('SetForegroundWindow failed', e)
+    try:
+        return u.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+
+def _try_attach_thread_foreground(hwnd):
+    """Bypass Windows Foreground Lock via AttachThreadInput + BringWindowToTop (always detaches)."""
+    try:
+        fg_hwnd = u.GetForegroundWindow()
+    except Exception:
+        fg_hwnd = 0
+    try:
+        cur_tid = _get_current_thread_id()
+    except Exception:
+        cur_tid = 0
+    fg_tid = 0
+    if fg_hwnd:
+        try:
+            fg_tid = int(win32process.GetWindowThreadProcessId(fg_hwnd)[0] or 0)
+        except Exception:
+            fg_tid = 0
+    attached = False
+    try:
+        if fg_tid and cur_tid and fg_tid != cur_tid:
+            try:
+                attached = bool(u.AttachThreadInput(fg_tid, cur_tid, True))
+            except Exception as e:
+                log('AttachThreadInput attach failed', e)
+                attached = False
+        try:
+            win32gui.BringWindowToTop(hwnd)
+        except Exception:
+            try:
+                u.BringWindowToTop(hwnd)
+            except Exception:
+                pass
+        return _try_set_foreground(hwnd)
+    finally:
+        if attached:
+            try:
+                u.AttachThreadInput(fg_tid, cur_tid, False)
+            except Exception:
+                pass
+
+
+def _try_zorder_foreground(hwnd):
+    """Toggle HWND_TOPMOST -> HWND_NOTOPMOST without ever moving/resizing GxWindowClassD3d."""
+    flags = win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW
+    try:
+        win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+    except Exception as e:
+        log('SetWindowPos TOPMOST failed', e)
+    try:
+        win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+    except Exception as e:
+        log('SetWindowPos NOTOPMOST failed', e)
+    return _try_set_foreground(hwnd)
+
+
+def _try_alt_unlock_foreground(hwnd):
+    """Legacy Alt-key unlock fallback if direct, AttachThreadInput, and Z-order all failed."""
+    try:
+        u.keybd_event(0x12, 0, 0, 0)
+        u.keybd_event(0x12, 0, 2, 0)
+    except Exception:
+        pass
+    return _try_set_foreground(hwnd)
+
+
 def restore_foreground(hwnd):
     """Bring the client to the front, but only when it is not there.
 
@@ -337,13 +416,13 @@ def restore_foreground(hwnd):
     if u.GetForegroundWindow() == hwnd:
         return True
     try:
-        ensure_foreground(hwnd)
+        ensure_foreground(hwnd, settle_s=0.02)
     except Exception:
         return False
     return u.GetForegroundWindow() == hwnd
 
 
-def ensure_foreground(hwnd, x=40, y=30, w=1200, h=800):
+def ensure_foreground(hwnd, x=40, y=30, w=1200, h=800, *, settle_s=0.8):
     # The client of the fullscreen mode keeps a small window at the top left
     # of the virtual desktop on purpose. It looks like a minimized window,
     # but restoring it throws the client out of the fullscreen mode, so the
@@ -363,23 +442,18 @@ def ensure_foreground(hwnd, x=40, y=30, w=1200, h=800):
     except Exception:
         pass
     # The window the client draws on must not be moved or resized: that
-    # throws the client out of the fullscreen mode and it leaves. The
-    # foreground window is the small one that receives the input.
-    try:
-        win32gui.SetForegroundWindow(hwnd)
-    except Exception as e:
-        log('SetForegroundWindow failed', e)
-        u.keybd_event(0x12, 0, 0, 0)
-        u.keybd_event(0x12, 0, 2, 0)
-        try:
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
+    # throws the client out of the fullscreen mode and it leaves. All
+    # Z-order fallbacks strictly use SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW.
+    if not _try_set_foreground(hwnd):
+        if not _try_attach_thread_foreground(hwnd):
+            if not _try_zorder_foreground(hwnd):
+                _try_alt_unlock_foreground(hwnd)
     try:
         win32gui.UnlockSetForegroundWindow(1)  # LSFW_UNLOCK
     except Exception:
         pass
-    time.sleep(0.8)
+    if settle_s and settle_s > 0:
+        time.sleep(settle_s)
     return win32gui.GetWindowRect(hwnd)
 
 
