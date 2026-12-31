@@ -676,6 +676,168 @@ class TestCastHearthstoneZeroChatRealScannerContract(unittest.TestCase):
         self.assertEqual(tapped_keys, [VK_B, VK_B])
         self.assertNotIn(VK_ESCAPE, tapped_keys)
 
+    def test_read_live_snapshot_primes_fresh_frame_guard_on_real_client_runtime(self):
+        from client_frame_guard import FrameGuard
+        from wowclient.campaign_live import read_live_snapshot
+        from wowclient.owner import ClientRuntime
+        from wowclient.telemetry import TelemetryReader
+
+        seq = [100]
+
+        def _dec(_img):
+            seq[0] += 1
+            return {
+                'sequence': seq[0],
+                'game_ms': 1000 + seq[0] * 50,
+                'player_guid': '0x000000000000000F',
+                'level': 46,
+                'zone_hash': 40151,
+                'bag_items': 79,
+                'health': 1563,
+                'max_health': 1563,
+                'power': 3800,
+                'combat': False,
+                'dead': False,
+                'casting': False,
+            }
+
+        tel = TelemetryReader(
+            capture=lambda: object(),
+            display_check=lambda: {'ready': True},
+            decode_fn=_dec,
+            frame_guard=FrameGuard(),
+            expected_player_guid='0x000000000000000F',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            rt = ClientRuntime(
+                run_name='test_prime',
+                run_dir=td,
+                telemetry=tel,
+                input_backend=mock.MagicMock(),
+                port=None,
+                restore_foreground=True,
+                restore_foreground_fn=lambda: True,
+                sleep=lambda _s: None,
+            )
+            with mock.patch('wowclient.telemetry.assert_real_frame', side_effect=lambda x: x):
+                snap = read_live_snapshot(rt)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap['level'], 46)
+        self.assertEqual(snap['zone_hash'], 40151)
+        self.assertEqual(snap['bag_items'], 79)
+
+    def test_post_theramore_town_service_flies_directly_without_bogus_swamp_walk(self):
+        from client_frame_guard import FrameGuard
+        from wowclient.campaign_live import LiveCampaignConfig, _execute_live_with_runtime
+        from wowclient.char_progress import CharacterProgressStore
+        from wowclient.owner import ClientRuntime
+        from wowclient.telemetry import TelemetryReader
+
+        world = {
+            'seq': 100, 'zone_hash': 40151, 'bag_items': 79, 'level': 46,
+            'pos_x': 0.55, 'pos_y': 0.52,
+        }
+        trace: list[str] = []
+
+        def _dec(_img):
+            world['seq'] += 1
+            return {
+                'sequence': world['seq'], 'game_ms': 1000 + world['seq'] * 50,
+                'player_guid': '0x000000000000000F', 'level': world['level'],
+                'zone_hash': world['zone_hash'], 'bag_items': world['bag_items'],
+                'health': 1563, 'max_health': 1563, 'power': 3800, 'money': 10098070,
+                'combat': False, 'dead': False, 'casting': False, 'speed': 0.0,
+                'pos_x': world['pos_x'], 'pos_y': world['pos_y'], 'facing': 0.0,
+            }
+
+        tel = TelemetryReader(
+            capture=lambda: object(),
+            display_check=lambda: {'ready': True},
+            decode_fn=_dec,
+            frame_guard=FrameGuard(),
+            expected_player_guid='0x000000000000000F',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            prog_path = Path(td) / 'char_progress_v1.json'
+            store = CharacterProgressStore(path=prog_path)
+            store.update(
+                '0x000000000000000F',
+                milestones={
+                    'last_trained_level': 44,
+                    'last_mail_level': 40,
+                    'hearthstone_hub_key': 'theramore',
+                    'unlocked_flights': ['theramore', 'gadgetzan'],
+                },
+                auto_save=True,
+            )
+            rt = ClientRuntime(
+                run_name='sim_direct_flight',
+                run_dir=td,
+                telemetry=tel,
+                input_backend=mock.MagicMock(),
+                port=None,
+                restore_foreground=True,
+                restore_foreground_fn=lambda: True,
+                sleep=lambda _s: None,
+            )
+
+            def _fake_hearth(_r):
+                trace.append('hearth')
+                world['zone_hash'] = 2294
+                return {'ok': True, 'reason': 'hearthstone_clicked'}
+
+            def _fake_vendor(_r, **kw):
+                trace.append(f"vendor:{kw.get('merchant_key')}")
+                world['bag_items'] = 25
+                return {'ok': True, 'result': 'sold_junk'}
+
+            def _fake_train(_r, **kw):
+                trace.append(f"train:{kw.get('trainer_key')}")
+                return {'ok': True, 'result': 'trained'}
+
+            def _fake_fly(_r, dest, **kw):
+                trace.append(f"fly:{kw.get('from_node')}->{dest}")
+                world['zone_hash'] = 40151
+                return {'result': 'arrival_confirmed'}
+
+            def _fake_overland(_r, wps, **_kw):
+                trace.append(f"overland:{len(wps)}")
+                return {'result': 'completed'}
+
+            def _fake_field(_r, prof, **_kw):
+                trace.append(f"grind:{prof.get('name')}")
+                world['level'] = 49
+                return {'task_result': 'level_reached', 'patrol': {'kills_with_xp': 5, 'xp_total_gain': 1500}}
+
+            cfg = LiveCampaignConfig(
+                target_level=49,
+                budget_s=6500,
+                allow_zone_transition=True,
+                progress_file=prog_path,
+                player_guid='0x000000000000000F',
+                after='none',
+            )
+            with mock.patch('wowclient.telemetry.assert_real_frame', side_effect=lambda x: x), \
+                 mock.patch('wowclient.town_executors.exec_vendor_sell_repair', side_effect=_fake_vendor), \
+                 mock.patch('wowclient.town_executors.exec_train_mage', side_effect=_fake_train), \
+                 mock.patch('wowclient.town_executors.exec_sync_consumables', return_value={'ok': True, 'result': 'synced'}), \
+                 mock.patch('wowclient.town_executors.exec_sync_mana_gem', return_value={'ok': True, 'result': 'ok'}), \
+                 mock.patch('wowclient.town.fly_to_taxi_node', side_effect=_fake_fly), \
+                 mock.patch('wowclient.campaign_live.walk_route_guarded', side_effect=_fake_overland):
+                rep = _execute_live_with_runtime(
+                    rt,
+                    cfg,
+                    progress_store=store,
+                    send_hearth_fn=_fake_hearth,
+                    field_session_fn=_fake_field,
+                )
+
+        self.assertTrue(rep['ok'], rep)
+        self.assertEqual(
+            trace,
+            ['hearth', 'vendor:piter', 'train:horace', 'fly:theramore->gadgetzan', 'grind:tanaris-43-46'],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

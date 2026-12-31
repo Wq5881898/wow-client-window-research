@@ -433,6 +433,8 @@ def run_campaign_loop(
                 auto_save=bool(progress_store.path is not None),
             )
 
+    last_confirmed_hub: tuple[str, int | None] | None = None
+
     for step_idx in range(1, max(1, int(max_steps)) + 1):
         if budget_s is not None and (clock() - start_t) >= float(budget_s):
             return _finish(
@@ -554,13 +556,29 @@ def run_campaign_loop(
 
         # 2. Decide next campaign action from fresh snapshot.
         cur_hub = current_flight_hub_fn() if current_flight_hub_fn is not None else None
+        confirmed_hub_key: str | None = None
+        confirmed_flight_hub_key: str | None = None
+        if cur_hub is None and last_confirmed_hub is not None:
+            if snap.get('zone_hash') == last_confirmed_hub[1]:
+                confirmed_hub_key = last_confirmed_hub[0]
+                try:
+                    from .town_registry import get_town_hub as _get_town_hub
+                    _hub_spec = _get_town_hub(confirmed_hub_key)
+                    if _hub_spec is not None and _hub_spec.flight_master_key:
+                        confirmed_flight_hub_key = str(_hub_spec.flight_master_key)
+                except KeyError:
+                    pass
+            else:
+                last_confirmed_hub = None
+        eff_cur_hub = cur_hub or confirmed_flight_hub_key
         dec = plan_next_campaign_action(
             snap,
             config,
             last_trained_level=context.last_trained_level,
             last_mail_level=context.last_mail_level,
             unlocked_flights=(unlocked_tracker if track_flights else None),
-            current_flight_hub_key=cur_hub,
+            current_flight_hub_key=eff_cur_hub,
+            at_hub_key=confirmed_hub_key,
             hearth_hub_key=getattr(context, 'hearthstone_hub_key', None),
             hearth_ready=(bool(snap['hearth_ready']) if 'hearth_ready' in snap else None),
         )
@@ -764,6 +782,8 @@ def run_campaign_loop(
 
             post_town_snap = read_state_fn() or snap
             last_snap = dict(post_town_snap)
+            if dec.target_hub_key:
+                last_confirmed_hub = (str(dec.target_hub_key), post_town_snap.get('zone_hash'))
             _sync_context_from_snapshot(context, post_town_snap)
             _persist_progress(
                 progress_store,
@@ -858,6 +878,8 @@ def run_campaign_loop(
             consecutive_failures = 0
             post_travel_snap = read_state_fn() or snap
             last_snap = dict(post_travel_snap)
+            if dec.target_hub_key:
+                last_confirmed_hub = (str(dec.target_hub_key), post_travel_snap.get('zone_hash'))
             _sync_context_from_snapshot(context, post_travel_snap)
             _persist_progress(
                 progress_store,
@@ -870,6 +892,7 @@ def run_campaign_loop(
             continue
 
         if dec.action == 'grind':
+            last_confirmed_hub = None
             grind_entry: dict[str, Any] = dict(
                 step=step_idx,
                 action=dec.action,

@@ -219,7 +219,13 @@ def _normalize_snapshot(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
 
 
 def read_live_snapshot(rt: Any) -> dict[str, Any] | None:
-    """Read and normalize a fresh snapshot from a single `ClientRuntime` without spawning windows."""
+    """Read and normalize a fresh snapshot from a single `ClientRuntime` without spawning windows.
+
+    On a newly opened `ClientRuntime.live()` (or right after a loading screen / Hearthstone),
+    `FrameGuard` is not yet primed (`telemetry.is_fresh() == False`) and a bare `rt.read()`
+    would immediately raise `RuntimeError('waiting for advancing game frames')`. Prime via
+    `rt.wait_ready(count=2, timeout=5.0, allow_ui_open=True)` whenever telemetry is not fresh.
+    """
     if rt is None:
         return None
     raw = None
@@ -227,14 +233,42 @@ def read_live_snapshot(rt: Any) -> dict[str, Any] | None:
     if callable(read_state_fn):
         raw = read_state_fn()
     else:
-        read_fn = getattr(rt, 'read', None)
-        if callable(read_fn):
+        wait_ready_fn = getattr(rt, 'wait_ready', None)
+        tel = getattr(rt, 'telemetry', None)
+        is_fresh_fn = getattr(tel, 'is_fresh', None) if tel is not None else None
+        needs_prime = callable(wait_ready_fn) and (
+            not callable(is_fresh_fn) or not bool(is_fresh_fn())
+        )
+        if needs_prime:
             try:
-                raw = read_fn(allow_ui_open=True)
+                raw = wait_ready_fn(count=2, timeout=5.0, allow_ui_open=True)
             except TypeError:
-                raw = read_fn()
+                raw = wait_ready_fn()
+            except RuntimeError:
+                # Character-select screen or loading screen where world telemetry is absent.
+                return None
         else:
-            raw = getattr(rt, 'latest', None)
+            read_fn = getattr(rt, 'read', None)
+            if callable(read_fn):
+                try:
+                    raw = read_fn(allow_ui_open=True)
+                except TypeError:
+                    raw = read_fn()
+                except RuntimeError as exc:
+                    if callable(wait_ready_fn) and str(exc) in (
+                        'waiting for advancing game frames',
+                        'capture interrupted',
+                    ):
+                        try:
+                            raw = wait_ready_fn(count=2, timeout=5.0, allow_ui_open=True)
+                        except TypeError:
+                            raw = wait_ready_fn()
+                        except RuntimeError:
+                            return None
+                    else:
+                        raise
+            else:
+                raw = getattr(rt, 'latest', None)
     return _normalize_snapshot(raw)
 
 
