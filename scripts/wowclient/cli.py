@@ -3120,6 +3120,11 @@ def cmd_auto(args):
             )
             if rec is not None:
                 rec['safe_finish'] = fin
+                if isinstance(rec, dict):
+                    rec['deprecated'] = True
+                    rec['deprecation_notice'] = (
+                        'The `auto` subcommand is deprecated; migrate to `wow_cli.py campaign-run`.'
+                    )
         _emit(rec, args.out)
         ok_results = ('time_budget_complete', 'stopped_by_command', 'target_level_reached', 'town_service_needed')
         return 0 if rec and rec['result'] in ok_results else 1
@@ -3623,7 +3628,10 @@ def build_parser():
     )
     p_field.set_defaults(func=cmd_field_session)
 
-    p_auto = sub.add_parser('auto', help='Autonomous leveling state machine (classify -> recover -> town -> grind)')
+    p_auto = sub.add_parser(
+        'auto',
+        help='[DEPRECATED: use campaign-run] Autonomous leveling state machine (classify -> recover -> town -> grind)',
+    )
     p_auto.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
     p_auto.add_argument(
         '--profile',
@@ -3685,6 +3693,112 @@ def build_parser():
     p_camp.add_argument('--last-trained-level', type=int, default=None)
     p_camp.add_argument('--from-hub', default=None, help='Current flight master hub key')
     p_camp.set_defaults(func=cmd_campaign_plan)
+
+    p_camp_run = sub.add_parser(
+        'campaign-run',
+        help='Unified 1-60 live Campaign runner (single ClientRuntime: entry -> town -> transit -> grind -> safe handoff)',
+    )
+    p_camp_run.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
+    p_camp_run.add_argument('--target-level', type=int, default=60, help='Stop cleanly upon reaching this level (default: 60)')
+    p_camp_run.add_argument(
+        '--budget',
+        '--duration',
+        dest='budget',
+        type=float,
+        default=6900.0,
+        help='Total bounded session budget in seconds (default: 6900 inside 7200s scheduler window)',
+    )
+    p_camp_run.add_argument(
+        '--handoff-margin-s',
+        type=float,
+        default=180.0,
+        help='Stop starting new field legs/town trips when remaining budget <= N seconds for clean guard/handoff (default: 180)',
+    )
+    p_camp_run.add_argument(
+        '--slice-budget',
+        type=float,
+        default=1800.0,
+        help='Max per-leg field_session budget in seconds (default: 1800)',
+    )
+    p_camp_run.add_argument('--max-steps', type=int, default=50, help='Max campaign state-machine steps (default: 50)')
+    p_camp_run.add_argument(
+        '--max-consecutive-failures',
+        type=int,
+        default=2,
+        help='Circuit breaker threshold for consecutive step failures (default: 2)',
+    )
+    p_camp_run.add_argument(
+        '--allow-zone-transition',
+        action='store_true',
+        default=False,
+        help='Permit cross-zone travel (default: False for safe single-zone canary rollout)',
+    )
+    p_camp_run.set_defaults(enable_riding=True)
+    p_camp_run.add_argument(
+        '--enable-riding',
+        dest='enable_riding',
+        action='store_true',
+        help='Enable optional Lv20/Lv40 riding milestone checks in town visits (default: enabled)',
+    )
+    p_camp_run.add_argument(
+        '--no-riding',
+        dest='enable_riding',
+        action='store_false',
+        help='Disable optional riding milestone checks in town visits',
+    )
+    p_camp_run.add_argument(
+        '--dry-run',
+        action='store_true',
+        default=False,
+        help='Read-only planning mode (zero game input; combine with --offline-level/--offline-zone-hash for fully offline planning)',
+    )
+    p_camp_run.add_argument(
+        '--offline-level',
+        type=int,
+        default=None,
+        help='Offline synthetic player level for --dry-run (never opens ClientRuntime.live())',
+    )
+    p_camp_run.add_argument(
+        '--offline-zone-hash',
+        type=int,
+        default=None,
+        help='Offline synthetic zone_hash for --dry-run (never opens ClientRuntime.live())',
+    )
+    p_camp_run.add_argument(
+        '--progress-file',
+        default=None,
+        help='Override CharacterProgressStore JSON path (default: .cache/wowclient/char_progress_v1.json)',
+    )
+    p_camp_run.add_argument(
+        '--allow-unverified',
+        action='store_true',
+        default=False,
+        help='Allow grinding stages whose SSOT status is not yet live-verified (e.g. verified_offline)',
+    )
+    p_camp_run.add_argument(
+        '--restore-foreground',
+        dest='restore_foreground',
+        action=_RestoreForegroundAction,
+        value=True,
+        default=argparse.SUPPRESS,
+        help='Automatically restore Wow.exe foreground focus when lost',
+    )
+    p_camp_run.add_argument(
+        '--no-restore-foreground',
+        dest='restore_foreground',
+        action=_RestoreForegroundAction,
+        value=False,
+        default=argparse.SUPPRESS,
+        help='Disable automatic Wow.exe foreground restoration',
+    )
+    p_camp_run.add_argument(
+        '--guard-no-logout',
+        dest='guard_no_logout',
+        action='store_true',
+        default=argparse.SUPPRESS,
+        help='When --after guard, keep SAFE_OWNED after guard completes without forcing a logout click',
+    )
+    p_camp_run.set_defaults(func=cmd_campaign_run)
 
     p_d2g = sub.add_parser(
         'dustwallow-to-gadgetzan',
@@ -3809,6 +3923,46 @@ def cmd_campaign_plan(args):
     )
     print(json.dumps(asdict(dec), ensure_ascii=False, indent=2, default=list))
     return 0
+
+
+def cmd_campaign_run(args):
+    from .campaign_live import LiveCampaignConfig, campaign_exit_code, run_live_campaign
+    from .char_progress import DEFAULT_CHAR_PROGRESS_PATH
+
+    progress_file = (
+        Path(args.progress_file)
+        if getattr(args, 'progress_file', None)
+        else DEFAULT_CHAR_PROGRESS_PATH
+    )
+    restore_fg = bool(getattr(args, 'restore_foreground', True)) and not bool(
+        getattr(args, 'no_restore_foreground', False)
+    )
+    cfg = LiveCampaignConfig(
+        target_level=int(args.target_level),
+        budget_s=float(args.budget),
+        handoff_margin_s=float(args.handoff_margin_s),
+        slice_budget_s=float(getattr(args, 'slice_budget', 1800.0)),
+        max_steps=int(args.max_steps),
+        max_consecutive_failures=int(args.max_consecutive_failures),
+        enter_first=bool(args.enter_first),
+        allow_zone_transition=bool(args.allow_zone_transition),
+        enable_riding=bool(args.enable_riding),
+        allow_unverified=bool(args.allow_unverified),
+        dry_run=bool(args.dry_run),
+        offline_level=getattr(args, 'offline_level', None),
+        offline_zone_hash=getattr(args, 'offline_zone_hash', None),
+        progress_file=progress_file,
+        after=str(getattr(args, 'after', 'guard')),
+        guard_seconds=float(getattr(args, 'guard_seconds', 120.0)),
+        guard_no_logout=bool(getattr(args, 'guard_no_logout', False)),
+        logout_reference=str(getattr(args, 'logout_reference', '') or ''),
+        player_guid=getattr(args, 'player_guid', None),
+        port=getattr(args, 'port', None),
+        restore_foreground=restore_fg,
+    )
+    report = run_live_campaign(cfg)
+    _emit(report, getattr(args, 'out', ''))
+    return campaign_exit_code(report)
 
 
 def main(argv=None):

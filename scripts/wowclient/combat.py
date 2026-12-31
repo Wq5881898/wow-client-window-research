@@ -1701,6 +1701,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     two_mob_close_steps = 0
     oor_total_close_steps = 0
     second_mob_execute_committed = False
+    healthy_budget_extended = False
     execute_kite_used = False
     wand_shots_used = 0
     outcome = 'completed'
@@ -2086,7 +2087,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                   and int(state.get('target_class') or 0) in (1, 5)
                   and state.get('target_name_hash') not in _HIGH_THREAT_NAME_HASHES
                   and (int(state.get('level') or 0) <= 0
-                       or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + c_cfg.max_target_level_delta)):
+                       or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + c_cfg.effective_ambush_level_delta())):
                 ctx.two_mob_kite_used = True
                 if c_cfg.dense_mob_mode:
                     three_add_kite_attempted = True
@@ -2170,8 +2171,46 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     # Extend deadline slightly so we have time to finish the frozen primary cleanly.
                     ctx.deadline = max(ctx.deadline, clock() + c_cfg.two_mob_burst_extend_s)
                     continue
+                # If Nova was on CD / failed while player is still very healthy against <=max_adds
+                # ordinary ambush-eligible mobs, stand-burst primary in place (Ice Barrier / Frostbolt /
+                # Fire Blast) instead of fleeing at high HP; 30% HP floor & 3+ add abort remain strict.
+                _sb_total_post = cnt_post if cnt_post is not None else total_mobs
+                _sb_max_hp = int(state.get('max_health') or 0)
+                _sb_hp = int(state.get('health') or 0)
+                _sb_min_hp_pct = max(60, int(c_cfg.second_mob_engage_min_hp_pct))
+                _sb_mp = int(state.get('power') or 0)
+                _sb_min_mp = max(min_cast_mp, int(c_cfg.second_mob_engage_min_mana))
+                _sb_eff_max_mp = max(
+                    int(state.get('max_power') or 0),
+                    int(cooldowns.get('observed_max_power') or 0),
+                )
+                _sb_mp_pct_ok = (
+                    c_cfg.second_mob_engage_min_mana_pct <= 0
+                    or _sb_eff_max_mp <= 0
+                    or _sb_mp * 100 >= int(c_cfg.second_mob_engage_min_mana_pct) * _sb_eff_max_mp
+                )
+                if (kite_reason in ('nova_not_ready', 'nova_failed')
+                        and state.get('combat')
+                        and not state.get('dead')
+                        and not _below_retreat(state)
+                        and _sb_total_post is not None
+                        and 2 <= _sb_total_post <= max_adds
+                        and int(state.get('target_class') or 0) in (1, 5)
+                        and state.get('target_name_hash') not in _HIGH_THREAT_NAME_HASHES
+                        and (int(state.get('level') or 0) <= 0
+                             or 0 < int(state.get('target_level') or 0) <= int(state.get('level') or 0) + c_cfg.effective_ambush_level_delta())
+                        and _sb_max_hp > 0
+                        and _sb_hp * 100 >= _sb_min_hp_pct * _sb_max_hp
+                        and _sb_mp >= _sb_min_mp
+                        and _sb_mp_pct_ok):
+                    two_mob_burst_active = True
+                    ctx.skill_counts['two_mob_stand_burst_fallbacks'] = (
+                        ctx.skill_counts.get('two_mob_stand_burst_fallbacks', 0) + 1
+                    )
+                    ctx.deadline = max(ctx.deadline, clock() + c_cfg.two_mob_burst_extend_s)
+                    continue
                 # If Nova was on CD / failed, still check 1-shot harvest before retreating.
-                harvest_delta = c_cfg.max_target_level_delta if combat_config is not None else 1
+                harvest_delta = c_cfg.effective_ambush_level_delta() if combat_config is not None else 1
                 if _can_multi_attacker_harvest(state, guid, ctx, bar, max_level_delta=harvest_delta):
                     pass
                 else:
@@ -2182,7 +2221,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 guid,
                 ctx,
                 bar,
-                max_level_delta=(c_cfg.max_target_level_delta if combat_config is not None else 1),
+                max_level_delta=(c_cfg.effective_ambush_level_delta() if combat_config is not None else 1),
             ):
                 pass
             else:
@@ -2190,7 +2229,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 break
 
         if not two_mob_burst_active and not two_mob_defer_kite and multiple(state, guid):
-            harvest_delta = c_cfg.max_target_level_delta if combat_config is not None else 1
+            harvest_delta = c_cfg.effective_ambush_level_delta() if combat_config is not None else 1
             if _can_multi_attacker_harvest(state, guid, ctx, bar, max_level_delta=harvest_delta):
                 ctx.multi_harvest_used = True
                 ctx.skill_counts['multi_harvest_attempts'] += 1
@@ -2722,6 +2761,40 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             second_mob_execute_committed = True
             ctx.skill_counts['second_mob_execute_commits'] += 1
         low_hp_boundary = _effective_below_retreat(state)
+        if (not low_hp_boundary
+                and clock() > ctx.deadline
+                and not healthy_budget_extended
+                and not three_add_kill_one_active
+                and state.get('combat')
+                and not state.get('dead')
+                and (two_mob_burst_active or not multiple(state, guid))):
+            # Strictly bounded single healthy-combat budget extension (<= 12s, at most once):
+            # prevents aborting a healthy winning fight (e.g. after killing Mob #1 or brief
+            # cast_spell_failed_retries) when HP >= 60%, mana is ready, and real progress occurred.
+            # HR-002 (30% HP floor) and HR-025 (3+ adds / OOM / bounded deadline) remain strict.
+            _hb_ext_s = min(12.0, max(0.0, float(c_cfg.two_mob_burst_extend_s)))
+            _hb_max_hp = int(state.get('max_health') or 0)
+            _hb_hp = int(state.get('health') or 0)
+            _hb_min_hp_pct = max(60, int(c_cfg.second_mob_engage_min_hp_pct))
+            _hb_mp = int(state.get('power') or 0)
+            _hb_min_mp = max(min_cast_mp, int(c_cfg.second_mob_engage_min_mana))
+            _hb_t_hp = int(state.get('target_health') or 0)
+            _hb_t_max = int(state.get('target_max_health') or 0)
+            _hb_xp_gained = _xp_gained_now(state)
+            _hb_recent_hit = bool(ctx.observed_hit > 0 and (clock() - ctx.hit_at) < 8.0)
+            _hb_retries = int(ctx.skill_counts.get('cast_spell_failed_retries', 0) or 0)
+            _hb_target_half = bool(_hb_t_max > 0 and 0 < _hb_t_hp * 100 <= 55 * _hb_t_max)
+            if (_hb_ext_s > 0.0
+                    and _hb_max_hp > 0
+                    and _hb_hp * 100 >= _hb_min_hp_pct * _hb_max_hp
+                    and _hb_mp >= _hb_min_mp
+                    and (_hb_xp_gained or _hb_recent_hit)
+                    and (_hb_xp_gained or _hb_retries > 0 or _hb_target_half)):
+                healthy_budget_extended = True
+                ctx.deadline = clock() + _hb_ext_s
+                ctx.skill_counts['healthy_budget_extensions'] = (
+                    ctx.skill_counts.get('healthy_budget_extensions', 0) + 1
+                )
         boundary = low_hp_boundary or clock() > ctx.deadline
         if boundary:
             if three_add_kill_one_active and low_hp_boundary:
