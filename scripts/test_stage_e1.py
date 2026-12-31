@@ -588,8 +588,10 @@ class TestStageE1PatrolStallWorldPos(unittest.TestCase):
         self.assertEqual(prof['validation']['exclusion_hits'], 0)
         self.assertLessEqual(prof['validation']['max_slope_deg'], MAX_SLOPE)
         self.assertEqual(len(prof['points']), 23)
-        self.assertEqual(prof['escape_paths'], ())
-        self.assertIsNone(prof['escape'])
+        # Phase 4B-1 (P0-5): wpl-54-56-new2 now carries a VMAP-audited near-loop escape path & safe anchor.
+        self.assertGreaterEqual(len(prof['escape_paths']), 1)
+        self.assertGreaterEqual(len(prof['escape_paths'][0]['waypoints_world']), 2)
+        self.assertIsNotNone(prof['escape'])
         self.assertFalse(prof['point_retreat'])
         self.assertFalse(prof['prefer_explicit_escape_anchor'])
         ex_ids = {e['id'] for e in prof['exclusions']}

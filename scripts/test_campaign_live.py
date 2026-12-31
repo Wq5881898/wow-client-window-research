@@ -18,22 +18,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wowclient import cli
 from wowclient.campaign_live import (
     LiveCampaignConfig,
+    _load_overland_waypoints_norm,
     build_live_grind_fn,
     build_live_town_handlers,
     build_live_transit_handlers,
     campaign_exit_code,
+    classify_world_route_zones,
+    load_overland_waypoints_world,
     run_live_campaign,
 )
 from wowclient.char_progress import CharacterProgressStore
 from wowclient.constants import (
+    HASH_ZONE_DUN_MOROGH,
     HASH_ZONE_DUSKWOOD,
     HASH_ZONE_DUSTWALLOW,
     HASH_ZONE_ELWYNN_FOREST,
+    HASH_ZONE_IRONFORGE,
+    HASH_ZONE_LOCH_MODAN,
     HASH_ZONE_STORMWIND,
     HASH_ZONE_STRANGLETHORN,
     HASH_ZONE_TANARIS,
     HASH_ZONE_WESTERN_PLAGUELANDS,
     HASH_ZONE_WESTFALL,
+    HASH_ZONE_WETLANDS,
     HASH_ZONE_WINTERSPRING,
 )
 from wowclient.receipts import ActionReceipt, SubcheckReceipt, TerminalState
@@ -886,6 +893,202 @@ class TestCampaignCliArgparseAndAutoCompat(unittest.TestCase):
         self.assertTrue(emitted[-1]['deprecated'])
         self.assertIn('campaign-run', emitted[-1]['deprecation_notice'])
         self.assertEqual(emitted[-1]['result'], 'time_budget_complete')
+
+
+class TestOverlandRouteLoaderAndMultiZoneExec(unittest.TestCase):
+    def test_load_overland_supports_all_repo_schemas(self):
+        # 1. route-plan/v2 (data.routes[].waypoints[].xyz): ironforge -> menethil
+        if_pts = load_overland_waypoints_world('ironforge_tram_to_menethil_v1.json')
+        self.assertGreater(len(if_pts), 100)
+        self.assertAlmostEqual(if_pts[0][0], -4838.95, places=1)
+        self.assertAlmostEqual(if_pts[-1][0], -3769.32, places=1)
+        if_norm = _load_overland_waypoints_norm(
+            'ironforge_tram_to_menethil_v1.json',
+            zone_hash=HASH_ZONE_IRONFORGE,
+        )
+        self.assertEqual(len(if_norm), len(if_pts))
+
+        # 2. multi-subroute route-plan/v2: stv_darkshire_rebel_nesingwary_v1.json
+        ds_rc = load_overland_waypoints_world(
+            'stv_darkshire_rebel_nesingwary_v1.json',
+            from_node='darkshire',
+            to_node='rebel_camp',
+        )
+        rc_nes = load_overland_waypoints_world(
+            'stv_darkshire_rebel_nesingwary_v1.json',
+            from_node='rebel_camp',
+            to_node='nesingwary',
+        )
+        self.assertGreater(len(ds_rc), 50)
+        self.assertGreater(len(rc_nes), 20)
+        self.assertAlmostEqual(ds_rc[0][0], -10517.68, places=1)
+        self.assertAlmostEqual(ds_rc[-1][0], -11322.4, places=1)
+        self.assertAlmostEqual(rc_nes[0][0], -11322.4, places=1)
+        self.assertAlmostEqual(rc_nes[-1][0], -11609.3, places=1)
+
+        # 3. nested corridor schema: elwynn_goldshire_to_ironforge_v1.json
+        gs_sw = load_overland_waypoints_world(
+            'elwynn_goldshire_to_ironforge_v1.json',
+            from_node='goldshire',
+            to_node='stormwind',
+        )
+        self.assertGreater(len(gs_sw), 100)
+        self.assertAlmostEqual(gs_sw[0][0], -9462.7, places=1)
+
+        # 4. synthetic waypoints_annotated, patrol_route (list & dict), and top-level routes[].waypoints[].xyz
+        with tempfile.TemporaryDirectory() as td:
+            p_ann = Path(td) / 'annotated.json'
+            p_ann.write_text(json.dumps({
+                'zone_hash': HASH_ZONE_TANARIS,
+                'waypoints_annotated': [
+                    {'idx': 0, 'world_xyz': [-7230.0, -3740.0, 8.5]},
+                    {'idx': 1, 'world_xyz': [-7310.0, -3765.0, 11.2]},
+                ],
+            }), encoding='utf-8')
+            ann_pts = load_overland_waypoints_world(str(p_ann))
+            self.assertEqual(len(ann_pts), 2)
+            self.assertEqual(ann_pts[0], (-7230.0, -3740.0, 8.5))
+
+            p_patrol = Path(td) / 'patrol.json'
+            p_patrol.write_text(json.dumps({
+                'patrol_route': {
+                    'waypoints': [
+                        {'xyz': [-9460.0, 90.0, 58.0]},
+                        {'xyz': [-9500.0, 70.0, 57.0]},
+                    ],
+                },
+            }), encoding='utf-8')
+            pat_pts = load_overland_waypoints_world(str(p_patrol))
+            self.assertEqual(len(pat_pts), 2)
+            self.assertEqual(pat_pts[-1], (-9500.0, 70.0, 57.0))
+
+            p_v2_top = Path(td) / 'v2_top.json'
+            p_v2_top.write_text(json.dumps({
+                'schema': 'route-plan/v2',
+                'routes': [
+                    {
+                        'type': 'travel',
+                        'waypoints': [
+                            {'xyz': [-10517.0, -1268.0, 40.0]},
+                            {'xyz': [-10600.0, -1180.0, 28.0]},
+                        ],
+                    },
+                ],
+            }), encoding='utf-8')
+            v2_pts = load_overland_waypoints_world(str(p_v2_top))
+            self.assertEqual(len(v2_pts), 2)
+            self.assertEqual(v2_pts[0], (-10517.0, -1268.0, 40.0))
+
+    def test_exec_overland_multi_zone_transitions_cleanly_across_zone_hashes(self):
+        # Ironforge -> Menethil spans Ironforge -> Dun Morogh -> Loch Modan -> Wetlands.
+        world_pts = load_overland_waypoints_world('ironforge_tram_to_menethil_v1.json')
+        per_pt, unique_zones = classify_world_route_zones(
+            world_pts,
+            map_id=0,
+            initial_zone_hash=HASH_ZONE_IRONFORGE,
+        )
+        self.assertGreaterEqual(len(unique_zones), 3)
+        self.assertEqual(unique_zones[0], HASH_ZONE_IRONFORGE)
+        self.assertIn(HASH_ZONE_WETLANDS, unique_zones)
+
+        rt = _FakeRuntime({
+            'zone_hash': HASH_ZONE_IRONFORGE,
+            'pos_x': 0.50,
+            'pos_y': 0.50,
+            'world_xyz': list(world_pts[0]),
+            'dead': False,
+            'combat': False,
+        })
+        handlers = build_live_transit_handlers(rt)
+        leg = TransitLeg(
+            kind='overland',
+            from_node='ironforge',
+            to_node='menethil',
+            map_id=0,
+            route_ref='ironforge_tram_to_menethil_v1.json',
+            forward_escape=True,
+        )
+
+        # Simulate mid-chunk zone transitions at each unique zone boundary.
+        zone_seq = list(unique_zones)
+        calls: list[dict] = []
+
+        def _fake_walk(runtime, waypoints, **kwargs):
+            # Ensure real walk_route_guarded kwargs only (no TypeError keys).
+            self.assertNotIn('escape_heading_fn', kwargs)
+            self.assertNotIn('escape_bounds_fn', kwargs)
+            self.assertNotIn('transit_forward_escape', kwargs)
+            cur_zh = runtime.state['zone_hash']
+            calls.append({'zone_hash': cur_zh, 'wp_count': len(waypoints), 'has_stop_if': kwargs.get('stop_if') is not None})
+            idx = zone_seq.index(cur_zh) if cur_zh in zone_seq else len(zone_seq) - 1
+            if idx + 1 < len(zone_seq) and kwargs.get('stop_if') is not None:
+                next_zh = zone_seq[idx + 1]
+                # Find first world point in next_zh and simulate crossing border!
+                first_next = next(pt for pt, z in zip(world_pts, per_pt) if z == next_zh)
+                runtime.state['zone_hash'] = next_zh
+                runtime.state['world_xyz'] = list(first_next)
+                self.assertTrue(kwargs['stop_if'](runtime.state))
+                return {'result': 'stop_condition', 'final': dict(runtime.state)}
+            runtime.state['world_xyz'] = list(world_pts[-1])
+            return {'result': 'arrived', 'final': dict(runtime.state)}
+
+        with mock.patch('wowclient.campaign_live.walk_route_guarded', side_effect=_fake_walk):
+            out = handlers['overland'](leg)
+
+        self.assertTrue(out['ok'], out)
+        self.assertTrue(out.get('multi_zone'))
+        self.assertEqual(out['reason'], 'arrived')
+        self.assertEqual([c['zone_hash'] for c in calls], zone_seq)
+
+    def test_exec_overland_reverse_gadgetzan_to_dustwallow_uses_reversed_world_route(self):
+        rev_pts = load_overland_waypoints_world(
+            'theramore_to_gadgetzan_via_dustwallow_v1.json',
+            from_node='gadgetzan',
+            to_node='dustwallow',
+            reverse_hint=True,
+        )
+        self.assertGreater(len(rev_pts), 100)
+        # Reversed starts at Gadgetzan (~-7226) and ends near Dustwallow/Theramore (~-3644).
+        self.assertAlmostEqual(rev_pts[0][0], -7226.48, places=1)
+        self.assertAlmostEqual(rev_pts[-1][0], -3643.99, places=1)
+
+        rt = _FakeRuntime({
+            'zone_hash': HASH_ZONE_TANARIS,
+            'pos_x': 0.51,
+            'pos_y': 0.29,
+            'world_xyz': list(rev_pts[0]),
+            'dead': False,
+            'combat': False,
+        })
+        handlers = build_live_transit_handlers(rt)
+        leg = TransitLeg(
+            kind='overland',
+            from_node='gadgetzan',
+            to_node='dustwallow',
+            map_id=1,
+            route_ref='theramore_to_gadgetzan_via_dustwallow_v1.json',
+            forward_escape=True,
+        )
+
+        walk_calls = []
+
+        def _fake_walk(runtime, waypoints, **kwargs):
+            walk_calls.append((runtime.state['zone_hash'], len(waypoints)))
+            # Jump straight to destination Dustwallow on final chunk.
+            runtime.state['zone_hash'] = HASH_ZONE_DUSTWALLOW
+            runtime.state['world_xyz'] = list(rev_pts[-1])
+            if kwargs.get('stop_if') is not None and kwargs['stop_if'](runtime.state):
+                return {'result': 'stop_condition', 'final': dict(runtime.state)}
+            return {'result': 'arrived', 'final': dict(runtime.state)}
+
+        with mock.patch('wowclient.campaign_live.walk_route_guarded', side_effect=_fake_walk):
+            out = handlers['overland'](leg)
+
+        self.assertTrue(out['ok'], out)
+        self.assertTrue(out.get('multi_zone'))
+        self.assertGreaterEqual(len(walk_calls), 2)
+        self.assertEqual(walk_calls[0][0], HASH_ZONE_TANARIS)
+        self.assertEqual(walk_calls[-1][0], HASH_ZONE_DUSTWALLOW)
 
 
 if __name__ == '__main__':

@@ -52,6 +52,8 @@ from .constants import (
     VK_B,
     VK_ESCAPE,
     VK_RETURN,
+    ZONE_MAP_ID,
+    ZONE_WORLD_MAP_BOUNDS,
     load_live_action_bar_config,
     world_to_zone_norm,
     zone_map_id,
@@ -539,23 +541,355 @@ def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
             _tap_runtime_key(rt, VK_B, wait_s=0.15)
 
 
-def _load_overland_waypoints_norm(
+_EXTRA_OVERLAND_ZONE_BOUNDS: dict[int, tuple[float, float, float, float]] = {
+    40915: (2622.9165, -7510.4165, 1612.4999, -5143.7500),  # The Barrens (map 1)
+    30955: (-433.3333, -4833.3330, -3966.6665, -6899.9995),  # Thousand Needles (map 1)
+}
+_EXTRA_OVERLAND_ZONE_MAP_ID: dict[int, int] = {
+    40915: 1,
+    30955: 1,
+}
+
+_NODE_FALLBACK_WORLD_XY: dict[str, tuple[float, float]] = {
+    'goldshire': (-9462.7, 94.0),
+    'elwynn_field': (-9650.8, -79.7),
+    'westfall_field': (-10435.0, 995.0),
+    'duskwood_field': (-10489.7, -958.9),
+    'nesingwary': (-11609.3, -53.0),
+    'wetlands_field': (-2805.0, -2035.0),
+    'wpl_field': (1832.1, -2004.7),
+    'dustwallow': (-3549.5, -2978.3),
+    'tanaris_field': (-7310.0, -3765.0),
+    'winterspring_field': (7485.8, -4976.5),
+}
+
+
+def _overland_zone_bounds(zone_hash: int | None) -> tuple[float, float, float, float] | None:
+    if zone_hash is None:
+        return None
+    zh = int(zone_hash)
+    if zh in ZONE_WORLD_MAP_BOUNDS:
+        return ZONE_WORLD_MAP_BOUNDS[zh]
+    return _EXTRA_OVERLAND_ZONE_BOUNDS.get(zh)
+
+
+def _overland_world_to_norm(wx: float, wy: float, zone_hash: int) -> tuple[float, float]:
+    zh = int(zone_hash)
+    if zh in ZONE_WORLD_MAP_BOUNDS:
+        nx, ny = world_to_zone_norm(wx, wy, zh)
+        return (float(nx), float(ny))
+    left, right, top, bottom = _EXTRA_OVERLAND_ZONE_BOUNDS[zh]
+    return (
+        float((float(wy) - left) / (right - left)),
+        float((float(wx) - top) / (bottom - top)),
+    )
+
+
+def _overland_norm_to_world(pos_x: float, pos_y: float, zone_hash: int) -> tuple[float, float]:
+    zh = int(zone_hash)
+    if zh in ZONE_WORLD_MAP_BOUNDS:
+        wx, wy = zone_norm_to_world(pos_x, pos_y, zh)
+        return (float(wx), float(wy))
+    left, right, top, bottom = _EXTRA_OVERLAND_ZONE_BOUNDS[zh]
+    return (
+        float(top + float(pos_y) * (bottom - top)),
+        float(left + float(pos_x) * (right - left)),
+    )
+
+
+def _overland_xy_ratio(zone_hash: int | None) -> float | None:
+    if zone_hash is None:
+        return None
+    zh = int(zone_hash)
+    if zh in ZONE_WORLD_MAP_BOUNDS:
+        return float(zone_xy_ratio(zh))
+    bounds = _EXTRA_OVERLAND_ZONE_BOUNDS.get(zh)
+    if bounds is None:
+        return None
+    left, right, top, bottom = bounds
+    return float(abs(top - bottom) / max(1.0, abs(left - right)))
+
+
+def _node_anchor_world_xy(node_key: str | None) -> tuple[float, float] | None:
+    if not node_key:
+        return None
+    norm = str(node_key).strip().lower()
+    if norm in _NODE_FALLBACK_WORLD_XY:
+        return _NODE_FALLBACK_WORLD_XY[norm]
+    spec = TRANSIT_NODES.get(norm)
+    fm_key = spec.flight_master_key if spec is not None else norm
+    if fm_key:
+        from .town import FLIGHT_MASTER_PROFILES
+
+        fm = FLIGHT_MASTER_PROFILES.get(fm_key)
+        if fm is not None and fm.world_xyz and len(fm.world_xyz) >= 2:
+            return (float(fm.world_xyz[0]), float(fm.world_xyz[1]))
+    return None
+
+
+def _extract_xyz_point(item: Any) -> tuple[float, float, float] | None:
+    if isinstance(item, (list, tuple)) and len(item) >= 2:
+        try:
+            wx = float(item[0])
+            wy = float(item[1])
+            wz = float(item[2]) if len(item) >= 3 and item[2] is not None else 0.0
+            return (wx, wy, wz)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(item, Mapping):
+        for key in ('xyz', 'world_xyz', 'world', 'pos'):
+            val = item.get(key)
+            if isinstance(val, (list, tuple)) and len(val) >= 2:
+                return _extract_xyz_point(val)
+        if 'x' in item and 'y' in item:
+            try:
+                return (float(item['x']), float(item['y']), float(item.get('z', 0.0) or 0.0))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _append_world_points(dst: list[tuple[float, float, float]], items: Any) -> None:
+    if not isinstance(items, (list, tuple)):
+        return
+    for item in items:
+        pt = _extract_xyz_point(item)
+        if pt is None:
+            continue
+        if dst and math.hypot(pt[0] - dst[-1][0], pt[1] - dst[-1][1]) < 1e-3 and abs(pt[2] - dst[-1][2]) < 1e-3:
+            continue
+        dst.append(pt)
+
+
+def _extract_route_plan_v2_routes(raw: Mapping[str, Any]) -> list[dict[str, Any]]:
+    candidates: Any = None
+    data_blk = raw.get('data')
+    if isinstance(data_blk, Mapping) and isinstance(data_blk.get('routes'), list):
+        candidates = data_blk.get('routes')
+    elif isinstance(raw.get('routes'), list):
+        candidates = raw.get('routes')
+    if not isinstance(candidates, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in candidates:
+        if not isinstance(entry, Mapping):
+            continue
+        pts: list[tuple[float, float, float]] = []
+        for field in ('waypoints', 'waypoints_world', 'waypoints_annotated'):
+            if isinstance(entry.get(field), list) and entry[field]:
+                _append_world_points(pts, entry[field])
+                if pts:
+                    break
+        if pts:
+            out.append({
+                'name': str(entry.get('name') or ''),
+                'type': str(entry.get('type') or '').strip().lower(),
+                'pts': pts,
+            })
+    return out
+
+
+def _select_v2_subroutes(
+    routes: list[dict[str, Any]],
+    *,
+    from_node: str | None = None,
+    to_node: str | None = None,
+) -> list[tuple[float, float, float]]:
+    if not routes:
+        return []
+    travel_only = [r for r in routes if r.get('type') == 'travel']
+    pool = travel_only if travel_only else routes
+
+    def _concat(sub: list[dict[str, Any]]) -> list[tuple[float, float, float]]:
+        merged: list[tuple[float, float, float]] = []
+        for r in sub:
+            _append_world_points(merged, r['pts'])
+        return merged
+
+    if len(pool) > 1 and from_node and to_node:
+        from_xy = _node_anchor_world_xy(from_node)
+        to_xy = _node_anchor_world_xy(to_node)
+        if from_xy is not None and to_xy is not None:
+            best_score: float | None = None
+            best_pts: list[tuple[float, float, float]] | None = None
+            for i in range(len(pool)):
+                for j in range(i, len(pool)):
+                    cand = _concat(pool[i : j + 1])
+                    if not cand:
+                        continue
+                    s_pt, e_pt = cand[0], cand[-1]
+                    fwd = math.hypot(s_pt[0] - from_xy[0], s_pt[1] - from_xy[1]) + math.hypot(e_pt[0] - to_xy[0], e_pt[1] - to_xy[1])
+                    rev = math.hypot(e_pt[0] - from_xy[0], e_pt[1] - from_xy[1]) + math.hypot(s_pt[0] - to_xy[0], s_pt[1] - to_xy[1])
+                    score = min(fwd, rev)
+                    if best_score is None or score < best_score - 1.0:
+                        best_score = score
+                        best_pts = cand
+            if best_pts is not None:
+                return best_pts
+
+    return _concat(pool)
+
+
+def load_overland_waypoints_world(
     route_ref: str,
     *,
-    zone_hash: int | None,
-    cur_pos: tuple[float, float] | None = None,
+    from_node: str | None = None,
+    to_node: str | None = None,
     reverse_hint: bool = False,
-) -> tuple[tuple[float, float], ...]:
-    """Load SSOT route waypoints from `scripts/wowclient/routes/<route_ref>`."""
+) -> tuple[tuple[float, float, float], ...]:
+    """Load world-XYZ waypoint sequence from any SSOT repo route schema.
+
+    Supports:
+      - `waypoints_world`
+      - `waypoints_annotated` (`world_xyz` / `xyz`)
+      - `patrol_route` (list or dict with `waypoints` / `waypoints_world` / `waypoints_annotated`)
+      - `route-plan/v2` (`data.routes[].waypoints[].xyz` and top-level `routes[].waypoints[].xyz`)
+      - nested corridor payloads (`goldshire_to_sw_tram_portal_world`, `if_tram_exit_to_if_gates_world`)
+    """
     route_path = Path(route_ref)
     if not route_path.is_absolute():
         route_path = _ROUTES_DIR / route_ref
     if not route_path.is_file():
         return ()
     raw = json.loads(route_path.read_text(encoding='utf-8'))
+    if not isinstance(raw, Mapping):
+        return ()
+
+    world_pts: list[tuple[float, float, float]] = []
+
+    if isinstance(raw.get('waypoints_world'), list) and raw['waypoints_world']:
+        _append_world_points(world_pts, raw['waypoints_world'])
+    elif isinstance(raw.get('waypoints_annotated'), list) and raw['waypoints_annotated']:
+        _append_world_points(world_pts, raw['waypoints_annotated'])
+    elif raw.get('patrol_route') is not None:
+        pr = raw['patrol_route']
+        if isinstance(pr, list):
+            _append_world_points(world_pts, pr)
+        elif isinstance(pr, Mapping):
+            for field in ('waypoints_world', 'waypoints_annotated', 'waypoints'):
+                if isinstance(pr.get(field), list) and pr[field]:
+                    _append_world_points(world_pts, pr[field])
+                    if world_pts:
+                        break
+    else:
+        v2_routes = _extract_route_plan_v2_routes(raw)
+        if v2_routes:
+            world_pts = _select_v2_subroutes(v2_routes, from_node=from_node, to_node=to_node)
+        else:
+            # Nested corridor schemas such as `elwynn_goldshire_to_ironforge_v1.json`.
+            node_pair = {str(from_node or '').strip().lower(), str(to_node or '').strip().lower()}
+            if 'ironforge' in node_pair and not ({'goldshire', 'stormwind'} & node_pair):
+                if_blk = raw.get('if_tram_exit_to_if_gates_world')
+                if isinstance(if_blk, Mapping):
+                    _append_world_points(world_pts, if_blk.get('waypoints_world'))
+            if not world_pts:
+                sw_blk = raw.get('goldshire_to_sw_tram_portal_world')
+                if isinstance(sw_blk, Mapping):
+                    _append_world_points(world_pts, sw_blk.get('waypoints_world'))
+
+    if not world_pts:
+        return ()
+
+    if reverse_hint:
+        world_pts.reverse()
+    elif from_node and to_node and len(world_pts) >= 2:
+        from_xy = _node_anchor_world_xy(from_node)
+        to_xy = _node_anchor_world_xy(to_node)
+        if from_xy is not None and to_xy is not None:
+            fwd = (
+                math.hypot(world_pts[0][0] - from_xy[0], world_pts[0][1] - from_xy[1])
+                + math.hypot(world_pts[-1][0] - to_xy[0], world_pts[-1][1] - to_xy[1])
+            )
+            rev = (
+                math.hypot(world_pts[-1][0] - from_xy[0], world_pts[-1][1] - from_xy[1])
+                + math.hypot(world_pts[0][0] - to_xy[0], world_pts[0][1] - to_xy[1])
+            )
+            if rev + 1.0 < fwd:
+                world_pts.reverse()
+
+    return tuple(world_pts)
+
+
+def _point_inside_zone_bounds(wx: float, wy: float, zone_hash: int, *, margin: float = 0.0) -> bool:
+    bounds = _overland_zone_bounds(zone_hash)
+    if bounds is None:
+        return False
+    nx, ny = _overland_world_to_norm(wx, wy, zone_hash)
+    return (-margin <= nx <= 1.0 + margin) and (-margin <= ny <= 1.0 + margin)
+
+
+def _infer_zone_hash_for_world_xy(
+    wx: float,
+    wy: float,
+    *,
+    map_id: int | None = None,
+    prefer_zone_hash: int | None = None,
+) -> int | None:
+    if prefer_zone_hash is not None and _point_inside_zone_bounds(wx, wy, int(prefer_zone_hash)):
+        return int(prefer_zone_hash)
+
+    all_bounds: dict[int, tuple[float, float, float, float]] = dict(ZONE_WORLD_MAP_BOUNDS)
+    all_bounds.update(_EXTRA_OVERLAND_ZONE_BOUNDS)
+    all_maps: dict[int, int] = dict(ZONE_MAP_ID)
+    all_maps.update(_EXTRA_OVERLAND_ZONE_MAP_ID)
+
+    best_zh: int | None = None
+    best_area: float | None = None
+    for zh, (left, right, top, bottom) in all_bounds.items():
+        if map_id is not None and all_maps.get(zh) != int(map_id):
+            continue
+        nx = (float(wy) - left) / (right - left)
+        ny = (float(wx) - top) / (bottom - top)
+        if 0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0:
+            area = abs(right - left) * abs(bottom - top)
+            if best_area is None or area < best_area:
+                best_area = area
+                best_zh = int(zh)
+    return best_zh
+
+
+def classify_world_route_zones(
+    world_pts: tuple[tuple[float, float, float], ...] | list[tuple[float, float, float]],
+    *,
+    map_id: int | None = None,
+    initial_zone_hash: int | None = None,
+) -> tuple[list[int | None], tuple[int, ...]]:
+    """Classify each world-XYZ point to a `zone_hash` and return `(per_point_zones, unique_zones_in_order)`."""
+    per_pt: list[int | None] = []
+    ordered_unique: list[int] = []
+    cur_zh = int(initial_zone_hash) if initial_zone_hash is not None else None
+    for pt in world_pts:
+        zh = _infer_zone_hash_for_world_xy(pt[0], pt[1], map_id=map_id, prefer_zone_hash=cur_zh)
+        per_pt.append(zh)
+        if zh is not None:
+            cur_zh = zh
+            if zh not in ordered_unique:
+                ordered_unique.append(zh)
+    return per_pt, tuple(ordered_unique)
+
+
+def _load_overland_waypoints_norm(
+    route_ref: str,
+    *,
+    zone_hash: int | None,
+    cur_pos: tuple[float, float] | None = None,
+    reverse_hint: bool = False,
+    from_node: str | None = None,
+    to_node: str | None = None,
+) -> tuple[tuple[float, float], ...]:
+    """Load SSOT route waypoints as normalized `(pos_x, pos_y)` for a single `zone_hash`."""
+    route_path = Path(route_ref)
+    if not route_path.is_absolute():
+        route_path = _ROUTES_DIR / route_ref
+    if not route_path.is_file():
+        return ()
+    raw = json.loads(route_path.read_text(encoding='utf-8'))
+    if not isinstance(raw, Mapping):
+        return ()
     eff_zh = zone_hash if zone_hash is not None else raw.get('zone_hash')
 
     norm_pts: list[tuple[float, float]] = []
+    oriented_from_world = False
     if isinstance(raw.get('waypoints_norm'), list) and raw['waypoints_norm']:
         for pt in raw['waypoints_norm']:
             if isinstance(pt, (list, tuple)) and len(pt) >= 2:
@@ -564,17 +898,24 @@ def _load_overland_waypoints_norm(
         for pt in raw['points']:
             if isinstance(pt, (list, tuple)) and len(pt) >= 2:
                 norm_pts.append((float(pt[0]), float(pt[1])))
-    elif isinstance(raw.get('waypoints_world'), list) and raw['waypoints_world'] and eff_zh is not None:
-        for pt in raw['waypoints_world']:
-            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                nx, ny = world_to_zone_norm(float(pt[0]), float(pt[1]), int(eff_zh))
+    else:
+        world_pts = load_overland_waypoints_world(
+            route_ref,
+            from_node=from_node,
+            to_node=to_node,
+            reverse_hint=reverse_hint,
+        )
+        oriented_from_world = bool(reverse_hint or (from_node and to_node))
+        if world_pts and eff_zh is not None and _overland_zone_bounds(int(eff_zh)) is not None:
+            for pt in world_pts:
+                nx, ny = _overland_world_to_norm(pt[0], pt[1], int(eff_zh))
                 norm_pts.append((float(nx), float(ny)))
 
     if not norm_pts:
         return ()
-    if reverse_hint:
+    if reverse_hint and not oriented_from_world:
         norm_pts.reverse()
-    elif cur_pos is not None and len(norm_pts) >= 2:
+    elif not oriented_from_world and cur_pos is not None and len(norm_pts) >= 2:
         d_start = math.hypot(cur_pos[0] - norm_pts[0][0], cur_pos[1] - norm_pts[0][1])
         d_end = math.hypot(cur_pos[0] - norm_pts[-1][0], cur_pos[1] - norm_pts[-1][1])
         if d_end < d_start:
@@ -704,35 +1045,295 @@ def build_live_transit_handlers(
             return {'ok': False, 'reason': f'missing_overland_route_ref:{leg.from_node}->{leg.to_node}'}
 
         snap = read_live_snapshot(rt) or {}
+        if snap.get('dead'):
+            return {'ok': False, 'reason': 'player_dead', 'dead': True}
+
         dest_node = TRANSIT_NODES.get(leg.to_node)
         src_node = TRANSIT_NODES.get(leg.from_node)
         zh = snap.get('zone_hash') or (src_node.zone_hash if src_node else None) or (dest_node.zone_hash if dest_node else None)
         cur_pos = xy(snap) if ('pos_x' in snap and 'pos_y' in snap) else None
-        waypoints = _load_overland_waypoints_norm(leg.route_ref, zone_hash=zh, cur_pos=cur_pos)
-        if not waypoints:
-            return {'ok': False, 'reason': f'overland_route_empty:{leg.route_ref}'}
-
-        heading_fn, bounds_fn = _escape_context_for_snapshot(snap)
-        rec = walk_route_guarded(
-            rt,
-            waypoints,
-            action_bar=bar,
-            escape_heading_fn=heading_fn,
-            escape_bounds_fn=bounds_fn,
-            transit_forward_escape=bool(leg.forward_escape),
-            nova_tracker=(ctx.nova_tracker if ctx is not None else None),
-            blink_tracker=(ctx.blink_tracker if ctx is not None else None),
-            cleared_trail=(ctx.cleared_trail if ctx is not None else None),
+        route_map_id = (
+            int(leg.map_id)
+            if leg.map_id is not None
+            else (int(src_node.map_id) if src_node is not None else (int(dest_node.map_id) if dest_node is not None else None))
         )
-        res_str = str(rec.get('result') or '')
-        ok = res_str in ('arrived', 'completed', 'ok')
-        post = rec.get('final') if isinstance(rec, dict) else None
-        dead = bool(post.get('dead')) if isinstance(post, Mapping) else False
+        reverse_hint = (
+            leg.route_ref == 'theramore_to_gadgetzan_via_dustwallow_v1.json'
+            and leg.from_node == 'gadgetzan'
+            and leg.to_node == 'dustwallow'
+        )
+        allow_water = bool(
+            'river' in str(leg.route_ref).lower()
+            or 'swim' in str(leg.notes or '').lower()
+            or {leg.from_node, leg.to_node} == {'rebel_camp', 'nesingwary'}
+        )
+
+        world_pts = load_overland_waypoints_world(
+            leg.route_ref,
+            from_node=leg.from_node,
+            to_node=leg.to_node,
+            reverse_hint=reverse_hint,
+        )
+
+        if not world_pts:
+            # Pure normalized-only route fallback (no world_xyz data in JSON).
+            waypoints = _load_overland_waypoints_norm(
+                leg.route_ref,
+                zone_hash=zh,
+                cur_pos=cur_pos,
+                reverse_hint=reverse_hint,
+                from_node=leg.from_node,
+                to_node=leg.to_node,
+            )
+            if not waypoints:
+                return {'ok': False, 'reason': f'overland_route_empty:{leg.route_ref}'}
+            heading_fn, bounds_fn = _escape_context_for_snapshot(snap)
+            rec = walk_route_guarded(
+                rt,
+                waypoints,
+                action_bar=bar,
+                exit_heading_fn=heading_fn,
+                in_bounds=bounds_fn,
+                allow_water_transit=allow_water,
+                xy_ratio=_overland_xy_ratio(zh),
+            )
+            res_str = str(rec.get('result') or '')
+            ok = res_str in ('arrived', 'completed', 'ok')
+            post = rec.get('final') if isinstance(rec, dict) else None
+            dead = bool(post.get('dead')) if isinstance(post, Mapping) else False
+            return {
+                'ok': ok and not dead,
+                'reason': 'player_dead' if dead else (res_str or ('ok' if ok else 'overland_failed')),
+                'dead': dead,
+                'raw': rec,
+            }
+
+        per_pt_zones, unique_zones = classify_world_route_zones(
+            world_pts,
+            map_id=route_map_id,
+            initial_zone_hash=zh,
+        )
+        all_in_current_zone = (
+            zh is not None
+            and _overland_zone_bounds(zh) is not None
+            and all(_point_inside_zone_bounds(pt[0], pt[1], int(zh), margin=0.02) for pt in world_pts)
+        )
+        is_multi_zone = (not all_in_current_zone) and (
+            len(unique_zones) > 1
+            or (src_node is not None and dest_node is not None and src_node.zone_hash != dest_node.zone_hash)
+        )
+
+        if not is_multi_zone:
+            eff_zh = zh
+            if eff_zh is None or _overland_zone_bounds(eff_zh) is None:
+                eff_zh = unique_zones[0] if unique_zones else None
+            if eff_zh is None or _overland_zone_bounds(eff_zh) is None:
+                return {'ok': False, 'reason': f'overland_unknown_zone_bounds:{eff_zh}'}
+            norm_pts = [_overland_world_to_norm(pt[0], pt[1], int(eff_zh)) for pt in world_pts]
+            if not reverse_hint and not (leg.from_node and leg.to_node) and cur_pos is not None and len(norm_pts) >= 2:
+                d_start = math.hypot(cur_pos[0] - norm_pts[0][0], cur_pos[1] - norm_pts[0][1])
+                d_end = math.hypot(cur_pos[0] - norm_pts[-1][0], cur_pos[1] - norm_pts[-1][1])
+                if d_end < d_start:
+                    norm_pts.reverse()
+            heading_fn, bounds_fn = _escape_context_for_snapshot(snap)
+            rec = walk_route_guarded(
+                rt,
+                tuple(norm_pts),
+                action_bar=bar,
+                exit_heading_fn=heading_fn,
+                in_bounds=bounds_fn,
+                allow_water_transit=allow_water,
+                xy_ratio=_overland_xy_ratio(eff_zh),
+            )
+            res_str = str(rec.get('result') or '')
+            ok = res_str in ('arrived', 'completed', 'ok')
+            post = rec.get('final') if isinstance(rec, dict) else None
+            dead = bool(post.get('dead')) if isinstance(post, Mapping) else False
+            return {
+                'ok': ok and not dead,
+                'reason': 'player_dead' if dead else (res_str or ('ok' if ok else 'overland_failed')),
+                'dead': dead,
+                'multi_zone': False,
+                'raw': rec,
+            }
+
+        # Multi-zone world-XYZ chunked execution: re-projects remaining world waypoints
+        # whenever `zone_hash` transitions mid-route without crashing or distorting headings.
+        total_pts = len(world_pts)
+        wp_idx = 0
+        chunk_records: list[dict[str, Any]] = []
+        max_chunks = max(12, len(unique_zones) * 6 + 4)
+
+        def _cur_world_xy(st: Mapping[str, Any], cur_zh_val: int | None) -> tuple[float, float] | None:
+            wxyz = st.get('world_xyz')
+            if isinstance(wxyz, (list, tuple)) and len(wxyz) >= 2:
+                return (float(wxyz[0]), float(wxyz[1]))
+            if (
+                cur_zh_val is not None
+                and _overland_zone_bounds(cur_zh_val) is not None
+                and 'pos_x' in st
+                and 'pos_y' in st
+            ):
+                return _overland_norm_to_world(float(st['pos_x']), float(st['pos_y']), int(cur_zh_val))
+            return None
+
+        for _chunk_i in range(max_chunks):
+            if wp_idx >= total_pts:
+                return {
+                    'ok': True,
+                    'reason': 'arrived',
+                    'dead': False,
+                    'multi_zone': True,
+                    'zones_traversed': [c['zone_hash'] for c in chunk_records],
+                    'chunks': chunk_records,
+                }
+
+            cur_snap = read_live_snapshot(rt) or {}
+            if cur_snap.get('dead'):
+                return {
+                    'ok': False,
+                    'reason': 'player_dead',
+                    'dead': True,
+                    'multi_zone': True,
+                    'chunks': chunk_records,
+                }
+
+            cur_zh = cur_snap.get('zone_hash')
+            if cur_zh is None or _overland_zone_bounds(cur_zh) is None:
+                cur_zh = per_pt_zones[wp_idx]
+            if cur_zh is None or _overland_zone_bounds(cur_zh) is None:
+                return {
+                    'ok': False,
+                    'reason': f'overland_unknown_zone_bounds:{cur_snap.get("zone_hash")}',
+                    'dead': False,
+                    'multi_zone': True,
+                    'chunks': chunk_records,
+                }
+            cur_zh = int(cur_zh)
+
+            # Monotonically advance `wp_idx` to nearest forward waypoint in world yards.
+            cur_wxy = _cur_world_xy(cur_snap, cur_zh)
+            if cur_wxy is not None and wp_idx < total_pts - 1:
+                best_i = wp_idx
+                best_d = math.hypot(world_pts[wp_idx][0] - cur_wxy[0], world_pts[wp_idx][1] - cur_wxy[1])
+                for cand_i in range(wp_idx + 1, total_pts):
+                    d = math.hypot(world_pts[cand_i][0] - cur_wxy[0], world_pts[cand_i][1] - cur_wxy[1])
+                    if d < best_d:
+                        best_d = d
+                        best_i = cand_i
+                wp_idx = best_i
+
+            # Build contiguous chunk inside `cur_zh` plus up to 2 border-crossing handoff points.
+            chunk_end = wp_idx
+            while chunk_end < total_pts and _point_inside_zone_bounds(
+                world_pts[chunk_end][0],
+                world_pts[chunk_end][1],
+                cur_zh,
+                margin=0.02,
+            ):
+                chunk_end += 1
+            if chunk_end == wp_idx:
+                chunk_end = min(total_pts, wp_idx + 4)
+            elif chunk_end < total_pts:
+                chunk_end = min(total_pts, chunk_end + 2)
+
+            chunk_world = world_pts[wp_idx:chunk_end]
+            chunk_norm = tuple(
+                _overland_world_to_norm(pt[0], pt[1], cur_zh)
+                for pt in chunk_world
+            )
+            has_more_after_chunk = chunk_end < total_pts
+
+            def _stop_on_zone_change(st: Mapping[str, Any], _expected_zh: int = cur_zh) -> bool:
+                z = st.get('zone_hash')
+                return z is not None and int(z) != _expected_zh
+
+            heading_fn, bounds_fn = _escape_context_for_snapshot(cur_snap)
+            rec = walk_route_guarded(
+                rt,
+                chunk_norm,
+                action_bar=bar,
+                exit_heading_fn=heading_fn,
+                in_bounds=bounds_fn,
+                stop_if=(_stop_on_zone_change if has_more_after_chunk else None),
+                allow_water_transit=allow_water,
+                xy_ratio=_overland_xy_ratio(cur_zh),
+            )
+            res_str = str(rec.get('result') or '')
+            post = rec.get('final') if isinstance(rec, dict) and isinstance(rec.get('final'), Mapping) else (read_live_snapshot(rt) or {})
+            dead = bool(post.get('dead')) if isinstance(post, Mapping) else False
+            post_zh = post.get('zone_hash') if isinstance(post, Mapping) else None
+            chunk_records.append({
+                'zone_hash': cur_zh,
+                'wp_start': wp_idx,
+                'wp_end': chunk_end,
+                'result': res_str,
+                'post_zone_hash': post_zh,
+            })
+
+            if dead:
+                return {
+                    'ok': False,
+                    'reason': 'player_dead',
+                    'dead': True,
+                    'multi_zone': True,
+                    'chunks': chunk_records,
+                    'raw': rec,
+                }
+
+            if res_str == 'stop_condition' and post_zh is not None and int(post_zh) != cur_zh:
+                # Zone hash transitioned mid-chunk! Re-anchor monotonically into the new zone.
+                new_zh = int(post_zh)
+                new_wxy = _cur_world_xy(post, new_zh)
+                next_idx = wp_idx
+                if new_wxy is not None:
+                    best_i = wp_idx
+                    best_d = math.hypot(world_pts[wp_idx][0] - new_wxy[0], world_pts[wp_idx][1] - new_wxy[1])
+                    for cand_i in range(wp_idx + 1, total_pts):
+                        d = math.hypot(world_pts[cand_i][0] - new_wxy[0], world_pts[cand_i][1] - new_wxy[1])
+                        if d < best_d:
+                            best_d = d
+                            best_i = cand_i
+                    next_idx = best_i
+                if next_idx <= wp_idx:
+                    for cand_i in range(wp_idx + 1, total_pts):
+                        if per_pt_zones[cand_i] == new_zh:
+                            next_idx = cand_i
+                            break
+                    else:
+                        next_idx = min(total_pts, chunk_end)
+                wp_idx = next_idx
+                continue
+
+            if res_str in ('arrived', 'completed', 'ok'):
+                wp_idx = chunk_end
+                if wp_idx >= total_pts:
+                    return {
+                        'ok': True,
+                        'reason': 'arrived',
+                        'dead': False,
+                        'multi_zone': True,
+                        'zones_traversed': [c['zone_hash'] for c in chunk_records],
+                        'chunks': chunk_records,
+                        'raw': rec,
+                    }
+                continue
+
+            return {
+                'ok': False,
+                'reason': res_str or 'overland_failed',
+                'dead': False,
+                'multi_zone': True,
+                'chunks': chunk_records,
+                'raw': rec,
+            }
+
         return {
-            'ok': ok and not dead,
-            'reason': 'player_dead' if dead else (res_str or ('ok' if ok else 'overland_failed')),
-            'dead': dead,
-            'raw': rec,
+            'ok': False,
+            'reason': 'overland_multi_zone_chunk_limit',
+            'dead': False,
+            'multi_zone': True,
+            'chunks': chunk_records,
         }
 
     handlers: dict[str, Callable] = {

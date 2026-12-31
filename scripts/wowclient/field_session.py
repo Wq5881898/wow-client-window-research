@@ -945,7 +945,11 @@ def load_field_profile(name):
             entry_paths=extracted['entry_paths'],
             loop=extracted['loop'],
         )
-    table = 'tanaris_vmap_exclusions.json' if tanaris else 'nav3d_exclusions.json'
+    table = (
+        'tanaris_vmap_exclusions.json' if tanaris
+        else 'winterspring_vmap_exclusions.json' if ws
+        else 'nav3d_exclusions.json'
+    )
     if wpl:
         from audit_wpl_vmap import WPL_VMAP_BOX, nearby_obstacles
         vmap_box = tuple(profile.get('vmap_box') or WPL_VMAP_BOX)

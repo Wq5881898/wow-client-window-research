@@ -1,6 +1,6 @@
 {
   "schema": "wowclient-route/v1",
-  "status": "offline_draft_audited",
+  "status": "verified_offline",
   "route_id": "winterspring_fs_patrol58_draft_v1",
   "library_map": "winterspring",
   "library_source": "winterspring-north",
@@ -41,8 +41,8 @@
       20
     ],
     "raw_array_was_sequential": false,
-    "component_note": "Raw vertices [21, 22] were appended out-of-order in array and spliced between raw 1 and 2 via edges ([0,1,21,22,2..20]->0), eliminating +131.1yd backtrack jump. Ordered loop has 0 self-intersections, 23.9 deg raw max slope, 3 Detour micro-edges >24 deg (edges 0/19/22: 25.2/26.7/24.8 deg), and 10 VMAP hits across 3 clusters (edges 4, 9-10 rocks, 18-20 tree).",
-    "revision": "810b259512344d7d515595c3c34cef4f87ba50f70aa96d6af65791e0ff5d3c32"
+    "component_note": "Synced with :8817 rev 2540f5368d; nudged 9 vertices for 0 VMAP hits, <=21.6 deg Detour slope, dedicated Frostsaber Rock entry/escape/safe_escape_anchor.",
+    "revision": "2540f5368dffbba193fa1622551dcdb51b786f54c8866dc64cd056440c98dec2"
   },
   "map_id": 1,
   "zone": "Winterspring",
@@ -57,17 +57,17 @@
   "subzone": "Frostsaber Rock / NE Plains",
   "loop": true,
   "baked_waypoint_count": 23,
-  "perimeter_yd": 718.4,
-  "max_slope_deg": 23.9,
+  "perimeter_yd": 739.8,
+  "max_slope_deg": 19.3,
   "world_bbox": [
-    7372.929,
-    7609.595,
-    -4657.586,
+    7358.0,
+    7608.384,
+    -4662.0,
     -4431.5
   ],
   "z_range": [
     596.53,
-    622.9
+    620.678
   ],
   "nearby_mobs_acore_world": [
     "Chillwind Ravager (Lv57-59, x14)",
@@ -77,111 +77,40 @@
   "offline_audit": {
     "mmaps_available": true,
     "vmaps_available": true,
+    "vmap_exclusions_file": "winterspring_vmap_exclusions.json",
+    "vmap_exclusions_count": 1413,
     "raw_array_was_sequential": false,
     "raw_array_perimeter_yd": 849.5,
-    "ordered_perimeter_yd": 718.4,
+    "ordered_perimeter_yd": 739.8,
     "self_intersections": [],
-    "bidirectional_max_slope_deg": 23.9,
-    "detour_max_slope_deg": 26.7,
-    "detour_edges_over_24deg": [
-      [
-        0,
-        25.2
-      ],
-      [
-        19,
-        26.7
-      ],
-      [
-        22,
-        24.8
-      ]
-    ],
-    "vmap_hit_count": 10,
-    "vmap_hits": [
-      {
-        "edge": 4,
-        "id": "ws_vmap_234609",
-        "model": "Ironforgetree02.m2",
-        "radius_yd": 6.813
-      },
-      {
-        "edge": 9,
-        "id": "ws_vmap_234569",
-        "model": "Winterspringrock01.m2",
-        "radius_yd": 8.688
-      },
-      {
-        "edge": 9,
-        "id": "ws_vmap_234570",
-        "model": "Winterspringrock01.m2",
-        "radius_yd": 4.571
-      },
-      {
-        "edge": 9,
-        "id": "ws_vmap_234571",
-        "model": "Winterspringrock01.m2",
-        "radius_yd": 5.559
-      },
-      {
-        "edge": 9,
-        "id": "ws_vmap_234575",
-        "model": "Winterspringrock04.m2",
-        "radius_yd": 4.587
-      },
-      {
-        "edge": 10,
-        "id": "ws_vmap_234569",
-        "model": "Winterspringrock01.m2",
-        "radius_yd": 8.688
-      },
-      {
-        "edge": 10,
-        "id": "ws_vmap_234571",
-        "model": "Winterspringrock01.m2",
-        "radius_yd": 5.559
-      },
-      {
-        "edge": 18,
-        "id": "ws_vmap_234997",
-        "model": "Winterspringtree02.m2",
-        "radius_yd": 17.785
-      },
-      {
-        "edge": 19,
-        "id": "ws_vmap_234997",
-        "model": "Winterspringtree02.m2",
-        "radius_yd": 17.785
-      },
-      {
-        "edge": 20,
-        "id": "ws_vmap_234997",
-        "model": "Winterspringtree02.m2",
-        "radius_yd": 17.785
-      }
-    ],
+    "bidirectional_max_slope_deg": 19.3,
+    "detour_max_slope_deg": 21.6,
+    "detour_edges_over_24deg": [],
+    "vmap_hit_count": 0,
+    "vmap_hits": [],
+    "min_obstacle_clearance_yd": 0.67,
     "entry_path_audit": {
-      "name": "入场路线 1",
-      "n": 14,
-      "length_yd": 883.9,
-      "max_slope_deg": 11.8,
-      "detour_max_slope_deg": 24.4,
-      "vmap_hit_count": 5
+      "name": "入场路线 58",
+      "n": 15,
+      "length_yd": 873.8,
+      "max_slope_deg": 16.9,
+      "detour_max_slope_deg": 17.3,
+      "vmap_hit_count": 0
     },
     "escape_path_audit": {
-      "name": "撤退路线 1",
+      "name": "撤退路线 58",
       "n": 10,
-      "length_yd": 564.3,
-      "max_slope_deg": 12.9,
-      "detour_max_slope_deg": 24.0,
-      "vmap_hit_count": 1
+      "length_yd": 535.4,
+      "max_slope_deg": 16.9,
+      "detour_max_slope_deg": 22.5,
+      "vmap_hit_count": 0
     }
   },
   "waypoints_world": [
     [
-      7440.007,
-      -4617.31,
-      615.78
+      7430.0,
+      -4615.0,
+      613.01
     ],
     [
       7442.083,
@@ -199,19 +128,19 @@
       616.522
     ],
     [
-      7556.4,
-      -4546.853,
-      615.767
+      7549.0,
+      -4540.0,
+      612.81
     ],
     [
-      7601.867,
-      -4524.004,
-      622.9
+      7588.0,
+      -4522.0,
+      618.45
     ],
     [
-      7609.595,
-      -4471.623,
-      614.315
+      7597.6,
+      -4471.62,
+      611.1
     ],
     [
       7608.384,
@@ -224,14 +153,14 @@
       606.079
     ],
     [
-      7560.106,
-      -4440.175,
-      603.696
+      7560.0,
+      -4461.0,
+      605.51
     ],
     [
-      7538.127,
-      -4443.018,
-      604.331
+      7532.0,
+      -4456.0,
+      603.7
     ],
     [
       7526.432,
@@ -269,19 +198,19 @@
       597.788
     ],
     [
-      7372.929,
-      -4620.977,
-      603.163
+      7358.0,
+      -4612.0,
+      601.04
     ],
     [
-      7377.49,
-      -4633.703,
-      607.807
+      7362.0,
+      -4646.0,
+      612.71
     ],
     [
-      7384.74,
-      -4655.878,
-      618.152
+      7376.0,
+      -4662.0,
+      620.17
     ],
     [
       7396.784,
@@ -296,32 +225,12 @@
   ],
   "entry_paths": [
     {
-      "name": "入场路线 1",
+      "name": "入场路线 58",
       "waypoints_world": [
         [
-          6757.335,
-          -4604.557,
-          717.605
-        ],
-        [
-          6791.288,
-          -4618.438,
-          711.376
-        ],
-        [
-          6816.885,
-          -4637.91,
-          707.172
-        ],
-        [
-          6830.617,
-          -4669.025,
-          704.329
-        ],
-        [
-          6833.047,
-          -4711.538,
-          699.816
+          6802.8,
+          -4744.2,
+          701.73
         ],
         [
           6882.273,
@@ -329,14 +238,14 @@
           696.328
         ],
         [
-          6921.733,
-          -4829.476,
-          694.894
+          6916.0,
+          -4848.0,
+          697.08
         ],
         [
-          6936.325,
-          -4851.236,
-          696.164
+          6932.0,
+          -4858.0,
+          696.43
         ],
         [
           7006.226,
@@ -354,66 +263,81 @@
           697.96
         ],
         [
-          7244.48,
-          -4942.022,
-          724.604
+          7188.799,
+          -4867.461,
+          700.36
         ],
         [
-          7306.29,
-          -4951.425,
-          719.409
+          7217.371,
+          -4831.821,
+          692.18
         ],
         [
-          7463.102,
-          -4967.828,
-          696.909
+          7275.0,
+          -4795.0,
+          681.95
+        ],
+        [
+          7315.42,
+          -4752.76,
+          671.66
+        ],
+        [
+          7420.0,
+          -4745.0,
+          651.78
+        ],
+        [
+          7441.173,
+          -4695.409,
+          635.417
+        ],
+        [
+          7440.503,
+          -4650.522,
+          628.742
+        ],
+        [
+          7396.784,
+          -4657.586,
+          620.678
         ]
       ]
     }
   ],
   "escape_paths": [
     {
-      "name": "撤退路线 1",
+      "name": "撤退路线 58",
       "waypoints_world": [
         [
-          7601.013,
-          -4981.642,
-          702.008
+          7396.784,
+          -4657.586,
+          620.678
         ],
         [
-          7552.376,
-          -4928.311,
-          692.012
+          7440.503,
+          -4650.522,
+          628.742
         ],
         [
-          7517.672,
-          -4914.514,
-          690.145
+          7441.173,
+          -4695.409,
+          635.417
         ],
         [
-          7477.278,
-          -4864.789,
-          687.594
-        ],
-        [
-          7427.621,
-          -4786.934,
-          666.5
-        ],
-        [
-          7376.4,
-          -4751.657,
-          659.602
+          7420.0,
+          -4745.0,
+          651.78
         ],
         [
           7315.42,
-          -4752.763,
-          672.244
+          -4752.76,
+          671.66
         ],
         [
-          7271.631,
-          -4807.406,
-          684.731
+          7275.0,
+          -4795.0,
+          681.95
         ],
         [
           7217.371,
@@ -424,8 +348,142 @@
           7188.799,
           -4867.461,
           700.36
+        ],
+        [
+          7140.416,
+          -4867.422,
+          697.96
+        ],
+        [
+          7074.104,
+          -4862.257,
+          697.323
         ]
       ]
     }
+  ],
+  "route_library_map": "winterspring",
+  "route_library_name": "winterspring_fs_patrol58_v1",
+  "max_abs_slope_deg": 19.3,
+  "detour_max_slope_deg": 21.6,
+  "exclusion_hits": 0,
+  "min_obstacle_clearance_yd": 0.67,
+  "safe_escape_anchor": {
+    "label": "Everlook East Road Junction",
+    "world_xyz": [
+      7074.104,
+      -4862.257,
+      697.323
+    ],
+    "norm_xy": [
+      0.640224,
+      0.308288
+    ],
+    "min_mob_dist_yd": 51.2,
+    "min_obstacle_dist_yd": 9.9,
+    "dist_from_wp0_yd": 433.3,
+    "dist_from_everlook_fm_yd": 295.9,
+    "detour_reachable": true,
+    "detour_max_slope_deg": 22.5
+  },
+  "mob_audit": {
+    "mobs_45yd": 23,
+    "mobs_65yd": 25,
+    "elites_45yd": 0,
+    "nearest_elite_yd": 542.9
+  },
+  "waypoints_norm": [
+    [
+      0.6053990733915232,
+      0.23309852769291634
+    ],
+    [
+      0.6037752705288808,
+      0.23054578114213484
+    ],
+    [
+      0.6009675239709161,
+      0.22243500626577487
+    ],
+    [
+      0.6011962563717255,
+      0.21901902025405698
+    ],
+    [
+      0.594835692812273,
+      0.20795768191430097
+    ],
+    [
+      0.592300481473253,
+      0.19971824506248584
+    ],
+    [
+      0.5852047066254846,
+      0.19769007599126975
+    ],
+    [
+      0.580802875515574,
+      0.19541176606793714
+    ],
+    [
+      0.5795540022409578,
+      0.20145634370299564
+    ],
+    [
+      0.5837089319354629,
+      0.20563373818686595
+    ],
+    [
+      0.5830047065635129,
+      0.21154923131124603
+    ],
+    [
+      0.5843885094193946,
+      0.21272556937255135
+    ],
+    [
+      0.5876475235957048,
+      0.2153820483206211
+    ],
+    [
+      0.5930168195216006,
+      0.22952514731056764
+    ],
+    [
+      0.5942666787117374,
+      0.23300831642276962
+    ],
+    [
+      0.5953313266290515,
+      0.23558451367843702
+    ],
+    [
+      0.5970220309020291,
+      0.24017683775146026
+    ],
+    [
+      0.6012263972176449,
+      0.24346880967517787
+    ],
+    [
+      0.6049765381683532,
+      0.24830979572703657
+    ],
+    [
+      0.6097652706976132,
+      0.24746472528069655
+    ],
+    [
+      0.6120187918878532,
+      0.24450697871850652
+    ],
+    [
+      0.6113971017294958,
+      0.24011599267932388
+    ],
+    [
+      0.6089754115204341,
+      0.23577803481064893
+    ]
   ]
 }

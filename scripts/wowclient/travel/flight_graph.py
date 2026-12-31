@@ -6,12 +6,95 @@ before Flight Master interaction and explicit unlock tracking for unvisited flig
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+import heapq
 from typing import Callable, Iterable
 
 from ..town import FLIGHT_MASTER_PROFILES, resolve_flight_master_profile
 from ..town_registry import FlightMasterSpec
 from ..zone_registry import load_zone_registry
+
+
+# Real WotLK 3.3.5a Alliance TaxiPath.dbc undirected adjacency edges
+# (Eastern Kingdoms map_id=0 + Kalimdor map_id=1).
+_ALLIANCE_TAXI_EDGES: tuple[tuple[str, str], ...] = (
+    # Eastern Kingdoms (map_id=0)
+    ('stormwind', 'ironforge'),
+    ('stormwind', 'sentinel_hill'),
+    ('stormwind', 'darkshire'),
+    ('stormwind', 'lakeshire'),
+    ('stormwind', 'rebel_camp'),
+    ('stormwind', 'booty_bay'),
+    ('stormwind', 'menethil'),
+    ('ironforge', 'thelsamar'),
+    ('ironforge', 'menethil'),
+    ('ironforge', 'refuge_pointe'),
+    ('ironforge', 'southshore'),
+    ('ironforge', 'chillwind_camp'),
+    ('ironforge', 'aerie_peak'),
+    ('ironforge', 'lights_hope'),
+    ('sentinel_hill', 'darkshire'),
+    ('sentinel_hill', 'lakeshire'),
+    ('sentinel_hill', 'rebel_camp'),
+    ('sentinel_hill', 'booty_bay'),
+    ('lakeshire', 'darkshire'),
+    ('darkshire', 'rebel_camp'),
+    ('darkshire', 'booty_bay'),
+    ('rebel_camp', 'booty_bay'),
+    ('thelsamar', 'menethil'),
+    ('thelsamar', 'refuge_pointe'),
+    ('menethil', 'refuge_pointe'),
+    ('menethil', 'southshore'),
+    ('refuge_pointe', 'southshore'),
+    ('refuge_pointe', 'aerie_peak'),
+    ('southshore', 'chillwind_camp'),
+    ('southshore', 'aerie_peak'),
+    ('chillwind_camp', 'aerie_peak'),
+    ('chillwind_camp', 'lights_hope'),
+    ('aerie_peak', 'lights_hope'),
+    # Kalimdor (map_id=1)
+    ('theramore', 'gadgetzan'),
+    ('theramore', 'ratchet'),
+    ('theramore', 'thalanaar'),
+    ('theramore', 'feathermoon'),
+    ('theramore', 'nijels_point'),
+    ('theramore', 'auberdine'),
+    ('theramore', 'talrendis_point'),
+    ('gadgetzan', 'thalanaar'),
+    ('gadgetzan', 'ratchet'),
+    ('gadgetzan', 'feathermoon'),
+    ('ratchet', 'thalanaar'),
+    ('ratchet', 'astranaar'),
+    ('ratchet', 'talrendis_point'),
+    ('thalanaar', 'feathermoon'),
+    ('feathermoon', 'nijels_point'),
+    ('feathermoon', 'auberdine'),
+    ('nijels_point', 'auberdine'),
+    ('nijels_point', 'astranaar'),
+    ('auberdine', 'ruttheran'),
+    ('auberdine', 'astranaar'),
+    ('auberdine', 'talonbranch_glade'),
+    ('auberdine', 'moonglade'),
+    ('astranaar', 'talrendis_point'),
+    ('astranaar', 'talonbranch_glade'),
+    ('talrendis_point', 'talonbranch_glade'),
+    ('talrendis_point', 'everlook'),
+    ('talonbranch_glade', 'moonglade'),
+    ('talonbranch_glade', 'everlook'),
+    ('moonglade', 'everlook'),
+)
+
+
+def _build_alliance_taxi_adjacency() -> dict[str, frozenset[str]]:
+    adj: dict[str, set[str]] = {}
+    for a, b in _ALLIANCE_TAXI_EDGES:
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+    return {k: frozenset(v) for k, v in sorted(adj.items())}
+
+
+ALLIANCE_TAXI_ADJACENCY: dict[str, frozenset[str]] = _build_alliance_taxi_adjacency()
 
 
 @dataclass(frozen=True)
@@ -101,14 +184,92 @@ def same_continent(from_key, to_key) -> bool:
     return int(from_spec.map_id) == int(to_spec.map_id)
 
 
+def find_flight_path(
+    from_key: str,
+    to_key: str,
+    *,
+    unlocked_keys: Iterable | None = None,
+) -> tuple[str, ...] | None:
+    """Find shortest connected WotLK 3.3.5a Alliance TaxiPath hop sequence via BFS.
+
+    When `unlocked_keys` is provided, every intermediate node (and `to_key`) must
+    belong to `unlocked_keys`; `from_key` is always allowed as the departure node.
+    """
+    src = str(from_key or '').strip().lower()
+    dst = str(to_key or '').strip().lower()
+    if not src or not dst:
+        return None
+    if src == dst:
+        return (src,)
+    if src not in ALLIANCE_TAXI_ADJACENCY or dst not in ALLIANCE_TAXI_ADJACENCY:
+        return None
+
+    allowed: set[str] | None = None
+    if unlocked_keys is not None:
+        allowed = _normalize_unlocked_keys(unlocked_keys)
+        if dst not in allowed:
+            return None
+        allowed = allowed | {src}
+
+    queue: deque[tuple[str, tuple[str, ...]]] = deque([(src, (src,))])
+    visited: set[str] = {src}
+    while queue:
+        node, path = queue.popleft()
+        for nbr in sorted(ALLIANCE_TAXI_ADJACENCY.get(node, ())):
+            if nbr in visited:
+                continue
+            if allowed is not None and nbr not in allowed:
+                continue
+            next_path = path + (nbr,)
+            if nbr == dst:
+                return next_path
+            visited.add(nbr)
+            queue.append((nbr, next_path))
+    return None
+
+
+def suggest_bridge_nodes(
+    from_key: str,
+    to_key: str,
+    unlocked_keys: Iterable = (),
+) -> tuple[str, ...]:
+    """Return minimal locked intermediate nodes to unlock to connect `from_key` -> `to_key`."""
+    src = str(from_key or '').strip().lower()
+    dst = str(to_key or '').strip().lower()
+    if src == dst or src not in ALLIANCE_TAXI_ADJACENCY or dst not in ALLIANCE_TAXI_ADJACENCY:
+        return ()
+
+    unlocked_set = _normalize_unlocked_keys(unlocked_keys) | {src, dst}
+    # Priority queue ordered by (locked_intermediates, hop_count, path_tuple).
+    heap: list[tuple[int, int, tuple[str, ...]]] = [(0, 0, (src,))]
+    best_cost: dict[str, tuple[int, int]] = {src: (0, 0)}
+
+    while heap:
+        locked_cnt, hops, path = heapq.heappop(heap)
+        node = path[-1]
+        if (locked_cnt, hops) > best_cost.get(node, (10**9, 10**9)):
+            continue
+        if node == dst:
+            return tuple(n for n in path[1:-1] if n not in unlocked_set)
+        for nbr in sorted(ALLIANCE_TAXI_ADJACENCY.get(node, ())):
+            add_locked = 0 if nbr in unlocked_set else 1
+            nc = (locked_cnt + add_locked, hops + 1)
+            if nc < best_cost.get(nbr, (10**9, 10**9)):
+                best_cost[nbr] = nc
+                heapq.heappush(heap, (nc[0], nc[1], path + (nbr,)))
+    return ()
+
+
 def plan_flight(from_key, to_key, *, unlocked_keys=None) -> dict:
-    """Plan a direct flight between two registered Flight Masters.
+    """Plan a same-continent Alliance Flight Master taxi route.
 
     - Same node -> `already_at_destination` with empty legs.
     - Cross-continent (`map_id` mismatch) -> `cross_continent_requires_transport` with `requires_boat=True`.
     - Destination missing from `unlocked_keys` (when provided) -> `destination_flight_not_unlocked`
       with `unlock_required=<to_key>` (HR-017).
-    - Otherwise -> `direct_flight_planned` with a single `FlightLeg`.
+    - Both nodes in `ALLIANCE_TAXI_ADJACENCY` and `unlocked_keys` provided, yet no connected
+      unlocked intermediate path exists -> `disconnected_flight_network` with `suggested_bridge_nodes`.
+    - Otherwise -> `direct_flight_planned` with a single bookable `FlightLeg` (plus `via_nodes` / `taxi_path`).
     """
     from_spec = resolve_flight_node(from_key)
     to_spec = resolve_flight_node(to_key)
@@ -133,6 +294,9 @@ def plan_flight(from_key, to_key, *, unlocked_keys=None) -> dict:
             'to_map_id': to_map,
         }
 
+    in_adj = from_spec.key in ALLIANCE_TAXI_ADJACENCY and to_spec.key in ALLIANCE_TAXI_ADJACENCY
+    taxi_path: tuple[str, ...] | None = None
+
     if unlocked_keys is not None:
         unlocked_set = _normalize_unlocked_keys(unlocked_keys)
         if to_spec.key not in unlocked_set:
@@ -143,6 +307,21 @@ def plan_flight(from_key, to_key, *, unlocked_keys=None) -> dict:
                 'reason': 'destination_flight_not_unlocked',
                 'unlock_required': to_spec.key,
             }
+        if in_adj:
+            taxi_path = find_flight_path(from_spec.key, to_spec.key, unlocked_keys=unlocked_set)
+            if taxi_path is None:
+                bridges = suggest_bridge_nodes(from_spec.key, to_spec.key, unlocked_set)
+                return {
+                    'ok': False,
+                    'legs': (),
+                    'requires_boat': False,
+                    'reason': 'disconnected_flight_network',
+                    'from_key': from_spec.key,
+                    'to_key': to_spec.key,
+                    'suggested_bridge_nodes': bridges,
+                }
+    elif in_adj:
+        taxi_path = find_flight_path(from_spec.key, to_spec.key, unlocked_keys=None)
 
     leg = FlightLeg(
         from_key=from_spec.key,
@@ -152,12 +331,16 @@ def plan_flight(from_key, to_key, *, unlocked_keys=None) -> dict:
         map_id=from_map,
         node_name=to_spec.node_name,
     )
-    return {
+    out = {
         'ok': True,
         'legs': (leg,),
         'requires_boat': False,
         'reason': 'direct_flight_planned',
     }
+    if taxi_path is not None:
+        out['taxi_path'] = taxi_path
+        out['via_nodes'] = taxi_path[1:-1]
+    return out
 
 
 def _check_approach_gate(

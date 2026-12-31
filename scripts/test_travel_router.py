@@ -93,8 +93,11 @@ class TestTravelRouterPlanning(unittest.TestCase):
         self.assertEqual(p_first.required_flight_unlocks, ())
 
     def test_cross_continent_gadgetzan_to_chillwind_and_theramore_everlook(self):
-        # Gadgetzan -> Chillwind Camp (WPL) with all flights unlocked.
-        unlocked_all = ('theramore', 'gadgetzan', 'menethil', 'ironforge', 'chillwind_camp', 'everlook')
+        # Gadgetzan -> Chillwind Camp (WPL) with connected WotLK 3.3.5a Alliance TaxiPath network.
+        unlocked_all = (
+            'theramore', 'gadgetzan', 'talrendis_point',
+            'menethil', 'ironforge', 'chillwind_camp', 'everlook',
+        )
         p_wpl = plan_transit('gadgetzan', 'chillwind', unlocked_flights=unlocked_all)
         self.assertTrue(p_wpl.ok)
         self.assertTrue(p_wpl.cross_continent)
@@ -117,16 +120,90 @@ class TestTravelRouterPlanning(unittest.TestCase):
         ])
 
         # Theramore / Gadgetzan <-> Everlook (Winterspring).
+        # With bridge node `talrendis_point` unlocked -> connected flight!
         p_ws = plan_transit('theramore', 'everlook', unlocked_flights=unlocked_all)
         self.assertTrue(p_ws.ok)
         self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_ws.legs], [
             ('flight', 'theramore', 'everlook'),
+        ])
+        # Without bridge node (`theramore`, `gadgetzan`, `everlook` only) -> disconnected network falls back to overland!
+        p_ws_disconnected = plan_transit('theramore', 'everlook', unlocked_flights=('theramore', 'gadgetzan', 'everlook'))
+        self.assertTrue(p_ws_disconnected.ok)
+        self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_ws_disconnected.legs], [
+            ('overland', 'theramore', 'everlook'),
         ])
         p_ws_walk = plan_transit('gadgetzan', 'everlook', unlocked_flights=())
         self.assertTrue(p_ws_walk.ok)
         self.assertEqual([(l.kind, l.from_node, l.to_node) for l in p_ws_walk.legs], [
             ('overland', 'gadgetzan', 'everlook'),
         ])
+
+    def test_alliance_taxi_adjacency_bfs_and_disconnected_bridge_suggestions(self):
+        from wowclient.travel.flight_graph import ALLIANCE_TAXI_ADJACENCY, plan_flight
+
+        # All 14 EK + 13 Kalimdor nodes present and strictly symmetric.
+        expected_nodes = {
+            'stormwind', 'ironforge', 'darkshire', 'rebel_camp', 'booty_bay',
+            'menethil', 'refuge_pointe', 'southshore', 'chillwind_camp',
+            'lakeshire', 'sentinel_hill', 'thelsamar', 'aerie_peak', 'lights_hope',
+            'theramore', 'gadgetzan', 'ratchet', 'auberdine', 'astranaar',
+            'talonbranch_glade', 'talrendis_point', 'everlook', 'ruttheran',
+            'feathermoon', 'nijels_point', 'thalanaar', 'moonglade',
+        }
+        self.assertTrue(expected_nodes.issubset(set(ALLIANCE_TAXI_ADJACENCY)))
+        for node, nbrs in ALLIANCE_TAXI_ADJACENCY.items():
+            for nbr in nbrs:
+                self.assertIn(node, ALLIANCE_TAXI_ADJACENCY.get(nbr, ()), f'asymmetric edge {node}->{nbr}')
+
+        # Disconnected Kalimdor network: theramore -> everlook when only {theramore, gadgetzan, everlook} unlocked.
+        disc = plan_flight(
+            'theramore',
+            'everlook',
+            unlocked_keys={'theramore', 'gadgetzan', 'everlook'},
+        )
+        self.assertFalse(disc['ok'])
+        self.assertEqual(disc['reason'], 'disconnected_flight_network')
+        self.assertFalse(disc['requires_boat'])
+        self.assertEqual(disc['legs'], ())
+        self.assertEqual(disc['suggested_bridge_nodes'], ('talrendis_point',))
+
+        # Connected via Talrendis Point (1 intermediate hop).
+        conn_tp = plan_flight(
+            'theramore',
+            'everlook',
+            unlocked_keys={'theramore', 'talrendis_point', 'everlook'},
+        )
+        self.assertTrue(conn_tp['ok'])
+        self.assertEqual(conn_tp['reason'], 'direct_flight_planned')
+        self.assertEqual(conn_tp['via_nodes'], ('talrendis_point',))
+
+        # Connected via Auberdine -> Talonbranch Glade (2 intermediate hops).
+        conn_fel = plan_flight(
+            'theramore',
+            'everlook',
+            unlocked_keys={'theramore', 'auberdine', 'talonbranch_glade', 'everlook'},
+        )
+        self.assertTrue(conn_fel['ok'])
+        self.assertEqual(conn_fel['via_nodes'], ('auberdine', 'talonbranch_glade'))
+
+        # Connected EK multi-hop: menethil -> chillwind_camp via ironforge.
+        ek_conn = plan_flight(
+            'menethil',
+            'chillwind_camp',
+            unlocked_keys={'menethil', 'ironforge', 'chillwind_camp'},
+        )
+        self.assertTrue(ek_conn['ok'])
+        self.assertEqual(ek_conn['via_nodes'], ('ironforge',))
+
+        # Disconnected EK: sentinel_hill -> chillwind_camp with no intermediate hub unlocked.
+        ek_disc = plan_flight(
+            'sentinel_hill',
+            'chillwind_camp',
+            unlocked_keys={'sentinel_hill', 'chillwind_camp'},
+        )
+        self.assertFalse(ek_disc['ok'])
+        self.assertEqual(ek_disc['reason'], 'disconnected_flight_network')
+        self.assertEqual(ek_disc['suggested_bridge_nodes'], ('stormwind', 'ironforge'))
 
     def test_darkshire_to_stv_nesingwary_chain(self):
         # First-time Lv30: Darkshire -> Rebel Camp -> Nesingwary (overland).
