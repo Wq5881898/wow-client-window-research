@@ -615,5 +615,67 @@ class TestGap4Tanaris4346EntryCorridor(unittest.TestCase):
         self.assertTrue(gate['ok'], gate)
 
 
+class TestCastHearthstoneZeroChatRealScannerContract(unittest.TestCase):
+    def test_cast_hearthstone_zero_chat_uses_real_scanner_raw_xy_and_click_named_button(self):
+        from wowclient.campaign_live import HEARTHSTONE_ITEM_ID, cast_hearthstone_zero_chat
+        from wowclient.constants import VK_B, VK_ESCAPE
+
+        tapped_keys: list[int] = []
+        clicked_calls: list[tuple] = []
+
+        class _FakeRt:
+            def tap_key(self, vk, hold=0.05):
+                tapped_keys.append(vk)
+
+            def sleep(self, _s):
+                pass
+
+        class _FakeScanner:
+            def __init__(self, _rt, **_kw):
+                self._setup_calls = 0
+
+            def setup(self):
+                self._setup_calls += 1
+                # First call fails while bags are closed; second succeeds after VK_B opens Backpack
+                return {'ok': self._setup_calls >= 2, 'reason': 'ok' if self._setup_calls >= 2 else 'strip_hidden'}
+
+            def read_merchant_status(self):
+                return {'open_bags_mask': 1, 'bag_slots': [16, 16, 16, 16, 16]}
+
+            def read_bag_bar_coords(self):
+                return {0: (1400, 810), 1: (1360, 810)}
+
+            def scan_bag(self, bag_idx):
+                if bag_idx == 0:
+                    return {
+                        'frame_idx': 1,
+                        'items': [
+                            {'slot': 1, 'item_id': HEARTHSTONE_ITEM_ID, 'item_idx': 16, 'raw_x': 1234, 'raw_y': 678},
+                        ],
+                    }
+                return {'frame_idx': 0, 'items': []}
+
+        def _fake_click_named_button(rt, raw_xy, btn_name, **kw):
+            clicked_calls.append((raw_xy, btn_name, kw))
+            return {'ok': True, 'reason': 'clicked'}
+
+        with mock.patch('wowclient.town.ReadOnlyLuaMerchantScanner', _FakeScanner), \
+             mock.patch('wowclient.town.click_named_button', side_effect=_fake_click_named_button):
+            res = cast_hearthstone_zero_chat(_FakeRt())
+
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['reason'], 'hearthstone_clicked')
+        self.assertEqual(res['bag'], 0)
+        self.assertEqual(res['slot'], 1)
+        self.assertEqual(res['button'], 'ContainerFrame1Item16')
+        self.assertEqual(len(clicked_calls), 1)
+        self.assertEqual(clicked_calls[0][0], (1234, 678))
+        self.assertEqual(clicked_calls[0][1], 'ContainerFrame1Item16')
+        self.assertEqual(clicked_calls[0][2].get('button'), 'right')
+        self.assertEqual(clicked_calls[0][2].get('coord_space'), 'raw')
+        self.assertEqual(tapped_keys, [VK_B, VK_B])
+        self.assertNotIn(VK_ESCAPE, tapped_keys)
+
+
 if __name__ == '__main__':
     unittest.main()

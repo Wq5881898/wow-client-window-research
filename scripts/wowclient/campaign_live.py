@@ -497,49 +497,137 @@ def build_live_entry_handlers(
 def cast_hearthstone_zero_chat(rt: Any) -> dict[str, Any]:
     """Cast Hearthstone (item 6948) via read-only addon bag scan + external right-click (HR-004).
 
-    Zero chat typing (`send_chat_command` / `/use` / `/run` is NEVER invoked).
+    Uses the live-verified `ReadOnlyLuaMerchantScanner` (`scan_bag` -> `frame_idx`, `item_idx`,
+    `raw_x`, `raw_y`) + `click_named_button(..., button='right', coord_space='raw')` primitives
+    from `wowclient.town`. Zero chat typing (`/use` / `/run` is NEVER invoked), and NEVER sends
+    `VK_ESCAPE` in cleanup so an active 10s Hearthstone cast is never cancelled.
     """
-    from .cursor import move_and_click
-    from .town import ReadOnlyLuaMerchantScanner
+    from .town import ReadOnlyLuaMerchantScanner, _toggle_bag_via_bar, click_named_button
 
     sleep_fn = getattr(rt, 'sleep', time.sleep)
     scanner = ReadOnlyLuaMerchantScanner(rt, scanner_mode='builtin_addon', builtin_detect_timeout=2.5)
-    toggled_bag = False
+    toggled_bag0 = False
+    opened_extra_bag: int | None = None
+    bag_bar_coords: dict[int, tuple[int, int]] = {}
     try:
         setup_res = scanner.setup()
         if not setup_res.get('ok'):
-            _tap_runtime_key(rt, VK_B, wait_s=0.45)
-            toggled_bag = True
+            _tap_runtime_key(rt, VK_B, wait_s=0.65)
+            toggled_bag0 = True
             setup_res = scanner.setup()
         if not setup_res.get('ok'):
             return {'ok': False, 'reason': 'hearth_scanner_' + str(setup_res.get('reason', 'setup_failed'))}
         mstatus = scanner.read_merchant_status()
-        bag_slots = mstatus.get('bag_slots', [16, 0, 0, 0, 0])
-        target_bag = None
-        target_slot = None
+        open_mask = int(mstatus.get('open_bags_mask', 0) or 0)
+        bag_slots = mstatus.get('bag_slots', [16, 0, 0, 0, 0]) or [16, 0, 0, 0, 0]
+        if hasattr(scanner, 'read_bag_bar_coords'):
+            bag_bar_coords = scanner.read_bag_bar_coords() or {}
+
+        target_bag: int | None = None
+        target_item: dict[str, Any] | None = None
+        target_scan: dict[str, Any] | None = None
         for bag_idx in range(min(5, len(bag_slots))):
             if int(bag_slots[bag_idx] or 0) <= 0:
                 continue
             scan = scanner.scan_bag(bag_idx)
-            for item in scan.get('items', ()):
+            for item in (scan.get('items', ()) or ()):
                 if int(item.get('item_id', 0) or 0) == HEARTHSTONE_ITEM_ID:
                     target_bag = bag_idx
-                    target_slot = int(item.get('slot', 0) or 0)
+                    target_item = dict(item)
+                    target_scan = dict(scan)
                     break
             if target_bag is not None:
                 break
-        if target_bag is None or not target_slot:
+        if target_bag is None or target_item is None:
             return {'ok': False, 'reason': 'hearthstone_not_found_in_bags'}
 
-        slot_coords = scanner.read_bag_slot_coords(target_bag) if hasattr(scanner, 'read_bag_slot_coords') else {}
-        coord = slot_coords.get(target_slot) or slot_coords.get(str(target_slot))
-        if not coord or len(coord) < 2:
-            return {'ok': False, 'reason': 'hearthstone_slot_coord_unavailable', 'bag': target_bag, 'slot': target_slot}
-        move_and_click(rt, (int(coord[0]), int(coord[1])), button='right')
+        target_slot = int(target_item.get('slot', 0) or 0)
+        frame_idx = int((target_scan or {}).get('frame_idx', 0) or 0)
+        raw_x = int(target_item.get('raw_x', 0) or 0)
+        raw_y = int(target_item.get('raw_y', 0) or 0)
+        item_idx = int(target_item.get('item_idx', 0) or 0)
+
+        # Ensure the bag holding Hearthstone is visibly open so ContainerFrameNItemM coords populate.
+        if not frame_idx or (raw_x == 0 and raw_y == 0) or not (open_mask & (1 << target_bag)):
+            if not (open_mask & (1 << target_bag)):
+                if target_bag == 0:
+                    _tap_runtime_key(rt, VK_B, wait_s=0.45)
+                    toggled_bag0 = not toggled_bag0
+                elif bag_bar_coords.get(target_bag) and bag_bar_coords[target_bag] != (0, 0):
+                    open_res = _toggle_bag_via_bar(rt, target_bag, bag_bar_coords, budget=4.5)
+                    if not open_res or not open_res.get('ok'):
+                        return {
+                            'ok': False,
+                            'reason': 'hearthstone_bag_open_failed',
+                            'bag': target_bag,
+                            'slot': target_slot,
+                        }
+                    opened_extra_bag = target_bag
+                else:
+                    return {
+                        'ok': False,
+                        'reason': 'hearthstone_bag_bar_coord_unavailable',
+                        'bag': target_bag,
+                        'slot': target_slot,
+                    }
+                sleep_fn(0.20)
+            target_scan = scanner.scan_bag(target_bag)
+            frame_idx = int((target_scan or {}).get('frame_idx', 0) or 0)
+            target_item = next(
+                (
+                    dict(it)
+                    for it in ((target_scan or {}).get('items', ()) or ())
+                    if int(it.get('item_id', 0) or 0) == HEARTHSTONE_ITEM_ID
+                ),
+                target_item,
+            )
+            raw_x = int(target_item.get('raw_x', 0) or 0)
+            raw_y = int(target_item.get('raw_y', 0) or 0)
+            item_idx = int(target_item.get('item_idx', 0) or 0)
+
+        if not frame_idx or not item_idx or (raw_x == 0 and raw_y == 0):
+            return {
+                'ok': False,
+                'reason': 'hearthstone_slot_coord_unavailable',
+                'bag': target_bag,
+                'slot': target_slot,
+                'frame_idx': frame_idx,
+                'item_idx': item_idx,
+            }
+
+        btn_name = f'ContainerFrame{frame_idx}Item{item_idx}'
+        click_res = click_named_button(
+            rt,
+            (raw_x, raw_y),
+            btn_name,
+            button='right',
+            coord_space='raw',
+            budget=4.5,
+            tolerance=5.0,
+        )
+        if not click_res or not click_res.get('ok'):
+            return {
+                'ok': False,
+                'reason': 'hearthstone_click_' + str((click_res or {}).get('reason', 'failed')),
+                'bag': target_bag,
+                'slot': target_slot,
+                'button': btn_name,
+            }
         sleep_fn(0.35)
-        return {'ok': True, 'reason': 'hearthstone_clicked', 'bag': target_bag, 'slot': target_slot}
+        return {
+            'ok': True,
+            'reason': 'hearthstone_clicked',
+            'bag': target_bag,
+            'slot': target_slot,
+            'button': btn_name,
+        }
     finally:
-        if toggled_bag:
+        if opened_extra_bag is not None and bag_bar_coords.get(opened_extra_bag):
+            try:
+                _toggle_bag_via_bar(rt, opened_extra_bag, bag_bar_coords, budget=2.5)
+            except Exception:
+                pass
+        if toggled_bag0:
             _tap_runtime_key(rt, VK_B, wait_s=0.15)
 
 
