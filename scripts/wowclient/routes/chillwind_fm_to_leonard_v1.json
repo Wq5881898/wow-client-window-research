@@ -1,0 +1,120 @@
+{
+  "name": "chillwind_fm_to_leonard_v1",
+  "route_library_map": "western-plaguelands",
+  "route_library_name": "寒风营地_鸟点至商贩Leonard_3D",
+  "map_id": 0,
+  "zone": "western-plaguelands",
+  "zone_hash": 1821,
+  "description": "3D .mmap+.vmap verified Chillwind Camp Alliance Flight Master Bibilfaz Featherwhistle (TaxiNode 66, acore_world.creature guid=45435 entry=12596) north-arc bypass around Westfallwagon01.m2 & Westfalltable.m2 to stationary repair vendor Leonard Porter (acore_world.creature guid=45244 entry=12942, npcflag=4226, gossip_menu_id=0) and return.",
+  "loop": false,
+  "waypoint_count": 4,
+  "length_yd": 24.62,
+  "max_slope_deg": 14.7,
+  "z_range": [
+    63.58,
+    65.76
+  ],
+  "exclusion_hits": 0,
+  "vmap_obstacles_checked_tile": "000_34_30.vmtile",
+  "waypoints_world": [
+    [
+      931.32,
+      -1430.11,
+      64.81
+    ],
+    [
+      939.5,
+      -1425.5,
+      65.76
+    ],
+    [
+      949.5,
+      -1428.0,
+      64.87
+    ],
+    [
+      950.226,
+      -1432.871,
+      63.58
+    ]
+  ],
+  "walk_out_world": [
+    [
+      950.226,
+      -1432.871,
+      63.58
+    ],
+    [
+      949.5,
+      -1428.0,
+      64.87
+    ],
+    [
+      939.5,
+      -1425.5,
+      65.76
+    ],
+    [
+      931.32,
+      -1430.11,
+      64.81
+    ]
+  ],
+  "flight_master": {
+    "name": "Bibilfaz Featherwhistle",
+    "guid": 45435,
+    "entry": 12596,
+    "taxi_node_id": 66,
+    "world_xyz": [
+      928.273,
+      -1429.08,
+      64.8343
+    ],
+    "stand_world_xyz": [
+      931.32,
+      -1430.11,
+      64.81
+    ],
+    "source": "acore_world.creature"
+  },
+  "npc": {
+    "name": "Leonard Porter",
+    "guid": 45244,
+    "entry": 12942,
+    "subname": "Leatherworking Supplies",
+    "npcflag": 4226,
+    "gossip_menu_id": 0,
+    "can_repair": true,
+    "world_xyz": [
+      949.885,
+      -1435.65,
+      62.6731
+    ],
+    "orientation": 1.44862,
+    "npc_xy": [
+      0.43077,
+      0.84306
+    ],
+    "source": "acore_world.creature"
+  },
+  "stand_world_xy": [
+    950.226,
+    -1432.871
+  ],
+  "stand_world_xyz": [
+    950.226,
+    -1432.871,
+    63.58
+  ],
+  "stand_xy": [
+    0.43013,
+    0.84294
+  ],
+  "face_heading": 4.5903,
+  "route_library": {
+    "map": "western-plaguelands",
+    "source": "western-plaguelands",
+    "name": "寒风营地_鸟点至商贩Leonard_3D",
+    "loop": false
+  }
+}

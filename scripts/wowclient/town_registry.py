@@ -430,10 +430,19 @@ EDWINA_VENDOR_SCAN_POINTS = (
 )
 
 # Gadgetzan short-goblin Krinkle Goodsteel low-Y prefix + outdoor scan points.
+# Preserves all 8 existing verified hit points and adds lower-screen Goblin band
+# (y=690..800, center spine first + left/right lateral offsets) so hover reliably
+# locks onto short Goblin models across slight upward camera-pitch variations
+# (live run sell_junk_1798678979862812600).
 KRINKLE_GOBLIN_LOW_Y_SCAN_POINTS = (
     (1015, 650), (960, 650), (910, 650),
     (1015, 600), (960, 600), (910, 600),
     (1040, 680), (960, 690),
+    (960, 720), (960, 755), (960, 790), (960, 800),
+    (1020, 720), (900, 720),
+    (1020, 755), (900, 755),
+    (1010, 790), (910, 790),
+    (900, 690),
 )
 KRINKLE_VENDOR_SCAN_POINTS = KRINKLE_GOBLIN_LOW_Y_SCAN_POINTS + OUTDOOR_FLIGHT_MASTER_SCAN_POINTS
 
@@ -640,10 +649,14 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             map_id=1,
             can_repair=True,
             stationary=True,
+            entry=5411,
+            subname='Blacksmithing Supplies',
             world_xyz=(-7200.43, -3769.82, 8.5),
+            stand_world_xyz=(-7200.43, -3769.82, 8.7),
             npc_xy=(0.51465, 0.28814),
+            stand_xy=(0.51465, 0.28814),
             scan_points=KRINKLE_VENDOR_SCAN_POINTS,
-            description='Gadgetzan repair & junk vendor',
+            description='Gadgetzan repair & junk vendor (acore_world entry=5411, guid=21823)',
         ),
         'leonard': VendorSpec(
             key='leonard',
@@ -665,16 +678,45 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
         ),
         'daleohm': VendorSpec(
             key='daleohm',
-            npc_name='Daleohm',
+            npc_name='Wixxrak',
             zone='winterspring',
             zone_hash=HASH_ZONE_WINTERSPRING,
             map_id=1,
             can_repair=True,
             stationary=True,
-            entry=11188,
-            subname='Weaponsmith',
-            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
-            description='Everlook neutral repair & junk vendor (WotLK entry=11188)',
+            entry=11184,
+            subname='Weaponsmith & Gunsmith',
+            world_xyz=(6733.39, -4699.04, 721.453),
+            stand_world_xyz=(6735.8, -4696.4, 721.81),
+            npc_xy=(0.61724, 0.38027),
+            stand_xy=(0.61686, 0.37976),
+            face_heading=3.9725,
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
+            gossip_menu_id=0,
+            description=(
+                'Everlook neutral Goblin repair & junk vendor — WotLK 3.3.5a acore_world '
+                'verified NPC Wixxrak (entry=11184, guid=42271, npcflag=4480 VENDOR|AMMO|REPAIR; '
+                'Cataclysm NPC Daleohm is absent from 3.3.5a and entry=11188 is non-repair Evie Whirlbrew)'
+            ),
+        ),
+        'wixxrak': VendorSpec(
+            key='wixxrak',
+            npc_name='Wixxrak',
+            zone='winterspring',
+            zone_hash=HASH_ZONE_WINTERSPRING,
+            map_id=1,
+            can_repair=True,
+            stationary=True,
+            entry=11184,
+            subname='Weaponsmith & Gunsmith',
+            world_xyz=(6733.39, -4699.04, 721.453),
+            stand_world_xyz=(6735.8, -4696.4, 721.81),
+            npc_xy=(0.61724, 0.38027),
+            stand_xy=(0.61686, 0.37976),
+            face_heading=3.9725,
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
+            gossip_menu_id=0,
+            description='Everlook neutral Goblin repair & junk vendor (acore_world entry=11184, guid=42271)',
         ),
     }
 
@@ -901,6 +943,10 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             vendor_keys=('leonard',),
             trainer_keys=(),
             mailbox_key=None,
+            description='Western Plaguelands Lv50-56 Alliance hub with Bibilfaz Featherwhistle (FM #66) and Leonard Porter stationary repair vendor (entry=12942)',
+            route_assets=(
+                ('vendor', 'chillwind_fm_to_leonard_v1.json'),
+            ),
         ),
         'everlook': TownHubSpec(
             key='everlook',
@@ -909,14 +955,15 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             zone_hash=HASH_ZONE_WINTERSPRING,
             map_id=1,
             flight_master_key='everlook',
-            vendor_keys=('daleohm',),
+            vendor_keys=('daleohm', 'wixxrak'),
             trainer_keys=(),
             mailbox_key=None,
-            description='Winterspring Lv56-60 neutral Goblin hub with Maethrya (FM #52), Daleohm repair vendor, and Everlook Inn (Innkeeper Vizzie)',
+            description='Winterspring Lv56-60 neutral Goblin hub with Maethrya (FM #52), Wixxrak repair vendor (entry=11184, legacy key daleohm), and Everlook Inn (Innkeeper Vizzie)',
             innkeeper_key='everlook',
             innkeeper_npc='Innkeeper Vizzie',
             route_assets=(
                 ('flight_master', 'winterspring_to_everlook_to_patrol1_v1.json'),
+                ('vendor', 'everlook_fm_to_daleohm_v1.json'),
                 ('overland_auberdine', 'auberdine_to_everlook_v1.json'),
             ),
         ),
@@ -1180,24 +1227,35 @@ def build_default_merchant_presets() -> dict[str, MerchantPreset]:
         'daleohm': MerchantPreset(
             key='daleohm',
             vendor_key='daleohm',
-            npc_name='Daleohm',
-            face_heading=None,
-            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            npc_name='Wixxrak',
+            face_heading=3.9725,
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
             zone='winterspring',
             zone_hash=HASH_ZONE_WINTERSPRING,
             can_repair=True,
-            description='Everlook neutral repair & junk vendor',
+            description='Everlook neutral Goblin repair & junk vendor (WotLK 3.3.5a Wixxrak, entry=11184)',
+        ),
+        'wixxrak': MerchantPreset(
+            key='wixxrak',
+            vendor_key='wixxrak',
+            npc_name='Wixxrak',
+            face_heading=3.9725,
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
+            zone='winterspring',
+            zone_hash=HASH_ZONE_WINTERSPRING,
+            can_repair=True,
+            description='Everlook neutral Goblin repair & junk vendor (acore_world entry=11184)',
         ),
         'everlook': MerchantPreset(
             key='everlook',
             vendor_key='daleohm',
-            npc_name='Daleohm',
-            face_heading=None,
-            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            npc_name='Wixxrak',
+            face_heading=3.9725,
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
             zone='winterspring',
             zone_hash=HASH_ZONE_WINTERSPRING,
             can_repair=True,
-            description='Everlook neutral repair & junk vendor (alias of daleohm)',
+            description='Everlook neutral Goblin repair & junk vendor (alias of daleohm/wixxrak)',
         ),
     }
 

@@ -1290,13 +1290,19 @@ class TestFix7GadgetzanKrinkleScanAndDescendTower(unittest.TestCase):
                     scan_pts[: len(expected_low_y_prefix)],
                     expected_low_y_prefix,
                 )
+                default_tail = tuple(DEFAULT_FLIGHT_MASTER_SCAN_POINTS)
+                goblin_prefix = scan_pts[: -len(default_tail)]
                 self.assertTrue(
-                    all(y >= 600 for _x, y in scan_pts[: len(expected_low_y_prefix)]),
-                    f'Prepended goblin scan points must all have y>=600: {scan_pts[:8]}',
+                    all(y >= 600 for _x, y in goblin_prefix),
+                    f'Prepended goblin scan points must all have y>=600: {goblin_prefix}',
+                )
+                self.assertTrue(
+                    any(y >= 720 for _x, y in goblin_prefix),
+                    f'Goblin scan points must include lower-screen y>=720 coverage: {goblin_prefix}',
                 )
                 self.assertEqual(
-                    scan_pts[len(expected_low_y_prefix) :],
-                    tuple(DEFAULT_FLIGHT_MASTER_SCAN_POINTS),
+                    scan_pts[-len(default_tail) :],
+                    default_tail,
                 )
 
     def test_cli_parser_town_theramore_descend_tower_and_breakpoint_idx(self):

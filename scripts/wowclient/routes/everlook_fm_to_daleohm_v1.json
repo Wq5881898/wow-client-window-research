@@ -1,0 +1,293 @@
+{
+  "name": "everlook_fm_to_daleohm_v1",
+  "route_library_map": "winterspring",
+  "route_library_name": "永望镇_鸟点至商贩Daleohm_3D",
+  "map_id": 1,
+  "zone": "winterspring",
+  "zone_hash": 48305,
+  "description": "3D .mmap+.vmap verified Everlook Alliance Flight Master Maethrya (TaxiNode 52, acore_world.creature guid=42204 entry=11138) via south perimeter -> west main gate -> smithy igloo doorway -> repair vendor Wixxrak (acore_world.creature guid=42271 entry=11184, npcflag=4480 VENDOR|AMMO|REPAIR, gossip_menu_id=0; legacy key 'daleohm', stays >=92.3yd clear of Horde FM Yugrek).",
+  "acore_world_note": "WotLK 3.3.5a acore_world has no NPC named 'Daleohm' (added in Cataclysm 4.0.3a), and entry=11188 is Evie Whirlbrew (Alchemy Supplies, npcflag=130, non-repair). Verified Everlook neutral Goblin repair vendors in acore_world are Wixxrak (entry=11184, Weaponsmith & Gunsmith, npcflag=4480, gossip_menu_id=0), Nixxrak (entry=11182, npcflag=4226), and Blixxrak (entry=11183, npcflag=4226). Legacy key/route name 'daleohm' maps to Wixxrak.",
+  "loop": false,
+  "waypoint_count": 15,
+  "length_yd": 360.11,
+  "max_slope_deg": 12.8,
+  "z_range": [
+    701.73,
+    722.64
+  ],
+  "exclusion_hits": 0,
+  "vmap_obstacles_checked_tile": "001_40_19.vmtile",
+  "horde_fm_min_clearance_yd": 92.3,
+  "waypoints_world": [
+    [
+      6802.8,
+      -4744.2,
+      701.73
+    ],
+    [
+      6786.4,
+      -4739.47,
+      701.84
+    ],
+    [
+      6720.0,
+      -4736.0,
+      716.24
+    ],
+    [
+      6690.13,
+      -4723.47,
+      721.3
+    ],
+    [
+      6662.4,
+      -4693.33,
+      722.64
+    ],
+    [
+      6658.13,
+      -4679.47,
+      721.84
+    ],
+    [
+      6658.67,
+      -4659.73,
+      721.57
+    ],
+    [
+      6663.2,
+      -4646.4,
+      721.3
+    ],
+    [
+      6693.87,
+      -4618.4,
+      722.37
+    ],
+    [
+      6706.93,
+      -4614.13,
+      721.57
+    ],
+    [
+      6722.93,
+      -4615.2,
+      722.1
+    ],
+    [
+      6729.0,
+      -4674.0,
+      721.27
+    ],
+    [
+      6732.0,
+      -4687.5,
+      721.69
+    ],
+    [
+      6736.8,
+      -4694.8,
+      722.24
+    ],
+    [
+      6735.8,
+      -4696.4,
+      721.81
+    ]
+  ],
+  "walk_out_world": [
+    [
+      6735.8,
+      -4696.4,
+      721.81
+    ],
+    [
+      6736.8,
+      -4694.8,
+      722.24
+    ],
+    [
+      6732.0,
+      -4687.5,
+      721.69
+    ],
+    [
+      6729.0,
+      -4674.0,
+      721.27
+    ],
+    [
+      6722.93,
+      -4615.2,
+      722.1
+    ],
+    [
+      6706.93,
+      -4614.13,
+      721.57
+    ],
+    [
+      6693.87,
+      -4618.4,
+      722.37
+    ],
+    [
+      6663.2,
+      -4646.4,
+      721.3
+    ],
+    [
+      6658.67,
+      -4659.73,
+      721.57
+    ],
+    [
+      6658.13,
+      -4679.47,
+      721.84
+    ],
+    [
+      6662.4,
+      -4693.33,
+      722.64
+    ],
+    [
+      6690.13,
+      -4723.47,
+      721.3
+    ],
+    [
+      6720.0,
+      -4736.0,
+      716.24
+    ],
+    [
+      6786.4,
+      -4739.47,
+      701.84
+    ],
+    [
+      6802.8,
+      -4744.2,
+      701.73
+    ]
+  ],
+  "flight_master": {
+    "name": "Maethrya",
+    "guid": 42204,
+    "entry": 11138,
+    "taxi_node_id": 52,
+    "world_xyz": [
+      6800.54,
+      -4742.35,
+      701.62
+    ],
+    "stand_world_xyz": [
+      6802.8,
+      -4744.2,
+      701.73
+    ],
+    "source": "acore_world.creature"
+  },
+  "npc": {
+    "name": "Wixxrak",
+    "legacy_key": "daleohm",
+    "guid": 42271,
+    "entry": 11184,
+    "subname": "Weaponsmith & Gunsmith",
+    "npcflag": 4480,
+    "gossip_menu_id": 0,
+    "can_repair": true,
+    "world_xyz": [
+      6733.39,
+      -4699.04,
+      721.453
+    ],
+    "orientation": 0.610865,
+    "npc_xy": [
+      0.61724,
+      0.38027
+    ],
+    "source": "acore_world.creature"
+  },
+  "stand_world_xy": [
+    6735.8,
+    -4696.4
+  ],
+  "stand_world_xyz": [
+    6735.8,
+    -4696.4,
+    721.81
+  ],
+  "stand_xy": [
+    0.61686,
+    0.37976
+  ],
+  "face_heading": 3.9725,
+  "everlook_services_acore_world": {
+    "innkeeper_vizzie": {
+      "name": "Innkeeper Vizzie",
+      "guid": 42181,
+      "entry": 11118,
+      "npcflag": 66179,
+      "world_xyz": [
+        6695.15,
+        -4673.04,
+        721.65
+      ],
+      "npc_xy": [
+        0.61357,
+        0.38835
+      ],
+      "orientation": 0.541052,
+      "source": "acore_world.creature"
+    },
+    "mailbox": {
+      "guid": 48996,
+      "entry": 176404,
+      "world_xyz": [
+        6705.1,
+        -4667.35,
+        721.6
+      ],
+      "norm_xy": [
+        0.61277,
+        0.38625
+      ],
+      "orientation": 3.14159,
+      "source": "acore_world.gameobject"
+    },
+    "other_repair_vendors": [
+      {
+        "name": "Nixxrak",
+        "guid": 42269,
+        "entry": 11182,
+        "subname": "Heavy Armor Merchant",
+        "npcflag": 4226,
+        "world_xyz": [
+          6740.85,
+          -4691.69,
+          721.453
+        ]
+      },
+      {
+        "name": "Blixxrak",
+        "guid": 42270,
+        "entry": 11183,
+        "subname": "Light Armor Merchant",
+        "npcflag": 4226,
+        "world_xyz": [
+          6742.89,
+          -4694.97,
+          721.453
+        ]
+      }
+    ]
+  },
+  "route_library": {
+    "map": "winterspring",
+    "source": "winterspring",
+    "name": "永望镇_鸟点至商贩Daleohm_3D",
+    "loop": false
+  }
+}

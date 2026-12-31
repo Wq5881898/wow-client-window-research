@@ -6,6 +6,8 @@ Strictly offline mocks — never touches Wow.exe or live windows.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
+import math
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -23,11 +25,22 @@ from wowclient.constants import (
     HASH_ZONE_ELWYNN_FOREST,
     HASH_ZONE_IRONFORGE,
     HASH_ZONE_TANARIS,
+    HASH_ZONE_WESTERN_PLAGUELANDS,
     HASH_ZONE_WETLANDS,
     HASH_ZONE_WINTERSPRING,
 )
 from wowclient.consumable_sync import DEFAULT_FOOD_SLOT, DEFAULT_WATER_SLOT
 from wowclient.navigation import IRONFORGE_FM_TO_TRAINER
+from wowclient.town import (
+    CHILLWIND_CAMP_TOWN_ROUTE_ASSETS,
+    CHILLWIND_FM_TO_LEONARD,
+    CHILLWIND_LEONARD_TO_FM,
+    EVERLOOK_DALEOHM_TO_FM,
+    EVERLOOK_FM_TO_DALEOHM,
+    EVERLOOK_TOWN_ROUTE_ASSETS,
+    MAILBOX_MAX_SCREEN_Y,
+    TOWN_ROUTE_ASSETS,
+)
 from wowclient.town_executors import (
     RIDING_LV20_MIN_COPPER,
     RIDING_LV40_MIN_COPPER,
@@ -43,6 +56,8 @@ from wowclient.town_executors import (
 )
 from wowclient.town_registry import (
     EDWINA_VENDOR_SCAN_POINTS,
+    KRINKLE_GOBLIN_LOW_Y_SCAN_POINTS,
+    KRINKLE_VENDOR_SCAN_POINTS,
     MERCHANT_PRESETS,
     TOWN_HUBS,
     VENDOR_PROFILES,
@@ -150,15 +165,17 @@ class TestTownRegistryCompletionAndMerchantPresets(unittest.TestCase):
         self.assertEqual(morg.zone_hash, HASH_ZONE_DUSKWOOD)
         self.assertTrue(morg.can_repair)
 
-        # Everlook: Daleohm vendor + Vizzie inn + Maethrya FM + route assets
+        # Everlook: Wixxrak (legacy key 'daleohm') vendor + Vizzie inn + Maethrya FM + route assets
         everlook = get_town_hub('everlook')
         self.assertEqual(everlook.flight_master_key, 'everlook')
         self.assertIn('daleohm', everlook.vendor_keys)
+        self.assertIn('wixxrak', everlook.vendor_keys)
         self.assertEqual(everlook.innkeeper_key, 'everlook')
         self.assertEqual(everlook.innkeeper_npc, 'Innkeeper Vizzie')
+        self.assertIn(('vendor', 'everlook_fm_to_daleohm_v1.json'), everlook.route_assets)
         daleohm = get_vendor_profile('daleohm')
-        self.assertEqual(daleohm.npc_name, 'Daleohm')
-        self.assertEqual(daleohm.entry, 11188)
+        self.assertEqual(daleohm.npc_name, 'Wixxrak')
+        self.assertEqual(daleohm.entry, 11184)
         self.assertEqual(daleohm.zone_hash, HASH_ZONE_WINTERSPRING)
         self.assertEqual(daleohm.map_id, 1)
         self.assertTrue(daleohm.can_repair)
@@ -195,7 +212,8 @@ class TestTownRegistryCompletionAndMerchantPresets(unittest.TestCase):
         # New hub aliases resolve cleanly
         self.assertEqual(resolve_merchant_preset('menethil').npc_name, 'Edwina Monzor')
         self.assertEqual(resolve_merchant_preset('darkshire').npc_name, 'Morg Gnarltree')
-        self.assertEqual(resolve_merchant_preset('everlook').npc_name, 'Daleohm')
+        self.assertEqual(resolve_merchant_preset('everlook').npc_name, 'Wixxrak')
+        self.assertEqual(resolve_merchant_preset('wixxrak').npc_name, 'Wixxrak')
         self.assertEqual(resolve_merchant_preset('goldshire').npc_name, 'Kurran Steele')
 
         # Overrides apply cleanly without mutating canonical preset
@@ -635,6 +653,120 @@ class TestCliBackwardCompatibility(unittest.TestCase):
         self.assertEqual(rc_mail, 0)
         self.assertEqual(emitted[-1]['mailbox'], 'goldshire')
         self.assertEqual(emitted[-1]['receipt']['status'], 'ok')
+
+
+class TestP1TownHubPolishAndGoblinHover(unittest.TestCase):
+    def test_krinkle_goblin_scan_points_include_lower_screen_pitch_band(self):
+        # Preserve all 8 original verified hit points intact
+        original_points = (
+            (1015, 650), (960, 650), (910, 650),
+            (1015, 600), (960, 600), (910, 600),
+            (1040, 680), (960, 690),
+        )
+        for pt in original_points:
+            self.assertIn(pt, KRINKLE_GOBLIN_LOW_Y_SCAN_POINTS)
+            self.assertIn(pt, KRINKLE_VENDOR_SCAN_POINTS)
+
+        # Must cover lower-screen Goblin band (y >= 720 up to 800) with lateral offsets
+        low_points = [(sx, sy) for sx, sy in KRINKLE_VENDOR_SCAN_POINTS if sy >= 720]
+        self.assertGreaterEqual(len(low_points), 9)
+        self.assertTrue(any(sy >= 790 for _sx, sy in low_points))
+        self.assertTrue(any(sx < 960 for sx, _sy in low_points))
+        self.assertTrue(any(sx > 960 for sx, _sy in low_points))
+        for sx, sy in KRINKLE_VENDOR_SCAN_POINTS:
+            self.assertLessEqual(sy, MAILBOX_MAX_SCREEN_Y, f'point {(sx, sy)} exceeds safe Y')
+
+        # Krinkle spec & presets bind KRINKLE_VENDOR_SCAN_POINTS and verified entry=5411
+        krinkle = get_vendor_profile('krinkle')
+        self.assertEqual(krinkle.entry, 5411)
+        self.assertEqual(krinkle.scan_points, KRINKLE_VENDOR_SCAN_POINTS)
+        self.assertEqual(resolve_merchant_preset('krinkle').scan_points, KRINKLE_VENDOR_SCAN_POINTS)
+        self.assertEqual(resolve_merchant_preset('gadgetzan').scan_points, KRINKLE_VENDOR_SCAN_POINTS)
+
+    def test_everlook_and_chillwind_camp_vendor_metadata_and_8817_routes(self):
+        routes_dir = Path(__file__).resolve().parent / 'wowclient' / 'routes'
+
+        cases = (
+            (
+                'everlook',
+                'daleohm',
+                HASH_ZONE_WINTERSPRING,
+                1,
+                'everlook_fm_to_daleohm_v1.json',
+                'winterspring',
+                '永望镇_鸟点至商贩Daleohm_3D',
+                EVERLOOK_TOWN_ROUTE_ASSETS,
+                'vendor_daleohm',
+                EVERLOOK_FM_TO_DALEOHM,
+                EVERLOOK_DALEOHM_TO_FM,
+            ),
+            (
+                'chillwind_camp',
+                'leonard',
+                HASH_ZONE_WESTERN_PLAGUELANDS,
+                0,
+                'chillwind_fm_to_leonard_v1.json',
+                'western-plaguelands',
+                '寒风营地_鸟点至商贩Leonard_3D',
+                CHILLWIND_CAMP_TOWN_ROUTE_ASSETS,
+                'vendor_leonard',
+                CHILLWIND_FM_TO_LEONARD,
+                CHILLWIND_LEONARD_TO_FM,
+            ),
+        )
+
+        for (
+            hub_key,
+            vendor_key,
+            expected_zone_hash,
+            expected_map_id,
+            route_file,
+            expected_lib_map,
+            expected_lib_name,
+            town_asset_dict,
+            asset_key,
+            fwd_norm,
+            rev_norm,
+        ) in cases:
+            hub = get_town_hub(hub_key)
+            vendor = get_vendor_profile(vendor_key)
+
+            # Non-null 3D world coords & normalized coords + valid face_heading
+            self.assertEqual(vendor.zone_hash, expected_zone_hash, hub_key)
+            self.assertEqual(vendor.map_id, expected_map_id, hub_key)
+            self.assertTrue(vendor.can_repair, hub_key)
+            self.assertEqual(len(vendor.world_xyz), 3, hub_key)
+            self.assertEqual(len(vendor.stand_world_xyz), 3, hub_key)
+            self.assertEqual(len(vendor.npc_xy), 2, hub_key)
+            self.assertEqual(len(vendor.stand_xy), 2, hub_key)
+            for coord in (*vendor.npc_xy, *vendor.stand_xy):
+                self.assertGreater(coord, 0.0, hub_key)
+                self.assertLess(coord, 1.0, hub_key)
+            self.assertIsNotNone(vendor.face_heading, hub_key)
+            self.assertGreaterEqual(vendor.face_heading, 0.0, hub_key)
+            self.assertLess(vendor.face_heading, 2.0 * math.pi, hub_key)
+
+            # Wired into TownHubSpec.route_assets and TOWN_ROUTE_ASSETS
+            self.assertIn(('vendor', route_file), hub.route_assets, hub_key)
+            self.assertIs(TOWN_ROUTE_ASSETS[hub_key], town_asset_dict, hub_key)
+            self.assertEqual(town_asset_dict[asset_key], route_file, hub_key)
+
+            # Parseable JSON with HR-038 :8817 registration metadata and clean 3D metrics
+            path = routes_dir / route_file
+            self.assertTrue(path.is_file(), f'missing {path}')
+            doc = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual(doc.get('map_id'), expected_map_id, route_file)
+            self.assertEqual(doc.get('zone_hash'), expected_zone_hash, route_file)
+            self.assertEqual(doc.get('route_library_map'), expected_lib_map, route_file)
+            self.assertEqual(doc.get('route_library_name'), expected_lib_name, route_file)
+            self.assertEqual(doc.get('route_library', {}).get('map'), expected_lib_map, route_file)
+            self.assertEqual(doc.get('route_library', {}).get('name'), expected_lib_name, route_file)
+            self.assertEqual(doc.get('exclusion_hits'), 0, route_file)
+            self.assertLessEqual(float(doc.get('max_slope_deg', 999.0)), 44.0, route_file)
+            self.assertGreaterEqual(len(doc.get('waypoints_world') or ()), 4, route_file)
+            self.assertGreaterEqual(len(doc.get('walk_out_world') or ()), 4, route_file)
+            self.assertEqual(len(fwd_norm), len(doc['waypoints_world']), route_file)
+            self.assertEqual(len(rev_norm), len(doc['walk_out_world']), route_file)
 
 
 if __name__ == '__main__':

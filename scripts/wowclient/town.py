@@ -28,6 +28,7 @@ from .constants import (
     HASH_ZONE_WESTERN_PLAGUELANDS,
     HASH_ZONE_WESTFALL,
     HASH_ZONE_WETLANDS,
+    HASH_ZONE_WINTERSPRING,
     UI_BASE_HEIGHT,
     UI_BASE_WIDTH_16_9,
     VK_B,
@@ -1945,11 +1946,23 @@ GADGETZAN_TOWN_ROUTE_ASSETS = {
     'south_gate_corridor': 'gadgetzan_south_gate_corridor_v1.json',
 }
 
+# HR-038 versioned 3D route-library assets for Everlook (map 1, Winterspring, zone_hash=48305).
+EVERLOOK_TOWN_ROUTE_ASSETS = {
+    'vendor_daleohm': 'everlook_fm_to_daleohm_v1.json',
+}
+
+# HR-038 versioned 3D route-library assets for Chillwind Camp (map 0, Western Plaguelands, zone_hash=1821).
+CHILLWIND_CAMP_TOWN_ROUTE_ASSETS = {
+    'vendor_leonard': 'chillwind_fm_to_leonard_v1.json',
+}
+
 TOWN_ROUTE_ASSETS = {
     'theramore': THERAMORE_TOWN_ROUTE_ASSETS,
     'goldshire': GOLDSHIRE_TOWN_ROUTE_ASSETS,
     'menethil': MENETHIL_TOWN_ROUTE_ASSETS,
     'gadgetzan': GADGETZAN_TOWN_ROUTE_ASSETS,
+    'everlook': EVERLOOK_TOWN_ROUTE_ASSETS,
+    'chillwind_camp': CHILLWIND_CAMP_TOWN_ROUTE_ASSETS,
 }
 
 
@@ -2252,6 +2265,35 @@ GADGETZAN_FM_TO_KRINKLE = load_town_library_route_norm(
 )
 GADGETZAN_FIZZGRIMBLE_NPC_XY = (0.52505, 0.27912)
 GADGETZAN_KRINKLE_NPC_XY = (0.51465, 0.28814)
+
+# Everlook (map 1, Winterspring, zone_hash=48305) HR-038 versioned 3D route-library loaders.
+EVERLOOK_FM_TO_DALEOHM = load_town_library_route_norm(
+    EVERLOOK_TOWN_ROUTE_ASSETS['vendor_daleohm'],
+    zone_hash=HASH_ZONE_WINTERSPRING,
+    field='waypoints_world',
+    fallback=(),
+)
+EVERLOOK_DALEOHM_TO_FM = load_town_library_route_norm(
+    EVERLOOK_TOWN_ROUTE_ASSETS['vendor_daleohm'],
+    zone_hash=HASH_ZONE_WINTERSPRING,
+    field='walk_out_world',
+    fallback=(),
+)
+EVERLOOK_WIXXRAK_NPC_XY = (0.61724, 0.38027)
+
+# Chillwind Camp (map 0, Western Plaguelands, zone_hash=1821) HR-038 versioned 3D route-library loaders.
+CHILLWIND_FM_TO_LEONARD = load_town_library_route_norm(
+    CHILLWIND_CAMP_TOWN_ROUTE_ASSETS['vendor_leonard'],
+    zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS,
+    field='waypoints_world',
+    fallback=(),
+)
+CHILLWIND_LEONARD_TO_FM = load_town_library_route_norm(
+    CHILLWIND_CAMP_TOWN_ROUTE_ASSETS['vendor_leonard'],
+    zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS,
+    field='walk_out_world',
+    fallback=(),
+)
 
 INNKEEPER_PROFILES = {
     'goldshire': InnkeeperSpec(
