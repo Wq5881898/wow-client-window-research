@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "campaign_id": "alliance_human_mage_1_60",
+  "description": "Single-file foreign-key SSOT stage index for Alliance Human Frost Mage Lv1-60 leveling (HR-033 Iron Law 1: orchestration & foreign keys only; never copy coordinates, mob HP, or combat params from field_sessions_v1.json).",
+  "optional_riding_milestones": [
+    {
+      "level": 20,
+      "skill": "apprentice_riding",
+      "required": false,
+      "min_copper": 50000
+    },
+    {
+      "level": 40,
+      "skill": "journeyman_riding",
+      "required": false,
+      "min_copper": 600000
+    }
+  ],
+  "stages": [
+    {
+      "stage_id": "elwynn_northshire_01_04",
+      "level_min": 1,
+      "level_max": 3,
+      "zone_key": "elwynn-forest",
+      "field_profile": null,
+      "status": "pending_northshire_route",
+      "notes": "Northshire 1-4 starter route to be baked & registered to :8817 per HR-038 in Phase 1B/2."
+    },
+    {
+      "stage_id": "elwynn_04_10",
+      "level_min": 4,
+      "level_max": 9,
+      "zone_key": "elwynn-forest",
+      "field_profile": "elwynn-fs",
+      "status": "verified",
+      "notes": "Elwynn Forest Goldshire loop through Lv9 before Westfall transition at Lv10."
+    },
+    {
+      "stage_id": "westfall_10_15",
+      "level_min": 10,
+      "level_max": 14,
+      "zone_key": "westfall",
+      "field_profile": "westfall-10-15",
+      "status": "verified",
+      "notes": "Westfall Sentinel Hill early loop (Lv10-14)."
+    },
+    {
+      "stage_id": "westfall_15_19",
+      "level_min": 15,
+      "level_max": 18,
+      "zone_key": "westfall",
+      "field_profile": "westfall-15-19",
+      "status": "verified",
+      "notes": "Westfall pure-melee beast loop v2 (Lv15-18; HR-025 may defer Lv19 in Westfall to Lv20 if viable)."
+    },
+    {
+      "stage_id": "duskwood_19_20",
+      "level_min": 19,
+      "level_max": 20,
+      "zone_key": "duskwood",
+      "field_profile": "duskwood-18-21",
+      "status": "verified",
+      "notes": "Duskwood north-bank wolves/spiders (Lv19-20; zero Wetlands detour for Human Mage)."
+    },
+    {
+      "stage_id": "duskwood_21_23",
+      "level_min": 21,
+      "level_max": 23,
+      "zone_key": "duskwood",
+      "field_profile": "duskwood-21-25",
+      "status": "verified",
+      "notes": "Duskwood west-central melee loop (Lv21-23)."
+    },
+    {
+      "stage_id": "duskwood_24_26",
+      "level_min": 24,
+      "level_max": 26,
+      "zone_key": "duskwood",
+      "field_profile": "duskwood-28-30",
+      "status": "verified",
+      "notes": "Duskwood verified high-KPM loop (profile name duskwood-28-30; actual mob band Lv24-26)."
+    },
+    {
+      "stage_id": "duskwood_27_27",
+      "level_min": 27,
+      "level_max": 27,
+      "zone_key": "duskwood",
+      "field_profile": "duskwood-28-30-p28",
+      "status": "verified",
+      "notes": "Duskwood Lv27 bridge loop (patrol 28, :8817 verified)."
+    },
+    {
+      "stage_id": "duskwood_28_29",
+      "level_min": 28,
+      "level_max": 29,
+      "zone_key": "duskwood",
+      "field_profile": "duskwood-28-29",
+      "status": "verified",
+      "notes": "Duskwood verified 0-death loop (Lv28-29) leading into Lv30 STV Nesingwary handoff."
+    },
+    {
+      "stage_id": "stv_30_31",
+      "level_min": 30,
+      "level_max": 31,
+      "zone_key": "stranglethorn",
+      "field_profile": "stv-nesingwary-30-32",
+      "status": "verified",
+      "notes": "Stranglethorn Vale Nesingwary early loop (Lv30-31)."
+    },
+    {
+      "stage_id": "stv_32_33",
+      "level_min": 32,
+      "level_max": 33,
+      "zone_key": "stranglethorn",
+      "field_profile": "stv-nesingwary-32-34-new",
+      "status": "verified",
+      "notes": "Stranglethorn Vale Nesingwary mid loop (:8817 verified with coastal exclusions, Lv32-33)."
+    },
+    {
+      "stage_id": "stv_34_35",
+      "level_min": 34,
+      "level_max": 35,
+      "zone_key": "stranglethorn",
+      "field_profile": "stv-nesingwary-34-36",
+      "status": "verified",
+      "notes": "Stranglethorn Vale Nesingwary late loop (Lv34-35) before Lv36 Dustwallow boat transit."
+    },
+    {
+      "stage_id": "dustwallow_36_38",
+      "level_min": 36,
+      "level_max": 38,
+      "zone_key": "dustwallow",
+      "field_profile": "dustwallow-36-38",
+      "status": "verified",
+      "notes": "Dustwallow Marsh early loop west of Theramore (Lv36-38)."
+    },
+    {
+      "stage_id": "dustwallow_39_41",
+      "level_min": 39,
+      "level_max": 41,
+      "zone_key": "dustwallow",
+      "field_profile": "dustwallow-39-41-ooze",
+      "status": "verified",
+      "notes": "Dustwallow Marsh oozes loop (Lv39-41) bridging cleanly to even-level Lv42 Tanaris entry."
+    },
+    {
+      "stage_id": "tanaris_40_43",
+      "level_min": 42,
+      "level_max": 43,
+      "zone_key": "tanaris",
+      "field_profile": "tanaris-40-43-loop2",
+      "status": "verified",
+      "notes": "Tanaris newly verified optimal loop2 (1.95 KPM, Lv42-43)."
+    },
+    {
+      "stage_id": "tanaris_43_46",
+      "level_min": 44,
+      "level_max": 46,
+      "zone_key": "tanaris",
+      "field_profile": "tanaris-43-46",
+      "status": "verified",
+      "notes": "Tanaris mid desert loop (Lv44-46)."
+    },
+    {
+      "stage_id": "tanaris_47_49",
+      "level_min": 47,
+      "level_max": 49,
+      "zone_key": "tanaris",
+      "field_profile": "tanaris-47-49",
+      "status": "verified",
+      "notes": "Tanaris south desert loop (Lv47-49) before Lv50 Western Plaguelands handoff."
+    },
+    {
+      "stage_id": "wpl_50_53",
+      "level_min": 50,
+      "level_max": 53,
+      "zone_key": "western-plaguelands",
+      "field_profile": "wpl-sorrowhill2",
+      "status": "verified",
+      "notes": "Western Plaguelands Sorrow Hill loop (Lv50-53; prevents Lv50 jumping straight to Lv54-56)."
+    },
+    {
+      "stage_id": "wpl_54_55",
+      "level_min": 54,
+      "level_max": 55,
+      "zone_key": "western-plaguelands",
+      "field_profile": "wpl-54-56-new2",
+      "status": "verified",
+      "notes": "Western Plaguelands Northridge/Gahrron loop (Lv54-55) before Lv56 Winterspring transition."
+    },
+    {
+      "stage_id": "winterspring_56_58",
+      "level_min": 56,
+      "level_max": 58,
+      "zone_key": "winterspring",
+      "field_profile": "winterspring-fs-1",
+      "status": "verified",
+      "notes": "Winterspring Owl Wing Thicket North loop (Lv56-58)."
+    },
+    {
+      "stage_id": "winterspring_59_60",
+      "level_min": 59,
+      "level_max": 60,
+      "zone_key": "winterspring",
+      "field_profile": "winterspring-fs-58",
+      "status": "verified",
+      "notes": "Winterspring Frostsaber Rock / NE Plains loop (Lv59-60)."
+    }
+  ]
+}

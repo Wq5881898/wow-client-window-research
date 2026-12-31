@@ -936,5 +936,115 @@ class TestFlightUnlockTrackerGuidIsolationP04(unittest.TestCase):
             self.assertEqual(len(FlightUnlockTracker.for_player('0x0000000000000011', path=list_path)), 0)
 
 
+class TestRunTownVisitThreeStateReceipts(unittest.TestCase):
+    def test_all_steps_pass_emits_ok_receipt(self):
+        plan = build_town_visit_plan(
+            'theramore',
+            needs_unlock_flight=True,
+            needs_sell=True,
+            needs_repair=True,
+            needs_bind_hearthstone=True,
+            needs_train=True,
+            needs_mailbox=True,
+            needs_sync_consumables=True,
+            needs_sync_mana_gem=True,
+        )
+        handlers = {spec['step']: (lambda _s: {'ok': True}) for spec in plan['steps']}
+        res = run_town_visit(plan, handlers)
+
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['receipt']['action'], 'town_visit')
+        self.assertEqual(res['receipt']['status'], 'ok')
+        self.assertEqual(res['degraded_subchecks'], [])
+        self.assertEqual(
+            [sc['name'] for sc in res['receipt']['subchecks']],
+            [spec['step'] for spec in plan['steps']],
+        )
+        self.assertTrue(all(sc['ok'] for sc in res['receipt']['subchecks']))
+
+    def test_non_fatal_step_failure_or_nested_degraded_emits_degraded_receipt(self):
+        plan = build_town_visit_plan(
+            'theramore',
+            needs_unlock_flight=False,
+            needs_sell=True,
+            needs_train=True,
+            needs_mailbox=True,
+            needs_sync_consumables=True,
+            needs_sync_mana_gem=False,
+        )
+
+        # Case A: Non-fatal mailbox step fails & gets skipped -> ok=True (compat) but receipt='degraded'!
+        res_skip = run_town_visit(
+            plan,
+            {
+                'vendor_sell_repair': lambda _s: {'ok': True},
+                'train_mage': lambda _s: {'ok': True},
+                'mailbox_loot_equip': lambda _s: {'ok': False, 'reason': 'mailbox_unreachable'},
+                'sync_consumables': lambda _s: {'ok': True},
+            },
+        )
+        self.assertTrue(res_skip['ok'])
+        self.assertEqual(res_skip['reason'], 'town_visit_complete')
+        self.assertIn('mailbox_loot_equip', res_skip['skipped'])
+        self.assertEqual(res_skip['receipt']['status'], 'degraded', res_skip['receipt'])
+        self.assertEqual([sc['name'] for sc in res_skip['degraded_subchecks']], ['mailbox_loot_equip'])
+        self.assertEqual(res_skip['degraded_subchecks'][0]['detail'], 'mailbox_unreachable')
+
+        # Case B: vendor_sell_repair returns ok=True with a nested degraded receipt (e.g. failed repair)
+        res_nested = run_town_visit(
+            plan,
+            {
+                'vendor_sell_repair': lambda _s: {
+                    'ok': True,
+                    'result': 'sold_junk',
+                    'receipt': {
+                        'action': 'vendor_sell_junk',
+                        'status': 'degraded',
+                        'subchecks': [
+                            {'name': 'open_containers', 'required': False, 'ok': True, 'detail': 'ok', 'metrics': {}},
+                            {'name': 'sell_junk', 'required': True, 'ok': True, 'detail': 'sold_junk', 'metrics': {}},
+                            {'name': 'repair', 'required': False, 'ok': False, 'detail': 'timeout', 'metrics': {}},
+                        ],
+                    },
+                },
+                'train_mage': lambda _s: {'ok': True},
+                'mailbox_loot_equip': lambda _s: {'ok': True},
+                'sync_consumables': lambda _s: {'ok': True},
+            },
+        )
+        self.assertTrue(res_nested['ok'])
+        self.assertEqual(res_nested['receipt']['status'], 'degraded', res_nested['receipt'])
+        self.assertEqual([sc['name'] for sc in res_nested['degraded_subchecks']], ['vendor_sell_repair'])
+        self.assertIn('repair', res_nested['degraded_subchecks'][0]['detail'])
+
+    def test_fatal_step_failure_emits_failed_receipt_covering_all_planned_steps(self):
+        plan = build_town_visit_plan(
+            'theramore',
+            needs_unlock_flight=False,
+            needs_sell=True,
+            needs_train=True,
+            needs_sync_consumables=True,
+            needs_sync_mana_gem=False,
+        )
+        res = run_town_visit(
+            plan,
+            {
+                'vendor_sell_repair': lambda _s: {'ok': True},
+                'train_mage': lambda _s: {'ok': False, 'reason': 'trainer_not_found'},
+                'sync_consumables': lambda _s: {'ok': True},
+            },
+        )
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['failed_step'], 'train_mage')
+        self.assertEqual(res['receipt']['status'], 'failed', res['receipt'])
+        by_name = {sc['name']: sc for sc in res['receipt']['subchecks']}
+        self.assertEqual(set(by_name.keys()), {'vendor_sell_repair', 'train_mage', 'sync_consumables'})
+        self.assertTrue(by_name['vendor_sell_repair']['ok'])
+        self.assertFalse(by_name['train_mage']['ok'])
+        self.assertTrue(by_name['train_mage']['required'])
+        self.assertFalse(by_name['sync_consumables']['ok'])
+        self.assertTrue(by_name['sync_consumables']['metrics']['not_run'])
+
+
 if __name__ == '__main__':
     unittest.main()

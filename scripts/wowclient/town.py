@@ -4288,7 +4288,22 @@ def _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, *, budget=4.5, max_att
     return res
 
 
-def _close_bag_frame(runtime, bag_idx, frame_idx, close_xy, bag_bar_coords, *, budget=4.0):
+def _is_builtin_strip_timeout_error(exc) -> bool:
+    """Return True when ``exc`` is a ``WowProbeTown.lua`` builtin strip-hide timeout."""
+    return isinstance(exc, RuntimeError) and 'builtin_town_strip_timeout' in str(exc)
+
+
+def _close_bag_frame(
+    runtime,
+    bag_idx,
+    frame_idx,
+    close_xy,
+    bag_bar_coords,
+    *,
+    budget=4.0,
+    open_bags_mask=None,
+):
+    res = None
     if frame_idx and close_xy and (close_xy[0] > 0 or close_xy[1] > 0):
         res = click_named_button(
             runtime,
@@ -4300,8 +4315,16 @@ def _close_bag_frame(runtime, bag_idx, frame_idx, close_xy, bag_bar_coords, *, b
         )
         if res['ok']:
             runtime.sleep(0.25)
-            return res
-    return _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, budget=budget)
+    if res is None or not res.get('ok'):
+        res = _toggle_bag_via_bar(runtime, bag_idx, bag_bar_coords, budget=budget)
+    if isinstance(res, dict) and open_bags_mask is not None:
+        rem_mask = int(open_bags_mask) & ~(1 << int(bag_idx))
+        res = dict(
+            res,
+            remaining_open_bags_mask=rem_mask,
+            strip_hidden_expected=bool(res.get('ok') and rem_mask == 0),
+        )
+    return res
 
 
 def _wait_sale_confirmation(runtime, pre_money, pre_bags, *, timeout_s=1.6):
@@ -4639,6 +4662,25 @@ def open_bag_loot_containers(
     bag_bar_coords = {}
     aborted_reason = None
     stop_reason = None
+    expected_open_mask = 0
+    closed_bag_this_pass = False
+
+    def _read_status_after_bag_close(*, allow_strip_hide=False):
+        nonlocal expected_open_mask
+        if allow_strip_hide and expected_open_mask == 0:
+            return dict(merchant_shown=False, open_bags_mask=0, strip_hidden_bags_closed=True)
+        try:
+            st_m = sc.read_merchant_status()
+            expected_open_mask = int(st_m.get('open_bags_mask', 0) or 0)
+            return st_m
+        except RuntimeError as exc_m:
+            if allow_strip_hide and _is_builtin_strip_timeout_error(exc_m):
+                # HR-040: When MerchantFrame is closed and the last open bag closes,
+                # WowProbeTown.lua:804 hides the top strip immediately (`bags_open == false`).
+                # Strip disappearance after closing a bag confirms bags ARE closed cleanly.
+                expected_open_mask = 0
+                return dict(merchant_shown=False, open_bags_mask=0, strip_hidden_bags_closed=True)
+            raise
 
     try:
         runtime.phase('town_open_containers_scan')
@@ -4662,6 +4704,7 @@ def open_bag_loot_containers(
             return rec
 
         mstatus = sc.read_merchant_status()
+        expected_open_mask = int(mstatus.get('open_bags_mask', 0) or 0)
         if mstatus.get('merchant_shown'):
             rec['result'] = 'skipped_merchant_open'
             rec['status'] = 'skipped_merchant_open'
@@ -4755,7 +4798,7 @@ def open_bag_loot_containers(
                     stop_reason = 'max_open_containers_reached'
                     break
 
-                cur_status = sc.read_merchant_status()
+                cur_status = _read_status_after_bag_close(allow_strip_hide=closed_bag_this_pass)
                 if cur_status.get('merchant_shown'):
                     stop_reason = 'merchant_opened_mid_pass'
                     break
@@ -4765,15 +4808,18 @@ def open_bag_loot_containers(
                 for other_b in range(5):
                     if other_b != bag_idx and (cur_open & (1 << other_b)):
                         if bag_bar_coords.get(other_b) and bag_bar_coords[other_b] != (0, 0):
-                            _toggle_bag_via_bar(
+                            toggle_close_res = _toggle_bag_via_bar(
                                 runtime,
                                 other_b,
                                 bag_bar_coords,
                                 budget=min(4.0, max(0.5, deadline - runtime.clock())),
                             )
                             closed_any = True
+                            if toggle_close_res and toggle_close_res.get('ok'):
+                                closed_bag_this_pass = True
+                                expected_open_mask &= ~(1 << other_b)
                 if closed_any:
-                    cur_status = sc.read_merchant_status()
+                    cur_status = _read_status_after_bag_close(allow_strip_hide=True)
                     cur_open = int(cur_status.get('open_bags_mask', 0) or 0)
 
                 opened_here = False
@@ -4800,6 +4846,8 @@ def open_bag_loot_containers(
                         ))
                         continue
                     opened_here = True
+                    expected_open_mask |= (1 << bag_idx)
+                    closed_bag_this_pass = False
 
                 bag_scan = sc.scan_bag(bag_idx)
                 frame_idx = int(bag_scan.get('frame_idx', 0) or 0)
@@ -5019,31 +5067,41 @@ def open_bag_loot_containers(
                     opened_here or len(bags_with_containers) > 1 or close_bags_after
                 ):
                     if runtime.clock() < deadline and frame_idx:
-                        _close_bag_frame(
+                        close_res = _close_bag_frame(
                             runtime,
                             bag_idx,
                             frame_idx,
                             close_xy,
                             bag_bar_coords,
                             budget=min(4.0, max(0.5, deadline - runtime.clock())),
+                            open_bags_mask=expected_open_mask,
                         )
+                        if close_res and close_res.get('ok'):
+                            closed_bag_this_pass = True
+                            expected_open_mask &= ~(1 << bag_idx)
 
     except Exception as exc:
-        stop_reason = f'container_open_error:{exc}'
+        if closed_bag_this_pass and _is_builtin_strip_timeout_error(exc):
+            # HR-040: Strip disappeared immediately after closing the last open bag
+            # while MerchantFrame was closed — bags are cleanly closed, not an error.
+            expected_open_mask = 0
+        else:
+            stop_reason = f'container_open_error:{exc}'
     finally:
         if close_bags_after and aborted_reason not in ('combat_or_dead', 'interrupted'):
             try:
                 if getattr(sc, '_installed', False):
-                    ms_end = sc.read_merchant_status()
-                    rem_mask = int(ms_end.get('open_bags_mask', 0) or 0)
-                    if rem_mask != 0 and not ms_end.get('merchant_shown'):
-                        for b in range(5):
-                            if rem_mask & (1 << b):
-                                if bag_bar_coords.get(b) and bag_bar_coords[b] != (0, 0):
-                                    _toggle_bag_via_bar(runtime, b, bag_bar_coords, budget=2.5)
-                                elif b == 0:
-                                    _tap_key_unoccluded(runtime, VK_B)
-                                    runtime.sleep(0.20)
+                    if expected_open_mask != 0:
+                        ms_end = _read_status_after_bag_close(allow_strip_hide=True)
+                        rem_mask = int(ms_end.get('open_bags_mask', 0) or 0)
+                        if rem_mask != 0 and not ms_end.get('merchant_shown'):
+                            for b in range(5):
+                                if rem_mask & (1 << b):
+                                    if bag_bar_coords.get(b) and bag_bar_coords[b] != (0, 0):
+                                        _toggle_bag_via_bar(runtime, b, bag_bar_coords, budget=2.5)
+                                    elif b == 0:
+                                        _tap_key_unoccluded(runtime, VK_B)
+                                        runtime.sleep(0.20)
                 elif toggled_bag_for_probe:
                     _tap_key_unoccluded(runtime, VK_B)
                     runtime.sleep(0.20)
@@ -5082,6 +5140,139 @@ def open_bag_loot_containers(
         rec['status'] = 'stopped'
         rec['stop_reason'] = stop_reason
     return rec
+
+
+def _build_town_receipt(action: str, subchecks: list) -> dict:
+    """Build a self-contained 3-state receipt matching the ``wowclient.receipts`` schema."""
+    normalized = []
+    any_required_failed = False
+    any_optional_failed = False
+    for sc in subchecks:
+        entry = dict(
+            name=str(sc['name']),
+            required=bool(sc.get('required', True)),
+            ok=bool(sc.get('ok', False)),
+            detail=str(sc.get('detail', '')),
+            metrics=dict(sc.get('metrics') or {}),
+        )
+        normalized.append(entry)
+        if not entry['ok']:
+            if entry['required']:
+                any_required_failed = True
+            else:
+                any_optional_failed = True
+    if any_required_failed:
+        status = 'failed'
+    elif any_optional_failed:
+        status = 'degraded'
+    else:
+        status = 'ok'
+    return dict(
+        action=str(action),
+        status=status,
+        subchecks=normalized,
+    )
+
+
+def _build_vendor_sell_junk_receipt(rec: dict, *, do_repair: bool) -> dict:
+    """Construct the 3-state receipt (``open_containers``, ``sell_junk``, ``repair``) for ``vendor_sell_junk``."""
+    result = str(rec.get('result') or '')
+
+    # 1. open_containers (required=False)
+    summary = rec.get('container_open_summary')
+    if not isinstance(summary, dict):
+        open_ok = True
+        open_detail = 'not_run'
+        open_metrics = dict(opened_count=0, attempts=0, skipped_count=0)
+    else:
+        c_status = str(summary.get('status') or '')
+        c_result = str(summary.get('result') or '')
+        c_stop = str(summary.get('stop_reason') or '')
+        has_container_error = ('container_open_error' in c_stop) or ('container_open_error' in c_result)
+        has_loot_not_emptied = (
+            ('loot_frame_not_emptied' in c_stop)
+            or ('loot_frame_stuck' in c_stop)
+            or ('loot_frame_not_emptied' in c_result)
+            or any(
+                isinstance(s, dict) and s.get('reason') == 'loot_frame_not_emptied'
+                for s in (rec.get('container_open_skipped') or ())
+            )
+        )
+        has_scanner_unavail = (
+            c_status == 'scanner_unavailable'
+            or c_stop == 'scanner_unavailable'
+            or c_result.startswith('scanner_')
+        )
+        has_aborted = (c_status == 'aborted')
+        has_hard_stop = (
+            c_status in ('stopped', 'partial')
+            and (
+                has_container_error
+                or has_loot_not_emptied
+                or c_stop in ('consecutive_open_failures', 'merchant_opened_mid_pass', 'budget_exhausted')
+            )
+        )
+        if has_container_error or has_loot_not_emptied or has_scanner_unavail or has_aborted or has_hard_stop:
+            open_ok = False
+        elif c_status in ('disabled', 'skipped_merchant_open', 'opened', 'none_found', 'skipped'):
+            open_ok = True
+        elif c_status == 'partial' and c_stop == 'max_open_containers_reached':
+            open_ok = True
+        else:
+            open_ok = False
+        open_detail = c_stop or c_status or c_result or 'unknown'
+        open_metrics = dict(
+            opened_count=int(summary.get('opened_count', 0) or 0),
+            attempts=int(summary.get('attempts', 0) or 0),
+            skipped_count=int(summary.get('skipped_count', 0) or 0),
+        )
+
+    # 2. sell_junk (required=True)
+    sell_ok = result in ('sold_junk', 'no_junk_found')
+    sell_metrics = dict(
+        sold_count=len(rec.get('sold') or ()),
+        failed_slots=len(rec.get('failed_slots') or ()),
+        sell_money_delta=int(rec.get('sell_money_delta', 0) or 0),
+        sell_bag_delta=int(rec.get('sell_bag_delta', 0) or 0),
+    )
+
+    # 3. repair (required=False so failed MerchantRepairAllButton surfaces as status='degraded')
+    rep = rec.get('repair')
+    mstatus = rec.get('merchant_status') if isinstance(rec.get('merchant_status'), dict) else {}
+    if not do_repair:
+        rep_ok = True
+        rep_detail = 'disabled'
+        rep_cost = 0
+    elif isinstance(rep, dict):
+        rep_cost = int(
+            rep['repair_cost']
+            if 'repair_cost' in rep and rep['repair_cost'] is not None
+            else (mstatus.get('repair_cost', 0) or 0)
+        )
+        if rep_cost == 0 or rep.get('reason') in ('no_repair_needed', 'merchant_cannot_repair'):
+            rep_ok = bool(rep.get('ok', True))
+        else:
+            rep_ok = bool(rep.get('ok', False))
+        rep_detail = str(rep.get('reason') or ('ok' if rep_ok else 'repair_failed'))
+    else:
+        rep_cost = int(mstatus.get('repair_cost', 0) or 0)
+        # If sell_junk itself failed/aborted before repair, repair wasn't reached (keep ok=False
+        # unless repair wasn't needed; overall receipt is already 'failed' via sell_junk).
+        rep_ok = bool(sell_ok and rep_cost == 0)
+        rep_detail = 'not_run'
+    rep_metrics = dict(
+        repair_cost=rep_cost,
+        repair_cost_delta=int(rec.get('repair_cost_delta', 0) or 0),
+    )
+
+    return _build_town_receipt(
+        'vendor_sell_junk',
+        [
+            dict(name='open_containers', required=False, ok=open_ok, detail=open_detail, metrics=open_metrics),
+            dict(name='sell_junk', required=True, ok=sell_ok, detail=result or 'unknown', metrics=sell_metrics),
+            dict(name='repair', required=False, ok=rep_ok, detail=rep_detail, metrics=rep_metrics),
+        ],
+    )
 
 
 def vendor_sell_junk(
@@ -5168,6 +5359,7 @@ def vendor_sell_junk(
         rec['result'] = 'unsafe_state'
         rec['final'] = state
         rec['elapsed_s'] = round(runtime.clock() - started, 2)
+        rec['receipt'] = _build_vendor_sell_junk_receipt(rec, do_repair=do_repair)
         return rec
 
     sc = scanner or ReadOnlyLuaMerchantScanner(
@@ -5233,6 +5425,7 @@ def vendor_sell_junk(
             rec['result'] = open_res['result']
             rec['final'] = open_res.get('final', _read_advancing(runtime))
             rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            rec['receipt'] = _build_vendor_sell_junk_receipt(rec, do_repair=do_repair)
             return rec
         state = open_res.get('final') or _read_advancing(runtime)
 
@@ -5249,6 +5442,7 @@ def vendor_sell_junk(
             rec['result'] = 'interact_' + inter['reason']
             rec['final'] = inter.get('state', runtime.latest)
             rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            rec['receipt'] = _build_vendor_sell_junk_receipt(rec, do_repair=do_repair)
             return rec
         state = inter['state']
         runtime.io.capture(runtime.telemetry.capture, 'sell_merchant_opened.png')
@@ -5266,6 +5460,7 @@ def vendor_sell_junk(
             rec['result'] = 'scanner_' + setup_res.get('reason', 'setup_failed')
             rec['final'] = _read_advancing(runtime)
             rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            rec['receipt'] = _build_vendor_sell_junk_receipt(rec, do_repair=do_repair)
             return rec
 
         mstatus = sc.read_merchant_status()
@@ -5274,6 +5469,7 @@ def vendor_sell_junk(
             rec['result'] = 'merchant_not_open'
             rec['final'] = _read_advancing(runtime)
             rec['elapsed_s'] = round(runtime.clock() - started, 2)
+            rec['receipt'] = _build_vendor_sell_junk_receipt(rec, do_repair=do_repair)
             return rec
 
         bag_bar_coords = sc.read_bag_bar_coords()
@@ -5540,7 +5736,11 @@ def vendor_sell_junk(
                         break
                 runtime.sleep(0.45)
                 after_rep = _read_advancing(runtime)
-                rec['repair'] = rep
+                rec['repair'] = (
+                    dict(rep, repair_cost=int(rep_status.get('repair_cost', 0) or 0))
+                    if isinstance(rep, dict)
+                    else dict(ok=False, reason='repair_no_response', repair_cost=int(rep_status.get('repair_cost', 0) or 0))
+                )
                 rec['money_after_repair'] = after_rep.get('money', 0)
                 rec['repair_cost_delta'] = money_before_rep - rec['money_after_repair']
                 runtime.io.capture(runtime.telemetry.capture, 'sell_after_repair.png')
@@ -5599,6 +5799,7 @@ def vendor_sell_junk(
         rec['result'] = 'partial_with_failures' if rec['sold'] else 'sell_failed'
     else:
         rec['result'] = 'sold_junk' if rec['sold'] else 'no_junk_found'
+    rec['receipt'] = _build_vendor_sell_junk_receipt(rec, do_repair=do_repair)
     return rec
 
 

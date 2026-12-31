@@ -914,5 +914,250 @@ class TestWowProbeTownProtocolConsistency(unittest.TestCase):
         self.assertTrue(captured['auto_loot'])
 
 
+class TestHR040CloseBagStripHideAndReceipts(unittest.TestCase):
+    def _wrap_strip_hide_on_all_bags_closed(self, harness):
+        """Simulate real WowProbeTown.lua:804: hiding top strip when bags_open==false & MerchantFrame closed."""
+        orig_read_ms = harness.scanner.read_merchant_status
+        orig_scan_bag = harness.scanner.scan_bag
+        read_ms_when_hidden = [0]
+
+        def _strict_read_ms():
+            st = orig_read_ms()
+            if not st['merchant_shown'] and int(st['open_bags_mask']) == 0:
+                read_ms_when_hidden[0] += 1
+                raise RuntimeError('builtin_town_strip_timeout(err=strip_hidden_bags_closed)')
+            return st
+
+        def _strict_scan_bag(bag_idx):
+            st = orig_read_ms()
+            if not st['merchant_shown'] and int(st['open_bags_mask']) == 0:
+                raise RuntimeError('builtin_town_strip_timeout(err=strip_hidden_bags_closed)')
+            return orig_scan_bag(bag_idx)
+
+        harness.scanner.read_merchant_status = _strict_read_ms
+        harness.scanner.scan_bag = _strict_scan_bag
+        return read_ms_when_hidden
+
+    def test_hr040_single_bag_and_multi_bag_close_strip_hide_never_raises_container_open_error(self):
+        # Case A: Single bag (Bag 0) open -> open Oozing Bag -> close Bag 0 hides strip immediately
+        bags_single = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=20768, quality=2, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE, is_lootable=True),
+            ],
+        }
+        h1 = _make_stateful_town_harness(
+            bags_by_idx=bags_single,
+            bag_slots=(16, 0, 0, 0, 0),
+            open_bags_mask_start=1,
+            open_loot_drops={(0, 2): [dict(item_id=3299, quality=0, count=1, unit_sell_price=48, flags=0)]},
+        )
+        hidden_polls_1 = self._wrap_strip_hide_on_all_bags_closed(h1)
+
+        with mock.patch('wowclient.town.click_named_button', side_effect=h1.fake_click_named_button):
+            r1 = open_bag_loot_containers(h1.rt, scanner=h1.scanner, open_confirm_s=0.15)
+
+        self.assertEqual(r1['result'], 'opened_containers', r1)
+        self.assertEqual(r1['status'], 'opened')
+        self.assertIsNone(r1['stop_reason'])
+        self.assertEqual([c['item_id'] for c in r1['containers_opened']], [20768])
+        # Zero polls attempted against the hidden strip after closing the last open bag!
+        self.assertEqual(hidden_polls_1[0], 0)
+
+        # Case B: Multi-bag (Bag 0 + Bag 1) -> closing Bag 0 hides strip BEFORE Bag 1 opens!
+        bags_multi = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=20768, quality=2, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE),
+            ],
+            1: [
+                dict(bag=1, slot=1, item_idx=16, raw_x=1205, raw_y=210, item_id=5523, quality=1, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE),
+            ],
+        }
+        h2 = _make_stateful_town_harness(
+            bags_by_idx=bags_multi,
+            bag_slots=(16, 16, 0, 0, 0),
+            open_bags_mask_start=1,
+            open_loot_drops={
+                (0, 2): [dict(item_id=3299, quality=0, count=1, unit_sell_price=48, flags=0)],
+                (1, 1): [dict(item_id=5503, quality=0, count=1, unit_sell_price=15, flags=0)],
+            },
+        )
+        hidden_polls_2 = self._wrap_strip_hide_on_all_bags_closed(h2)
+
+        with mock.patch('wowclient.town.click_named_button', side_effect=h2.fake_click_named_button), \
+             mock.patch('wowclient.town.interact_with_target_npc', side_effect=h2.fake_interact):
+            rec2 = vendor_sell_junk(
+                h2.rt,
+                already_open=False,
+                scanner=h2.scanner,
+                confirm_timeout_s=0.2,
+                lease_type=_DummyLease,
+            )
+
+        self.assertEqual(rec2['result'], 'sold_junk', rec2)
+        self.assertEqual([c['item_id'] for c in rec2['containers_opened']], [20768, 5523])
+        self.assertEqual(rec2['container_open_summary']['status'], 'opened')
+        self.assertIsNone(rec2['container_open_summary']['stop_reason'])
+        self.assertEqual(rec2['receipt']['status'], 'ok', rec2['receipt'])
+        self.assertEqual(hidden_polls_2[0], 0)
+
+        # Case C: Container ONLY in Bag 1 while Bag 0 woke strip -> closing Bag 0 hides strip before opening Bag 1!
+        bags_bag1_only = {
+            0: [],
+            1: [
+                dict(bag=1, slot=1, item_idx=16, raw_x=1205, raw_y=210, item_id=20767, quality=1, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE),
+            ],
+        }
+        h3 = _make_stateful_town_harness(
+            bags_by_idx=bags_bag1_only,
+            bag_slots=(16, 16, 0, 0, 0),
+            open_bags_mask_start=1,
+        )
+        hidden_polls_3 = self._wrap_strip_hide_on_all_bags_closed(h3)
+        with mock.patch('wowclient.town.click_named_button', side_effect=h3.fake_click_named_button):
+            r3 = open_bag_loot_containers(h3.rt, scanner=h3.scanner, open_confirm_s=0.15)
+
+        self.assertEqual(r3['result'], 'opened_containers', r3)
+        self.assertEqual([c['item_id'] for c in r3['containers_opened']], [20767])
+        self.assertEqual(hidden_polls_3[0], 0)
+
+    def test_hr040_unexpected_strip_hide_timeout_after_bag_close_treated_as_closed(self):
+        # Simulate WotLK behavior where Bag 0 & Bag 2 are both open, and toggling Bag 0 closes ALL bags,
+        # so expected_open_mask still has bit 2 set and read_merchant_status hits builtin_town_strip_timeout.
+        bags_init = {
+            0: [],
+            1: [
+                dict(bag=1, slot=1, item_idx=16, raw_x=1205, raw_y=210, item_id=20766, quality=1, count=1, unit_sell_price=0, flags=ITEM_FLAG_LOOTABLE),
+            ],
+        }
+        h = _make_stateful_town_harness(
+            bags_by_idx=bags_init,
+            bag_slots=(16, 16, 16, 0, 0),
+            open_bags_mask_start=0b00101,  # Bag 0 and Bag 2 both open
+        )
+        orig_click = h.fake_click_named_button
+
+        def _click_backpack_closes_all(runtime, target_xy, button_name, **kw):
+            res = orig_click(runtime, target_xy, button_name, **kw)
+            if button_name == 'MainMenuBarBackpackButton':
+                # Also close Bag 2 simultaneously (WotLK CloseAllBags behavior)
+                st_cur = h.scanner.read_merchant_status()
+                if st_cur['open_bags_mask'] & (1 << 2):
+                    orig_click(runtime, target_xy, 'CharacterBag1Slot', **kw)
+            return res
+
+        # Wrap read_merchant_status to raise builtin_town_strip_timeout when all bags are closed
+        self._wrap_strip_hide_on_all_bags_closed(h)
+        # Re-bind _click_backpack_closes_all without triggering strict check during close
+        orig_click2 = h.fake_click_named_button
+
+        def _click_backpack_closes_both(runtime, target_xy, button_name, **kw):
+            res = orig_click2(runtime, target_xy, button_name, **kw)
+            if button_name == 'MainMenuBarBackpackButton':
+                orig_click2(runtime, target_xy, 'CharacterBag1Slot', **kw)
+            return res
+
+        with mock.patch('wowclient.town.click_named_button', side_effect=_click_backpack_closes_both):
+            r = open_bag_loot_containers(h.rt, scanner=h.scanner, open_confirm_s=0.15)
+
+        self.assertEqual(r['result'], 'opened_containers', r)
+        self.assertEqual([c['item_id'] for c in r['containers_opened']], [20766])
+
+    def test_vendor_sell_junk_receipt_degraded_on_container_open_error_or_repair_failure(self):
+        # 1. Container open fails with container_open_error while selling succeeds -> receipt.status == 'degraded'
+        bags_junk = {
+            0: [
+                dict(bag=0, slot=2, item_idx=15, raw_x=1240, raw_y=210, item_id=3299, quality=0, count=2, unit_sell_price=48, flags=0),
+            ],
+        }
+        h1 = _make_stateful_town_harness(
+            bags_by_idx=bags_junk,
+            bag_slots=(16, 0, 0, 0, 0),
+            repair_cost=0,
+        )
+        fake_open_err = {
+            'result': 'container_open_error:boom',
+            'status': 'stopped',
+            'stop_reason': 'container_open_error:boom',
+            'containers_opened': [],
+            'container_open_attempts': 0,
+            'container_open_skipped': [],
+            'final': h1.rt.read(),
+            'elapsed_s': 0.2,
+        }
+        with mock.patch('wowclient.town.open_bag_loot_containers', return_value=fake_open_err), \
+             mock.patch('wowclient.town.click_named_button', side_effect=h1.fake_click_named_button), \
+             mock.patch('wowclient.town.interact_with_target_npc', side_effect=h1.fake_interact):
+            rec1 = vendor_sell_junk(
+                h1.rt,
+                already_open=False,
+                scanner=h1.scanner,
+                confirm_timeout_s=0.2,
+                lease_type=_DummyLease,
+            )
+
+        self.assertEqual(rec1['result'], 'sold_junk')
+        self.assertEqual(rec1['receipt']['action'], 'vendor_sell_junk')
+        self.assertEqual(rec1['receipt']['status'], 'degraded', rec1['receipt'])
+        by_name1 = {sc['name']: sc for sc in rec1['receipt']['subchecks']}
+        self.assertFalse(by_name1['open_containers']['ok'])
+        self.assertFalse(by_name1['open_containers']['required'])
+        self.assertTrue(by_name1['sell_junk']['ok'])
+        self.assertTrue(by_name1['sell_junk']['required'])
+        self.assertTrue(by_name1['repair']['ok'])
+
+        # 2. Repair fails (MerchantRepairAllButton ok=False with repair_cost > 0) while selling succeeds -> degraded!
+        h2 = _make_stateful_town_harness(
+            bags_by_idx=bags_junk,
+            bag_slots=(16, 0, 0, 0, 0),
+            repair_cost=250,
+        )
+        orig_click2 = h2.fake_click_named_button
+
+        def _fail_repair_click(runtime, target_xy, button_name, **kw):
+            if button_name == 'MerchantRepairAllButton':
+                return dict(ok=False, reason='timeout', button_name=button_name, state=runtime.read())
+            return orig_click2(runtime, target_xy, button_name, **kw)
+
+        with mock.patch('wowclient.town.click_named_button', side_effect=_fail_repair_click), \
+             mock.patch('wowclient.town.interact_with_target_npc', side_effect=h2.fake_interact):
+            rec2 = vendor_sell_junk(
+                h2.rt,
+                already_open=False,
+                open_containers=False,
+                do_repair=True,
+                scanner=h2.scanner,
+                confirm_timeout_s=0.2,
+                lease_type=_DummyLease,
+            )
+
+        self.assertEqual(rec2['result'], 'sold_junk')
+        self.assertEqual(rec2['receipt']['status'], 'degraded', rec2['receipt'])
+        by_name2 = {sc['name']: sc for sc in rec2['receipt']['subchecks']}
+        self.assertTrue(by_name2['open_containers']['ok'])
+        self.assertTrue(by_name2['sell_junk']['ok'])
+        self.assertFalse(by_name2['repair']['ok'])
+        self.assertFalse(by_name2['repair']['required'])
+        self.assertEqual(by_name2['repair']['metrics']['repair_cost'], 250)
+
+        # 3. Selling fails (merchant interact fails) -> receipt.status == 'failed'!
+        h3 = _make_stateful_town_harness(bags_by_idx=bags_junk, bag_slots=(16, 0, 0, 0, 0))
+        with mock.patch(
+            'wowclient.town.interact_with_target_npc',
+            return_value=dict(ok=False, reason='npc_not_found', state=h3.rt.read()),
+        ):
+            rec3 = vendor_sell_junk(
+                h3.rt,
+                already_open=False,
+                open_containers=False,
+                scanner=h3.scanner,
+                lease_type=_DummyLease,
+            )
+        self.assertEqual(rec3['result'], 'interact_npc_not_found')
+        self.assertEqual(rec3['receipt']['status'], 'failed', rec3['receipt'])
+        by_name3 = {sc['name']: sc for sc in rec3['receipt']['subchecks']}
+        self.assertFalse(by_name3['sell_junk']['ok'])
+        self.assertTrue(by_name3['sell_junk']['required'])
+
+
 if __name__ == '__main__':
     unittest.main()

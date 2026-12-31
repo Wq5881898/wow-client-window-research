@@ -3356,5 +3356,102 @@ class TestActionBarSlotAuditParityGateCheckH(unittest.TestCase):
         self.assertEqual(res6['checks']['action_bar_slot_audit']['checked_slots'], [6])
 
 
+class TestCampaignStagesSSOTParityGate(unittest.TestCase):
+    def test_production_campaign_stages_v1_passes_hard_gate(self):
+        from wowclient.parity_gate import validate_campaign_stages_parity
+
+        res = validate_campaign_stages_parity(raise_on_error=True)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(res['schema_version'], 1)
+        self.assertEqual(res['campaign_id'], 'alliance_human_mage_1_60')
+        self.assertGreaterEqual(res['stage_count'], 15)
+        self.assertEqual(res['errors'], [])
+
+    def test_campaign_stages_gate_rejects_bad_fk_gaps_overlaps_hr022_and_ssot_copy(self):
+        import tempfile
+        from wowclient.parity_gate import validate_campaign_stages_parity
+
+        prod_stages_path = Path(__file__).resolve().parent / 'wowclient' / 'campaign_stages_v1.json'
+        base_doc = json.loads(prod_stages_path.read_text(encoding='utf-8'))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            def _write_and_validate(doc, **kw):
+                p = tmp / 'campaign_stages_test.json'
+                p.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding='utf-8')
+                return validate_campaign_stages_parity(p, **kw)
+
+            # 1. Unknown zone_key -> error
+            d_zone = copy.deepcopy(base_doc)
+            d_zone['stages'][1]['zone_key'] = 'nonexistent-zone'
+            r_zone = _write_and_validate(d_zone)
+            self.assertFalse(r_zone['ok'])
+            self.assertIn('campaign_stage_unknown_zone_key', [e['code'] for e in r_zone['errors']])
+
+            # 2. Unknown field_profile (missing from field_sessions_v1.json and FIELD_PROFILES) -> error
+            d_fp = copy.deepcopy(base_doc)
+            d_fp['stages'][1]['field_profile'] = 'bogus-profile-99'
+            r_fp = _write_and_validate(d_fp)
+            self.assertFalse(r_fp['ok'])
+            codes_fp = [e['code'] for e in r_fp['errors']]
+            self.assertIn('campaign_stage_unknown_field_session_profile', codes_fp)
+            self.assertIn('campaign_stage_unregistered_field_profile', codes_fp)
+
+            # 3. Zone/profile mismatch (assigning westfall profile to elwynn-forest stage) -> error
+            d_zm = copy.deepcopy(base_doc)
+            d_zm['stages'][1]['field_profile'] = 'westfall-10-15'
+            r_zm = _write_and_validate(d_zm)
+            self.assertFalse(r_zm['ok'])
+            self.assertIn('campaign_stage_zone_profile_mismatch', [e['code'] for e in r_zm['errors']])
+
+            # 4. Level gap (remove Lv27 stage) -> error
+            d_gap = copy.deepcopy(base_doc)
+            d_gap['stages'] = [s for s in d_gap['stages'] if s['stage_id'] != 'duskwood_27_27']
+            r_gap = _write_and_validate(d_gap)
+            self.assertFalse(r_gap['ok'])
+            self.assertIn('campaign_level_gap', [e['code'] for e in r_gap['errors']])
+
+            # 5. Level overlap (make elwynn_04_10 cover Lv10 too) -> error
+            d_ov = copy.deepcopy(base_doc)
+            d_ov['stages'][1]['level_max'] = 10
+            r_ov = _write_and_validate(d_ov)
+            self.assertFalse(r_ov['ok'])
+            self.assertIn('campaign_level_overlap', [e['code'] for e in r_ov['errors']])
+
+            # 6. Verified level 4..60 with null field_profile -> error
+            d_null = copy.deepcopy(base_doc)
+            d_null['stages'][1]['field_profile'] = None
+            r_null = _write_and_validate(d_null)
+            self.assertFalse(r_null['ok'])
+            self.assertIn('campaign_verified_level_missing_profile', [e['code'] for e in r_null['errors']])
+
+            # 7. HR-022 level mismatch (stage levels exceed field_profile target_levels) -> error
+            d_hr22 = copy.deepcopy(base_doc)
+            # elwynn-fs target_levels is [4, 10]; stretching stage to 12 violates HR-022!
+            d_hr22['stages'][1]['level_max'] = 12
+            d_hr22['stages'][2]['level_min'] = 13
+            r_hr22 = _write_and_validate(d_hr22)
+            self.assertFalse(r_hr22['ok'])
+            self.assertIn('campaign_stage_hr022_level_mismatch', [e['code'] for e in r_hr22['errors']])
+
+            # 8. HR-033 Iron Law 1 violation: copied target_hp / points inside campaign_stages_v1.json -> error
+            d_ssot = copy.deepcopy(base_doc)
+            d_ssot['stages'][1]['target_hp'] = 420
+            d_ssot['stages'][1]['points'] = [[0.5, 0.5]]
+            r_ssot = _write_and_validate(d_ssot)
+            self.assertFalse(r_ssot['ok'])
+            self.assertIn('campaign_stage_ssot_violation', [e['code'] for e in r_ssot['errors']])
+
+            # 9. Riding milestone marked required=True -> error + raise_on_error raises ValueError
+            d_ride = copy.deepcopy(base_doc)
+            d_ride['optional_riding_milestones'][0]['required'] = True
+            r_ride = _write_and_validate(d_ride)
+            self.assertFalse(r_ride['ok'])
+            self.assertIn('campaign_riding_milestone_must_be_optional', [e['code'] for e in r_ride['errors']])
+            with self.assertRaises(ValueError):
+                _write_and_validate(d_ride, raise_on_error=True)
+
+
 if __name__ == '__main__':
     unittest.main()

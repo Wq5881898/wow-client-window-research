@@ -34,6 +34,7 @@ from .constants import (
     ZERO_GUID,
     is_forbidden_chord,
 )
+from .receipts import TerminalState
 from .telemetry import (
     DEFAULT_TELEMETRY_ROI,
     TelemetryReader,
@@ -243,11 +244,12 @@ def compute_xp_gain(before, after):
 
 
 class ControlServer:
-    """Local HTTP control surface (/status, /run, /pause, /stop) compatible with existing watchers."""
+    """Local HTTP control surface (/status, /run, /pause, /stop, /force_stop, /logout, /handoff)."""
 
-    def __init__(self, status_fn, command_fn, host='127.0.0.1', port=DEFAULT_OWNER_PORT):
+    def __init__(self, status_fn, command_fn, host='127.0.0.1', port=DEFAULT_OWNER_PORT, handoff_fn=None):
         self._status_fn = status_fn
         self._command_fn = command_fn
+        self._handoff_fn = handoff_fn
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -262,6 +264,45 @@ class ControlServer:
 
             def do_POST(self):
                 cmd = self.path.strip('/')
+                if cmd == 'handoff':
+                    if handoff_fn is not None:
+                        status_code, payload = handoff_fn()
+                    else:
+                        st = status_fn() if callable(status_fn) else {}
+                        sample = st.get('sample') if isinstance(st, dict) else None
+                        if not isinstance(sample, dict):
+                            status_code = 409
+                            payload = dict(
+                                ok=False,
+                                reason='unsafe_to_handoff',
+                                combat=None,
+                                casting=None,
+                                dead=None,
+                            )
+                        elif sample.get('combat') or sample.get('casting') or sample.get('dead'):
+                            status_code = 409
+                            payload = dict(
+                                ok=False,
+                                reason='unsafe_to_handoff',
+                                combat=bool(sample.get('combat')),
+                                casting=bool(sample.get('casting')),
+                                dead=bool(sample.get('dead')),
+                            )
+                        else:
+                            command_fn('stop')
+                            status_code = 200
+                            payload = dict(
+                                ok=True,
+                                terminal_state=TerminalState.HANDOFF_CONFIRMED.value,
+                                safe_to_handoff=True,
+                                handed_off=True,
+                            )
+                    body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+                    self.send_response(int(status_code))
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if cmd not in ('run', 'pause', 'stop', 'force_stop', 'logout'):
                     self.send_error(400)
                     return
@@ -310,6 +351,7 @@ class ClientRuntime:
 
         self.started = clock()
         self.started_wall = time.time()
+        self._state_lock = threading.RLock()
         self.command = 'run'
         self.handed_off = False
         self.phase_name = 'initial'
@@ -353,7 +395,12 @@ class ClientRuntime:
         )
         self.server = None
         if port is not None:
-            self.server = ControlServer(self.status, self._set_command, port=port)
+            self.server = ControlServer(
+                self.status,
+                self._set_command,
+                port=port,
+                handoff_fn=self.request_handoff,
+            )
         if allow_live_window_ops:
             try:
                 from .turning import build_runtime_mouse_ops, get_active_turn_controller
@@ -443,12 +490,51 @@ class ClientRuntime:
         self.close()
 
     def _set_command(self, cmd):
-        if self.command == 'force_stop':
+        with self._state_lock:
+            if self.command == 'force_stop':
+                return self.command
+            if self.command == 'stop' and cmd != 'force_stop':
+                return self.command
+            self.command = cmd
             return self.command
-        if self.command == 'stop' and cmd != 'force_stop':
-            return self.command
-        self.command = cmd
-        return self.command
+
+    def request_handoff(self):
+        """HR-036 guarded handoff: refuse while combat/casting/dead; otherwise confirm handoff and stop."""
+        with self._state_lock:
+            sample = self.latest
+            if not isinstance(sample, dict):
+                return 409, dict(
+                    ok=False,
+                    reason='unsafe_to_handoff',
+                    combat=None,
+                    casting=None,
+                    dead=None,
+                )
+            combat = bool(sample.get('combat'))
+            casting = bool(sample.get('casting'))
+            dead = bool(sample.get('dead'))
+            if combat or casting or dead:
+                return 409, dict(
+                    ok=False,
+                    reason='unsafe_to_handoff',
+                    combat=combat,
+                    casting=casting,
+                    dead=dead,
+                )
+            self.handed_off = True
+            self._set_command('stop')
+            self.report['handed_off'] = True
+            self.report['terminal_state'] = TerminalState.HANDOFF_CONFIRMED.value
+        try:
+            self.release_all_keys()
+        except Exception:
+            pass
+        return 200, dict(
+            ok=True,
+            terminal_state=TerminalState.HANDOFF_CONFIRMED.value,
+            safe_to_handoff=True,
+            handed_off=True,
+        )
 
     @property
     def running(self):
@@ -921,15 +1007,29 @@ class ClientRuntime:
         now = self.clock()
         durations = dict(self.phase_seconds)
         durations[self.phase_name] = durations.get(self.phase_name, 0.0) + (now - self.phase_at)
+        with self._state_lock:
+            handed_off = bool(self.handed_off)
+            command = self.command
         sample = self.latest
         changed = self.telemetry.frame_guard.changed
+        sample_safe = bool(
+            sample
+            and not sample.get('combat')
+            and not sample.get('casting')
+            and not sample.get('dead')
+        )
+        telemetry_fresh_for_handoff = (
+            handed_off
+            or changed is None
+            or (now - changed) < 1.5
+        )
         return dict(
             run=self.run_name,
             pid=os.getpid(),
             process='stopped' if self.phase_name == 'released' else 'running',
             heartbeat=time.time(),
             phase=self.phase_name,
-            command=self.command,
+            command=command,
             sample=sample,
             observation_age=(now - self.telemetry.observed_at) if self.telemetry.observed_at else None,
             telemetry_progress_age=(now - changed) if changed is not None else None,
@@ -940,14 +1040,8 @@ class ClientRuntime:
             capture_failures=self.telemetry.failure_count,
             alerts=self.alerts[-10:],
             io_errors=list(self.io.errors),
-            safe_to_handoff=bool(
-                self.handed_off
-                and sample
-                and not sample.get('combat')
-                and not sample.get('casting')
-                and changed is not None
-                and (now - changed) < 1.5
-            ),
+            handed_off=handed_off,
+            safe_to_handoff=bool(sample_safe and telemetry_fresh_for_handoff),
             report=str(self.io.directory / 'report.json'),
             live_metrics=self.live_metrics(now=now),
         )
@@ -964,7 +1058,6 @@ class ClientRuntime:
         self.last_persist = now
 
     def close(self):
-        self.handed_off = False
         self.release_all_keys()
         self.phase('released')
         self.persist(force=True)

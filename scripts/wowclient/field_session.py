@@ -31,6 +31,7 @@ from .patrol import (
     PatrolConfig, _segment_hits_exclusion_boxes, dynamic_hazards_to_nav3d_exclusions,
     load_strategic_exclusion_boxes, make_box_bounds, point_in_any_hazard, prune_dynamic_hazards, run_patrol,
 )
+from .receipts import TerminalState, classify_field_terminal_state
 from .recovery import (
     ensure_safe_finish, guard_standby, is_under_attack, recover_corpse_and_revive,
     release_spirit_servo, walk_route_guarded,
@@ -1659,6 +1660,7 @@ def field_exit_code(report):
 
 def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_laps=0,
                       after='logout', selection_reference=None, guard_duration_s=120.0,
+                      guard_no_logout=False,
                       navigator=None, recovery_only=False, start_at_origin=False,
                       three_add_nova_kill_one_then_retreat=None,
                       atlas_reporter=None, armor_mode=None,
@@ -1782,7 +1784,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                   resolved_rotation=resolved_rot['summary'],
                   addon_sync_check=addon_sync_check,
                   durability_guard=durability_guard.snapshot(),
-                  approach=[], patrol=[], recovery=None, safety=None, safe_terminal=False)
+                  approach=[], patrol=[], recovery=None, safety=None,
+                  safe_terminal=False, terminal_state=TerminalState.BLOCKED.value)
     if profile.get('withheld_route'):
         report.update(withheld_route=profile['withheld_route'], withheld_validation=profile['withheld_validation'])
     if isinstance(getattr(runtime, 'report', None), dict):
@@ -1934,9 +1937,14 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         combat_kite_cfg = dc_replace(combat_kite_cfg, **_extra_kite_kw)
 
     def finish(kind, *, transition=False):
+        skip_sel_ref = transition or (
+            kind == 'guard'
+            and bool(guard_no_logout)
+            and getattr(runtime, 'command', None) != 'logout'
+        )
         return ensure_safe_finish(
             runtime, after=kind, action_bar=bar,
-            selection_reference=None if transition else selection_reference,
+            selection_reference=None if skip_sel_ref else selection_reference,
             guard_duration_s=0.5 if transition else guard_duration_s,
             escape_heading_fn=escape, escape_bounds_fn=active_bounds,
             combat_config=combat_kite_cfg,
@@ -3994,8 +4002,20 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             report['safety'] = dict(result='safe_finish_error', error=str(exc))
         safety = report['safety']
         final = safety.get('final') or {}
+        handed_off = bool(getattr(runtime, 'handed_off', False))
+        if handed_off:
+            report['handed_off'] = True
+        latest_snap = getattr(runtime, 'latest', None)
         report['safe_terminal'] = safety.get('result') in (
             'character_selection_confirmed', 'already_on_character_selection',
         ) or (safety.get('result') == 'guard_completed' and bool(final)
               and not final.get('combat') and not final.get('dead') and final.get('speed') == 0)
+        classify_payload = dict(report)
+        if not final and isinstance(latest_snap, dict):
+            classify_payload['final'] = latest_snap
+        report['terminal_state'] = classify_field_terminal_state(
+            classify_payload,
+            after=after,
+            handed_off=handed_off,
+        ).value
     return report

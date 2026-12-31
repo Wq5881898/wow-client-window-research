@@ -1,7 +1,8 @@
-"""Stage R4-F: Declarative 1-60 Alliance Campaign orchestrator.
+"""Stage R4-F + Phase 1A: Declarative 1-60 Alliance Campaign orchestrator.
 
 Composes the refactored registries and pure executors without duplicating any
 combat, navigation, flight, or town logic:
+- `campaign_stages_v1.json`: single-file foreign-key SSOT stage index (Phase 1A / HR-033 Iron Law 1)
 - `zone_registry.next_zone_for_level` / `get_zone_spec` (Stage R3)
 - `town_registry.find_town_hub_for_zone` (Stage R4-A)
 - `town_service.should_visit_town` / `build_town_visit_plan` / HR-026 flight unlock gate (Stage R4-D)
@@ -12,6 +13,8 @@ combat, navigation, flight, or town logic:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 from typing import Callable, Iterable
 
 from .town_registry import find_town_hub_for_zone
@@ -27,57 +30,196 @@ from .travel.flight_graph import plan_flight
 from .zone_registry import ZoneSpec, get_zone_spec, next_zone_for_level
 
 
-HUMAN_MAGE_DUSKWOOD_BANDS: tuple[dict, ...] = (
-    {
-        'level_min': 18,
-        'level_max': 20,
-        'mob_levels': (18, 21),
-        'field_profile': 'duskwood-18-21',
-        'route_file': 'duskwood_18_21_v1.json',
-        'note': '暮色森林北岸 18-21 纯近战狼/蜘蛛带（可衔接至 Lv21）',
-    },
-    {
-        'level_min': 21,
-        'level_max': 23,
-        'mob_levels': (19, 22),
-        'field_profile': 'duskwood-21-25',
-        'route_file': 'duskwood_21_25_v1.json',
-        'note': '暮色森林中西 19-22/21-25 怪区（可刷至 Lv23-24）',
-    },
-    {
-        'level_min': 24,
-        'level_max': 26,
-        'mob_levels': (24, 26),
-        'field_profile': 'duskwood-28-30',
-        'route_file': 'duskwood_28_30_v1.json',
-        'note': '实测 1.88-2.04 KPM / 16.4k XP/h / 0 死（可刷至 Lv26）',
-    },
-    {
-        'level_min': 27,
-        'level_max': 27,
-        'mob_levels': (25, 28),
-        'field_profile': 'duskwood-28-30',
-        'route_file': 'duskwood_28_30_v1.json',
-        'note': 'Lv26-28 衔接段（暂复用已验 duskwood-28-30 / duskwood-28-29；后续按需补独立 25-28 环）',
-    },
-    {
-        'level_min': 28,
-        'level_max': 30,
-        'mob_levels': (28, 29),
-        'field_profile': 'duskwood-28-29',
-        'route_file': 'duskwood_28_29_v1.json',
-        'note': '实测 5.4h 642 杀 1.98 KPM / 18.5k XP/h / 0 死（可刷至 Lv30）',
-    },
-)
+DEFAULT_CAMPAIGN_STAGES_PATH = Path(__file__).with_name('campaign_stages_v1.json')
+
+
+@dataclass(frozen=True)
+class CampaignStage:
+    """Single foreign-key leveling stage from `campaign_stages_v1.json`."""
+    stage_id: str
+    level_min: int
+    level_max: int
+    zone_key: str
+    field_profile: str | None
+    status: str
+    notes: str = ''
+
+
+@dataclass(frozen=True)
+class OptionalRidingMilestone:
+    """Non-blocking riding skill milestone (skipped cleanly when gold is insufficient)."""
+    level: int
+    skill: str
+    required: bool
+    min_copper: int
+
+
+@dataclass(frozen=True)
+class CampaignStageIndex:
+    """Loaded `campaign_stages_v1.json` SSOT index."""
+    schema_version: int
+    campaign_id: str
+    stages: tuple[CampaignStage, ...]
+    optional_riding_milestones: tuple[OptionalRidingMilestone, ...]
+
+
+_STAGES_CACHE: CampaignStageIndex | None = None
+
+
+def load_campaign_stages(
+    path: Path | str | None = None,
+    *,
+    force_reload: bool = False,
+) -> CampaignStageIndex:
+    """Load (and cache for the default path) `campaign_stages_v1.json`."""
+    global _STAGES_CACHE
+    use_default = path is None
+    if use_default and _STAGES_CACHE is not None and not force_reload:
+        return _STAGES_CACHE
+    target_path = DEFAULT_CAMPAIGN_STAGES_PATH if use_default else Path(path)
+    raw = json.loads(target_path.read_text(encoding='utf-8'))
+    schema_version = int(raw.get('schema_version', 0))
+    if schema_version != 1:
+        raise ValueError(f'unsupported campaign_stages schema_version: {raw.get("schema_version")!r}')
+    campaign_id = str(raw.get('campaign_id') or '').strip()
+    if not campaign_id:
+        raise ValueError('campaign_stages_v1.json missing campaign_id')
+
+    stages: list[CampaignStage] = []
+    for item in raw.get('stages') or ():
+        fp = item.get('field_profile')
+        stages.append(CampaignStage(
+            stage_id=str(item['stage_id']).strip(),
+            level_min=int(item['level_min']),
+            level_max=int(item['level_max']),
+            zone_key=str(item['zone_key']).strip().lower(),
+            field_profile=(str(fp).strip() if fp is not None else None),
+            status=str(item.get('status') or 'verified').strip(),
+            notes=str(item.get('notes') or ''),
+        ))
+
+    milestones: list[OptionalRidingMilestone] = []
+    for item in raw.get('optional_riding_milestones') or ():
+        milestones.append(OptionalRidingMilestone(
+            level=int(item['level']),
+            skill=str(item['skill']).strip(),
+            required=bool(item.get('required', False)),
+            min_copper=int(item.get('min_copper', 0)),
+        ))
+
+    index = CampaignStageIndex(
+        schema_version=schema_version,
+        campaign_id=campaign_id,
+        stages=tuple(stages),
+        optional_riding_milestones=tuple(milestones),
+    )
+    if use_default:
+        _STAGES_CACHE = index
+    return index
+
+
+def resolve_stage_for_level(
+    level: int,
+    *,
+    stages_path: Path | str | None = None,
+) -> CampaignStage | None:
+    """Resolve the authoritative `CampaignStage` from `campaign_stages_v1.json` for `level`."""
+    lv = int(level)
+    idx = load_campaign_stages(stages_path)
+    for stage in idx.stages:
+        if stage.level_min <= lv <= stage.level_max:
+            return stage
+    return None
+
+
+def evaluate_optional_riding_milestone(
+    level: int,
+    *,
+    copper: int | None = None,
+    learned_riding_skills: Iterable[str] | None = None,
+    stages_path: Path | str | None = None,
+) -> dict | None:
+    """Evaluate non-blocking optional riding milestones (Lv20/Lv40).
+
+    Never blocks campaign progression: if gold is unknown or insufficient, returns
+    an explicit skipped advisory dict with ``blocking=False``.
+    """
+    lv = int(level)
+    learned = {str(s).strip().lower() for s in (learned_riding_skills or ()) if s}
+    idx = load_campaign_stages(stages_path)
+    due = [
+        m for m in sorted(idx.optional_riding_milestones, key=lambda x: x.level)
+        if m.level <= lv and m.skill.lower() not in learned
+    ]
+    if not due:
+        return None
+    target = due[-1]
+    if copper is None:
+        return dict(
+            status='skipped_unknown_gold',
+            level=target.level,
+            skill=target.skill,
+            required=bool(target.required),
+            blocking=False,
+            copper=None,
+            min_copper=target.min_copper,
+        )
+    eff_copper = int(copper)
+    if eff_copper < target.min_copper:
+        return dict(
+            status='skipped_insufficient_gold',
+            level=target.level,
+            skill=target.skill,
+            required=bool(target.required),
+            blocking=False,
+            copper=eff_copper,
+            min_copper=target.min_copper,
+        )
+    return dict(
+        status='eligible',
+        level=target.level,
+        skill=target.skill,
+        required=bool(target.required),
+        blocking=False,
+        copper=eff_copper,
+        min_copper=target.min_copper,
+    )
+
+
+def _build_human_mage_duskwood_bands() -> tuple[dict, ...]:
+    """Derive backward-compatible Duskwood bands tuple directly from `campaign_stages_v1.json`."""
+    idx = load_campaign_stages()
+    return tuple(
+        {
+            'stage_id': s.stage_id,
+            'level_min': s.level_min,
+            'level_max': s.level_max,
+            'field_profile': s.field_profile,
+            'status': s.status,
+            'note': s.notes,
+        }
+        for s in idx.stages
+        if s.zone_key == 'duskwood'
+    )
+
+
+# Backward-compatible export derived from the single-source-of-truth `campaign_stages_v1.json`.
+HUMAN_MAGE_DUSKWOOD_BANDS: tuple[dict, ...] = _build_human_mage_duskwood_bands()
 
 
 def resolve_duskwood_field_profile(level: int) -> str:
     """Resolve the verified Human Frost Mage Duskwood field profile for `level` (Lv18-30)."""
     lv = int(level)
-    for band in HUMAN_MAGE_DUSKWOOD_BANDS:
-        if int(band['level_min']) <= lv <= int(band['level_max']):
-            return str(band['field_profile'])
-    return 'duskwood-18-21' if lv < 18 else 'duskwood-28-29'
+    duskwood_stages = [
+        s for s in load_campaign_stages().stages
+        if s.zone_key == 'duskwood' and s.field_profile is not None
+    ]
+    for stage in duskwood_stages:
+        if stage.level_min <= lv <= stage.level_max:
+            return str(stage.field_profile)
+    if not duskwood_stages:
+        return 'duskwood-18-21' if lv < 18 else 'duskwood-28-29'
+    return str(duskwood_stages[0].field_profile if lv < duskwood_stages[0].level_min else duskwood_stages[-1].field_profile)
 
 
 def build_lv30_darkshire_to_nesingwary_plan() -> dict:
@@ -106,21 +248,65 @@ class CampaignConfig:
     prefer_duskwood_20_30: bool = True
 
 
-def _resolve_target_zone_for_campaign(level: int, config: CampaignConfig) -> ZoneSpec | None:
-    """Choose the target leveling zone, applying the Human Alliance Lv20-30 Duskwood mainline."""
+def _resolve_target_stage_for_campaign(
+    level: int,
+    config: CampaignConfig,
+) -> tuple[CampaignStage | None, ZoneSpec | None]:
+    """Resolve authoritative `(CampaignStage, ZoneSpec)` for `level`.
+
+    When `config.prefer_duskwood_20_30` is True (the default Alliance Human Mage 1-60
+    SSOT mainline), `campaign_stages_v1.json` is the single authoritative resolver.
+    When `config.prefer_duskwood_20_30` is False (legacy Wetlands opt-in), zone
+    selection falls back to `next_zone_for_level(level)`.
+    """
     lv = int(level)
+    stage = resolve_stage_for_level(lv)
     if config.prefer_duskwood_20_30:
-        if 20 <= lv <= 29:
-            return get_zone_spec('duskwood')
-        if lv == 30:
-            return get_zone_spec('stranglethorn')
-    return next_zone_for_level(lv)
+        if stage is not None:
+            return stage, get_zone_spec(stage.zone_key)
+        return None, next_zone_for_level(lv)
+
+    zspec = next_zone_for_level(lv)
+    if stage is not None and zspec is not None and stage.zone_key == zspec.key:
+        return stage, zspec
+    return None, zspec
+
+
+def _resolve_target_zone_for_campaign(level: int, config: CampaignConfig) -> ZoneSpec | None:
+    """Choose the target leveling zone via the SSOT stage index (or legacy Wetlands opt-in)."""
+    _stage, zspec = _resolve_target_stage_for_campaign(level, config)
+    return zspec
 
 
 def _resolve_field_profile_for_zone(zone_spec: ZoneSpec, level: int) -> str | None:
-    """Resolve the level-appropriate field profile for `zone_spec`."""
-    if zone_spec.key == 'duskwood':
-        return resolve_duskwood_field_profile(level)
+    """Resolve the level-appropriate field profile for `zone_spec` from `campaign_stages_v1.json`.
+
+    1. If `resolve_stage_for_level(level)` matches `zone_spec.key`, return its exact
+       `field_profile` (including `None` for pending stages such as Lv1-3 Northshire).
+    2. Otherwise (e.g., HR-025 deferred grind in current zone or cross-zone lookup),
+       pick the closest verified stage in `campaign_stages_v1.json` for `zone_spec.key`.
+    3. If `zone_spec.key` is outside the Human Mage SSOT mainline (e.g., legacy Wetlands),
+       fall back cleanly to `zone_spec.field_profile`.
+    """
+    lv = int(level)
+    exact_stage = resolve_stage_for_level(lv)
+    if exact_stage is not None and exact_stage.zone_key == zone_spec.key:
+        return exact_stage.field_profile
+
+    zone_stages = [
+        s for s in load_campaign_stages().stages
+        if s.zone_key == zone_spec.key and s.field_profile is not None
+    ]
+    if zone_stages:
+        def _dist(s: CampaignStage) -> tuple[int, int]:
+            if s.level_min <= lv <= s.level_max:
+                return (0, s.level_min)
+            d = (s.level_min - lv) if lv < s.level_min else (lv - s.level_max)
+            return (d, s.level_min)
+
+        best = min(zone_stages, key=_dist)
+        return best.field_profile
+
     return zone_spec.field_profile
 
 
@@ -134,6 +320,9 @@ class CampaignDecision:
     town_plan: dict | None = None
     flight_plan: dict | None = None
     field_profile: str | None = None
+    stage_id: str | None = None
+    stage_status: str | None = None
+    optional_riding: dict | None = None
 
 
 def evaluate_zone_transition_alignment(
@@ -218,12 +407,14 @@ def plan_next_campaign_action(
     current_flight_hub_key: str | None = None,
     current_zone_viable_mobs: int | bool | None = None,
     current_zone_mob_levels: tuple[int, int] | None = None,
+    copper: int | None = None,
+    learned_riding_skills: Iterable[str] | None = None,
 ) -> CampaignDecision:
     """Decide the single next campaign step from a fresh player snapshot.
 
     Priority:
       1. Target level reached -> `'complete'` (never silently keep grinding past explicit cap).
-      2. Zone unresolved -> `'blocked'`.
+      2. Stage/zone unresolved -> `'blocked'`.
       3. HR-026 Mandatory #1 Flight Master Unlock: when entering any new zone/town whose
          local Flight Master (`FLIGHT_MASTER_PROFILES`) is not yet unlocked (when unlock
          state is tracked), unlock it FIRST before grinding, vendoring, or moving on.
@@ -231,7 +422,9 @@ def plan_next_campaign_action(
       5. Currently outside target zone -> HR-025 even-level alignment check:
          defer transition and keep grinding current zone if it is still viable and an odd
          level precedes an even spell-training level; otherwise `'travel_to_zone'`.
-      6. Otherwise -> `'grind'` using the zone's `field_profile` (if modernized) or `'legacy'`.
+      6. Pending stage (e.g., Lv1-3 `pending_northshire_route`) -> `'blocked'` with explicit
+         `stage_status` & `reason` (never silent `None`).
+      7. Otherwise -> `'grind'` using the SSOT stage's verified `field_profile`.
     """
     config = cfg or CampaignConfig()
     level = int(snapshot.get('level', 0) or 0)
@@ -242,11 +435,35 @@ def plan_next_campaign_action(
             reason=f'target_level_reached:{level}',
         )
 
-    target_zone = _resolve_target_zone_for_campaign(level, config)
+    eff_copper = copper
+    if eff_copper is None:
+        raw_copper = snapshot.get('copper')
+        if raw_copper is None:
+            raw_copper = snapshot.get('money_copper')
+        if raw_copper is not None:
+            eff_copper = int(raw_copper)
+    eff_riding = (
+        learned_riding_skills
+        if learned_riding_skills is not None
+        else snapshot.get('learned_riding_skills')
+    )
+    optional_riding = evaluate_optional_riding_milestone(
+        level,
+        copper=eff_copper,
+        learned_riding_skills=eff_riding,
+    )
+
+    target_stage, target_zone = _resolve_target_stage_for_campaign(level, config)
+    stage_id = target_stage.stage_id if target_stage is not None else None
+    stage_status = target_stage.status if target_stage is not None else None
+
     if target_zone is None:
         return CampaignDecision(
             action='blocked',
             reason=f'no_zone_for_level:{level}',
+            stage_id=stage_id,
+            stage_status=stage_status,
+            optional_riding=optional_riding,
         )
 
     cur_zone_hash = snapshot.get('zone_hash')
@@ -338,6 +555,9 @@ def plan_next_campaign_action(
                 target_zone=target_zone,
                 target_hub_key=unlock_hub_key,
                 town_plan=build_flight_unlock_first_plan(unlock_hub_key),
+                stage_id=stage_id,
+                stage_status=stage_status,
+                optional_riding=optional_riding,
             )
 
         if chosen_hub is None:
@@ -345,6 +565,9 @@ def plan_next_campaign_action(
                 action='blocked',
                 reason='no_town_hub_for_service',
                 target_zone=target_zone,
+                stage_id=stage_id,
+                stage_status=stage_status,
+                optional_riding=optional_riding,
             )
         tplan = build_town_visit_plan(
             chosen_hub.key,
@@ -365,6 +588,9 @@ def plan_next_campaign_action(
             target_zone=target_zone,
             target_hub_key=chosen_hub.key,
             town_plan=tplan,
+            stage_id=stage_id,
+            stage_status=stage_status,
+            optional_riding=optional_riding,
         )
 
     # HR-026: No other town service needed, yet local Flight Master is NOT unlocked ->
@@ -377,6 +603,9 @@ def plan_next_campaign_action(
             target_zone=target_zone,
             target_hub_key=unlock_hub_key,
             town_plan=build_flight_unlock_first_plan(unlock_hub_key),
+            stage_id=stage_id,
+            stage_status=stage_status,
+            optional_riding=optional_riding,
         )
 
     # Travel if character is in a different zone than the target leveling band.
@@ -389,6 +618,9 @@ def plan_next_campaign_action(
                 target_zone=cur_zone,
                 target_hub_key=local_hub.key if local_hub is not None else None,
                 field_profile=_resolve_field_profile_for_zone(cur_zone, level),
+                stage_id=stage_id,
+                stage_status=stage_status,
+                optional_riding=optional_riding,
             )
 
         target_hub = find_town_hub_for_zone(target_zone.zone_hash)
@@ -409,6 +641,28 @@ def plan_next_campaign_action(
             target_zone=target_zone,
             target_hub_key=target_hub.key if target_hub is not None else None,
             flight_plan=fplan,
+            stage_id=stage_id,
+            stage_status=stage_status,
+            optional_riding=optional_riding,
+        )
+
+    resolved_profile = (
+        target_stage.field_profile
+        if target_stage is not None
+        else _resolve_field_profile_for_zone(target_zone, level)
+    )
+    if resolved_profile is None:
+        pending_status = stage_status or 'missing_field_profile'
+        pending_id = stage_id or target_zone.key
+        return CampaignDecision(
+            action='blocked',
+            reason=f'{pending_status}:{pending_id}',
+            target_zone=target_zone,
+            target_hub_key=hub.key if hub is not None else None,
+            field_profile=None,
+            stage_id=stage_id,
+            stage_status=pending_status,
+            optional_riding=optional_riding,
         )
 
     return CampaignDecision(
@@ -416,8 +670,15 @@ def plan_next_campaign_action(
         reason=f'in_target_zone:{target_zone.key}',
         target_zone=target_zone,
         target_hub_key=hub.key if hub is not None else None,
-        field_profile=_resolve_field_profile_for_zone(target_zone, level),
+        field_profile=resolved_profile,
+        stage_id=stage_id,
+        stage_status=stage_status or 'verified',
+        optional_riding=optional_riding,
     )
+
+
+# Alias for callers expecting `plan_next_step`.
+plan_next_step = plan_next_campaign_action
 
 
 def run_campaign_step(

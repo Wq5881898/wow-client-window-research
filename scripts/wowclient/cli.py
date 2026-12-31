@@ -168,6 +168,7 @@ from .patrol import (
     drill_nova_escape,
     run_patrol,
 )
+from .receipts import TerminalState
 from .recovery import (
     accept_corpse_popup_servo,
     cast_hearthstone_guarded,
@@ -285,7 +286,13 @@ def _run_safe_finish(rt, args, action_bar=None, *,
                      escape_bounds_fn=eastvale_safe_escape_bounds,
                      flee_only=False):
     after = getattr(args, 'after', 'logout')
-    ref = _load_reference_image(getattr(args, 'logout_reference', ''), 'park_before.png')
+    guard_no_logout = bool(getattr(args, 'guard_no_logout', False))
+    skip_logout_ref = (
+        after == 'guard'
+        and guard_no_logout
+        and getattr(rt, 'command', None) != 'logout'
+    )
+    ref = None if skip_logout_ref else _load_reference_image(getattr(args, 'logout_reference', ''), 'park_before.png')
     fin = ensure_safe_finish(
         rt,
         after=after,
@@ -3561,6 +3568,18 @@ class _TrackExplicitAction(argparse.Action):
         flags.add(self.dest)
 
 
+class _RestoreForegroundAction(argparse.Action):
+    """Toggle `restore_foreground` and `no_restore_foreground` together consistently."""
+
+    def __init__(self, option_strings, dest, value=True, **kwargs):
+        self._value = bool(value)
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, 'restore_foreground', self._value)
+        setattr(namespace, 'no_restore_foreground', not self._value)
+
+
 def _resolve_policy_config_from_args(args):
     """Load `BotPolicyConfig` from `--policy-config` (if given) and apply explicit CLI overrides."""
     policy_path = getattr(args, 'policy_config', None)
@@ -4020,7 +4039,16 @@ def cmd_field_session(args):
     try:
         profile = load_field_profile(args.profile)
     except (OSError, ValueError, KeyError) as exc:
-        _emit(dict(task_result='invalid_profile', safety=None, safe_terminal=False, error=str(exc)), args.out)
+        _emit(
+            dict(
+                task_result='invalid_profile',
+                safety=None,
+                safe_terminal=False,
+                terminal_state=TerminalState.BLOCKED.value,
+                error=str(exc),
+            ),
+            args.out,
+        )
         return 2
     if args.validate_only:
         receipt = dict(profile=args.profile, route=profile['route'], validation=profile['validation'])
@@ -4032,7 +4060,15 @@ def cmd_field_session(args):
         from .turning import get_active_turn_controller
         get_active_turn_controller().set_mode(args.turn_mode)
     if not (0 < args.budget < float('inf')) or args.max_laps < 0:
-        _emit(dict(task_result='invalid_run_limits', safety=None, safe_terminal=False), args.out)
+        _emit(
+            dict(
+                task_result='invalid_run_limits',
+                safety=None,
+                safe_terminal=False,
+                terminal_state=TerminalState.BLOCKED.value,
+            ),
+            args.out,
+        )
         return 2
     restore_fg = bool(getattr(args, 'restore_foreground', True)) and not bool(
         getattr(args, 'no_restore_foreground', False)
@@ -4046,7 +4082,15 @@ def cmd_field_session(args):
             entry_st = entry.get('state') if isinstance(entry, dict) else None
             entry_under_attack = bool(isinstance(entry_st, dict) and not entry_st.get('dead') and is_under_attack(entry_st))
             if entry is not None and not entry['result'].startswith('entered_') and not entry_under_attack:
-                _emit(dict(task_result='entry_failed', entry=entry, safe_terminal=False), args.out)
+                _emit(
+                    dict(
+                        task_result='entry_failed',
+                        entry=entry,
+                        safe_terminal=False,
+                        terminal_state=TerminalState.BLOCKED.value,
+                    ),
+                    args.out,
+                )
                 return 2
         three_add_override = None
         if getattr(args, 'three_add_kill_one', False):
@@ -4056,6 +4100,7 @@ def cmd_field_session(args):
         report = run_field_session(
             rt, profile, budget_s=args.budget, max_laps=args.max_laps,
             stop_at_level=args.stop_at_level, after=args.after, guard_duration_s=args.guard_seconds,
+            guard_no_logout=bool(getattr(args, 'guard_no_logout', False)),
             selection_reference=_load_reference_image(args.logout_reference, 'park_before.png'),
             recovery_only=args.recovery_only,
             start_at_origin=getattr(args, 'start_at_origin', False),
@@ -4188,7 +4233,23 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--player-guid', default=PLAYER_GUID_PROBEHUMAN)
     parser.add_argument('--port', type=int, default=DEFAULT_OWNER_PORT)
-    parser.add_argument('--restore-foreground', action='store_true')
+    parser.set_defaults(restore_foreground=True, no_restore_foreground=False)
+    parser.add_argument(
+        '--restore-foreground',
+        dest='restore_foreground',
+        action=_RestoreForegroundAction,
+        value=True,
+        default=argparse.SUPPRESS,
+        help='Automatically restore Wow.exe foreground focus when lost (default: enabled)',
+    )
+    parser.add_argument(
+        '--no-restore-foreground',
+        dest='restore_foreground',
+        action=_RestoreForegroundAction,
+        value=False,
+        default=argparse.SUPPRESS,
+        help='Disable automatic Wow.exe foreground restoration',
+    )
     parser.add_argument('--out', default='', help='Optional JSON output file (under .cache/desktop-check/ if relative)')
     parser.add_argument(
         '--after',
@@ -4198,6 +4259,13 @@ def build_parser():
     )
     parser.add_argument('--logout-reference', default='', help='Reference PNG for safe post-task logout (default park_before.png)')
     parser.add_argument('--guard-seconds', type=float, default=120.0, help='Standby guard duration when --after guard')
+    parser.add_argument(
+        '--guard-no-logout',
+        dest='guard_no_logout',
+        action='store_true',
+        default=False,
+        help='When --after guard, keep SAFE_OWNED after guard completes without forcing a logout click',
+    )
     sub = parser.add_subparsers(dest='command', required=True)
 
     p_status = sub.add_parser('status', help='Read-only status & telemetry classification')
@@ -4634,8 +4702,30 @@ def build_parser():
     p_field.add_argument('--turn-mode', choices=('keyboard', 'mouse_rmb', 'hybrid'), default=None, help='Pluggable turning backend mode')
     p_field.add_argument('--armor', choices=('frost_armor', 'mage_armor'), default=None, help='Override Mage armor buff mode (frost_armor or mage_armor)')
     p_field.add_argument('--expected-max-health', type=int, default=None, help='Baseline intact max_health for HR-028 gear-damage detection')
-    p_field.add_argument('--no-restore-foreground', action='store_true', default=False, help='Disable automatic Wow.exe foreground restoration for this field session')
-    p_field.set_defaults(func=cmd_field_session, restore_foreground=True)
+    p_field.add_argument(
+        '--restore-foreground',
+        dest='restore_foreground',
+        action=_RestoreForegroundAction,
+        value=True,
+        default=argparse.SUPPRESS,
+        help='Enable automatic Wow.exe foreground restoration for this field session (default: enabled)',
+    )
+    p_field.add_argument(
+        '--no-restore-foreground',
+        dest='restore_foreground',
+        action=_RestoreForegroundAction,
+        value=False,
+        default=argparse.SUPPRESS,
+        help='Disable automatic Wow.exe foreground restoration for this field session',
+    )
+    p_field.add_argument(
+        '--guard-no-logout',
+        dest='guard_no_logout',
+        action='store_true',
+        default=argparse.SUPPRESS,
+        help='When --after guard, keep SAFE_OWNED after guard completes without forcing a logout click',
+    )
+    p_field.set_defaults(func=cmd_field_session)
 
     p_auto = sub.add_parser('auto', help='Autonomous leveling state machine (classify -> recover -> town -> grind)')
     p_auto.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')

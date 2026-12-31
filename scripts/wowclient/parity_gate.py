@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .constants import DEFAULT_ACTION_BAR_PROFILE_PATH, parse_key_spec, zone_norm_to_world
 from .talents import FROST_LEVELING_TALENT_TREE, compute_next_talent_allocations
@@ -842,8 +842,346 @@ def validate_live_character_parity(
     )
 
 
+CAMPAIGN_STAGE_FORBIDDEN_DUPLICATE_KEYS = frozenset({
+    'points',
+    'world',
+    'waypoints',
+    'waypoints_world',
+    'waypoints_norm',
+    'target_hp',
+    'ambush_hp',
+    'pull_delta',
+    'ambush_delta',
+    'rest_hp_pct',
+    'rest_mana_pct',
+    'rest_min_mana',
+    'fight_budget_s',
+    'action_bar_overrides',
+    'exclusions',
+    'danger_exclusion_boxes_world',
+    'escape_world_xy',
+    'safe_anchor_world_xy',
+})
+
+_FIELD_SESSION_ZONE_KEY_ALIASES: dict[str, str] = {
+    'elwynn': 'elwynn-forest',
+}
+
+
+def _resolve_raw_field_session_profile(
+    profiles: dict[str, Any],
+    profile_name: str,
+) -> dict[str, Any] | None:
+    """Resolve a profile entry from `field_sessions_v1.json`, following `inherits`."""
+    if not isinstance(profiles, dict) or profile_name not in profiles:
+        return None
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    cur: str | None = profile_name
+    while cur:
+        if cur in seen or cur not in profiles:
+            break
+        seen.add(cur)
+        entry = profiles[cur]
+        if not isinstance(entry, dict):
+            break
+        chain.append(entry)
+        parent = entry.get('inherits')
+        cur = str(parent).strip() if isinstance(parent, str) and parent.strip() else None
+    merged: dict[str, Any] = {}
+    for entry in reversed(chain):
+        merged.update(entry)
+    return merged
+
+
+def validate_campaign_stages_parity(
+    stages_path: Path | str | None = None,
+    *,
+    zones_path: Path | str | None = None,
+    field_sessions_path: Path | str | None = None,
+    field_profiles: Iterable[str] | None = None,
+    required_verified_level_range: tuple[int, int] = (4, 60),
+    full_coverage_level_range: tuple[int, int] = (1, 60),
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Hard gate validating `campaign_stages_v1.json` foreign keys, coverage, and HR-022 parity.
+
+    Enforces:
+      1. Schema v1 structure & HR-033 Iron Law 1 (foreign keys only; zero copied coords/mob HP/combat params).
+      2. Every stage's `zone_key` exists in `zones_v2.json`.
+      3. Every non-null `field_profile` exists in BOTH `field_sessions_v1.json` AND `FIELD_PROFILES`,
+         and matches the stage's `zone_key`.
+      4. Exact 1-to-1 level coverage: every integer level in `full_coverage_level_range` (1..60)
+         maps to exactly ONE stage, and every integer level in `required_verified_level_range` (4..60)
+         maps to a stage with a non-null `field_profile`.
+      5. HR-022 compatibility: each stage's `[level_min, level_max]` fits cleanly inside its
+         `field_profile`'s resolved `target_levels` range.
+      6. Optional riding milestones (`optional_riding_milestones`) remain non-blocking (`required == False`).
+    """
+    from .field_session import FIELD_PROFILES
+
+    base_dir = Path(__file__).resolve().parent
+    eff_stages_path = Path(stages_path) if stages_path is not None else (base_dir / 'campaign_stages_v1.json')
+    eff_zones_path = Path(zones_path) if zones_path is not None else (base_dir / 'zones_v2.json')
+    eff_fs_path = (
+        Path(field_sessions_path)
+        if field_sessions_path is not None
+        else (base_dir / 'routes' / 'field_sessions_v1.json')
+    )
+    known_field_profiles = frozenset(
+        str(p).strip() for p in (FIELD_PROFILES if field_profiles is None else field_profiles)
+    )
+
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    if not eff_stages_path.is_file():
+        errors.append(dict(
+            code='campaign_stages_file_missing',
+            path=str(eff_stages_path),
+            message=f'campaign_stages_v1.json not found: {eff_stages_path}',
+        ))
+        res = dict(ok=False, campaign_id=None, schema_version=None, stage_count=0, errors=errors, warnings=warnings)
+        if raise_on_error:
+            raise ValueError(errors[0]['message'])
+        return res
+
+    raw_stages = json.loads(eff_stages_path.read_text(encoding='utf-8'))
+    raw_zones = json.loads(eff_zones_path.read_text(encoding='utf-8'))
+    raw_fs = json.loads(eff_fs_path.read_text(encoding='utf-8'))
+
+    zones_map = raw_zones.get('zones') if isinstance(raw_zones, dict) else {}
+    if not isinstance(zones_map, dict):
+        zones_map = {}
+    fs_profiles = raw_fs.get('profiles') if isinstance(raw_fs, dict) else {}
+    if not isinstance(fs_profiles, dict):
+        fs_profiles = {}
+
+    schema_version = raw_stages.get('schema_version')
+    campaign_id = raw_stages.get('campaign_id')
+    if schema_version != 1:
+        errors.append(dict(
+            code='campaign_stages_bad_schema_version',
+            schema_version=schema_version,
+            message=f'Expected schema_version=1, got {schema_version!r}',
+        ))
+    if not isinstance(campaign_id, str) or not campaign_id.strip():
+        errors.append(dict(
+            code='campaign_stages_missing_campaign_id',
+            message='campaign_stages_v1.json missing non-empty campaign_id',
+        ))
+
+    stages = raw_stages.get('stages')
+    if not isinstance(stages, list) or not stages:
+        errors.append(dict(
+            code='campaign_stages_empty',
+            message='campaign_stages_v1.json must declare a non-empty stages list',
+        ))
+        stages = []
+
+    seen_stage_ids: set[str] = set()
+    level_to_stages: dict[int, list[dict[str, Any]]] = {}
+
+    for idx, st in enumerate(stages):
+        if not isinstance(st, dict):
+            errors.append(dict(
+                code='campaign_stage_not_dict',
+                index=idx,
+                message=f'Stage at index {idx} must be a JSON object',
+            ))
+            continue
+
+        sid = str(st.get('stage_id') or '').strip()
+        if not sid:
+            errors.append(dict(
+                code='campaign_stage_missing_id',
+                index=idx,
+                message=f'Stage at index {idx} missing non-empty stage_id',
+            ))
+            sid = f'<index:{idx}>'
+        elif sid in seen_stage_ids:
+            errors.append(dict(
+                code='campaign_stage_duplicate_id',
+                stage_id=sid,
+                message=f'Duplicate stage_id {sid!r} in campaign_stages_v1.json',
+            ))
+        else:
+            seen_stage_ids.add(sid)
+
+        # HR-033 Iron Law 1: foreign keys only (no copied coordinates / mob HP / combat params)
+        copied_keys = sorted(k for k in st.keys() if k in CAMPAIGN_STAGE_FORBIDDEN_DUPLICATE_KEYS)
+        if copied_keys:
+            errors.append(dict(
+                code='campaign_stage_ssot_violation',
+                rule='HR-033',
+                stage_id=sid,
+                forbidden_keys=copied_keys,
+                message=(
+                    f'HR-033 Iron Law 1 violation in stage {sid!r}: must not copy '
+                    f'coordinates/mob HP/combat params ({copied_keys})'
+                ),
+            ))
+
+        try:
+            lv_min = int(st['level_min'])
+            lv_max = int(st['level_max'])
+        except (KeyError, TypeError, ValueError):
+            errors.append(dict(
+                code='campaign_stage_invalid_level_bounds',
+                stage_id=sid,
+                message=f'Stage {sid!r} has invalid level_min/level_max',
+            ))
+            lv_min, lv_max = 0, -1
+
+        if lv_min > lv_max or lv_min < 1:
+            errors.append(dict(
+                code='campaign_stage_invalid_level_range',
+                stage_id=sid,
+                level_min=lv_min,
+                level_max=lv_max,
+                message=f'Stage {sid!r} has invalid level range [{lv_min}, {lv_max}]',
+            ))
+        else:
+            for lv in range(lv_min, lv_max + 1):
+                level_to_stages.setdefault(lv, []).append(st)
+
+        # Foreign key check #1: zone_key in zones_v2.json
+        zone_key = str(st.get('zone_key') or '').strip().lower()
+        if not zone_key or zone_key not in zones_map:
+            errors.append(dict(
+                code='campaign_stage_unknown_zone_key',
+                stage_id=sid,
+                zone_key=zone_key,
+                message=f'Stage {sid!r} references unknown zone_key {zone_key!r} (not in zones_v2.json)',
+            ))
+
+        # Foreign key check #2: field_profile in field_sessions_v1.json & FIELD_PROFILES + HR-022
+        raw_fp = st.get('field_profile')
+        if raw_fp is not None:
+            fp_name = str(raw_fp).strip()
+            in_fs = fp_name in fs_profiles
+            in_tuple = fp_name in known_field_profiles
+            if not in_fs:
+                errors.append(dict(
+                    code='campaign_stage_unknown_field_session_profile',
+                    stage_id=sid,
+                    field_profile=fp_name,
+                    message=f'Stage {sid!r} references unknown field_profile {fp_name!r} (not in field_sessions_v1.json)',
+                ))
+            if not in_tuple:
+                errors.append(dict(
+                    code='campaign_stage_unregistered_field_profile',
+                    stage_id=sid,
+                    field_profile=fp_name,
+                    message=f'Stage {sid!r} references field_profile {fp_name!r} missing from FIELD_PROFILES',
+                ))
+
+            if in_fs:
+                resolved_prof = _resolve_raw_field_session_profile(fs_profiles, fp_name) or {}
+                raw_prof_zone = str(resolved_prof.get('zone') or '').strip().lower()
+                norm_prof_zone = _FIELD_SESSION_ZONE_KEY_ALIASES.get(raw_prof_zone, raw_prof_zone)
+                if zone_key and norm_prof_zone and norm_prof_zone != zone_key:
+                    errors.append(dict(
+                        code='campaign_stage_zone_profile_mismatch',
+                        stage_id=sid,
+                        zone_key=zone_key,
+                        field_profile=fp_name,
+                        profile_zone=norm_prof_zone,
+                        message=(
+                            f'Stage {sid!r} zone_key={zone_key!r} disagrees with '
+                            f'field_profile {fp_name!r} zone={norm_prof_zone!r}'
+                        ),
+                    ))
+
+                tl = resolved_prof.get('target_levels')
+                if not isinstance(tl, (list, tuple)) or len(tl) != 2:
+                    errors.append(dict(
+                        code='campaign_stage_profile_missing_target_levels',
+                        rule='HR-022',
+                        stage_id=sid,
+                        field_profile=fp_name,
+                        message=f'Profile {fp_name!r} referenced by stage {sid!r} lacks [min, max] target_levels',
+                    ))
+                elif lv_min <= lv_max:
+                    tl_min, tl_max = int(tl[0]), int(tl[1])
+                    if lv_min < tl_min or lv_max > tl_max:
+                        errors.append(dict(
+                            code='campaign_stage_hr022_level_mismatch',
+                            rule='HR-022',
+                            stage_id=sid,
+                            field_profile=fp_name,
+                            stage_levels=[lv_min, lv_max],
+                            profile_target_levels=[tl_min, tl_max],
+                            message=(
+                                f'HR-022 violation: stage {sid!r} levels [{lv_min}, {lv_max}] '
+                                f'exceed profile {fp_name!r} target_levels [{tl_min}, {tl_max}]'
+                            ),
+                        ))
+
+    # Exact 1-to-1 coverage across full_coverage_level_range (1..60) and non-null profile across 4..60
+    cov_lo, cov_hi = int(full_coverage_level_range[0]), int(full_coverage_level_range[1])
+    ver_lo, ver_hi = int(required_verified_level_range[0]), int(required_verified_level_range[1])
+    for lv in range(cov_lo, cov_hi + 1):
+        matches = level_to_stages.get(lv, [])
+        if len(matches) == 0:
+            errors.append(dict(
+                code='campaign_level_gap',
+                level=lv,
+                message=f'Level {lv} is not covered by any stage in campaign_stages_v1.json',
+            ))
+        elif len(matches) > 1:
+            errors.append(dict(
+                code='campaign_level_overlap',
+                level=lv,
+                stage_ids=[m.get('stage_id') for m in matches],
+                message=f'Level {lv} maps to multiple stages: {[m.get("stage_id") for m in matches]}',
+            ))
+        elif ver_lo <= lv <= ver_hi:
+            if matches[0].get('field_profile') is None:
+                errors.append(dict(
+                    code='campaign_verified_level_missing_profile',
+                    level=lv,
+                    stage_id=matches[0].get('stage_id'),
+                    message=(
+                        f'Level {lv} (in required verified range {ver_lo}..{ver_hi}) maps to stage '
+                        f'{matches[0].get("stage_id")!r} with field_profile=null'
+                    ),
+                ))
+
+    # Optional riding milestones must be non-blocking (`required: false`)
+    for midx, m in enumerate(raw_stages.get('optional_riding_milestones') or ()):
+        if not isinstance(m, dict):
+            errors.append(dict(
+                code='campaign_riding_milestone_invalid',
+                index=midx,
+                message=f'optional_riding_milestones[{midx}] must be a JSON object',
+            ))
+            continue
+        if bool(m.get('required', False)):
+            errors.append(dict(
+                code='campaign_riding_milestone_must_be_optional',
+                index=midx,
+                skill=m.get('skill'),
+                message=f'Riding milestone {m.get("skill")!r} must have required=false (non-blocking)',
+            ))
+
+    result = dict(
+        ok=(len(errors) == 0),
+        campaign_id=campaign_id,
+        schema_version=schema_version,
+        stage_count=len(stages),
+        errors=errors,
+        warnings=warnings,
+    )
+    if raise_on_error and errors:
+        summary = '; '.join(e.get('message', e.get('code', 'error')) for e in errors)
+        raise ValueError(f'Campaign stages parity gate failed: {summary}')
+    return result
+
+
 __all__ = [
     'ARCANE_INTELLECT_SPELL_IDS',
+    'CAMPAIGN_STAGE_FORBIDDEN_DUPLICATE_KEYS',
     'COASTAL_WATER_PROFILES',
     'CORE_ARMOR_SPELL_IDS',
     'HR028_LIVE_MAX_HEALTH_DROP_RATIO',
@@ -852,6 +1190,7 @@ __all__ = [
     'MANA_SHIELD_SPELL_IDS',
     'is_coastal_water_profile',
     'is_lv20_plus_profile',
+    'validate_campaign_stages_parity',
     'validate_field_session_parity',
     'validate_live_character_parity',
 ]

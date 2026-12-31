@@ -12,8 +12,8 @@
       "xy_ratio": 0.666,
       "atlas_source": "elwynn-forest",
       "flight_master_key": "stormwind",
-      "tier": "legacy_backport_pending",
-      "field_profile": null
+      "tier": "modern_field_session",
+      "field_profile": "elwynn-fs"
     },
     "westfall": {
       "display_name": "Westfall",
@@ -64,8 +64,8 @@
       "xy_ratio": 0.66666667,
       "atlas_source": "stranglethorn",
       "flight_master_key": "rebel_camp",
-      "tier": "legacy_backport_pending",
-      "field_profile": null
+      "tier": "modern_field_session",
+      "field_profile": "stv-nesingwary-30-32"
     },
     "dustwallow": {
       "display_name": "Dustwallow Marsh",

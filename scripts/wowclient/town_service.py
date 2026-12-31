@@ -657,6 +657,48 @@ def build_town_visit_plan(
     )
 
 
+def _build_town_service_receipt(action: str, subchecks: list[dict]) -> dict:
+    """Build a self-contained 3-state receipt matching the ``wowclient.receipts`` schema."""
+    normalized: list[dict] = []
+    any_required_failed = False
+    any_optional_failed = False
+    for sc in subchecks:
+        entry = dict(
+            name=str(sc['name']),
+            required=bool(sc.get('required', True)),
+            ok=bool(sc.get('ok', False)),
+            detail=str(sc.get('detail', '')),
+            metrics=dict(sc.get('metrics') or {}),
+        )
+        normalized.append(entry)
+        if not entry['ok']:
+            if entry['required']:
+                any_required_failed = True
+            else:
+                any_optional_failed = True
+    if any_required_failed:
+        status = 'failed'
+    elif any_optional_failed:
+        status = 'degraded'
+    else:
+        status = 'ok'
+    return dict(
+        action=str(action),
+        status=status,
+        subchecks=normalized,
+    )
+
+
+def _extract_degraded_subchecks(receipt: dict) -> list[dict]:
+    return [
+        dict(sc)
+        for sc in (receipt.get('subchecks') or ())
+        if not sc.get('ok', False)
+        and not sc.get('required', False)
+        and not (sc.get('metrics') or {}).get('not_run', False)
+    ]
+
+
 def run_town_visit(
     plan: dict,
     handlers: dict[str, Callable[[dict], dict | bool]],
@@ -668,14 +710,35 @@ def run_town_visit(
     skipped: list[str] = []
     failed_step: str | None = None
     results: dict[str, object] = {}
+    subchecks: list[dict] = []
     steps = tuple(plan.get('steps') or ())
 
-    for spec in steps:
+    def _append_unrun_steps(start_idx: int, halted_name: str) -> None:
+        for rem_spec in steps[start_idx:]:
+            subchecks.append(dict(
+                name=rem_spec['step'],
+                required=bool(rem_spec.get('halt_on_failure', False)),
+                ok=False,
+                detail=f'not_run_halted_on_{halted_name}',
+                metrics=dict(not_run=True),
+            ))
+
+    for idx, spec in enumerate(steps):
         name = spec['step']
+        required = bool(spec.get('halt_on_failure', False))
         fn = handlers.get(name)
         if fn is None:
             if spec.get('mandatory') and spec.get('halt_on_failure'):
                 failed_step = name
+                subchecks.append(dict(
+                    name=name,
+                    required=True,
+                    ok=False,
+                    detail=f'missing_mandatory_handler_{name}',
+                    metrics=dict(missing_handler=True),
+                ))
+                _append_unrun_steps(idx + 1, name)
+                receipt = _build_town_service_receipt('town_visit', subchecks)
                 return dict(
                     ok=False,
                     hub_key=plan.get('hub_key'),
@@ -684,12 +747,29 @@ def run_town_visit(
                     failed_step=failed_step,
                     reason=f'missing_mandatory_handler_{name}',
                     results=results,
+                    receipt=receipt,
+                    degraded_subchecks=_extract_degraded_subchecks(receipt),
                 )
             skipped.append(name)
+            subchecks.append(dict(
+                name=name,
+                required=False,
+                ok=False,
+                detail=f'missing_handler_{name}',
+                metrics=dict(missing_handler=True, skipped=True),
+            ))
             continue
+
         res = fn(spec)
         results[name] = res
         ok = res is True or (isinstance(res, dict) and bool(res.get('ok', False)))
+        nested_receipt = res.get('receipt') if isinstance(res, dict) and isinstance(res.get('receipt'), dict) else None
+        nested_status = str(nested_receipt.get('status') or '') if nested_receipt is not None else ''
+        step_detail = (
+            str(res.get('reason') or res.get('result') or ('ok' if ok else 'failed'))
+            if isinstance(res, dict)
+            else ('ok' if ok else 'failed')
+        )
         if ok:
             completed.append(name)
             if name == 'unlock_flight' and spec.get('flight_master_key') and unlocked_flights is not None:
@@ -697,8 +777,38 @@ def run_town_visit(
                     unlocked_flights.mark_unlocked(spec['flight_master_key'])
                 elif isinstance(unlocked_flights, set):
                     unlocked_flights.add(_normalize_flight_key(spec['flight_master_key']))
+            if nested_status == 'degraded':
+                nested_failed = [
+                    str(sc.get('name'))
+                    for sc in (nested_receipt.get('subchecks') or ())
+                    if isinstance(sc, dict) and not sc.get('ok', False)
+                ]
+                subchecks.append(dict(
+                    name=name,
+                    required=False,
+                    ok=False,
+                    detail=f'degraded_nested_receipt:{",".join(nested_failed) or step_detail}',
+                    metrics=dict(nested_status='degraded', nested_failed_subchecks=nested_failed),
+                ))
+            else:
+                subchecks.append(dict(
+                    name=name,
+                    required=required,
+                    ok=True,
+                    detail=step_detail,
+                    metrics=(dict(nested_status=nested_status) if nested_status else {}),
+                ))
         elif spec.get('halt_on_failure'):
             failed_step = name
+            subchecks.append(dict(
+                name=name,
+                required=True,
+                ok=False,
+                detail=step_detail,
+                metrics=dict(halted=True),
+            ))
+            _append_unrun_steps(idx + 1, name)
+            receipt = _build_town_service_receipt('town_visit', subchecks)
             return dict(
                 ok=False,
                 hub_key=plan.get('hub_key'),
@@ -707,10 +817,20 @@ def run_town_visit(
                 failed_step=failed_step,
                 reason=f'halted_on_{name}',
                 results=results,
+                receipt=receipt,
+                degraded_subchecks=_extract_degraded_subchecks(receipt),
             )
         else:
             skipped.append(name)
+            subchecks.append(dict(
+                name=name,
+                required=False,
+                ok=False,
+                detail=step_detail,
+                metrics=dict(skipped=True),
+            ))
 
+    receipt = _build_town_service_receipt('town_visit', subchecks)
     return dict(
         ok=True,
         hub_key=plan.get('hub_key'),
@@ -719,4 +839,6 @@ def run_town_visit(
         failed_step=None,
         reason='town_visit_complete',
         results=results,
+        receipt=receipt,
+        degraded_subchecks=_extract_degraded_subchecks(receipt),
     )

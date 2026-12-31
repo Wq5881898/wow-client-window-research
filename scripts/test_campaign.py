@@ -9,9 +9,13 @@ from wowclient.campaign import (
     CampaignConfig,
     HUMAN_MAGE_DUSKWOOD_BANDS,
     build_lv30_darkshire_to_nesingwary_plan,
+    evaluate_optional_riding_milestone,
     evaluate_zone_transition_alignment,
+    load_campaign_stages,
     plan_next_campaign_action,
+    plan_next_step,
     resolve_duskwood_field_profile,
+    resolve_stage_for_level,
     run_campaign_step,
 )
 from wowclient.constants import (
@@ -69,6 +73,15 @@ class TestCampaignOrchestrator(unittest.TestCase):
         self.assertTrue(d.flight_plan['requires_boat'])
 
     def test_grinds_modern_field_profile_when_ready_in_target_zone(self):
+        d58 = plan_next_campaign_action(
+            {'level': 58, 'zone_hash': HASH_ZONE_WINTERSPRING, 'bag_items': 30, 'min_durability_pct': 92.0},
+            CampaignConfig(target_level=60),
+            last_trained_level=58,
+        )
+        self.assertEqual(d58.action, 'grind')
+        self.assertEqual(d58.target_zone.key, 'winterspring')
+        self.assertEqual(d58.field_profile, 'winterspring-fs-1')
+
         d = plan_next_campaign_action(
             {'level': 59, 'zone_hash': HASH_ZONE_WINTERSPRING, 'bag_items': 30, 'min_durability_pct': 92.0},
             CampaignConfig(target_level=60),
@@ -76,7 +89,7 @@ class TestCampaignOrchestrator(unittest.TestCase):
         )
         self.assertEqual(d.action, 'grind')
         self.assertEqual(d.target_zone.key, 'winterspring')
-        self.assertEqual(d.field_profile, 'winterspring-fs-1')
+        self.assertEqual(d.field_profile, 'winterspring-fs-58')
 
     def test_run_campaign_step_dispatches_handler(self):
         called = []
@@ -91,7 +104,7 @@ class TestCampaignOrchestrator(unittest.TestCase):
             last_trained_level=58,
         )
         self.assertTrue(out['ok'])
-        self.assertEqual(called, ['winterspring-fs-1'])
+        self.assertEqual(called, ['winterspring-fs-58'])
 
     def test_milestone_mail_gear_routes_to_stormwind_or_gadgetzan(self):
         # Eastern Kingdoms Lv20 milestone (needs train + mail) -> Stormwind (has both!).
@@ -285,6 +298,7 @@ class TestCampaignOrchestrator(unittest.TestCase):
     def test_human_mage_lv20_30_duskwood_mainline_and_lv30_stv_handoff(self):
         self.assertGreaterEqual(len(HUMAN_MAGE_DUSKWOOD_BANDS), 4)
         expected_profiles = {
+            19: 'duskwood-18-21',
             20: 'duskwood-18-21',
             21: 'duskwood-21-25',
             22: 'duskwood-21-25',
@@ -292,7 +306,7 @@ class TestCampaignOrchestrator(unittest.TestCase):
             24: 'duskwood-28-30',
             25: 'duskwood-28-30',
             26: 'duskwood-28-30',
-            27: 'duskwood-28-30',
+            27: 'duskwood-28-30-p28',
             28: 'duskwood-28-29',
             29: 'duskwood-28-29',
         }
@@ -347,6 +361,209 @@ class TestCampaignOrchestrator(unittest.TestCase):
         self.assertEqual(handoff['steps'][3]['flight_master_key'], 'rebel_camp')
         self.assertEqual(handoff['steps'][4]['route'], 'rebel-camp-nesingwary')
         self.assertTrue(handoff['steps'][4]['includes_swim'])
+
+    def test_campaign_stages_ssot_covers_every_level_1_to_60_and_resolves_profiles(self):
+        from wowclient.field_session import FIELD_PROFILES
+        from wowclient.zone_registry import load_zone_registry
+
+        idx = load_campaign_stages(force_reload=True)
+        self.assertEqual(idx.schema_version, 1)
+        self.assertEqual(idx.campaign_id, 'alliance_human_mage_1_60')
+
+        # zones_v2.json cleaned of stale legacy_backport_pending / field_profile=null
+        zones = load_zone_registry(force_reload=True)
+        self.assertEqual(zones['elwynn-forest'].tier, 'modern_field_session')
+        self.assertEqual(zones['elwynn-forest'].field_profile, 'elwynn-fs')
+        self.assertEqual(zones['stranglethorn'].tier, 'modern_field_session')
+        self.assertEqual(zones['stranglethorn'].field_profile, 'stv-nesingwary-30-32')
+
+        # Lv1..3 cleanly returns pending_northshire_route (never silently crashes or unlabelled None)
+        for lv in (1, 2, 3):
+            stage = resolve_stage_for_level(lv)
+            self.assertIsNotNone(stage, f'lv{lv}')
+            self.assertEqual(stage.stage_id, 'elwynn_northshire_01_04')
+            self.assertEqual(stage.zone_key, 'elwynn-forest')
+            self.assertIsNone(stage.field_profile)
+            self.assertEqual(stage.status, 'pending_northshire_route')
+
+            dec = plan_next_step(
+                {'level': lv, 'zone_hash': HASH_ZONE_ELWYNN_FOREST, 'bag_items': 10, 'min_durability_pct': 100.0},
+                CampaignConfig(target_level=60),
+                last_trained_level=lv,
+                last_mail_level=0,
+            )
+            self.assertEqual(dec.action, 'blocked', f'lv{lv}: {dec}')
+            self.assertEqual(dec.stage_status, 'pending_northshire_route', f'lv{lv}')
+            self.assertEqual(dec.stage_id, 'elwynn_northshire_01_04', f'lv{lv}')
+            self.assertIn('pending_northshire_route', dec.reason, f'lv{lv}')
+            self.assertIsNone(dec.field_profile)
+
+        # Every integer level 4..60 resolves to a real verified field_profile (never None, zero Wetlands detour)
+        all_unlocked = FlightUnlockTracker([
+            'stormwind', 'sentinel_hill', 'darkshire', 'rebel_camp',
+            'theramore', 'gadgetzan', 'chillwind_camp', 'everlook',
+        ])
+        for lv in range(4, 61):
+            stage = resolve_stage_for_level(lv)
+            self.assertIsNotNone(stage, f'missing stage for lv{lv}')
+            self.assertEqual(stage.status, 'verified', f'lv{lv}: {stage}')
+            self.assertIsNotNone(stage.field_profile, f'lv{lv} field_profile must not be None')
+            self.assertIn(stage.field_profile, FIELD_PROFILES, f'lv{lv}: {stage.field_profile}')
+            self.assertNotEqual(stage.zone_key, 'wetlands', f'lv{lv} must not detour through wetlands')
+
+            zspec = get_zone_spec(stage.zone_key)
+            dec = plan_next_campaign_action(
+                {'level': lv, 'zone_hash': zspec.zone_hash, 'bag_items': 20, 'min_durability_pct': 95.0},
+                CampaignConfig(target_level=61),
+                last_trained_level=lv,
+                last_mail_level=lv,
+                unlocked_flights=all_unlocked,
+            )
+            self.assertEqual(dec.action, 'grind', f'lv{lv}: {dec}')
+            self.assertEqual(dec.target_zone.key, stage.zone_key, f'lv{lv}')
+            self.assertEqual(dec.field_profile, stage.field_profile, f'lv{lv}')
+            self.assertEqual(dec.stage_id, stage.stage_id, f'lv{lv}')
+            self.assertEqual(dec.stage_status, 'verified', f'lv{lv}')
+
+        # Spot-check key multi-band transitions across all zones
+        key_checks = {
+            4: ('elwynn-forest', 'elwynn-fs'),
+            9: ('elwynn-forest', 'elwynn-fs'),
+            10: ('westfall', 'westfall-10-15'),
+            15: ('westfall', 'westfall-15-19'),
+            19: ('duskwood', 'duskwood-18-21'),
+            27: ('duskwood', 'duskwood-28-30-p28'),
+            30: ('stranglethorn', 'stv-nesingwary-30-32'),
+            32: ('stranglethorn', 'stv-nesingwary-32-34-new'),
+            34: ('stranglethorn', 'stv-nesingwary-34-36'),
+            36: ('dustwallow', 'dustwallow-36-38'),
+            39: ('dustwallow', 'dustwallow-39-41-ooze'),
+            41: ('dustwallow', 'dustwallow-39-41-ooze'),
+            42: ('tanaris', 'tanaris-40-43-loop2'),
+            44: ('tanaris', 'tanaris-43-46'),
+            47: ('tanaris', 'tanaris-47-49'),
+            50: ('western-plaguelands', 'wpl-sorrowhill2'),
+            54: ('western-plaguelands', 'wpl-54-56-new2'),
+            56: ('winterspring', 'winterspring-fs-1'),
+            58: ('winterspring', 'winterspring-fs-1'),
+            59: ('winterspring', 'winterspring-fs-58'),
+            60: ('winterspring', 'winterspring-fs-58'),
+        }
+        for lv, (exp_zone, exp_prof) in key_checks.items():
+            st = resolve_stage_for_level(lv)
+            self.assertEqual((st.zone_key, st.field_profile), (exp_zone, exp_prof), f'lv{lv}')
+
+    def test_optional_riding_milestones_are_non_blocking_when_gold_insufficient(self):
+        idx = load_campaign_stages()
+        self.assertEqual(len(idx.optional_riding_milestones), 2)
+        self.assertFalse(idx.optional_riding_milestones[0].required)
+        self.assertFalse(idx.optional_riding_milestones[1].required)
+
+        # Below Lv20 -> no riding milestone due
+        self.assertIsNone(evaluate_optional_riding_milestone(19, copper=100000))
+
+        # Lv20 with insufficient gold -> explicitly skipped, non-blocking, grinding continues!
+        adv20_low = evaluate_optional_riding_milestone(20, copper=12000)
+        self.assertEqual(adv20_low['status'], 'skipped_insufficient_gold')
+        self.assertEqual(adv20_low['skill'], 'apprentice_riding')
+        self.assertFalse(adv20_low['required'])
+        self.assertFalse(adv20_low['blocking'])
+
+        dec20 = plan_next_campaign_action(
+            {
+                'level': 20,
+                'zone_hash': HASH_ZONE_DUSKWOOD,
+                'bag_items': 20,
+                'min_durability_pct': 95.0,
+                'copper': 12000,
+            },
+            CampaignConfig(target_level=60),
+            last_trained_level=20,
+            last_mail_level=20,
+            unlocked_flights=FlightUnlockTracker(['stormwind', 'darkshire']),
+        )
+        self.assertEqual(dec20.action, 'grind')
+        self.assertEqual(dec20.field_profile, 'duskwood-18-21')
+        self.assertEqual(dec20.optional_riding['status'], 'skipped_insufficient_gold')
+        self.assertFalse(dec20.optional_riding['blocking'])
+
+        # Lv20 with enough gold -> eligible, still non-blocking; learned -> None
+        adv20_ok = evaluate_optional_riding_milestone(20, copper=50000)
+        self.assertEqual(adv20_ok['status'], 'eligible')
+        self.assertFalse(adv20_ok['blocking'])
+        self.assertIsNone(
+            evaluate_optional_riding_milestone(20, copper=50000, learned_riding_skills=['apprentice_riding'])
+        )
+
+        # Lv40 with insufficient gold (< 600000 copper) -> skipped cleanly, never blocks grinding!
+        dec40 = plan_next_campaign_action(
+            {
+                'level': 40,
+                'zone_hash': get_zone_spec('dustwallow').zone_hash,
+                'bag_items': 20,
+                'min_durability_pct': 95.0,
+                'copper': 250000,
+            },
+            CampaignConfig(target_level=60),
+            last_trained_level=40,
+            last_mail_level=40,
+            unlocked_flights=FlightUnlockTracker(['theramore']),
+        )
+        self.assertEqual(dec40.action, 'grind')
+        self.assertEqual(dec40.field_profile, 'dustwallow-39-41-ooze')
+        self.assertEqual(dec40.optional_riding['status'], 'skipped_insufficient_gold')
+        self.assertEqual(dec40.optional_riding['skill'], 'journeyman_riding')
+        self.assertFalse(dec40.optional_riding['blocking'])
+
+        adv40_ok = evaluate_optional_riding_milestone(40, copper=600000)
+        self.assertEqual(adv40_ok['status'], 'eligible')
+        self.assertEqual(adv40_ok['skill'], 'journeyman_riding')
+
+    def test_campaign_plan_cli_resolves_lv2_pending_and_lv4_to_60_profiles(self):
+        import contextlib
+        import io
+        import json
+        from types import SimpleNamespace
+        from wowclient.cli import cmd_campaign_plan
+
+        def _run_cli(level, *, target_level=60, last_trained_level=None, zone=None):
+            buf = io.StringIO()
+            args = SimpleNamespace(
+                level=level,
+                zone=zone,
+                bag_items=20,
+                durability=95.0,
+                target_level=target_level,
+                last_trained_level=last_trained_level,
+                from_hub=None,
+            )
+            with contextlib.redirect_stdout(buf):
+                rc = cmd_campaign_plan(args)
+            self.assertEqual(rc, 0)
+            return json.loads(buf.getvalue())
+
+        out_lv2 = _run_cli(2, last_trained_level=2)
+        self.assertEqual(out_lv2['action'], 'blocked')
+        self.assertEqual(out_lv2['stage_status'], 'pending_northshire_route')
+        self.assertIsNone(out_lv2['field_profile'])
+
+        out_lv42 = _run_cli(42, last_trained_level=42, zone='tanaris')
+        self.assertEqual(out_lv42['action'], 'grind')
+        self.assertEqual(out_lv42['field_profile'], 'tanaris-40-43-loop2')
+        self.assertEqual(out_lv42['stage_id'], 'tanaris_40_43')
+
+        out_lv50 = _run_cli(50, last_trained_level=50, zone='western-plaguelands')
+        self.assertEqual(out_lv50['action'], 'town_service')
+        self.assertEqual(out_lv50['stage_id'], 'wpl_50_53')
+
+        out_lv51 = _run_cli(51, last_trained_level=50, zone='western-plaguelands')
+        self.assertEqual(out_lv51['action'], 'grind')
+        self.assertEqual(out_lv51['field_profile'], 'wpl-sorrowhill2')
+        self.assertEqual(out_lv51['stage_id'], 'wpl_50_53')
+
+        out_lv60_grind = _run_cli(60, target_level=61, last_trained_level=60, zone='winterspring')
+        self.assertEqual(out_lv60_grind['action'], 'grind')
+        self.assertEqual(out_lv60_grind['field_profile'], 'winterspring-fs-58')
 
 
 if __name__ == '__main__':
