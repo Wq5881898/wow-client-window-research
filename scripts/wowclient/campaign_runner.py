@@ -754,8 +754,30 @@ def run_campaign_loop(
                     )
                 continue
 
-            consecutive_failures = 0
             completed_steps = res.get('completed') or ()
+            degraded_names = {
+                str(d.get('name') or '')
+                for d in (t_degraded or ())
+                if isinstance(d, Mapping)
+            }
+            clean_completed = [s for s in completed_steps if str(s) not in degraded_names]
+            if t_status == 'degraded' and not clean_completed:
+                # Guard against infinite degraded town_service loops (e.g. non-required vendor
+                # failing repeatedly while bags stay above threshold).
+                consecutive_failures += 1
+                last_failure_reason = f'town_service_degraded_no_progress:{t_reason}'
+                if consecutive_failures >= failure_limit:
+                    return _finish(
+                        ok=False,
+                        reason=last_failure_reason,
+                        steps=step_idx,
+                        terminal_state=TerminalState.BLOCKED,
+                        snap_for_save=snap,
+                        dec_for_save=dec,
+                    )
+                continue
+
+            consecutive_failures = 0
             if 'train_mage' in completed_steps:
                 context.last_trained_level = int(snap.get('level', 0) or 0)
             if 'mailbox_loot_equip' in completed_steps:

@@ -838,6 +838,62 @@ class TestCastHearthstoneZeroChatRealScannerContract(unittest.TestCase):
             ['hearth', 'vendor:piter', 'train:horace', 'fly:theramore->gadgetzan', 'grind:tanaris-43-46'],
         )
 
+    def test_build_live_town_handlers_defaults_walk_to_vendor_true(self):
+        from wowclient.campaign_live import build_live_town_handlers
+
+        captured: dict = {}
+
+        def _fake_factory(rt, **kw):
+            captured.update(kw)
+            return {'vendor_sell_repair': lambda _s: {'ok': True}}
+
+        handlers = build_live_town_handlers(
+            object(),
+            default_hub_key='theramore',
+            town_handlers_factory=_fake_factory,
+        )
+        handlers['vendor_sell_repair']({'step': 'vendor_sell_repair', 'hub_key': 'theramore'})
+        self.assertTrue(captured.get('walk_to_vendor'))
+
+    def test_campaign_runner_breaks_infinite_degraded_vendor_loop(self):
+        from wowclient.campaign import CampaignConfig
+        from wowclient.campaign_runner import run_campaign_loop
+        from wowclient.receipts import ActionReceipt, SubcheckReceipt, TerminalState
+
+        calls = [0]
+
+        def _degraded_vendor(_step):
+            calls[0] += 1
+            rec = ActionReceipt.build(
+                'vendor_sell_repair',
+                [SubcheckReceipt(name='vendor_sell_repair', ok=False, required=False, reason='interact_target_not_matched')],
+                terminal_state=TerminalState.TASK_COMPLETED,
+                reason='interact_target_not_matched',
+            )
+            return {'ok': True, 'result': 'interact_target_not_matched', 'receipt': rec.to_dict()}
+
+        snap = {
+            'level': 46,
+            'zone_hash': HASH_ZONE_DUSTWALLOW,
+            'bag_items': 78,
+            'min_durability_pct': 100.0,
+            'at_hub_key': 'theramore',
+            'combat': False,
+            'dead': False,
+        }
+        res = run_campaign_loop(
+            lambda: dict(snap),
+            cfg=CampaignConfig(target_level=49),
+            town_handlers={'vendor_sell_repair': _degraded_vendor},
+            unlocked_flights={'theramore', 'gadgetzan'},
+            max_consecutive_failures=2,
+            max_steps=10,
+        )
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['terminal_state'], TerminalState.BLOCKED.value)
+        self.assertIn('town_service_degraded_no_progress', res['reason'])
+        self.assertEqual(calls[0], 2)
+
 
 if __name__ == '__main__':
     unittest.main()

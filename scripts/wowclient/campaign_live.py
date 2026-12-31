@@ -1739,12 +1739,14 @@ def build_live_town_handlers(
     def _handlers_for_hub(hub_key: str) -> dict[str, Callable]:
         norm = str(hub_key or default_hub_key).strip().lower() or default_hub_key
         if norm not in cache:
+            eff_town_kwargs = dict(town_kwargs)
+            eff_town_kwargs.setdefault('walk_to_vendor', True)
             built = dict(
                 town_handlers_factory(
                     rt,
                     hub_key=norm,
                     riding_skill_level=riding_skill,
-                    **town_kwargs,
+                    **eff_town_kwargs,
                 )
             )
             if not include_riding:
@@ -2370,9 +2372,57 @@ def _execute_live_with_runtime(
                 raw_snap['hearth_ready'] = (
                     cd_until is None or float(eff_clock()) >= float(cd_until)
                 )
+        if (
+            isinstance(raw_snap, dict)
+            and not raw_snap.get('at_hub_key')
+            and not raw_snap.get('in_field')
+            and raw_snap.get('zone_hash') is not None
+            and raw_snap.get('pos_x') is not None
+            and raw_snap.get('pos_y') is not None
+        ):
+            try:
+                zh_i = int(raw_snap['zone_hash'])
+                local_hub = find_town_hub_for_zone(zh_i)
+                if local_hub is not None and _overland_zone_bounds(zh_i) is not None:
+                    cur_wx, cur_wy = _overland_norm_to_world(
+                        float(raw_snap['pos_x']),
+                        float(raw_snap['pos_y']),
+                        zh_i,
+                    )
+                    if local_hub.key == 'theramore' and cur_wx >= -3920.0 and -4760.0 <= cur_wy <= -4280.0:
+                        raw_snap['at_hub_key'] = 'theramore'
+                    else:
+                        hub_anchor = _node_anchor_world_xy(local_hub.key)
+                        if hub_anchor is not None and math.hypot(cur_wx - hub_anchor[0], cur_wy - hub_anchor[1]) <= 65.0:
+                            raw_snap['at_hub_key'] = local_hub.key
+            except Exception:
+                pass
         return raw_snap
 
     initial_snap = _read_snap()
+    gate_state: dict[str, Any] = {}
+
+    entry_handlers = build_live_entry_handlers(
+        rt,
+        enter_first=bool(cfg.enter_first),
+        ctx=run_ctx,
+        action_bar=action_bar,
+        enter_world_fn=enter_world_fn,
+        corpse_recover_fn=corpse_recover_fn,
+        guard_fn=guard_fn,
+        popup_fn=popup_fn,
+        logout_reference=cfg.logout_reference,
+    )
+
+    if initial_snap is None and bool(cfg.enter_first):
+        enter_fn_init = entry_handlers.get('enter_fn')
+        if callable(enter_fn_init):
+            try:
+                enter_fn_init()
+            except Exception:
+                pass
+            initial_snap = _read_snap()
+
     active_guid = normalize_player_guid(
         cfg.player_guid
         or (initial_snap.get('player_guid') if isinstance(initial_snap, Mapping) else None)
@@ -2405,20 +2455,6 @@ def _execute_live_with_runtime(
         hub = find_town_hub_for_zone(initial_snap['zone_hash'])
         if hub is not None:
             default_hub_key = hub.key
-
-    gate_state: dict[str, Any] = {}
-
-    entry_handlers = build_live_entry_handlers(
-        rt,
-        enter_first=bool(cfg.enter_first),
-        ctx=run_ctx,
-        action_bar=action_bar,
-        enter_world_fn=enter_world_fn,
-        corpse_recover_fn=corpse_recover_fn,
-        guard_fn=guard_fn,
-        popup_fn=popup_fn,
-        logout_reference=cfg.logout_reference,
-    )
 
     eff_town_handlers = (
         town_handlers
