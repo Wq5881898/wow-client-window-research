@@ -377,14 +377,15 @@ class TestCampaignOrchestrator(unittest.TestCase):
         self.assertEqual(zones['stranglethorn'].tier, 'modern_field_session')
         self.assertEqual(zones['stranglethorn'].field_profile, 'stv-nesingwary-30-32')
 
-        # Lv1..3 cleanly returns pending_northshire_route (never silently crashes or unlabelled None)
+        # Lv1..3 cleanly resolves to the offline-verified Northshire starter loop (zero-null Lv1->60 coverage)
         for lv in (1, 2, 3):
             stage = resolve_stage_for_level(lv)
             self.assertIsNotNone(stage, f'lv{lv}')
             self.assertEqual(stage.stage_id, 'elwynn_northshire_01_04')
             self.assertEqual(stage.zone_key, 'elwynn-forest')
-            self.assertIsNone(stage.field_profile)
-            self.assertEqual(stage.status, 'pending_northshire_route')
+            self.assertEqual(stage.field_profile, 'elwynn-northshire-1-4')
+            self.assertIn(stage.field_profile, FIELD_PROFILES)
+            self.assertEqual(stage.status, 'verified_offline')
 
             dec = plan_next_step(
                 {'level': lv, 'zone_hash': HASH_ZONE_ELWYNN_FOREST, 'bag_items': 10, 'min_durability_pct': 100.0},
@@ -392,21 +393,22 @@ class TestCampaignOrchestrator(unittest.TestCase):
                 last_trained_level=lv,
                 last_mail_level=0,
             )
-            self.assertEqual(dec.action, 'blocked', f'lv{lv}: {dec}')
-            self.assertEqual(dec.stage_status, 'pending_northshire_route', f'lv{lv}')
+            self.assertEqual(dec.action, 'grind', f'lv{lv}: {dec}')
+            self.assertEqual(dec.target_zone.key, 'elwynn-forest', f'lv{lv}')
+            self.assertEqual(dec.stage_status, 'verified_offline', f'lv{lv}')
             self.assertEqual(dec.stage_id, 'elwynn_northshire_01_04', f'lv{lv}')
-            self.assertIn('pending_northshire_route', dec.reason, f'lv{lv}')
-            self.assertIsNone(dec.field_profile)
+            self.assertEqual(dec.field_profile, 'elwynn-northshire-1-4', f'lv{lv}')
 
-        # Every integer level 4..60 resolves to a real verified field_profile (never None, zero Wetlands detour)
+        # Every integer level 1..60 resolves to a real non-null field_profile (100% zero-null coverage, zero Wetlands detour)
         all_unlocked = FlightUnlockTracker([
             'stormwind', 'sentinel_hill', 'darkshire', 'rebel_camp',
             'theramore', 'gadgetzan', 'chillwind_camp', 'everlook',
         ])
-        for lv in range(4, 61):
+        for lv in range(1, 61):
             stage = resolve_stage_for_level(lv)
             self.assertIsNotNone(stage, f'missing stage for lv{lv}')
-            self.assertEqual(stage.status, 'verified', f'lv{lv}: {stage}')
+            expected_status = 'verified_offline' if lv <= 3 else 'verified'
+            self.assertEqual(stage.status, expected_status, f'lv{lv}: {stage}')
             self.assertIsNotNone(stage.field_profile, f'lv{lv} field_profile must not be None')
             self.assertIn(stage.field_profile, FIELD_PROFILES, f'lv{lv}: {stage.field_profile}')
             self.assertNotEqual(stage.zone_key, 'wetlands', f'lv{lv} must not detour through wetlands')
@@ -423,10 +425,12 @@ class TestCampaignOrchestrator(unittest.TestCase):
             self.assertEqual(dec.target_zone.key, stage.zone_key, f'lv{lv}')
             self.assertEqual(dec.field_profile, stage.field_profile, f'lv{lv}')
             self.assertEqual(dec.stage_id, stage.stage_id, f'lv{lv}')
-            self.assertEqual(dec.stage_status, 'verified', f'lv{lv}')
+            self.assertEqual(dec.stage_status, expected_status, f'lv{lv}')
 
         # Spot-check key multi-band transitions across all zones
         key_checks = {
+            1: ('elwynn-forest', 'elwynn-northshire-1-4'),
+            3: ('elwynn-forest', 'elwynn-northshire-1-4'),
             4: ('elwynn-forest', 'elwynn-fs'),
             9: ('elwynn-forest', 'elwynn-fs'),
             10: ('westfall', 'westfall-10-15'),
@@ -543,9 +547,10 @@ class TestCampaignOrchestrator(unittest.TestCase):
             return json.loads(buf.getvalue())
 
         out_lv2 = _run_cli(2, last_trained_level=2)
-        self.assertEqual(out_lv2['action'], 'blocked')
-        self.assertEqual(out_lv2['stage_status'], 'pending_northshire_route')
-        self.assertIsNone(out_lv2['field_profile'])
+        self.assertEqual(out_lv2['action'], 'grind')
+        self.assertEqual(out_lv2['stage_id'], 'elwynn_northshire_01_04')
+        self.assertEqual(out_lv2['stage_status'], 'verified_offline')
+        self.assertEqual(out_lv2['field_profile'], 'elwynn-northshire-1-4')
 
         out_lv42 = _run_cli(42, last_trained_level=42, zone='tanaris')
         self.assertEqual(out_lv42['action'], 'grind')

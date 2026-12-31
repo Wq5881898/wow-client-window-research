@@ -325,13 +325,79 @@ def make_registry_helpers(profiles, aliases=None):
 
 
 # ---------------------------------------------------------------------------
-# Stage R4-A: Declarative Vendor, Trainer & Town Hub registries
+# Stage R4-A / Phase 2A: Declarative Vendor, Merchant Preset, Trainer & Town Hub registries
 # ---------------------------------------------------------------------------
 
 DEFAULT_VENDOR_SCAN_POINTS_FALLBACK = (
     (960, 520), (1020, 520), (900, 520), (960, 460),
     (1080, 540), (840, 540), (960, 580), (1140, 520),
 )
+
+# Canonical outdoor flight-master / vendor scan grid (all screen y <= 600 strictly above telemetry strip).
+# Kept 1:1 with `town.DEFAULT_FLIGHT_MASTER_SCAN_POINTS` so `town_registry` has zero circular imports.
+OUTDOOR_FLIGHT_MASTER_SCAN_POINTS = (
+    (960, 500), (960, 440), (960, 540), (1020, 500), (900, 500),
+    (1020, 440), (900, 440), (1080, 500), (840, 500), (960, 380),
+    (1080, 440), (840, 440), (960, 580), (1160, 500), (760, 500),
+)
+
+KURRAN_VENDOR_SCAN_POINTS = (
+    (960, 520), (1020, 520), (900, 520), (960, 460),
+    (1120, 540), (840, 520), (1040, 560), (900, 560),
+    (1280, 550), (1440, 550), (1560, 550), (760, 520),
+    (960, 580), (1080, 580),
+)
+
+QUARTERMASTER_LEWIS_VENDOR_SCAN_POINTS = (
+    (960, 520), (960, 460), (1020, 520), (900, 520),
+    (1080, 520), (840, 520), (960, 580), (1040, 460),
+    (880, 460), (1160, 540), (760, 540), (960, 400),
+)
+
+THARYNN_VENDOR_SCAN_POINTS = (
+    (960, 520), (1020, 520), (900, 520), (960, 460),
+    (1080, 540), (840, 540), (960, 580), (1140, 520),
+)
+
+WILLIAM_MACGREGOR_VENDOR_SCAN_POINTS = (
+    (890, 340), (860, 340), (920, 340), (890, 380),
+    (850, 380), (930, 380), (890, 300), (960, 340),
+    (960, 400), (860, 420), (960, 480), (960, 520),
+)
+
+BINGUS_VENDOR_SCAN_POINTS = (
+    (1025, 580), (1015, 548), (1033, 624),
+)
+
+CHILLWIND_CAMP_VENDOR_SCAN_POINTS = (
+    (1060, 580), (1080, 615), (1030, 600), (1110, 580),
+    (1040, 540), (1140, 600), (900, 600), (860, 580),
+    (960, 615), (960, 560), (960, 520), (1020, 520),
+    (900, 520), (1080, 520), (840, 520), (960, 460),
+)
+
+# Menethil Harbor repair/junk vendor Edwina Monzor scan points (pulled from cli.py).
+EDWINA_VENDOR_SCAN_POINTS = (
+    (1180, 620),
+    (1175, 645),
+    (1160, 620),
+    (1200, 620),
+    (1140, 600),
+    (1080, 580),
+    (1020, 560),
+    (960, 560),
+    (1060, 620),
+    (1120, 650),
+    (1210, 650),
+)
+
+# Gadgetzan short-goblin Krinkle Goodsteel low-Y prefix + outdoor scan points.
+KRINKLE_GOBLIN_LOW_Y_SCAN_POINTS = (
+    (1015, 650), (960, 650), (910, 650),
+    (1015, 600), (960, 600), (910, 600),
+    (1040, 680), (960, 690),
+)
+KRINKLE_VENDOR_SCAN_POINTS = KRINKLE_GOBLIN_LOW_Y_SCAN_POINTS + OUTDOOR_FLIGHT_MASTER_SCAN_POINTS
 
 
 @dataclass(frozen=True)
@@ -353,6 +419,20 @@ class VendorSpec:
     gossip_menu_id: int = 0
     entry: int | None = None
     subname: str = ''
+    description: str = ''
+
+
+@dataclass(frozen=True)
+class MerchantPreset:
+    """Single-source-of-truth merchant preset for CLI `sell-junk` and `town_executors`."""
+    key: str
+    npc_name: str
+    face_heading: float | None
+    scan_points: tuple
+    zone: str
+    vendor_key: str | None = None
+    zone_hash: int | None = None
+    can_repair: bool = True
     description: str = ''
 
 
@@ -386,6 +466,9 @@ class TownHubSpec:
     trainer_keys: tuple = ()
     mailbox_key: str | None = None
     description: str = ''
+    innkeeper_key: str | None = None
+    innkeeper_npc: str | None = None
+    route_assets: tuple = ()
 
 
 def build_default_vendor_profiles() -> dict[str, VendorSpec]:
@@ -399,6 +482,7 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             map_id=0,
             can_repair=True,
             face_heading=1.10,
+            scan_points=KURRAN_VENDOR_SCAN_POINTS,
             description='Goldshire inn-side blacksmith/repair vendor',
         ),
         'tharynn': VendorSpec(
@@ -408,6 +492,7 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             zone_hash=HASH_ZONE_ELWYNN_FOREST,
             map_id=0,
             can_repair=False,
+            scan_points=THARYNN_VENDOR_SCAN_POINTS,
             description='Goldshire trade supplies vendor',
         ),
         'macgregor': VendorSpec(
@@ -419,6 +504,7 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             can_repair=True,
             npc_xy=(0.5772, 0.5380),
             face_heading=3.25,
+            scan_points=WILLIAM_MACGREGOR_VENDOR_SCAN_POINTS,
             description='Sentinel Hill outdoor repair vendor',
         ),
         'lewis': VendorSpec(
@@ -428,6 +514,7 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             zone_hash=HASH_ZONE_WESTFALL,
             map_id=0,
             can_repair=False,
+            scan_points=QUARTERMASTER_LEWIS_VENDOR_SCAN_POINTS,
             description='Sentinel Hill outdoor vendor',
         ),
         'bingus': VendorSpec(
@@ -437,8 +524,48 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             zone_hash=HASH_ZONE_IRONFORGE,
             map_id=0,
             can_repair=True,
-            scan_points=((1025, 580), (1015, 548), (1033, 624)),
+            scan_points=BINGUS_VENDOR_SCAN_POINTS,
             description='Ironforge repair vendor',
+        ),
+        'edwina': VendorSpec(
+            key='edwina',
+            npc_name='Edwina Monzor',
+            zone='wetlands',
+            zone_hash=HASH_ZONE_WETLANDS,
+            map_id=0,
+            can_repair=True,
+            stationary=True,
+            face_heading=2.80,
+            scan_points=EDWINA_VENDOR_SCAN_POINTS,
+            description='Menethil Harbor repair & junk vendor',
+        ),
+        'morg': VendorSpec(
+            key='morg',
+            npc_name='Morg Gnarltree',
+            zone='duskwood',
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            map_id=0,
+            can_repair=True,
+            stationary=True,
+            entry=226,
+            subname='Blacksmithing Supplies',
+            npc_xy=(0.740, 0.489),
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            description='Darkshire outdoor blacksmith/repair vendor (entry=226)',
+        ),
+        'gavin': VendorSpec(
+            key='gavin',
+            npc_name='Gavin Gnarltree',
+            zone='duskwood',
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            map_id=0,
+            can_repair=True,
+            stationary=True,
+            entry=225,
+            subname='Weaponsmith',
+            npc_xy=(0.736, 0.500),
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            description='Darkshire outdoor weapons/repair vendor (entry=225)',
         ),
         'jaquilina': VendorSpec(
             key='jaquilina',
@@ -464,6 +591,7 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             npc_xy=(0.67393, 0.47864),
             stand_xy=(0.67428, 0.47962),
             face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
             description='Theramore Foothold Citadel repair & junk vendor',
         ),
         'krinkle': VendorSpec(
@@ -476,6 +604,7 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             stationary=True,
             world_xyz=(-7200.43, -3769.82, 8.5),
             npc_xy=(0.51465, 0.28814),
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
             description='Gadgetzan repair & junk vendor',
         ),
         'leonard': VendorSpec(
@@ -493,7 +622,21 @@ def build_default_vendor_profiles() -> dict[str, VendorSpec]:
             npc_xy=(0.43077, 0.84306),
             stand_xy=(0.43013, 0.84294),
             face_heading=4.5903,
+            scan_points=CHILLWIND_CAMP_VENDOR_SCAN_POINTS,
             description='Chillwind Camp stationary repair & junk vendor',
+        ),
+        'daleohm': VendorSpec(
+            key='daleohm',
+            npc_name='Daleohm',
+            zone='winterspring',
+            zone_hash=HASH_ZONE_WINTERSPRING,
+            map_id=1,
+            can_repair=True,
+            stationary=True,
+            entry=11188,
+            subname='Weaponsmith',
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            description='Everlook neutral repair & junk vendor (WotLK entry=11188)',
         ),
     }
 
@@ -565,6 +708,14 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             trainer_keys=('zaldimar',),
             mailbox_key='goldshire',
             description='Starter Alliance hub in Elwynn Forest',
+            innkeeper_key='goldshire',
+            innkeeper_npc='Innkeeper Farley',
+            route_assets=(
+                ('inn', 'goldshire_inn_farley_v1.json'),
+                ('blacksmith', 'goldshire_blacksmith_kurran_v1.json'),
+                ('vendor', 'goldshire_vendor_tharynn_v1.json'),
+                ('mailbox', 'goldshire_mailbox_v1.json'),
+            ),
         ),
         'stormwind': TownHubSpec(
             key='stormwind',
@@ -577,6 +728,14 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             trainer_keys=('elsharin',),
             mailbox_key='stormwind_mage_quarter',
             description='Eastern Kingdoms capital hub with Wizard\'s Sanctum trainer & mailbox',
+            innkeeper_key='stormwind',
+            innkeeper_npc='Innkeeper Allison',
+            route_assets=(
+                ('flight_master', 'stormwind_flight_master_dungar_v1.json'),
+                ('inn', 'stormwind_inn_allison_v1.json'),
+                ('mailbox', 'stormwind_mage_quarter_mailbox_v1.json'),
+                ('mage_tower', 'stormwind_mage_tower_3d_v1.json'),
+            ),
         ),
         'sentinel_hill': TownHubSpec(
             key='sentinel_hill',
@@ -608,9 +767,18 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             zone_hash=HASH_ZONE_WETLANDS,
             map_id=0,
             flight_master_key='menethil',
-            vendor_keys=(),
+            vendor_keys=('edwina',),
             trainer_keys=(),
             mailbox_key=None,
+            description='Wetlands Alliance port hub with Shellei Brondir (FM #7), Edwina Monzor repair vendor, Deepwater Tavern (Innkeeper Helbrek), and Theramore boat pier',
+            innkeeper_key='menethil',
+            innkeeper_npc='Innkeeper Helbrek',
+            route_assets=(
+                ('flight_master', 'menethil_flight_master_shellei_v1.json'),
+                ('inn', 'menethil_inn_helbrek_v1.json'),
+                ('boat', 'menethil_theramore_boat_v1.json'),
+                ('fm_to_greenbelt', 'menethil_fm_to_greenbelt_v1.json'),
+            ),
         ),
         'darkshire': TownHubSpec(
             key='darkshire',
@@ -619,9 +787,17 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             zone_hash=HASH_ZONE_DUSKWOOD,
             map_id=0,
             flight_master_key='darkshire',
-            vendor_keys=(),
+            vendor_keys=('morg', 'gavin'),
             trainer_keys=(),
             mailbox_key=None,
+            description='Duskwood Alliance hub with Felicia Maline (FM #12), Morg/Gavin Gnarltree outdoor repair vendors, Scarlet Raven Tavern (Innkeeper Trelayne), and HR-038 3D mailbox route',
+            innkeeper_key='darkshire',
+            innkeeper_npc='Innkeeper Trelayne',
+            route_assets=(
+                ('flight_master', 'darkshire_flight_master_felicia_v1.json'),
+                ('inn', 'darkshire_inn_trelayne_v1.json'),
+                ('mailbox', 'darkshire_mailbox_v1.json'),
+            ),
         ),
         'rebel_camp': TownHubSpec(
             key='rebel_camp',
@@ -645,6 +821,15 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             trainer_keys=('horace',),
             mailbox_key='theramore',
             description='Kalimdor Alliance hub with Mage Tower trainer Horace Alder and Inn front-door mailbox',
+            innkeeper_key='theramore',
+            innkeeper_npc='Innkeeper Janene',
+            route_assets=(
+                ('flight_master', 'theramore_flight_master_baldruc_v1.json'),
+                ('inn', 'theramore_inn_janene_v1.json'),
+                ('vendor', 'theramore_vendor_piter_v1.json'),
+                ('mailbox', 'theramore_mailbox_v1.json'),
+                ('mage_tower', 'theramore_mage_tower_v1.json'),
+            ),
         ),
         'gadgetzan': TownHubSpec(
             key='gadgetzan',
@@ -657,6 +842,15 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             trainer_keys=(),
             mailbox_key='gadgetzan',
             description='Kalimdor Lv40-50 Tanaris hub with Bera Stonehammer (FM #39), Krinkle Goodsteel repair vendor, and Inn mailbox',
+            innkeeper_key='gadgetzan',
+            innkeeper_npc='Innkeeper Fizzgrimble',
+            route_assets=(
+                ('flight_master', 'gadgetzan_flight_master_bera_v1.json'),
+                ('inn', 'gadgetzan_inn_fizzgrimble_v1.json'),
+                ('vendor', 'gadgetzan_vendor_krinkle_v1.json'),
+                ('mailbox', 'gadgetzan_mailbox_v1.json'),
+                ('south_gate', 'gadgetzan_south_gate_corridor_v1.json'),
+            ),
         ),
         'chillwind_camp': TownHubSpec(
             key='chillwind_camp',
@@ -676,9 +870,15 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
             zone_hash=HASH_ZONE_WINTERSPRING,
             map_id=1,
             flight_master_key='everlook',
-            vendor_keys=(),
+            vendor_keys=('daleohm',),
             trainer_keys=(),
             mailbox_key=None,
+            description='Winterspring Lv56-60 neutral Goblin hub with Maethrya (FM #52), Daleohm repair vendor, and Everlook Inn (Innkeeper Vizzie)',
+            innkeeper_key='everlook',
+            innkeeper_npc='Innkeeper Vizzie',
+            route_assets=(
+                ('flight_master', 'winterspring_to_everlook_to_patrol1_v1.json'),
+            ),
         ),
     }
 
@@ -686,6 +886,328 @@ def build_default_town_hubs() -> dict[str, TownHubSpec]:
 VENDOR_PROFILES: dict[str, VendorSpec] = build_default_vendor_profiles()
 TRAINER_PROFILES: dict[str, TrainerSpec] = build_default_trainer_profiles()
 TOWN_HUBS: dict[str, TownHubSpec] = build_default_town_hubs()
+
+
+def build_default_merchant_presets() -> dict[str, MerchantPreset]:
+    """Single source of truth for `sell-junk` / `town_executors` merchant presets.
+
+    Preserves every legacy CLI preset key (`kurran`, `lewis`, `macgregor`, `tharynn`,
+    `custom`, `bingus`, `chillwind`, `leonard`, `edwina`, `piter`, `theramore`,
+    `krinkle`, `gadgetzan`) plus completed hub/vendor aliases (`menethil`, `darkshire`,
+    `morg`, `gavin`, `everlook`, `daleohm`, `jaquilina`, `rebel_camp`).
+    """
+    return {
+        'kurran': MerchantPreset(
+            key='kurran',
+            vendor_key='kurran',
+            npc_name='Kurran Steele',
+            face_heading=1.10,
+            scan_points=KURRAN_VENDOR_SCAN_POINTS,
+            zone='elwynn',
+            zone_hash=HASH_ZONE_ELWYNN_FOREST,
+            can_repair=True,
+            description='Goldshire blacksmith/repair vendor',
+        ),
+        'lewis': MerchantPreset(
+            key='lewis',
+            vendor_key='lewis',
+            npc_name='Quartermaster Lewis',
+            face_heading=None,
+            scan_points=QUARTERMASTER_LEWIS_VENDOR_SCAN_POINTS,
+            zone='westfall',
+            zone_hash=HASH_ZONE_WESTFALL,
+            can_repair=False,
+            description='Sentinel Hill outdoor vendor',
+        ),
+        'macgregor': MerchantPreset(
+            key='macgregor',
+            vendor_key='macgregor',
+            npc_name='William MacGregor',
+            face_heading=None,
+            scan_points=WILLIAM_MACGREGOR_VENDOR_SCAN_POINTS,
+            zone='westfall',
+            zone_hash=HASH_ZONE_WESTFALL,
+            can_repair=True,
+            description='Sentinel Hill outdoor repair vendor',
+        ),
+        'tharynn': MerchantPreset(
+            key='tharynn',
+            vendor_key='tharynn',
+            npc_name='Tharynn Bouden',
+            face_heading=None,
+            scan_points=THARYNN_VENDOR_SCAN_POINTS,
+            zone='elwynn',
+            zone_hash=HASH_ZONE_ELWYNN_FOREST,
+            can_repair=False,
+            description='Goldshire trade supplies vendor',
+        ),
+        'custom': MerchantPreset(
+            key='custom',
+            vendor_key=None,
+            npc_name='Kurran Steele',
+            face_heading=None,
+            scan_points=WILLIAM_MACGREGOR_VENDOR_SCAN_POINTS,
+            zone='westfall',
+            zone_hash=HASH_ZONE_WESTFALL,
+            can_repair=True,
+            description='Custom merchant preset (override via --npc / --zone / --face-heading)',
+        ),
+        'bingus': MerchantPreset(
+            key='bingus',
+            vendor_key='bingus',
+            npc_name='Bingus',
+            face_heading=None,
+            scan_points=BINGUS_VENDOR_SCAN_POINTS,
+            zone='ironforge',
+            zone_hash=HASH_ZONE_IRONFORGE,
+            can_repair=True,
+            description='Ironforge repair vendor',
+        ),
+        'chillwind': MerchantPreset(
+            key='chillwind',
+            vendor_key='leonard',
+            npc_name='Leonard Porter',
+            face_heading=4.5903,
+            scan_points=CHILLWIND_CAMP_VENDOR_SCAN_POINTS,
+            zone='western-plaguelands',
+            zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS,
+            can_repair=True,
+            description='Chillwind Camp stationary repair & junk vendor',
+        ),
+        'leonard': MerchantPreset(
+            key='leonard',
+            vendor_key='leonard',
+            npc_name='Leonard Porter',
+            face_heading=4.5903,
+            scan_points=CHILLWIND_CAMP_VENDOR_SCAN_POINTS,
+            zone='western-plaguelands',
+            zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS,
+            can_repair=True,
+            description='Chillwind Camp stationary repair & junk vendor',
+        ),
+        'edwina': MerchantPreset(
+            key='edwina',
+            vendor_key='edwina',
+            npc_name='Edwina Monzor',
+            face_heading=2.80,
+            scan_points=EDWINA_VENDOR_SCAN_POINTS,
+            zone='wetlands',
+            zone_hash=HASH_ZONE_WETLANDS,
+            can_repair=True,
+            description='Menethil Harbor repair & junk vendor',
+        ),
+        'menethil': MerchantPreset(
+            key='menethil',
+            vendor_key='edwina',
+            npc_name='Edwina Monzor',
+            face_heading=2.80,
+            scan_points=EDWINA_VENDOR_SCAN_POINTS,
+            zone='wetlands',
+            zone_hash=HASH_ZONE_WETLANDS,
+            can_repair=True,
+            description='Menethil Harbor repair & junk vendor (alias of edwina)',
+        ),
+        'morg': MerchantPreset(
+            key='morg',
+            vendor_key='morg',
+            npc_name='Morg Gnarltree',
+            face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            zone='duskwood',
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            can_repair=True,
+            description='Darkshire outdoor blacksmith/repair vendor',
+        ),
+        'darkshire': MerchantPreset(
+            key='darkshire',
+            vendor_key='morg',
+            npc_name='Morg Gnarltree',
+            face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            zone='duskwood',
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            can_repair=True,
+            description='Darkshire outdoor blacksmith/repair vendor (alias of morg)',
+        ),
+        'gavin': MerchantPreset(
+            key='gavin',
+            vendor_key='gavin',
+            npc_name='Gavin Gnarltree',
+            face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            zone='duskwood',
+            zone_hash=HASH_ZONE_DUSKWOOD,
+            can_repair=True,
+            description='Darkshire outdoor weapons/repair vendor',
+        ),
+        'jaquilina': MerchantPreset(
+            key='jaquilina',
+            vendor_key='jaquilina',
+            npc_name='Jaquilina Dramet',
+            face_heading=None,
+            scan_points=DEFAULT_VENDOR_SCAN_POINTS_FALLBACK,
+            zone='stranglethorn',
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            can_repair=True,
+            description='Nesingwary Expedition camp repair vendor',
+        ),
+        'rebel_camp': MerchantPreset(
+            key='rebel_camp',
+            vendor_key='jaquilina',
+            npc_name='Jaquilina Dramet',
+            face_heading=None,
+            scan_points=DEFAULT_VENDOR_SCAN_POINTS_FALLBACK,
+            zone='stranglethorn',
+            zone_hash=HASH_ZONE_STRANGLETHORN,
+            can_repair=True,
+            description='Stranglethorn camp repair vendor (alias of jaquilina)',
+        ),
+        'piter': MerchantPreset(
+            key='piter',
+            vendor_key='piter',
+            npc_name='Piter Verance',
+            face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            zone='dustwallow',
+            zone_hash=HASH_ZONE_DUSTWALLOW,
+            can_repair=True,
+            description='Theramore Foothold Citadel repair & junk vendor',
+        ),
+        'theramore': MerchantPreset(
+            key='theramore',
+            vendor_key='piter',
+            npc_name='Piter Verance',
+            face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            zone='dustwallow',
+            zone_hash=HASH_ZONE_DUSTWALLOW,
+            can_repair=True,
+            description='Theramore Foothold Citadel repair & junk vendor (alias of piter)',
+        ),
+        'krinkle': MerchantPreset(
+            key='krinkle',
+            vendor_key='krinkle',
+            npc_name='Krinkle Goodsteel',
+            face_heading=None,
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
+            zone='tanaris',
+            zone_hash=HASH_ZONE_TANARIS,
+            can_repair=True,
+            description='Gadgetzan repair & junk vendor',
+        ),
+        'gadgetzan': MerchantPreset(
+            key='gadgetzan',
+            vendor_key='krinkle',
+            npc_name='Krinkle Goodsteel',
+            face_heading=None,
+            scan_points=KRINKLE_VENDOR_SCAN_POINTS,
+            zone='tanaris',
+            zone_hash=HASH_ZONE_TANARIS,
+            can_repair=True,
+            description='Gadgetzan repair & junk vendor (alias of krinkle)',
+        ),
+        'daleohm': MerchantPreset(
+            key='daleohm',
+            vendor_key='daleohm',
+            npc_name='Daleohm',
+            face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            zone='winterspring',
+            zone_hash=HASH_ZONE_WINTERSPRING,
+            can_repair=True,
+            description='Everlook neutral repair & junk vendor',
+        ),
+        'everlook': MerchantPreset(
+            key='everlook',
+            vendor_key='daleohm',
+            npc_name='Daleohm',
+            face_heading=None,
+            scan_points=OUTDOOR_FLIGHT_MASTER_SCAN_POINTS,
+            zone='winterspring',
+            zone_hash=HASH_ZONE_WINTERSPRING,
+            can_repair=True,
+            description='Everlook neutral repair & junk vendor (alias of daleohm)',
+        ),
+    }
+
+
+MERCHANT_PRESETS: dict[str, MerchantPreset] = build_default_merchant_presets()
+
+_MERCHANT_ALIASES: dict[str, str] = {
+    'goldshire': 'kurran',
+    'sentinel_hill': 'macgregor',
+    'ironforge': 'bingus',
+    'chillwind_camp': 'leonard',
+    'wetlands': 'edwina',
+    'menethil_harbor': 'edwina',
+    'duskwood': 'morg',
+    'dustwallow': 'piter',
+    'tanaris': 'krinkle',
+    'winterspring': 'daleohm',
+}
+
+
+def list_merchant_presets() -> tuple[str, ...]:
+    """Return canonical merchant preset keys (preserving CLI choice ordering)."""
+    return tuple(MERCHANT_PRESETS.keys())
+
+
+def resolve_merchant_preset(
+    merchant_key: str,
+    *,
+    npc_name: str | None = None,
+    face_heading: float | None = None,
+    zone: str | None = None,
+) -> MerchantPreset:
+    """Resolve a merchant preset by preset key, alias, vendor key, or hub key, applying optional overrides."""
+    norm = str(merchant_key or '').strip().lower()
+    norm = _MERCHANT_ALIASES.get(norm, norm)
+    preset = MERCHANT_PRESETS.get(norm)
+    if preset is None:
+        if norm in VENDOR_PROFILES:
+            vspec = VENDOR_PROFILES[norm]
+            preset = MerchantPreset(
+                key=vspec.key,
+                vendor_key=vspec.key,
+                npc_name=vspec.npc_name,
+                face_heading=vspec.face_heading,
+                scan_points=vspec.scan_points,
+                zone=vspec.zone,
+                zone_hash=vspec.zone_hash,
+                can_repair=vspec.can_repair,
+                description=vspec.description,
+            )
+        elif norm in TOWN_HUBS and TOWN_HUBS[norm].vendor_keys:
+            return resolve_merchant_preset(
+                TOWN_HUBS[norm].vendor_keys[0],
+                npc_name=npc_name,
+                face_heading=face_heading,
+                zone=zone,
+            )
+        else:
+            known = ', '.join(sorted(MERCHANT_PRESETS))
+            raise KeyError(f'unknown merchant preset {merchant_key!r}; known: {known}')
+
+    eff_npc = str(npc_name).strip() if npc_name else preset.npc_name
+    eff_heading = face_heading if face_heading is not None else preset.face_heading
+    eff_zone = str(zone).strip() if zone else preset.zone
+    if (
+        eff_npc == preset.npc_name
+        and eff_heading == preset.face_heading
+        and eff_zone == preset.zone
+    ):
+        return preset
+    return MerchantPreset(
+        key=preset.key,
+        vendor_key=preset.vendor_key,
+        npc_name=eff_npc,
+        face_heading=eff_heading,
+        scan_points=preset.scan_points,
+        zone=eff_zone,
+        zone_hash=preset.zone_hash,
+        can_repair=preset.can_repair,
+        description=preset.description,
+    )
 
 
 def get_vendor_profile(key: str) -> VendorSpec:

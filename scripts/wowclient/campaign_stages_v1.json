@@ -22,9 +22,9 @@
       "level_min": 1,
       "level_max": 3,
       "zone_key": "elwynn-forest",
-      "field_profile": null,
-      "status": "pending_northshire_route",
-      "notes": "Northshire 1-4 starter route to be baked & registered to :8817 per HR-038 in Phase 1B/2."
+      "field_profile": "elwynn-northshire-1-4",
+      "status": "verified_offline",
+      "notes": "Northshire Valley Lv1-4 West & North Meadows starter loop (3D Detour .mmap + .vmap verified, registered to :8817 per HR-038)."
     },
     {
       "stage_id": "elwynn_04_10",

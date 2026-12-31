@@ -27,6 +27,7 @@ from .town_service import (
     should_visit_town,
 )
 from .travel.flight_graph import plan_flight
+from .travel.router import TransitPlan, plan_return_to_hub, plan_transit
 from .zone_registry import ZoneSpec, get_zone_spec, next_zone_for_level
 
 
@@ -323,6 +324,8 @@ class CampaignDecision:
     stage_id: str | None = None
     stage_status: str | None = None
     optional_riding: dict | None = None
+    return_to_hub_required: bool = False
+    transit_plan: TransitPlan | None = None
 
 
 def evaluate_zone_transition_alignment(
@@ -388,6 +391,9 @@ def evaluate_zone_transition_alignment(
     return dict(allow_transition=True, defer_to_level=None, reason='even_level_aligned')
 
 
+_CAPITAL_CITY_HUB_KEYS: frozenset[str] = frozenset({'stormwind', 'ironforge'})
+
+
 def _resolve_zone_spec_safe(zone_hash) -> ZoneSpec | None:
     if zone_hash is None:
         return None
@@ -395,6 +401,110 @@ def _resolve_zone_spec_safe(zone_hash) -> ZoneSpec | None:
         return get_zone_spec(int(zone_hash))
     except KeyError:
         return None
+
+
+def _is_at_target_hub(
+    snapshot: dict,
+    target_hub_key: str | None,
+    *,
+    local_hub=None,
+    current_flight_hub_key: str | None = None,
+    at_hub_key: str | None = None,
+    in_field: bool | None = None,
+) -> bool:
+    """Return True when the character is already positioned at `target_hub_key`."""
+    if not target_hub_key:
+        return True
+    target_norm = str(target_hub_key).strip().lower()
+    if in_field is True or snapshot.get('in_field') is True:
+        return False
+    eff_at_hub = (
+        at_hub_key
+        or snapshot.get('at_hub_key')
+        or snapshot.get('current_hub_key')
+        or current_flight_hub_key
+    )
+    if eff_at_hub is not None:
+        return str(eff_at_hub).strip().lower() == target_norm
+    if (snapshot.get('in_town') is True or snapshot.get('at_hub') is True) and local_hub is not None:
+        return str(local_hub.key).strip().lower() == target_norm
+    if local_hub is not None and str(local_hub.key).strip().lower() == target_norm:
+        if target_norm in _CAPITAL_CITY_HUB_KEYS:
+            return True
+    return False
+
+
+def _plan_hub_return_if_needed(
+    snapshot: dict,
+    target_hub_key: str | None,
+    *,
+    cur_zone_hash,
+    local_hub=None,
+    current_flight_hub_key: str | None = None,
+    at_hub_key: str | None = None,
+    in_field: bool | None = None,
+    unlocked_flights=None,
+    hearth_hub_key: str | None = None,
+    hearth_ready: bool | None = None,
+) -> tuple[bool, TransitPlan | None]:
+    """Determine if `return_to_hub` is required before `town_service` and plan it."""
+    if not target_hub_key:
+        return False, None
+    if _is_at_target_hub(
+        snapshot,
+        target_hub_key,
+        local_hub=local_hub,
+        current_flight_hub_key=current_flight_hub_key,
+        at_hub_key=at_hub_key,
+        in_field=in_field,
+    ):
+        return False, None
+
+    eff_hearth_hub = (
+        hearth_hub_key
+        if hearth_hub_key is not None
+        else (snapshot.get('hearthstone_hub_key') or snapshot.get('hearth_hub_key'))
+    )
+    eff_hearth_ready = (
+        bool(hearth_ready)
+        if hearth_ready is not None
+        else bool(snapshot.get('hearth_ready', False))
+    )
+    eff_unlocked = unlocked_flights if unlocked_flights is not None else ()
+
+    explicit_from_hub = (
+        at_hub_key
+        or snapshot.get('at_hub_key')
+        or snapshot.get('current_hub_key')
+        or current_flight_hub_key
+    )
+    if (
+        explicit_from_hub is not None
+        and in_field is not True
+        and snapshot.get('in_field') is not True
+    ):
+        tplan = plan_transit(
+            explicit_from_hub,
+            target_hub_key,
+            unlocked_flights=eff_unlocked,
+            hearth_hub=eff_hearth_hub,
+            hearth_ready=eff_hearth_ready,
+            in_field=False,
+            mode='return_to_hub',
+        )
+        return True, tplan
+
+    if cur_zone_hash is not None:
+        tplan = plan_return_to_hub(
+            cur_zone_hash,
+            target_hub_key,
+            unlocked_flights=eff_unlocked,
+            hearth_hub=eff_hearth_hub,
+            hearth_ready=eff_hearth_ready,
+        )
+        return True, tplan
+
+    return True, None
 
 
 def plan_next_campaign_action(
@@ -409,6 +519,10 @@ def plan_next_campaign_action(
     current_zone_mob_levels: tuple[int, int] | None = None,
     copper: int | None = None,
     learned_riding_skills: Iterable[str] | None = None,
+    hearth_hub_key: str | None = None,
+    hearth_ready: bool | None = None,
+    at_hub_key: str | None = None,
+    in_field: bool | None = None,
 ) -> CampaignDecision:
     """Decide the single next campaign step from a fresh player snapshot.
 
@@ -542,6 +656,17 @@ def plan_next_campaign_action(
                 alt = find_town_hub_for_zone('tanaris')
                 if alt is not None:
                     chosen_hub = alt
+        if (
+            (service['needs_sell'] or service['needs_repair'])
+            and not service['needs_train']
+            and not service['needs_mailbox']
+            and (chosen_hub is None or not chosen_hub.vendor_keys)
+        ):
+            # Never loop endlessly at a vendorless hub (e.g. Stormwind) when only sell/repair is needed.
+            vendor_fallback_zone = 'dustwallow' if cur_map_id == 1 else 'elwynn-forest'
+            alt = find_town_hub_for_zone(vendor_fallback_zone)
+            if alt is not None and alt.vendor_keys:
+                chosen_hub = alt
 
         # HR-026: If the local zone's Flight Master is still locked AND town service would
         # leave to a different hub, unlock the local Flight Master FIRST before departing!
@@ -549,6 +674,18 @@ def plan_next_campaign_action(
             chosen_hub is None or chosen_hub.flight_master_key != fm_gate['flight_master_key']
         ):
             unlock_hub_key = local_hub.key if local_hub is not None else fm_gate['flight_master_key']
+            need_return, hub_tplan = _plan_hub_return_if_needed(
+                snapshot,
+                unlock_hub_key,
+                cur_zone_hash=cur_zone_hash,
+                local_hub=local_hub,
+                current_flight_hub_key=current_flight_hub_key,
+                at_hub_key=at_hub_key,
+                in_field=in_field,
+                unlocked_flights=effective_unlocked,
+                hearth_hub_key=hearth_hub_key,
+                hearth_ready=hearth_ready,
+            )
             return CampaignDecision(
                 action='town_service',
                 reason=fm_gate['reason'],
@@ -558,6 +695,8 @@ def plan_next_campaign_action(
                 stage_id=stage_id,
                 stage_status=stage_status,
                 optional_riding=optional_riding,
+                return_to_hub_required=need_return,
+                transit_plan=hub_tplan,
             )
 
         if chosen_hub is None:
@@ -582,6 +721,18 @@ def plan_next_campaign_action(
         reasons = list(service['reasons'])
         if fm_gate['unlock_required']:
             reasons.insert(0, fm_gate['reason'])
+        need_return, hub_tplan = _plan_hub_return_if_needed(
+            snapshot,
+            chosen_hub.key,
+            cur_zone_hash=cur_zone_hash,
+            local_hub=local_hub,
+            current_flight_hub_key=current_flight_hub_key,
+            at_hub_key=at_hub_key,
+            in_field=in_field,
+            unlocked_flights=effective_unlocked,
+            hearth_hub_key=hearth_hub_key,
+            hearth_ready=hearth_ready,
+        )
         return CampaignDecision(
             action='town_service',
             reason=','.join(reasons),
@@ -591,12 +742,26 @@ def plan_next_campaign_action(
             stage_id=stage_id,
             stage_status=stage_status,
             optional_riding=optional_riding,
+            return_to_hub_required=need_return,
+            transit_plan=hub_tplan,
         )
 
     # HR-026: No other town service needed, yet local Flight Master is NOT unlocked ->
     # unlocking the local Flight Master is the #1 mandatory first step before grinding or moving on!
     if fm_gate['unlock_required']:
         unlock_hub_key = local_hub.key if local_hub is not None else fm_gate['flight_master_key']
+        need_return, hub_tplan = _plan_hub_return_if_needed(
+            snapshot,
+            unlock_hub_key,
+            cur_zone_hash=cur_zone_hash,
+            local_hub=local_hub,
+            current_flight_hub_key=current_flight_hub_key,
+            at_hub_key=at_hub_key,
+            in_field=in_field,
+            unlocked_flights=effective_unlocked,
+            hearth_hub_key=hearth_hub_key,
+            hearth_ready=hearth_ready,
+        )
         return CampaignDecision(
             action='town_service',
             reason=fm_gate['reason'],
@@ -606,6 +771,8 @@ def plan_next_campaign_action(
             stage_id=stage_id,
             stage_status=stage_status,
             optional_riding=optional_riding,
+            return_to_hub_required=need_return,
+            transit_plan=hub_tplan,
         )
 
     # Travel if character is in a different zone than the target leveling band.
@@ -635,6 +802,52 @@ def plan_next_campaign_action(
                 target_hub.flight_master_key,
                 unlocked_keys=effective_unlocked,
             )
+        eff_hearth_hub = (
+            hearth_hub_key
+            if hearth_hub_key is not None
+            else (snapshot.get('hearthstone_hub_key') or snapshot.get('hearth_hub_key'))
+        )
+        eff_hearth_ready = (
+            bool(hearth_ready)
+            if hearth_ready is not None
+            else bool(snapshot.get('hearth_ready', False))
+        )
+        origin_loc = (
+            at_hub_key
+            or snapshot.get('at_hub_key')
+            or snapshot.get('current_hub_key')
+            or current_flight_hub_key
+            or cur_zone_hash
+        )
+        origin_in_field = bool(
+            in_field is True
+            or snapshot.get('in_field') is True
+            or (
+                origin_loc == cur_zone_hash
+                and local_hub is not None
+                and not _is_at_target_hub(
+                    snapshot,
+                    local_hub.key,
+                    local_hub=local_hub,
+                    current_flight_hub_key=current_flight_hub_key,
+                    at_hub_key=at_hub_key,
+                    in_field=in_field,
+                )
+            )
+        )
+        dest_loc = target_hub.key if target_hub is not None else target_zone.key
+        zone_tplan = (
+            plan_transit(
+                origin_loc,
+                dest_loc,
+                unlocked_flights=(effective_unlocked if effective_unlocked is not None else ()),
+                hearth_hub=eff_hearth_hub,
+                hearth_ready=eff_hearth_ready,
+                in_field=origin_in_field,
+            )
+            if origin_loc is not None
+            else None
+        )
         return CampaignDecision(
             action='travel_to_zone',
             reason=f'zone_mismatch:{cur_zone_hash}->{target_zone.zone_hash}',
@@ -644,6 +857,7 @@ def plan_next_campaign_action(
             stage_id=stage_id,
             stage_status=stage_status,
             optional_riding=optional_riding,
+            transit_plan=zone_tplan,
         )
 
     resolved_profile = (

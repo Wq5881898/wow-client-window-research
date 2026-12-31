@@ -1,0 +1,284 @@
+{
+  "name": "elwynn_northshire_1_4_v1",
+  "route_library_map": "elwynn",
+  "route_library_name": "elwynn_northshire_1_4_v1",
+  "map_id": 0,
+  "zone": "elwynn",
+  "zone_hash": 48885,
+  "level_range": [
+    1,
+    4
+  ],
+  "source": "Northshire Valley West & North Meadows Lv1-4 Human Mage starter patrol loop (acore_world 74 neutral pure-melee mobs within 35yd / 86 within 45yd; 3D Detour .mmap 36/36 fwd+rev edges verified, 0 bad edges, max_slope=13.5 deg; .vmap 0 exclusion hits, min M2 clearance 2.33yd, Nsabbey.wmo 14.32yd; registered to :8817 per HR-038)",
+  "loop": true,
+  "baked_waypoint_count": 18,
+  "perimeter_yd": 497.6,
+  "estimated_walk_only_min": 1.2,
+  "estimated_grind_lap": "3-5 min (walking ~1.2m + ~10-14 kills @ 12-16s/kill incl. drink)",
+  "world_bbox": [
+    -8890.0,
+    -8748.0,
+    -196.0,
+    -54.0
+  ],
+  "z_range": [
+    80.91,
+    93.15
+  ],
+  "max_abs_slope_deg": 13.5,
+  "poly_max_slope_deg": 13.5,
+  "detour_fwd_max_slope_deg": 13.5,
+  "detour_rev_max_slope_deg": 13.5,
+  "detour_bad_edge_count": 0,
+  "min_obstacle_clearance_yd": 2.33,
+  "min_tree_clearance_yd": 2.33,
+  "exclusion_hits": 0,
+  "safe_escape_anchor": {
+    "world_xyz": [
+      -8920.0,
+      -135.0,
+      80.95
+    ],
+    "norm_xy": [
+      0.48127,
+      0.42358
+    ],
+    "label": "Northshire Abbey courtyard",
+    "nearest_wp_idx": 0,
+    "dist_from_wp0_yd": 62.6,
+    "dist_from_nearest_wp_yd": 62.6,
+    "detour_reachable": true,
+    "detour_length_yd": 62.9,
+    "detour_max_slope_deg": 9.6
+  },
+  "target_mobs": [
+    "Diseased Young Wolf (Lv1, Beast, Neutral, Melee, 20 within 35yd / 23 within 45yd)",
+    "Diseased Timber Wolf (Lv2, Beast, Neutral, Melee, 13 within 35yd / 16 within 45yd)",
+    "Kobold Vermin (Lv1-2, Humanoid, Neutral, Melee, 24 within 35yd / 26 within 45yd)",
+    "Kobold Worker (Lv3, Humanoid, Neutral, Melee, 17 within 35yd / 21 within 45yd)"
+  ],
+  "nearby_mobs_acore_world": [
+    {
+      "name": "Diseased Young Wolf",
+      "entry": 299,
+      "levels": [
+        1,
+        1
+      ],
+      "count_35yd": 20,
+      "count_45yd": 23
+    },
+    {
+      "name": "Diseased Timber Wolf",
+      "entry": 69,
+      "levels": [
+        2,
+        2
+      ],
+      "count_35yd": 13,
+      "count_45yd": 16
+    },
+    {
+      "name": "Kobold Vermin",
+      "entry": 6,
+      "levels": [
+        1,
+        2
+      ],
+      "count_35yd": 24,
+      "count_45yd": 26
+    },
+    {
+      "name": "Kobold Worker",
+      "entry": 257,
+      "levels": [
+        3,
+        3
+      ],
+      "count_35yd": 17,
+      "count_45yd": 21
+    }
+  ],
+  "hazard_clearances_yd": {
+    "Nsabbey.wmo": 14.32,
+    "Redridge_Stable.wmo": 76.54,
+    "Kobold Laborer (Echo Ridge Mine)": 82.4,
+    "Abbeygate01.wmo": 119.02,
+    "Defias Thug (Northshire Vineyards)": 200.0,
+    "Defias Cutpurse (South of Gate)": 235.3
+  },
+  "risk_notes": "Open grassy West & North meadows outside Northshire Abbey. 100% neutral (yellow) pure-melee Lv1-3 wolf and kobold pack; zero hostile red mobs on loop. Clears all Northshire .vmap M2 objects (min 2.33 yd to Elwynntreecanopy04.m2 near WP[15]) and Nsabbey.wmo walls/fences (14.32 yd). Stays 82.4 yd south of Echo Ridge Mine interior (Kobold Laborer), 200.0 yd away from Northshire Vineyards Lv3-4 Defias Thugs, and 235.3 yd north of Defias Cutpurses. Safe escape anchor leads directly into Northshire Abbey courtyard (-8920, -135, 80.95) at 9.6 deg max Detour slope.",
+  "waypoints_world": [
+    [
+      -8890.0,
+      -80.0,
+      86.3
+    ],
+    [
+      -8882.0,
+      -64.0,
+      85.4
+    ],
+    [
+      -8864.0,
+      -60.0,
+      86.33
+    ],
+    [
+      -8832.0,
+      -54.0,
+      88.67
+    ],
+    [
+      -8800.0,
+      -56.0,
+      92.19
+    ],
+    [
+      -8772.0,
+      -56.0,
+      93.15
+    ],
+    [
+      -8750.0,
+      -64.0,
+      92.12
+    ],
+    [
+      -8748.0,
+      -90.0,
+      91.74
+    ],
+    [
+      -8756.0,
+      -118.0,
+      84.76
+    ],
+    [
+      -8756.0,
+      -152.0,
+      83.21
+    ],
+    [
+      -8756.0,
+      -182.0,
+      85.32
+    ],
+    [
+      -8774.0,
+      -196.0,
+      85.27
+    ],
+    [
+      -8776.0,
+      -166.0,
+      82.48
+    ],
+    [
+      -8776.0,
+      -138.0,
+      82.83
+    ],
+    [
+      -8796.0,
+      -112.0,
+      83.68
+    ],
+    [
+      -8820.0,
+      -118.0,
+      81.58
+    ],
+    [
+      -8852.0,
+      -110.0,
+      80.91
+    ],
+    [
+      -8862.0,
+      -86.0,
+      83.06
+    ]
+  ],
+  "waypoints_norm": [
+    [
+      0.46543,
+      0.41062
+    ],
+    [
+      0.46082,
+      0.40716
+    ],
+    [
+      0.45966,
+      0.39939
+    ],
+    [
+      0.45794,
+      0.38556
+    ],
+    [
+      0.45851,
+      0.37174
+    ],
+    [
+      0.45851,
+      0.35964
+    ],
+    [
+      0.46082,
+      0.35014
+    ],
+    [
+      0.46831,
+      0.34927
+    ],
+    [
+      0.47637,
+      0.35273
+    ],
+    [
+      0.48617,
+      0.35273
+    ],
+    [
+      0.49481,
+      0.35273
+    ],
+    [
+      0.49885,
+      0.3605
+    ],
+    [
+      0.4902,
+      0.36137
+    ],
+    [
+      0.48214,
+      0.36137
+    ],
+    [
+      0.47465,
+      0.37001
+    ],
+    [
+      0.47637,
+      0.38038
+    ],
+    [
+      0.47407,
+      0.3942
+    ],
+    [
+      0.46715,
+      0.39852
+    ]
+  ],
+  "route_library": {
+    "map": "elwynn",
+    "source": "elwynn",
+    "name": "elwynn_northshire_1_4_v1",
+    "loop": true,
+    "url": "http://100.116.145.92:8817/route-library?elwynn"
+  }
+}

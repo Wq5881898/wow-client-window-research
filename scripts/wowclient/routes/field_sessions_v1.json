@@ -1,6 +1,72 @@
 {
   "schema_version": 1,
   "profiles": {
+    "elwynn-northshire-1-4": {
+      "route": "elwynn_northshire_1_4_v1.json",
+      "zone": "elwynn",
+      "max_slope_deg": 44.0,
+      "escape_world_xy": [
+        -8920.0,
+        -135.0
+      ],
+      "escape_continue_world_xy": [
+        -8920.0,
+        -135.0
+      ],
+      "prefer_explicit_escape_anchor": false,
+      "danger_exclusion_boxes_world": [],
+      "excluded_mob_names": [
+        "Defias Thug",
+        "Defias Cutpurse",
+        "Kobold Laborer",
+        "Garrick Padfoot"
+      ],
+      "disable_chase": true,
+      "slow_push_approach": false,
+      "slow_push_approach_step_s": 6.0,
+      "dense_mob_mode": false,
+      "target_levels": [
+        1,
+        5
+      ],
+      "target_hp": 120,
+      "pull_delta": 1,
+      "ambush_delta": 2,
+      "ambush_hp": 160,
+      "loot_budget_s": 1.6,
+      "rest_hp_pct": 65,
+      "rest_mana_pct": 35,
+      "rest_min_mana": 25,
+      "rest_target_mana_pct": 92,
+      "fight_budget_s": 25,
+      "max_recoveries": 5,
+      "point_retreat": false,
+      "sync_mana_gem": false,
+      "action_bar_overrides": {
+        "blink_key": "none",
+        "icy_veins_key": "none",
+        "ice_barrier_key": "none",
+        "evocation_key": "none",
+        "cone_of_cold_key": "none",
+        "mana_gem_key": "none",
+        "conjure_mana_gem_key": "none",
+        "mage_armor_key": "none",
+        "prefer_frostbolt": false,
+        "armor_mode": "frost_armor",
+        "mana_gem_enabled": false
+      },
+      "wand_finisher_enabled": false,
+      "rotation_overrides": {
+        "prefer_frostbolt": false,
+        "wand_finisher": {
+          "enabled": false
+        }
+      },
+      "safe_anchor_world_xy": [
+        -8920.0,
+        -135.0
+      ]
+    },
     "elwynn-fs": {
       "route": "elwynn_fs_v1.json",
       "zone": "elwynn",

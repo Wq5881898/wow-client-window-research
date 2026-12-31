@@ -171,7 +171,7 @@ class TestUnifiedActionBarAndWandFinisherHR029(unittest.TestCase):
 
     def test_level_band_spell_enabling_and_wand_finisher_config(self):
         # Pre-20 profiles disable Lv20 spells
-        for name in ('elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21'):
+        for name in ('elwynn-northshire-1-4', 'elwynn-fs', 'westfall-10-15', 'westfall-15-19', 'duskwood-18-21'):
             prof = load_field_profile(name)
             ov = prof.get('action_bar_overrides') or {}
             self.assertEqual(ov.get('icy_veins_key'), 'none', name)
@@ -737,6 +737,7 @@ class TestPreFlightParityGate(unittest.TestCase):
 class TestHR030DirectionalLiveExitAndSafeAnchor(unittest.TestCase):
     def test_declarative_safe_anchors_configured_across_eastern_kingdoms_profiles(self):
         expected_profiles = (
+            'elwynn-northshire-1-4',
             'elwynn-fs',
             'westfall-10-15',
             'westfall-15-19',
@@ -3419,12 +3420,18 @@ class TestCampaignStagesSSOTParityGate(unittest.TestCase):
             self.assertFalse(r_ov['ok'])
             self.assertIn('campaign_level_overlap', [e['code'] for e in r_ov['errors']])
 
-            # 6. Verified level 4..60 with null field_profile -> error
+            # 6. Verified level 1..60 with null field_profile (including Lv1-3 Northshire!) -> error
             d_null = copy.deepcopy(base_doc)
-            d_null['stages'][1]['field_profile'] = None
+            d_null['stages'][0]['field_profile'] = None
             r_null = _write_and_validate(d_null)
             self.assertFalse(r_null['ok'])
             self.assertIn('campaign_verified_level_missing_profile', [e['code'] for e in r_null['errors']])
+
+            d_null_lv4 = copy.deepcopy(base_doc)
+            d_null_lv4['stages'][1]['field_profile'] = None
+            r_null_lv4 = _write_and_validate(d_null_lv4)
+            self.assertFalse(r_null_lv4['ok'])
+            self.assertIn('campaign_verified_level_missing_profile', [e['code'] for e in r_null_lv4['errors']])
 
             # 7. HR-022 level mismatch (stage levels exceed field_profile target_levels) -> error
             d_hr22 = copy.deepcopy(base_doc)
@@ -3451,6 +3458,69 @@ class TestCampaignStagesSSOTParityGate(unittest.TestCase):
             self.assertIn('campaign_riding_milestone_must_be_optional', [e['code'] for e in r_ride['errors']])
             with self.assertRaises(ValueError):
                 _write_and_validate(d_ride, raise_on_error=True)
+
+    def test_northshire_1_4_profile_route_schema_hr039_and_zero_null_lv1_to_60(self):
+        from wowclient.constants import HASH_ZONE_ELWYNN_FOREST
+        from wowclient.field_session import FIELD_PROFILES, load_field_profile
+        from wowclient.parity_gate import validate_campaign_stages_parity, validate_field_session_parity
+        from wowclient.rotation_composer import resolve_combat_rotation_config
+
+        self.assertIn('elwynn-northshire-1-4', FIELD_PROFILES)
+        prof = load_field_profile('elwynn-northshire-1-4')
+        self.assertEqual(prof['zone_hash'], HASH_ZONE_ELWYNN_FOREST)
+        self.assertEqual(prof['route'], 'elwynn_northshire_1_4_v1.json')
+        self.assertEqual(prof['target_levels'], [1, 5])
+        self.assertEqual(prof['target_hp'], 120)
+        self.assertEqual(prof['pull_delta'], 1)
+        self.assertEqual(prof['ambush_delta'], 2)
+        self.assertEqual(prof['rest_target_mana_pct'], 92)
+        self.assertFalse(prof['wand_finisher_enabled'])
+        self.assertEqual(prof['safe_anchor_world_xy'], [-8920.0, -135.0])
+        self.assertTrue(prof['validation']['ok'], prof['validation'])
+        self.assertEqual(prof['validation']['exclusion_hits'], 0)
+        self.assertLessEqual(prof['validation']['max_slope_deg'], 18.0)
+
+        gate = validate_field_session_parity(prof, turn_mode='mouse_rmb')
+        self.assertTrue(gate['ok'], gate)
+
+        # Canonical route JSON schema & HR-038 metadata check
+        route_path = Path(__file__).resolve().parent / 'wowclient' / 'routes' / 'elwynn_northshire_1_4_v1.json'
+        route_doc = json.loads(route_path.read_text(encoding='utf-8'))
+        for key in (
+            'waypoints_world', 'waypoints_norm', 'perimeter_yd', 'world_bbox',
+            'z_range', 'max_abs_slope_deg', 'safe_escape_anchor', 'target_mobs', 'risk_notes',
+        ):
+            self.assertIn(key, route_doc, f'missing canonical key {key}')
+        self.assertEqual(len(route_doc['waypoints_world']), len(route_doc['waypoints_norm']))
+        self.assertGreaterEqual(len(route_doc['waypoints_world']), 12)
+        self.assertLessEqual(route_doc['max_abs_slope_deg'], 18.0)
+        self.assertEqual(route_doc['exclusion_hits'], 0)
+        self.assertEqual(route_doc['detour_bad_edge_count'], 0)
+        self.assertEqual(route_doc['route_library_map'], 'elwynn')
+        self.assertEqual(route_doc['route_library_name'], 'elwynn_northshire_1_4_v1')
+
+        # HR-039 lv1_4 rotation composition: Fireball primary (prefer_frostbolt=False), wand disabled
+        composed = resolve_combat_rotation_config(
+            level=2,
+            zone_profile=prof,
+            known_spells={133, 168},  # Fireball R1, Frost Armor R1
+        )
+        self.assertEqual(composed['resolved_tier'], 'lv1_4')
+        self.assertFalse(composed['effective_bar'].prefer_frostbolt)
+        self.assertFalse(composed['effective_flags']['prefer_frostbolt'])
+        self.assertFalse(composed['effective_wand_cfg'].enabled)
+
+        # 100% Lv1->60 zero-null coverage with zero pending_northshire_route stages
+        stages_doc = json.loads(
+            (Path(__file__).resolve().parent / 'wowclient' / 'campaign_stages_v1.json').read_text(encoding='utf-8')
+        )
+        self.assertTrue(all(st.get('field_profile') is not None for st in stages_doc['stages']))
+        self.assertFalse(any(st.get('status') == 'pending_northshire_route' for st in stages_doc['stages']))
+        ns_stage = next(st for st in stages_doc['stages'] if st['stage_id'] == 'elwynn_northshire_01_04')
+        self.assertEqual(ns_stage['field_profile'], 'elwynn-northshire-1-4')
+        self.assertEqual(ns_stage['status'], 'verified_offline')
+        res = validate_campaign_stages_parity(required_verified_level_range=(1, 60), raise_on_error=True)
+        self.assertTrue(res['ok'], res)
 
 
 if __name__ == '__main__':

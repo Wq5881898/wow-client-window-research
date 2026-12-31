@@ -233,6 +233,21 @@ from .town import (
     fly_to_taxi_node,
     vendor_sell_junk,
 )
+from .town_executors import (
+    exec_bind_hearthstone,
+    exec_mail_equip,
+    exec_train_mage,
+    exec_unlock_flight,
+    exec_vendor_sell_repair,
+    plan_theramore_tower_entry,
+    resolve_zone_escape_context,
+    theramore_tower_step_params,
+    walk_to_mailbox_if_needed,
+)
+from .town_registry import (
+    list_merchant_presets,
+    resolve_merchant_preset,
+)
 from .telemetry import (
     check_display_ready,
     classify_world_state,
@@ -1305,66 +1320,14 @@ def cmd_hearth(args):
         return 0 if rec.get('ok') else 1
 
 
-def _plan_theramore_tower_entry(cur_w, tower_route, tower_start_idx=0):
-    """Resolve Theramore Mage Tower entry plan from current world XY and optional `--tower-start-idx`.
-
-    When `tower_start_idx > 0`, the caller is explicitly resuming inside the tower, so
-    outdoor `walk_to_tower` is unconditionally skipped and the start index is clamped to
-    `[0, len(waypoints) - 1]`. When `tower_start_idx == 0`, checks proximity to any tower
-    waypoint (<= 22 yd) or the tower base (<= 75 yd) so standing anywhere inside the tower
-    never re-runs the outdoor flight-master approach.
-    """
-    wps = tower_route.waypoints_world
-    start_idx = max(0, min(int(tower_start_idx or 0), len(wps) - 1))
-    if start_idx > 0:
-        skip_outdoor = True
-    else:
-        base_d = math.hypot(cur_w[0] - wps[0][0], cur_w[1] - wps[0][1])
-        min_wp_d = min(math.hypot(cur_w[0] - wp[0], cur_w[1] - wp[1]) for wp in wps)
-        skip_outdoor = base_d <= 75.0 or min_wp_d <= 22.0
-    start_wp = wps[start_idx]
-    arr_yd, detour_strafe = resolve_step_constraints(tower_route, start_wp)
-    return dict(
-        tower_start_idx=start_idx,
-        skip_outdoor_walk=skip_outdoor,
-        start_wp=start_wp,
-        start_arrival_radius_yd=float(arr_yd),
-        start_detour_strafe=bool(detour_strafe),
-    )
-
-
-def _theramore_tower_step_params(start_xyz, end_xyz, *, arrival_radius_yd=1.65, detour_strafe=False):
-    """Compute tuned step parameters for Theramore Mage Tower climb & descent edges.
-
-    Uses tighter pulse bursts (`max_step_s=0.28`) on narrow short spiral-stair edges
-    (`31.8 < z < 55.8` and edge length < 6.5 yd) to avoid overshooting hairpin corners
-    into railings, and keeps `detour_strafe=False` on the top-floor ring (`z >= 55.8`)
-    with a forgiving `>= 1.9 yd` arrival radius so reverse descent (`30->24`) glides cleanly.
-    """
-    edge_d2 = math.hypot(end_xyz[0] - start_xyz[0], end_xyz[1] - start_xyz[1])
-    z = end_xyz[2] if len(end_xyz) >= 3 else None
-    eff_radius = float(arrival_radius_yd)
-    eff_strafe = bool(detour_strafe)
-    if z is not None and z >= 55.8:
-        eff_radius = max(eff_radius, 1.9)
-        eff_strafe = False
-        max_step_s = 0.36
-    elif z is not None and z > 31.8 and edge_d2 < 6.5:
-        max_step_s = 0.28
-    else:
-        max_step_s = 0.36
-    return dict(
-        arrival_radius_yd=eff_radius,
-        detour_strafe=eff_strafe,
-        max_step_s=max_step_s,
-    )
+_plan_theramore_tower_entry = plan_theramore_tower_entry
+_theramore_tower_step_params = theramore_tower_step_params
 
 
 def cmd_town(args):
     if getattr(args, 'theramore', False):
         if args.action not in ('train-mage', 'descend-tower'):
             raise SystemExit('--theramore currently supports --action train-mage or descend-tower (use sell-junk --merchant piter for repair/sell)')
-        tower_route = get_indoor_route('theramore_mage_tower')
         dw_bounds = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
         dw_heading = lambda s: heading_to(xy(s), (0.67476, 0.51301), xy_ratio=DUSTWALLOW_XY_RATIO)
         with ClientRuntime.live(
@@ -1389,328 +1352,21 @@ def cmd_town(args):
                 if entry is not None and not entry['result'].startswith('entered_'):
                     _emit(entry, args.out)
                     return 1
-                cur = rt.wait_ready()
-                if cur.get('zone_hash') != HASH_ZONE_DUSTWALLOW:
-                    rec['result'] = 'wrong_zone_for_theramore_training'
-                    rec['final'] = cur
-                    rt.report['training'] = rec
-                    _emit(rec, args.out)
-                    return 1
-                walk_ok = True
-                theramore_nav3d = build_town_nav3d(zone_hash=HASH_ZONE_DUSTWALLOW, zone='dustwallow')
-                def _make_tower_step():
-                    def _tower_step(from_idx, to_idx, start_xyz, end_xyz, *, arrival_radius_yd=1.5, detour_strafe=False):
-                        wp = end_xyz
-                        tuned = _theramore_tower_step_params(
-                            start_xyz,
-                            end_xyz,
-                            arrival_radius_yd=arrival_radius_yd,
-                            detour_strafe=detour_strafe,
-                        )
-                        tgt_norm = world_to_zone_norm(wp[0], wp[1], HASH_ZONE_DUSTWALLOW)
-                        arr_norm = yards_to_norm_radius(tuned['arrival_radius_yd'], HASH_ZONE_DUSTWALLOW)
-                        # Ground-floor tower entry (z<25) uses 3D Detour; elevated hollow spiral stairs (z>=25)
-                        # strictly preserve `detour_strafe=False` and avoid multi-floor 2D->3D Z snapping.
-                        step_nav3d = (
-                            theramore_nav3d
-                            if (float(start_xyz[2]) < 25.0 and float(end_xyz[2]) < 25.0)
-                            else None
-                        )
-                        step_rec = walk_route_guarded(
-                            rt,
-                            (tgt_norm,),
-                            cast_armor=False,
-                            arrival_radius=arr_norm,
-                            max_step_s=tuned['max_step_s'],
-                            detour_strafe=tuned['detour_strafe'],
-                            trim_start=False,
-                            xy_ratio=DUSTWALLOW_XY_RATIO,
-                            nav3d=step_nav3d,
-                            timeout=min(25.0, float(args.walk_timeout)),
-                            in_bounds=dw_bounds,
-                        )
-                        return {'ok': step_rec.get('result') == 'completed', 'detail': step_rec}
-                    return _tower_step
-
-                def _sanitize_indoor_res(res):
-                    if isinstance(res, dict) and isinstance(res.get('attempts_by_step'), dict):
-                        out = dict(res)
-                        out['attempts_by_step'] = {
-                            (f'{k[0]}->{k[1]}' if isinstance(k, tuple) else str(k)): v
-                            for k, v in res['attempts_by_step'].items()
-                        }
-                        return out
-                    return res
-
-                if args.action == 'descend-tower':
-                    cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
-                    start_i = int(getattr(args, 'tower_start_idx', 0) or 0)
-                    if start_i <= 0:
-                        start_i = min(
-                            range(len(tower_route.waypoints_world)),
-                            key=lambda i: math.dist(cur_w, tower_route.waypoints_world[i][:2]),
-                        )
-                    # Center squarely onto tower_route[start_i] first (0.9 yd) so tight spiral railing corners clear cleanly.
-                    start_wp = tower_route.waypoints_world[start_i]
-                    start_norm = world_to_zone_norm(start_wp[0], start_wp[1], HASH_ZONE_DUSTWALLOW)
-                    walk_route_guarded(
-                        rt,
-                        (start_norm,),
-                        cast_armor=False,
-                        arrival_radius=yards_to_norm_radius(0.9, HASH_ZONE_DUSTWALLOW),
-                        max_step_s=0.25,
-                        detour_strafe=False,
-                        trim_start=False,
-                        xy_ratio=DUSTWALLOW_XY_RATIO,
-                        nav3d=None,
-                        timeout=12.0,
-                        in_bounds=dw_bounds,
-                    )
-                    rec['descend_tower'] = _sanitize_indoor_res(follow_indoor_route(
-                        tower_route,
-                        _make_tower_step(),
-                        direction='reverse',
-                        start_idx=start_i,
-                        max_retries_per_step=5,
-                    ))
-                    rec['result'] = 'descended' if rec['descend_tower'].get('ok') else 'descend_tower_failed'
-                    rt.report['training'] = rec
-                    _emit(rec, args.out)
-                    return 0 if rec['result'] == 'descended' else 1
-                if not args.skip_walk_in:
-                    cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
-                    entry_plan = _plan_theramore_tower_entry(
-                        cur_w,
-                        tower_route,
-                        getattr(args, 'tower_start_idx', 0),
-                    )
-                    tower_start = entry_plan['tower_start_idx']
-                    if not entry_plan['skip_outdoor_walk']:
-                        tower_outdoor_route = THERAMORE_FM_TO_TOWER
-                        tower_outdoor_trim = True
-                        if int(cur.get('subzone_hash') or 0) == 53274:
-                            # Inside Foothold Citadel:
-                            # - Near Piter's Armory (<=12 yd): follow the exact reverse of
-                            #   `theramore_vendor_piter_v1.json` (piter[11..6]) out the Front Door to Plaza
-                            #   with `nav3d=None` so Detour never cuts through Torq's decorative gun rack.
-                            # - Elsewhere inside Citadel: plan 3D Detour straight to Citadel Front Door
-                            #   `piter[7]` (-3682.9, -4517.1, 11.2) then step onto Plaza `piter[6]`.
-                            if math.dist(cur_w, (-3709.658, -4513.762)) <= 12.0 or theramore_nav3d is None:
-                                citadel_exit = (
-                                    (0.67428, 0.47962),
-                                    (0.67641, 0.48175),
-                                    (0.67834, 0.47962),
-                                    (0.67719, 0.47610),
-                                    (0.67468, 0.47131),
-                                    (0.67168, 0.47352),
-                                )
-                            else:
-                                cit_plan = theramore_nav3d.plan_path_world(
-                                    (cur_w[0], cur_w[1], 12.2),
-                                    (-3682.918, -4517.07, 11.16),
-                                    map_id=1,
-                                    epsilon_yd=0.5,
-                                )
-                                citadel_exit = (
-                                    tuple(
-                                        world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW)
-                                        for p in cit_plan['waypoints_world']
-                                    )
-                                    + ((0.67168, 0.47352),)
-                                    if (cit_plan and cit_plan.get('ok') and cit_plan.get('waypoints_world'))
-                                    else ((0.67834, 0.47962), (0.67719, 0.47610), (0.67468, 0.47131), (0.67168, 0.47352))
-                                )
-                            citadel_rec = walk_route_guarded(
-                                rt,
-                                citadel_exit,
-                                cast_armor=False,
-                                arrival_radius=yards_to_norm_radius(1.6, HASH_ZONE_DUSTWALLOW),
-                                max_step_s=0.45,
-                                detour_strafe=True,
-                                trim_start=False,
-                                xy_ratio=DUSTWALLOW_XY_RATIO,
-                                nav3d=None,
-                                timeout=min(60.0, float(args.walk_timeout)),
-                                in_bounds=dw_bounds,
-                            )
-                            if citadel_rec.get('result') != 'completed':
-                                rec['walk_to_tower'] = citadel_rec
-                                rec['result'] = 'walk_to_tower_citadel_exit_' + str(citadel_rec.get('result'))
-                                walk_ok = False
-                            else:
-                                cur = citadel_rec.get('final') or rt.wait_ready()
-                                cur_w = zone_norm_to_world(*xy(cur), HASH_ZONE_DUSTWALLOW)
-                        if walk_ok and theramore_nav3d is not None and THERAMORE_FM_TO_TOWER:
-                            best_i, best_d, best_w = min(
-                                (
-                                    (
-                                        i,
-                                        math.dist(cur_w, zone_norm_to_world(wx, wy, HASH_ZONE_DUSTWALLOW)),
-                                        zone_norm_to_world(wx, wy, HASH_ZONE_DUSTWALLOW),
-                                    )
-                                    for i, (wx, wy) in enumerate(THERAMORE_FM_TO_TOWER)
-                                ),
-                                key=lambda item: item[1],
-                            )
-                            if best_d > 12.0:
-                                lead_plan = theramore_nav3d.plan_path_world(
-                                    (cur_w[0], cur_w[1], 12.5),
-                                    (best_w[0], best_w[1], 12.5),
-                                    map_id=1,
-                                    epsilon_yd=0.5,
-                                )
-                                if lead_plan and lead_plan.get('ok') and lead_plan.get('waypoints_world'):
-                                    lead_norm = tuple(
-                                        world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW)
-                                        for p in lead_plan['waypoints_world']
-                                    )
-                                    tower_outdoor_route = lead_norm + tuple(THERAMORE_FM_TO_TOWER[best_i:])
-                                    tower_outdoor_trim = False
-                        if walk_ok:
-                            rec['walk_to_tower'] = walk_route_guarded(
-                                rt,
-                                tower_outdoor_route,
-                                cast_armor=False,
-                                arrival_radius=0.0010,
-                                max_step_s=0.55,
-                                detour_strafe=True,
-                                trim_start=tower_outdoor_trim,
-                                xy_ratio=DUSTWALLOW_XY_RATIO,
-                                nav3d=theramore_nav3d,
-                                timeout=args.walk_timeout,
-                                in_bounds=dw_bounds,
-                            )
-                            walk_ok = rec['walk_to_tower'].get('result') == 'completed'
-                            if not walk_ok:
-                                rec['result'] = 'walk_to_tower_' + str(rec['walk_to_tower'].get('result'))
-                    if walk_ok:
-                        # Ensure we step squarely onto tower_route.waypoints_world[tower_start] before following edges
-                        start_wp = entry_plan['start_wp']
-                        base_norm = world_to_zone_norm(start_wp[0], start_wp[1], HASH_ZONE_DUSTWALLOW)
-                        base_rec = walk_route_guarded(
-                            rt,
-                            (base_norm,),
-                            cast_armor=False,
-                            arrival_radius=yards_to_norm_radius(
-                                max(2.0, entry_plan['start_arrival_radius_yd']),
-                                HASH_ZONE_DUSTWALLOW,
-                            ),
-                            max_step_s=0.36,
-                            detour_strafe=entry_plan['start_detour_strafe'],
-                            trim_start=False,
-                            xy_ratio=DUSTWALLOW_XY_RATIO,
-                            nav3d=(theramore_nav3d if float(start_wp[2]) < 25.0 else None),
-                            timeout=min(30.0, float(args.walk_timeout)),
-                            in_bounds=dw_bounds,
-                        )
-                        walk_ok = base_rec.get('result') == 'completed'
-                        if not walk_ok:
-                            rec['result'] = 'walk_to_tower_base_' + str(base_rec.get('result'))
-                    if walk_ok:
-                        # Climb up to wp[30] (-3740.13, -4448.84, 2.36 yd from Horace Alder's patrol ring)
-                        top_idx = min(30, len(tower_route.waypoints_world) - 1)
-                        rec['climb_tower'] = _sanitize_indoor_res(follow_indoor_route(
-                            tower_route,
-                            _make_tower_step(),
-                            direction='forward',
-                            start_idx=tower_start,
-                            end_idx=top_idx,
-                            max_retries_per_step=3,
-                        ))
-                        walk_ok = bool(rec['climb_tower'].get('ok'))
-                        if not walk_ok:
-                            rec['result'] = 'climb_tower_failed'
-                if walk_ok:
-                    # Step squarely onto Horace Alder's exact patrol turn-around node (-3738.56, -4442.27)
-                    # on the outer top-floor ring (15 yd away from center stairwell) so he passes within 0-2 yd.
-                    from .navigation import turn_to as _turn_to
-                    from .town_registry import get_trainer_profile as _get_trainer
-                    horace_spec = _get_trainer('horace')
-                    horace_w = horace_spec.world_xyz if (horace_spec and horace_spec.world_xyz) else (-3738.56, -4442.27, 56.36)
-                    horace_norm = world_to_zone_norm(horace_w[0], horace_w[1], HASH_ZONE_DUSTWALLOW)
-                    walk_route_guarded(
-                        rt,
-                        (horace_norm,),
-                        cast_armor=False,
-                        arrival_radius=yards_to_norm_radius(1.6, HASH_ZONE_DUSTWALLOW),
-                        max_step_s=0.30,
-                        detour_strafe=False,
-                        trim_start=False,
-                        xy_ratio=DUSTWALLOW_XY_RATIO,
-                        timeout=15.0,
-                        in_bounds=dw_bounds,
-                    )
-                    # Face along the wide northern/western outer corridor (wp[29]) so oncoming Horace is centered
-                    look_wp = tower_route.waypoints_world[min(29, len(tower_route.waypoints_world) - 1)]
-                    look_norm = world_to_zone_norm(look_wp[0], look_wp[1], HASH_ZONE_DUSTWALLOW)
-                    cur_top = rt.wait_ready()
-                    horace_heading = heading_to(xy(cur_top), look_norm, xy_ratio=DUSTWALLOW_XY_RATIO)
-                    try:
-                        _turn_to(
-                            horace_heading,
-                            cur_top,
-                            read=rt.read,
-                            send=rt.send_key,
-                            allowed=lambda s: rt.running and not s.get('dead') and not s.get('combat'),
-                            tolerance=0.14,
-                            timeout=2.5,
-                            clock=rt.clock,
-                        )
-                    except Exception:
-                        pass
-                    rec['service'] = train_at_mage_trainer(
-                        rt,
-                        npc_name='Horace Alder',
-                        face_heading=horace_heading,
-                        patrolling=True,
-                        patrol_wait_budget_s=85.0,
-                        patrol_click_y_offsets=(45, 95, 145),
-                        patrol_allow_close_in=False,
-                        patrol_look_around_interval_s=22.0,
-                        max_trains=args.max_trains,
-                    )
-                    svc_ok = rec['service'].get('result') in ('trained', 'no_available_spells')
-                    if not svc_ok:
-                        rec['service_static_fallback'] = train_at_mage_trainer(
-                            rt,
-                            npc_name='Horace Alder',
-                            face_heading=horace_heading,
-                            patrolling=False,
-                            max_trains=args.max_trains,
-                        )
-                        if rec['service_static_fallback'].get('result') in ('trained', 'no_available_spells'):
-                            rec['service'] = rec['service_static_fallback']
-                            svc_ok = True
-                    desc_ok = True
-                    if not args.skip_walk_out and svc_ok:
-                        top_idx = min(30, len(tower_route.waypoints_world) - 1)
-                        # Re-center on wp[top_idx] with detour_strafe=False so we never strafe into the stairwell
-                        top_wp = tower_route.waypoints_world[top_idx]
-                        top_norm = world_to_zone_norm(top_wp[0], top_wp[1], HASH_ZONE_DUSTWALLOW)
-                        walk_route_guarded(
-                            rt,
-                            (top_norm,),
-                            cast_armor=False,
-                            arrival_radius=yards_to_norm_radius(2.0, HASH_ZONE_DUSTWALLOW),
-                            max_step_s=0.36,
-                            detour_strafe=False,
-                            trim_start=False,
-                            xy_ratio=DUSTWALLOW_XY_RATIO,
-                            timeout=15.0,
-                            in_bounds=dw_bounds,
-                        )
-                        rec['descend_tower'] = _sanitize_indoor_res(follow_indoor_route(
-                            tower_route,
-                            _make_tower_step(),
-                            direction='reverse',
-                            start_idx=top_idx,
-                            max_retries_per_step=3,
-                        ))
-                        desc_ok = bool(rec['descend_tower'].get('ok'))
-                    rec['result'] = (
-                        rec['service']['result'] if (svc_ok and desc_ok)
-                        else (rec['service']['result'] if not svc_ok else 'descend_tower_failed')
-                    )
+                rec = exec_train_mage(
+                    rt,
+                    trainer_key='theramore',
+                    action=args.action,
+                    max_trains=args.max_trains,
+                    skip_walk_in=bool(args.skip_walk_in),
+                    skip_walk_out=bool(args.skip_walk_out),
+                    walk_timeout=float(args.walk_timeout),
+                    tower_start_idx=int(getattr(args, 'tower_start_idx', 0) or 0),
+                    walk_route_guarded_fn=walk_route_guarded,
+                    build_town_nav3d_fn=build_town_nav3d,
+                    follow_indoor_route_fn=follow_indoor_route,
+                    train_at_mage_trainer_fn=train_at_mage_trainer,
+                )
+                rt.report['training'] = rec
             finally:
                 rec['safe_finish'] = _run_safe_finish(
                     rt,
@@ -1720,6 +1376,8 @@ def cmd_town(args):
                 )
                 rt.report['training'] = rec
             _emit(rec, args.out)
+            if args.action == 'descend-tower':
+                return 0 if rec['result'] == 'descended' else 1
             return 0 if rec['result'] in ('trained', 'no_available_spells') else 1
     if args.ironforge:
         with ClientRuntime.live(run_prefix='ironforge_training', expected_player_guid=args.player_guid,
@@ -1727,22 +1385,18 @@ def cmd_town(args):
             rec = dict(result='wrong_trainer_start')
             try:
                 _maybe_enter_first(rt, args, expect_ghost=False)
-                s = rt.wait_ready()
-                if (args.action == 'train-mage' and ironforge_street_leg_avoids_nw_grate(s, xy(s))
-                        and max(abs(a-b) for a,b in zip(xy(s), IRONFORGE_FM_TO_TRAINER[-1])) < .005):
-                    rec = train_at_mage_trainer(rt, npc_name=IRONFORGE_TRAINER,
-                        face_heading=heading_to(xy(s), (.2630,.0676), xy_ratio=IRONFORGE_XY_RATIO),
-                        max_trains=args.max_trains)
+                rec = exec_train_mage(
+                    rt,
+                    trainer_key='ironforge',
+                    action=args.action,
+                    max_trains=args.max_trains,
+                    train_at_mage_trainer_fn=train_at_mage_trainer,
+                )
             finally:
                 rec['safe_finish'] = _run_safe_finish(rt, args)
                 rt.report['training'] = rec
             _emit(rec, args.out)
             return 0 if rec['result'] in ('trained', 'no_available_spells') else 1
-    action_map = {
-        'repair-audit': (GOLDSHIRE_ROAD_TO_BLACKSMITH_PORCH, GOLDSHIRE_BLACKSMITH_DOOR_IN, GOLDSHIRE_BLACKSMITH_TO_ROAD),
-        'train-mage': (GOLDSHIRE_ROAD_TO_INN_DOOR, GOLDSHIRE_INN_STAIRS_UP, GOLDSHIRE_INN_TRAINER_TO_ROAD),
-    }
-    outdoor_in_pts, indoor_in_pts, walk_out_pts = action_map[args.action]
     bounds_fn = elwynn_open_road_bounds
     heading_fn = lambda s: heading_to(xy(s), (0.430, 0.650))
     with ClientRuntime.live(
@@ -1757,183 +1411,20 @@ def cmd_town(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-            walk_in_ok = True
-            goldshire_nav3d = build_town_nav3d(zone_hash=HASH_ZONE_ELWYNN_FOREST, zone='elwynn')
-            if not args.skip_walk_in:
-                cur = rt.wait_ready()
-                # If resuming on Lion's Pride Inn mid-staircase landing, go straight upstairs to Zaldimar.
-                if (args.action == 'train-mage'
-                        and 0.4365 <= cur['pos_x'] <= 0.4400
-                        and 0.6625 <= cur['pos_y'] <= 0.6650):
-                    rec['walk_in'] = walk_route_guarded(
-                        rt,
-                        GOLDSHIRE_INN_LANDING_TO_TRAINER,
-                        cast_armor=False,
-                        arrival_radius=0.00042,
-                        max_step_s=0.42,
-                        detour_strafe=False,
-                        trim_start=False,
-                        nav3d=goldshire_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                    )
-                    walk_in_ok = rec['walk_in']['result'] == 'completed'
-                    if not walk_in_ok:
-                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
-                elif (args.action == 'train-mage'
-                        and 0.4352 <= cur['pos_x'] <= 0.4395
-                        and 0.6565 <= cur['pos_y'] <= 0.6602):
-                    rec['walk_in'] = walk_route_guarded(
-                        rt,
-                        ((0.4363, 0.6595), *GOLDSHIRE_INN_STAIRS_UP[2:]),
-                        cast_armor=False,
-                        arrival_radius=0.00042,
-                        max_step_s=0.42,
-                        detour_strafe=False,
-                        trim_start=False,
-                        nav3d=goldshire_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                    )
-                    walk_in_ok = rec['walk_in']['result'] == 'completed'
-                    if not walk_in_ok:
-                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
-                elif (args.action == 'train-mage'
-                        and 0.4395 < cur['pos_x'] <= 0.4465
-                        and 0.6580 <= cur['pos_y'] <= 0.6675):
-                    # Retrace NW from Lion's Pride Inn east dining alcove back to Farley hall -> stairs.
-                    inn_alcove_out = (
-                        (0.4425, 0.6588),
-                        (0.4395, 0.6580),
-                        (0.4369, 0.6579),
-                        (0.4363, 0.6595),
-                    )
-                    rec['walk_in_outdoor'] = walk_route_guarded(
-                        rt,
-                        inn_alcove_out,
-                        cast_armor=False,
-                        arrival_radius=0.00055,
-                        max_step_s=0.45,
-                        detour_strafe=True,
-                        trim_start=False,
-                        nav3d=goldshire_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                    )
-                    if rec['walk_in_outdoor']['result'] == 'completed':
-                        rec['walk_in'] = walk_route_guarded(
-                            rt,
-                            GOLDSHIRE_INN_STAIRS_UP[2:],
-                            cast_armor=False,
-                            arrival_radius=0.00042,
-                            max_step_s=0.42,
-                            detour_strafe=False,
-                            trim_start=False,
-                            nav3d=goldshire_nav3d,
-                            timeout=args.walk_timeout,
-                            in_bounds=bounds_fn,
-                        )
-                        walk_in_ok = rec['walk_in']['result'] == 'completed'
-                        if not walk_in_ok:
-                            rec['result'] = 'walk_in_' + rec['walk_in']['result']
-                    else:
-                        walk_in_ok = False
-                        rec['result'] = 'walk_in_outdoor_' + rec['walk_in_outdoor']['result']
-                elif (args.action == 'train-mage'
-                        and 0.4335 <= cur['pos_x'] <= 0.4355
-                        and 0.6595 <= cur['pos_y'] <= 0.6620):
-                    rec['walk_in'] = walk_route_guarded(
-                        rt,
-                        ((0.4349, 0.6608), (0.4348, 0.6635), *GOLDSHIRE_INN_LANDING_TO_TRAINER),
-                        cast_armor=False,
-                        arrival_radius=0.00042,
-                        max_step_s=0.42,
-                        detour_strafe=False,
-                        trim_start=False,
-                        nav3d=goldshire_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                    )
-                    walk_in_ok = rec['walk_in']['result'] == 'completed'
-                    if not walk_in_ok:
-                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
-                else:
-                    # If resuming next to the blacksmith east/south exterior wall, clear south first before rounding SW corner.
-                    out_pts = outdoor_in_pts
-                    trim_out = True
-                    if args.action == 'repair-audit' and 0.4125 <= cur['pos_x'] <= 0.4178 and 0.6595 <= cur['pos_y'] <= 0.6635:
-                        out_pts = (
-                            (cur['pos_x'], 0.6635),
-                            (0.4126, 0.6617),
-                            (0.4116, 0.6603),
-                            (0.4108, 0.6578),
-                            (0.4101, 0.6571),
-                        )
-                        trim_out = False
-                    elif args.action == 'train-mage' and 0.4305 <= cur['pos_x'] <= 0.4325 and 0.6575 <= cur['pos_y'] <= 0.6605:
-                        out_pts = ((0.4323, 0.6592), (0.4323, 0.6606))
-                        trim_out = False
-                    rec['walk_in_outdoor'] = walk_route_guarded(
-                        rt,
-                        out_pts,
-                        cast_armor=False,
-                        arrival_radius=0.00050,
-                        max_step_s=0.55,
-                        detour_strafe=False,
-                        trim_start=trim_out,
-                        nav3d=goldshire_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                    )
-                    if rec['walk_in_outdoor']['result'] != 'completed':
-                        walk_in_ok = False
-                        rec['result'] = 'walk_in_outdoor_' + rec['walk_in_outdoor']['result']
-                    else:
-                        rec['walk_in'] = walk_route_guarded(
-                            rt,
-                            indoor_in_pts,
-                            cast_armor=False,
-                            arrival_radius=0.00042,
-                            max_step_s=0.42,
-                            detour_strafe=False,
-                            trim_start=False,
-                            nav3d=goldshire_nav3d,
-                            timeout=args.walk_timeout,
-                            in_bounds=bounds_fn,
-                        )
-                        walk_in_ok = rec['walk_in']['result'] == 'completed'
-                        if not walk_in_ok:
-                            rec['result'] = 'walk_in_' + rec['walk_in']['result']
-            if not walk_in_ok:
-                rt.io.capture(rt.telemetry.capture, 'town_walk_in_stopped.png')
-                rt.report['town'] = rec
-            else:
-                if args.action == 'repair-audit':
-                    rec['service'] = repair_and_audit_at_merchant(rt)
-                    service_ok = rec['service']['result'] == 'repaired_and_audited'
-                else:
-                    rec['service'] = train_at_mage_trainer(rt, max_trains=args.max_trains)
-                    service_ok = rec['service']['result'] in ('trained', 'no_purchase_delta')
-
-                if not args.skip_walk_out:
-                    rec['walk_out'] = walk_route_guarded(
-                        rt,
-                        walk_out_pts,
-                        cast_armor=False,
-                        arrival_radius=0.00042,
-                        max_step_s=0.42,
-                        detour_strafe=False,
-                        trim_start=False,
-                        nav3d=goldshire_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                    )
-                walk_out_ok = args.skip_walk_out or (rec['walk_out'] and rec['walk_out']['result'] == 'completed')
-                rec['result'] = 'completed' if (service_ok and walk_out_ok) else (
-                    rec['service']['result'] if not service_ok else ('walk_out_' + rec['walk_out']['result'])
-                )
-                rt.report['town'] = rec
-                rt.io.capture(rt.telemetry.capture, 'town_final.png')
+            rec = exec_train_mage(
+                rt,
+                trainer_key='goldshire',
+                action=args.action,
+                max_trains=args.max_trains,
+                skip_walk_in=bool(args.skip_walk_in),
+                skip_walk_out=bool(args.skip_walk_out),
+                walk_timeout=float(args.walk_timeout),
+                walk_route_guarded_fn=walk_route_guarded,
+                build_town_nav3d_fn=build_town_nav3d,
+                train_at_mage_trainer_fn=train_at_mage_trainer,
+                repair_and_audit_fn=repair_and_audit_at_merchant,
+            )
+            rt.report['town'] = rec
         finally:
             fin = _run_safe_finish(
                 rt,
@@ -1949,26 +1440,10 @@ def cmd_town(args):
 def cmd_bind_hearthstone(args):
     profile = get_innkeeper_profile(args.inn)
     zone_mode = profile.zone or 'elwynn'
-    if zone_mode == 'wetlands':
-        bounds_fn = wetlands_menethil_bounds
-        xy_ratio = WETLANDS_XY_RATIO
-    elif zone_mode == 'dustwallow':
-        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
-        xy_ratio = DUSTWALLOW_XY_RATIO
-    elif zone_mode == 'tanaris':
-        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_TANARIS
-        xy_ratio = TANARIS_XY_RATIO
-    elif zone_mode == 'westfall':
-        bounds_fn = westfall_open_bounds
-        xy_ratio = None
-    else:
-        bounds_fn = elwynn_open_road_bounds
-        xy_ratio = None
-    escape_xy = profile.escape_target_xy or (0.430, 0.650)
-    heading_fn = (
-        westfall_plains_escape_heading
-        if zone_mode == 'westfall'
-        else (lambda s: heading_to(xy(s), escape_xy, xy_ratio=xy_ratio) if xy_ratio else heading_to(xy(s), escape_xy))
+    bounds_fn, heading_fn, _xy_ratio = resolve_zone_escape_context(
+        zone_mode,
+        escape_xy=profile.escape_target_xy or (0.430, 0.650),
+        zone_hash=getattr(profile, 'zone_hash', None),
     )
     with ClientRuntime.live(
         run_prefix='bind_hearthstone_' + profile.key,
@@ -1991,105 +1466,22 @@ def cmd_bind_hearthstone(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-            walk_in_ok = True
-            bind_nav3d = build_town_nav3d(
-                zone_hash=getattr(profile, 'zone_hash', None),
-                zone=zone_mode,
+            rec = exec_bind_hearthstone(
+                rt,
+                innkeeper_key=args.inn,
+                npc_name=args.npc or None,
+                face_heading=args.face_heading,
+                skip_walk_in=bool(args.skip_walk_in),
+                skip_walk_out=bool(args.skip_walk_out),
+                keep_open=bool(args.keep_open),
+                audit_bind_location=bool(args.audit),
+                walk_timeout=float(args.walk_timeout),
+                get_innkeeper_profile_fn=get_innkeeper_profile,
+                walk_route_guarded_fn=walk_route_guarded,
+                build_town_nav3d_fn=build_town_nav3d,
+                bind_hearthstone_fn=bind_hearthstone_at_innkeeper,
             )
-            if not args.skip_walk_in and (profile.outdoor_approach or profile.indoor_approach):
-                cur = rt.wait_ready()
-                already_inside_inn = (
-                    (
-                        profile.key == 'goldshire'
-                        and 0.4325 <= cur['pos_x'] <= 0.4390
-                        and 0.6580 <= cur['pos_y'] <= 0.6625
-                    )
-                    or (
-                        profile.key == 'menethil'
-                        and 0.1045 <= cur['pos_x'] <= 0.1095
-                        and 0.5990 <= cur['pos_y'] <= 0.6140
-                    )
-                    or (
-                        profile.key == 'theramore'
-                        and 0.6590 <= cur['pos_x'] <= 0.6675
-                        and 0.4500 <= cur['pos_y'] <= 0.4570
-                    )
-                )
-                if profile.outdoor_approach and not already_inside_inn:
-                    rec['walk_in_outdoor'] = walk_route_guarded(
-                        rt,
-                        profile.outdoor_approach,
-                        cast_armor=False,
-                        arrival_radius=0.0010 if zone_mode == 'dustwallow' else 0.00050,
-                        max_step_s=0.55,
-                        detour_strafe=(zone_mode == 'dustwallow'),
-                        trim_start=True,
-                        nav3d=bind_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
-                    )
-                    if rec['walk_in_outdoor']['result'] != 'completed':
-                        walk_in_ok = False
-                        rec['result'] = 'walk_in_outdoor_' + rec['walk_in_outdoor']['result']
-                if walk_in_ok and profile.indoor_approach:
-                    rec['walk_in'] = walk_route_guarded(
-                        rt,
-                        profile.indoor_approach,
-                        cast_armor=False,
-                        arrival_radius=0.00060 if zone_mode == 'dustwallow' else 0.00042,
-                        max_step_s=0.42,
-                        detour_strafe=False,
-                        trim_start=already_inside_inn,
-                        nav3d=bind_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
-                    )
-                    walk_in_ok = rec['walk_in']['result'] == 'completed'
-                    if not walk_in_ok:
-                        rec['result'] = 'walk_in_' + rec['walk_in']['result']
-
-            if not walk_in_ok:
-                rt.io.capture(rt.telemetry.capture, 'bind_walk_in_stopped.png')
-                rt.report['bind_hearthstone'] = rec
-            else:
-                eff_face_heading = args.face_heading
-                if eff_face_heading is None and profile.key == 'theramore':
-                    st_bind = rt.wait_ready()
-                    if st_bind.get('zone_hash') == HASH_ZONE_DUSTWALLOW:
-                        eff_face_heading = heading_to(xy(st_bind), THERAMORE_JANENE_NPC_XY, xy_ratio=DUSTWALLOW_XY_RATIO)
-                rec['service'] = bind_hearthstone_at_innkeeper(
-                    rt,
-                    spec=profile,
-                    npc_name=args.npc or None,
-                    face_heading=eff_face_heading,
-                    close_after=not args.keep_open,
-                    audit_bind_location=args.audit,
-                )
-                service_ok = rec['service']['result'] == 'bound'
-                if not args.skip_walk_out and profile.walk_out:
-                    rec['walk_out'] = walk_route_guarded(
-                        rt,
-                        profile.walk_out,
-                        cast_armor=False,
-                        arrival_radius=0.00065 if zone_mode == 'dustwallow' else 0.00042,
-                        max_step_s=0.42,
-                        detour_strafe=False,
-                        trim_start=False,
-                        nav3d=bind_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
-                    )
-                walk_out_ok = args.skip_walk_out or not profile.walk_out or (
-                    rec['walk_out'] and rec['walk_out']['result'] == 'completed'
-                )
-                rec['result'] = 'completed' if (service_ok and walk_out_ok) else (
-                    rec['service']['result'] if not service_ok else ('walk_out_' + rec['walk_out']['result'])
-                )
-                rt.report['bind_hearthstone'] = rec
-                rt.io.capture(rt.telemetry.capture, 'bind_hearthstone_final.png')
+            rt.report['bind_hearthstone'] = rec
         finally:
             fin = _run_safe_finish(
                 rt,
@@ -2105,28 +1497,11 @@ def cmd_bind_hearthstone(args):
 def cmd_unlock_flight_master(args):
     profile = get_flight_master_profile(args.node)
     zone_mode = profile.zone or 'wetlands'
-    if zone_mode == 'wetlands':
-        bounds_fn = wetlands_menethil_bounds
-    elif zone_mode == 'westfall':
-        bounds_fn = westfall_open_bounds
-    elif zone_mode == 'duskwood':
-        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSKWOOD
-    elif getattr(profile, 'zone_hash', None) is not None:
-        _zh = int(profile.zone_hash)
-        bounds_fn = lambda s, _z=_zh: s.get('zone_hash') == _z
-    else:
-        bounds_fn = elwynn_open_road_bounds
     escape_xy = profile.escape_target_xy or profile.stand_xy or profile.npc_xy or (0.1010, 0.5962)
-    if zone_mode == 'wetlands':
-        xy_ratio = WETLANDS_XY_RATIO
-    elif getattr(profile, 'zone_hash', None) is not None:
-        xy_ratio = zone_xy_ratio(int(profile.zone_hash))
-    else:
-        xy_ratio = None
-    heading_fn = (
-        westfall_plains_escape_heading
-        if zone_mode == 'westfall'
-        else (lambda s: heading_to(xy(s), escape_xy, xy_ratio=xy_ratio) if xy_ratio else heading_to(xy(s), escape_xy))
+    bounds_fn, heading_fn, _xy_ratio = resolve_zone_escape_context(
+        zone_mode,
+        escape_xy=escape_xy,
+        zone_hash=getattr(profile, 'zone_hash', None),
     )
     with ClientRuntime.live(
         run_prefix='unlock_flight_master_' + profile.key,
@@ -2149,70 +1524,22 @@ def cmd_unlock_flight_master(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-            walk_in_ok = True
-            fm_nav3d = build_town_nav3d(
-                zone_hash=getattr(profile, 'zone_hash', None),
-                zone=zone_mode,
+            rec = exec_unlock_flight(
+                rt,
+                flight_master_key=args.node,
+                npc_name=args.npc or None,
+                face_heading=args.face_heading,
+                skip_walk_in=bool(args.skip_walk_in),
+                skip_walk_out=bool(args.skip_walk_out),
+                keep_open=bool(args.keep_open),
+                audit_taxi=bool(getattr(args, 'audit_taxi', False)) and not args.no_audit,
+                walk_timeout=float(args.walk_timeout),
+                get_flight_master_profile_fn=get_flight_master_profile,
+                walk_route_guarded_fn=walk_route_guarded,
+                build_town_nav3d_fn=build_town_nav3d,
+                unlock_flight_master_fn=unlock_flight_master,
             )
-            walk_in_route = profile.approach_route
-            if not walk_in_route and (profile.stand_xy or profile.npc_xy):
-                walk_in_route = (profile.stand_xy or profile.npc_xy,)
-            if not args.skip_walk_in and walk_in_route:
-                rec['walk_in'] = walk_route_guarded(
-                    rt,
-                    walk_in_route,
-                    cast_armor=False,
-                    arrival_radius=0.00080 if zone_mode in ('duskwood', 'stranglethorn') else 0.00050,
-                    max_step_s=0.55,
-                    detour_strafe=(zone_mode == 'stranglethorn'),
-                    trim_start=True,
-                    nav3d=fm_nav3d,
-                    timeout=args.walk_timeout,
-                    in_bounds=bounds_fn,
-                    **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
-                )
-                walk_in_ok = rec['walk_in']['result'] == 'completed'
-                if not walk_in_ok:
-                    rec['result'] = 'walk_in_' + rec['walk_in']['result']
-
-            if not walk_in_ok:
-                rt.io.capture(rt.telemetry.capture, 'flight_master_walk_in_stopped.png')
-                rt.report['unlock_flight_master'] = rec
-            else:
-                rec['service'] = unlock_flight_master(
-                    rt,
-                    spec=profile,
-                    npc_name=args.npc or None,
-                    face_heading=args.face_heading,
-                    close_after=not args.keep_open,
-                    audit_taxi=bool(getattr(args, 'audit_taxi', False)) and not args.no_audit,
-                )
-                service_ok = (
-                    rec['service']['result'] == 'unlocked'
-                    and bool(rec['service'].get('taxi_frame_verified', True))
-                )
-                if not args.skip_walk_out and profile.walk_out:
-                    rec['walk_out'] = walk_route_guarded(
-                        rt,
-                        profile.walk_out,
-                        cast_armor=False,
-                        arrival_radius=0.00050,
-                        max_step_s=0.55,
-                        detour_strafe=False,
-                        trim_start=False,
-                        nav3d=fm_nav3d,
-                        timeout=args.walk_timeout,
-                        in_bounds=bounds_fn,
-                        **(dict(xy_ratio=xy_ratio) if xy_ratio else {}),
-                    )
-                walk_out_ok = args.skip_walk_out or not profile.walk_out or (
-                    rec['walk_out'] and rec['walk_out']['result'] == 'completed'
-                )
-                rec['result'] = 'completed' if (service_ok and walk_out_ok) else (
-                    rec['service']['result'] if not service_ok else ('walk_out_' + rec['walk_out']['result'])
-                )
-                rt.report['unlock_flight_master'] = rec
-                rt.io.capture(rt.telemetry.capture, 'unlock_flight_master_final.png')
+            rt.report['unlock_flight_master'] = rec
         finally:
             fin = _run_safe_finish(
                 rt,
@@ -2353,85 +1680,16 @@ def cmd_apply_talents(args):
 
 
 def cmd_sell_junk(args):
-    presets = {
-        'kurran': ('Kurran Steele', 1.10, KURRAN_SCAN_POINTS, 'elwynn'),
-        'lewis': ('Quartermaster Lewis', None, QUARTERMASTER_LEWIS_SCAN_POINTS, 'westfall'),
-        'macgregor': ('William MacGregor', None, WILLIAM_MACGREGOR_SCAN_POINTS, 'westfall'),
-        'tharynn': ('Tharynn Bouden', None, THARYNN_SCAN_POINTS, 'elwynn'),
-        'custom': (args.npc or 'Kurran Steele', None, WILLIAM_MACGREGOR_SCAN_POINTS, 'westfall'),
-        'bingus': (IRONFORGE_REPAIR_MERCHANT[0], None, IRONFORGE_REPAIR_MERCHANT[1], 'ironforge'),
-        'chillwind': (
-            CHILLWIND_CAMP_REPAIR_MERCHANT[0],
-            CHILLWIND_CAMP_VENDOR_SPEC['face_heading'],
-            CHILLWIND_CAMP_REPAIR_MERCHANT[1],
-            'western-plaguelands',
-        ),
-        'leonard': (
-            CHILLWIND_CAMP_REPAIR_MERCHANT[0],
-            CHILLWIND_CAMP_VENDOR_SPEC['face_heading'],
-            CHILLWIND_CAMP_REPAIR_MERCHANT[1],
-            'western-plaguelands',
-        ),
-        'edwina': (
-            'Edwina Monzor',
-            2.80,
-            (
-                (1180, 620),
-                (1175, 645),
-                (1160, 620),
-                (1200, 620),
-                (1140, 600),
-                (1080, 580),
-                (1020, 560),
-                (960, 560),
-                (1060, 620),
-                (1120, 650),
-                (1210, 650),
-            ),
-            'wetlands',
-        ),
-        'piter': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
-        'theramore': ('Piter Verance', None, DEFAULT_FLIGHT_MASTER_SCAN_POINTS, 'dustwallow'),
-        'krinkle': (
-            'Krinkle Goodsteel',
-            None,
-            ((1015, 650), (960, 650), (910, 650), (1015, 600), (960, 600), (910, 600), (1040, 680), (960, 690))
-            + tuple(DEFAULT_FLIGHT_MASTER_SCAN_POINTS),
-            'tanaris',
-        ),
-        'gadgetzan': (
-            'Krinkle Goodsteel',
-            None,
-            ((1015, 650), (960, 650), (910, 650), (1015, 600), (960, 600), (910, 600), (1040, 680), (960, 690))
-            + tuple(DEFAULT_FLIGHT_MASTER_SCAN_POINTS),
-            'tanaris',
-        ),
-    }
-    npc_name, default_heading, scan_pts, default_zone = presets[args.merchant]
-    if args.npc:
-        npc_name = args.npc
-    face_heading = args.face_heading if args.face_heading is not None else default_heading
-    zone_mode = args.zone or default_zone
-    if zone_mode == 'westfall':
-        bounds_fn = westfall_open_bounds
-        heading_fn = westfall_plains_escape_heading
-    elif zone_mode == 'wetlands':
-        bounds_fn = wetlands_menethil_bounds
-        heading_fn = lambda s: heading_to(xy(s), (0.1010, 0.5962), xy_ratio=WETLANDS_XY_RATIO)
-    elif zone_mode == 'dustwallow':
-        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_DUSTWALLOW
-        heading_fn = lambda s: heading_to(xy(s), (0.67476, 0.51301), xy_ratio=DUSTWALLOW_XY_RATIO)
-    elif zone_mode == 'tanaris':
-        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_TANARIS
-        heading_fn = lambda s: heading_to(xy(s), GADGETZAN_KRINKLE_NPC_XY, xy_ratio=TANARIS_XY_RATIO)
-    elif zone_mode == 'western-plaguelands':
-        wpl_ratio = zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS)
-        chillwind_anchor = CHILLWIND_CAMP_VENDOR_SPEC['stand_xy']
-        bounds_fn = lambda s: s.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS
-        heading_fn = lambda s: heading_to(xy(s), chillwind_anchor, wpl_ratio)
-    else:
-        bounds_fn = elwynn_open_road_bounds
-        heading_fn = lambda s: heading_to(xy(s), (0.430, 0.650))
+    preset = resolve_merchant_preset(
+        args.merchant,
+        npc_name=args.npc or None,
+        face_heading=args.face_heading,
+        zone=args.zone or None,
+    )
+    bounds_fn, heading_fn, _xy_ratio = resolve_zone_escape_context(
+        preset.zone,
+        zone_hash=preset.zone_hash,
+    )
 
     with ClientRuntime.live(
         run_prefix='sell_junk',
@@ -2445,216 +1703,15 @@ def cmd_sell_junk(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-            walk_rec = None
-            if getattr(args, 'walk_to_vendor', False) and not args.already_open and args.merchant in ('chillwind', 'leonard'):
-                cur_st = rt.wait_ready()
-                alterac_walk_rec = None
-                if cur_st.get('zone_hash') == HASH_ZONE_ALTERAC_MOUNTAINS:
-                    alt_anchors = (
-                        (595.5, -1305.9),
-                        (618.7, -1344.0),
-                        (640.0, -1429.3),
-                        (682.7, -1450.7),
-                        (758.1, -1466.4),
-                        (810.7, -1479.1),
-                        (855.1, -1493.8),
-                        (955.0, -1500.0),
-                    )
-                    cur_alt_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_ALTERAC_MOUNTAINS)
-                    start_i = min(
-                        range(len(alt_anchors)),
-                        key=lambda i: (alt_anchors[i][0] - cur_alt_w[0]) ** 2 + (alt_anchors[i][1] - cur_alt_w[1]) ** 2,
-                    )
-                    alt_wps = [
-                        world_to_zone_norm(wx, wy, HASH_ZONE_ALTERAC_MOUNTAINS)
-                        for wx, wy in alt_anchors[start_i:]
-                    ]
-                    alt_ratio = zone_xy_ratio(HASH_ZONE_ALTERAC_MOUNTAINS)
-                    alt_north = world_to_zone_norm(955.0, -1500.0, HASH_ZONE_ALTERAC_MOUNTAINS)
-                    alterac_walk_rec = walk_route_guarded(
-                        rt,
-                        alt_wps,
-                        cast_armor=True,
-                        arrival_radius=yards_to_norm_radius(5.0, HASH_ZONE_ALTERAC_MOUNTAINS),
-                        timeout=max(60.0, args.budget * 0.45),
-                        exit_heading_fn=lambda s: heading_to(xy(s), alt_north, alt_ratio),
-                        in_bounds=lambda s: s.get('zone_hash') in (HASH_ZONE_ALTERAC_MOUNTAINS, HASH_ZONE_WESTERN_PLAGUELANDS),
-                        stop_if=lambda s: s.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS,
-                        nav3d=build_town_nav3d(zone_hash=HASH_ZONE_ALTERAC_MOUNTAINS, zone='alterac-mountains'),
-                        xy_ratio=alt_ratio,
-                    )
-                    cur_st = alterac_walk_rec.get('final') or rt.wait_ready()
-                if cur_st.get('zone_hash') != HASH_ZONE_WESTERN_PLAGUELANDS:
-                    rec = dict(result='wrong_zone_for_chillwind_walk', alterac_walk=alterac_walk_rec, final=cur_st)
-                    rt.report['sell_junk'] = rec
-                    _emit(rec, args.out)
-                    return 1
-                cur_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_WESTERN_PLAGUELANDS)
-                use_reverse_entry = bool(getattr(args, 'return_via_entry', False)) or (cur_w[0] >= 1450.0)
-                if use_reverse_entry:
-                    plan = plan_wpl_54_56_new2_return_to_chillwind(cur_w)
-                else:
-                    plan = plan_wpl_to_chillwind_vendor_route(cur_w)
-                if not plan.get('ok'):
-                    rec = dict(result='walk_to_vendor_plan_failed', plan=plan, alterac_walk=alterac_walk_rec, final=cur_st)
-                    rt.report['sell_junk'] = rec
-                    _emit(rec, args.out)
-                    return 1
-                walk_rec = walk_route_guarded(
-                    rt,
-                    plan['waypoints_norm'],
-                    cast_armor=True,
-                    arrival_radius=yards_to_norm_radius(3.0, HASH_ZONE_WESTERN_PLAGUELANDS),
-                    timeout=max(120.0 if use_reverse_entry else 60.0, args.budget * 0.75),
-                    exit_heading_fn=heading_fn,
-                    in_bounds=bounds_fn,
-                    allow_water_transit=bool(plan.get('allow_water_transit', False)),
-                    nav3d=build_town_nav3d(zone_hash=HASH_ZONE_WESTERN_PLAGUELANDS, zone='western-plaguelands'),
-                    xy_ratio=zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS),
-                )
-                if alterac_walk_rec is not None:
-                    walk_rec['alterac_recovery_walk'] = alterac_walk_rec
-                if walk_rec.get('result') != 'completed':
-                    rec = dict(result='walk_to_vendor_' + str(walk_rec.get('result')), walk=walk_rec, final=walk_rec.get('final'))
-                    rt.report['sell_junk'] = rec
-                    _emit(rec, args.out)
-                    return 1
-            if getattr(args, 'walk_to_vendor', False) and not args.already_open and args.merchant in ('piter', 'theramore'):
-                cur_st = rt.wait_ready()
-                if cur_st.get('zone_hash') != HASH_ZONE_DUSTWALLOW:
-                    rec = dict(result='wrong_zone_for_theramore_vendor_walk', final=cur_st)
-                    rt.report['sell_junk'] = rec
-                    _emit(rec, args.out)
-                    return 1
-                piter_nav = build_town_nav3d(zone_hash=HASH_ZONE_DUSTWALLOW, zone='dustwallow')
-                cur_w = zone_norm_to_world(*xy(cur_st), HASH_ZONE_DUSTWALLOW)
-                if -3645.0 <= cur_w[0] <= -3605.0 and -4478.0 <= cur_w[1] <= -4430.0:
-                    from .town import THERAMORE_INN_JANENE_TO_PLAZA
-                    inn_pts = []
-                    if cur_w[0] <= -3623.0 and cur_w[1] <= -4464.5:
-                        inn_pts.extend([
-                            world_to_zone_norm(-3628.27, -4464.27, HASH_ZONE_DUSTWALLOW),
-                            world_to_zone_norm(-3626.67, -4464.01, HASH_ZONE_DUSTWALLOW),
-                        ])
-                    inn_trim = cur_w[1] > -4445.0
-                    exit_route = tuple(inn_pts) + tuple(THERAMORE_INN_JANENE_TO_PLAZA)
-                    inn_rec = walk_route_guarded(
-                        rt,
-                        exit_route,
-                        cast_armor=False,
-                        arrival_radius=yards_to_norm_radius(1.8, HASH_ZONE_DUSTWALLOW),
-                        max_step_s=0.45,
-                        detour_strafe=False,
-                        trim_start=inn_trim,
-                        timeout=min(90.0, float(args.budget) * 0.5),
-                        exit_heading_fn=heading_fn,
-                        in_bounds=bounds_fn,
-                        nav3d=None,
-                        xy_ratio=DUSTWALLOW_XY_RATIO,
-                    )
-                    if inn_rec.get('result') != 'completed':
-                        rec = dict(result='walk_to_vendor_inn_exit_' + str(inn_rec.get('result')), walk=inn_rec, final=inn_rec.get('final'))
-                        rt.report['sell_junk'] = rec
-                        _emit(rec, args.out)
-                        return 1
-                    piter_w = zone_norm_to_world(*THERAMORE_FM_TO_PITER[-1], HASH_ZONE_DUSTWALLOW)
-                    plaza_plan = (
-                        piter_nav.plan_path_world((-3669.34, -4465.62, 12.04), (piter_w[0], piter_w[1], 12.1), map_id=1)
-                        if piter_nav is not None
-                        else None
-                    )
-                    piter_route = (
-                        tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in plaza_plan['waypoints_world'])
-                        if (plaza_plan and plaza_plan.get('ok') and plaza_plan.get('waypoints_world'))
-                        else THERAMORE_FM_TO_PITER
-                    )
-                else:
-                    min_fm_piter_d = min(
-                        math.dist(cur_w, zone_norm_to_world(wx, wy, HASH_ZONE_DUSTWALLOW))
-                        for wx, wy in THERAMORE_FM_TO_PITER
-                    )
-                    piter_w = zone_norm_to_world(*THERAMORE_FM_TO_PITER[-1], HASH_ZONE_DUSTWALLOW)
-                    direct_plan = (
-                        piter_nav.plan_path_world((cur_w[0], cur_w[1], 12.5), (piter_w[0], piter_w[1], 12.1), map_id=1, epsilon_yd=0.6)
-                        if (piter_nav is not None and min_fm_piter_d > 12.0)
-                        else None
-                    )
-                    piter_route = (
-                        tuple(world_to_zone_norm(p[0], p[1], HASH_ZONE_DUSTWALLOW) for p in direct_plan['waypoints_world'])
-                        if (isinstance(direct_plan, dict) and direct_plan.get('ok') and direct_plan.get('waypoints_world'))
-                        else THERAMORE_FM_TO_PITER
-                    )
-                walk_rec = walk_route_guarded(
-                    rt,
-                    piter_route,
-                    cast_armor=False,
-                    arrival_radius=0.00080,
-                    max_step_s=0.50,
-                    detour_strafe=True,
-                    trim_start=True,
-                    timeout=min(120.0, float(args.budget)),
-                    exit_heading_fn=heading_fn,
-                    in_bounds=bounds_fn,
-                    nav3d=piter_nav,
-                    xy_ratio=DUSTWALLOW_XY_RATIO,
-                )
-                if walk_rec.get('result') != 'completed':
-                    rec = dict(result='walk_to_vendor_' + str(walk_rec.get('result')), walk=walk_rec, final=walk_rec.get('final'))
-                    rt.report['sell_junk'] = rec
-                    _emit(rec, args.out)
-                    return 1
-            if getattr(args, 'walk_to_vendor', False) and not args.already_open and args.merchant in ('krinkle', 'gadgetzan'):
-                cur_st = rt.wait_ready()
-                if cur_st.get('zone_hash') != HASH_ZONE_TANARIS:
-                    rec = dict(result='wrong_zone_for_gadgetzan_vendor_walk', final=cur_st)
-                    rt.report['sell_junk'] = rec
-                    _emit(rec, args.out)
-                    return 1
-                walk_rec = walk_route_guarded(
-                    rt,
-                    GADGETZAN_FM_TO_KRINKLE,
-                    cast_armor=False,
-                    arrival_radius=0.00080,
-                    max_step_s=0.50,
-                    detour_strafe=True,
-                    trim_start=True,
-                    timeout=min(120.0, float(args.budget)),
-                    exit_heading_fn=heading_fn,
-                    in_bounds=bounds_fn,
-                    nav3d=build_town_nav3d(zone_hash=HASH_ZONE_TANARIS, zone='tanaris'),
-                    xy_ratio=TANARIS_XY_RATIO,
-                )
-                if walk_rec.get('result') != 'completed':
-                    rec = dict(result='walk_to_vendor_' + str(walk_rec.get('result')), walk=walk_rec, final=walk_rec.get('final'))
-                    rt.report['sell_junk'] = rec
-                    _emit(rec, args.out)
-                    return 1
-            if args.face_heading is None and args.merchant in ('piter', 'theramore') and not args.already_open:
-                st_face = rt.wait_ready()
-                if st_face.get('zone_hash') == HASH_ZONE_DUSTWALLOW:
-                    face_heading = heading_to(xy(st_face), THERAMORE_PITER_NPC_XY, xy_ratio=DUSTWALLOW_XY_RATIO)
-            if args.face_heading is None and args.merchant in ('krinkle', 'gadgetzan') and not args.already_open:
-                st_face = rt.wait_ready()
-                if st_face.get('zone_hash') == HASH_ZONE_TANARIS:
-                    face_heading = heading_to(xy(st_face), GADGETZAN_KRINKLE_NPC_XY, xy_ratio=TANARIS_XY_RATIO)
-            if args.face_heading is None and args.merchant in ('chillwind', 'leonard') and not args.already_open:
-                st_face = rt.wait_ready()
-                if st_face.get('zone_hash') == HASH_ZONE_WESTERN_PLAGUELANDS:
-                    # Slight +0.20 rad CCW offset places Leonard Porter cleanly to the right of
-                    # the player's own 3D model so mouse hover is never occluded by the character.
-                    face_heading = (heading_to(
-                        xy(st_face),
-                        CHILLWIND_CAMP_VENDOR_SPEC['npc_xy'],
-                        zone_xy_ratio(HASH_ZONE_WESTERN_PLAGUELANDS),
-                    ) + 0.20) % (2.0 * 3.141592653589793)
-            rec = vendor_sell_junk(
+            rec = exec_vendor_sell_repair(
                 rt,
-                npc_name=npc_name,
-                face_heading=face_heading,
-                scan_points=scan_pts,
-                already_open=args.already_open,
-                do_repair=not args.no_repair,
-                close_after=not args.keep_open,
+                merchant_key=args.merchant,
+                npc_name=args.npc or None,
+                zone=args.zone or None,
+                face_heading=args.face_heading,
+                already_open=bool(args.already_open),
+                do_repair=not bool(args.no_repair),
+                close_after=not bool(args.keep_open),
                 max_sales=args.max_sales,
                 budget_s=args.budget,
                 max_quality=1 if args.include_common else 0,
@@ -2664,9 +1721,14 @@ def cmd_sell_junk(args):
                 open_containers=not bool(getattr(args, 'no_open_containers', False)),
                 max_open_containers=int(getattr(args, 'max_open_containers', 32)),
                 auto_loot=bool(getattr(args, 'auto_loot', False)),
+                walk_to_vendor=bool(getattr(args, 'walk_to_vendor', False)),
+                return_via_entry=bool(getattr(args, 'return_via_entry', False)),
+                vendor_sell_junk_fn=vendor_sell_junk,
+                walk_route_guarded_fn=walk_route_guarded,
+                build_town_nav3d_fn=build_town_nav3d,
+                plan_wpl_to_chillwind_fn=plan_wpl_to_chillwind_vendor_route,
+                plan_wpl_54_56_new2_return_fn=plan_wpl_54_56_new2_return_to_chillwind,
             )
-            if walk_rec is not None:
-                rec['walk_to_vendor'] = walk_rec
             rt.report['sell_junk'] = rec
         finally:
             fin = _run_safe_finish(
@@ -2683,166 +1745,13 @@ def cmd_sell_junk(args):
 
 
 def _walk_to_mailbox_if_needed(rt, spec, *, walk_timeout=90.0):
-    """Walk to `spec.stand_world_xy` when further than 3.5 yd away.
-
-    If standing inside Goldshire Lion's Pride Inn, first exits via the verified
-    indoor doorway/staircase route before approaching the front-door mailbox.
-    Uses `Detour3DNavigator` when available, executed via `walk_route_guarded`.
-    """
-    cur = rt.wait_ready()
-    zone_hash = spec.zone_hash or cur.get('zone_hash')
-    if not zone_hash or zone_hash not in ZONE_WORLD_MAP_BOUNDS:
-        return dict(ok=True, result='skipped_unknown_zone_bounds', dist_yd=None)
-    if spec.zone_hash and cur.get('zone_hash') != spec.zone_hash:
-        return dict(
-            ok=False,
-            result='wrong_zone_for_mailbox',
-            expected_zone_hash=spec.zone_hash,
-            actual_zone_hash=cur.get('zone_hash'),
-        )
-
-    cur_w = zone_norm_to_world(*xy(cur), zone_hash)
-    dist_yd = math.dist(cur_w, spec.stand_world_xy)
-    if dist_yd <= 3.5:
-        return dict(ok=True, result='already_near_mailbox', dist_yd=round(dist_yd, 2))
-
-    bounds_fn = (
-        elwynn_open_road_bounds
-        if zone_hash == HASH_ZONE_ELWYNN_FOREST
-        else (lambda s, _zh=zone_hash: s.get('zone_hash') == _zh)
-    )
-    xy_ratio = zone_xy_ratio(zone_hash)
-    inn_exit_rec = None
-    nav3d = build_town_nav3d(zone_hash=zone_hash)
-
-    # Inside Theramore Inn (ground floor / Janene hearthstone spawn) -> exit through verified
-    # doorway `THERAMORE_INN_JANENE_TO_PLAZA[:6]` with `nav3d=None` so 2D Detour never snaps to roof Z=31.7!
-    if (
-        spec.key == 'theramore'
-        and zone_hash == HASH_ZONE_DUSTWALLOW
-        and -3632.0 <= cur_w[0] <= -3605.0
-        and -4475.0 <= cur_w[1] <= -4446.5
-    ):
-        from .town import THERAMORE_INN_JANENE_TO_PLAZA
-        inn_exit_rec = walk_route_guarded(
-            rt,
-            THERAMORE_INN_JANENE_TO_PLAZA[:6],
-            cast_armor=False,
-            arrival_radius=yards_to_norm_radius(1.6, zone_hash),
-            max_step_s=0.45,
-            detour_strafe=False,
-            trim_start=False,
-            nav3d=None,
-            timeout=min(float(walk_timeout), 60.0),
-            in_bounds=bounds_fn,
-            xy_ratio=xy_ratio,
-        )
-        if inn_exit_rec.get('result') != 'completed':
-            return dict(
-                ok=False,
-                result='inn_exit_' + str(inn_exit_rec.get('result')),
-                inn_exit=inn_exit_rec,
-            )
-        cur = inn_exit_rec.get('final') or rt.wait_ready()
-        cur_w = zone_norm_to_world(*xy(cur), zone_hash)
-        dist_yd = math.dist(cur_w, spec.stand_world_xy)
-        if dist_yd <= 3.5:
-            return dict(
-                ok=True,
-                result='reached_after_inn_exit',
-                dist_yd=round(dist_yd, 2),
-                inn_exit=inn_exit_rec,
-            )
-
-    # Inside Goldshire Lion's Pride Inn (ground floor lobby, hearthstone spawn ~0.6578, or upstairs trainer) -> exit door first!
-    if (
-        spec.key == 'goldshire'
-        and zone_hash == HASH_ZONE_ELWYNN_FOREST
-        and 0.4322 <= cur['pos_x'] <= 0.4398
-        and 0.6565 <= cur['pos_y'] <= 0.6650
-    ):
-        if cur['pos_y'] > 0.6610:
-            exit_route = GOLDSHIRE_INN_TRAINER_TO_ROAD[:12]
-            inn_trim = True
-        else:
-            # 3D-Detour verified Lion's Pride Inn ground-floor doorway exit -> front porch -> mailbox.
-            # NEVER trim_start past the doorway (0.43270, 0.65977) -> (0.43216, 0.65953), or the player
-            # walks straight into the north-west interior wall!
-            door_chain = (
-                (0.43270, 0.65977),
-                (0.43216, 0.65953),
-                (0.43154, 0.65758),
-                (0.43008, 0.65667),
-                (0.42899, 0.65600),
-            )
-            exit_route = ((0.4348, 0.6598),) + door_chain if cur['pos_x'] > 0.4345 else door_chain
-            inn_trim = False
-        inn_exit_rec = walk_route_guarded(
-            rt,
-            exit_route,
-            cast_armor=False,
-            arrival_radius=0.00042,
-            max_step_s=0.42,
-            detour_strafe=False,
-            trim_start=inn_trim,
-            nav3d=nav3d,
-            timeout=min(float(walk_timeout), 60.0),
-            in_bounds=bounds_fn,
-            xy_ratio=xy_ratio,
-        )
-        if inn_exit_rec.get('result') != 'completed':
-            return dict(
-                ok=False,
-                result='inn_exit_' + str(inn_exit_rec.get('result')),
-                inn_exit=inn_exit_rec,
-            )
-        cur = inn_exit_rec.get('final') or rt.wait_ready()
-        cur_w = zone_norm_to_world(*xy(cur), zone_hash)
-        dist_yd = math.dist(cur_w, spec.stand_world_xy)
-        if dist_yd <= 3.5:
-            return dict(
-                ok=True,
-                result='reached_after_inn_exit',
-                dist_yd=round(dist_yd, 2),
-                inn_exit=inn_exit_rec,
-            )
-
-    stand_norm = world_to_zone_norm(spec.stand_world_xy[0], spec.stand_world_xy[1], zone_hash)
-    waypoints = (stand_norm,)
-    nav_plan = None
-    if nav3d is not None:
-        try:
-            nav_plan = nav3d.plan_path_norm(xy(cur), stand_norm, zone_hash)
-            if nav_plan.get('ok') and nav_plan.get('waypoints_norm'):
-                waypoints = tuple(nav_plan['waypoints_norm']) + (stand_norm,)
-        except Exception:
-            nav_plan = None
-
-    walk_rec = walk_route_guarded(
+    """Walk to `spec.stand_world_xy` when further than 3.5 yd away (delegates to `town_executors`)."""
+    return walk_to_mailbox_if_needed(
         rt,
-        waypoints,
-        cast_armor=False,
-        arrival_radius=yards_to_norm_radius(1.8, zone_hash),
-        max_step_s=0.55,
-        detour_strafe=False,
-        trim_start=True,
-        timeout=float(walk_timeout),
-        in_bounds=bounds_fn,
-        xy_ratio=xy_ratio,
-        nav3d=nav3d,
-    )
-    after_st = walk_rec.get('final') or rt.wait_ready()
-    after_w = zone_norm_to_world(*xy(after_st), zone_hash)
-    after_dist = math.dist(after_w, spec.stand_world_xy)
-    ok = walk_rec.get('result') == 'completed' or after_dist <= 3.5
-    return dict(
-        ok=ok,
-        result='completed' if ok else ('walk_' + str(walk_rec.get('result'))),
-        dist_before_yd=round(dist_yd, 2),
-        dist_after_yd=round(after_dist, 2),
-        inn_exit=inn_exit_rec,
-        nav3d_used=bool(nav_plan and nav_plan.get('ok')),
-        walk=walk_rec,
+        spec,
+        walk_timeout=walk_timeout,
+        walk_route_guarded_fn=walk_route_guarded,
+        build_town_nav3d_fn=build_town_nav3d,
     )
 
 
@@ -2893,33 +1802,20 @@ def cmd_mail_equip(args):
             if entry is not None and not entry['result'].startswith('entered_'):
                 _emit(entry, args.out)
                 return 1
-
-            walk_ok = True
-            if bool(getattr(args, 'walk_to_mailbox', True)):
-                walk_rec = _walk_to_mailbox_if_needed(
-                    rt,
-                    spec,
-                    walk_timeout=float(getattr(args, 'walk_timeout', 90.0)),
-                )
-                rec['walk_to_mailbox'] = walk_rec
-                walk_ok = bool(walk_rec.get('ok'))
-                if not walk_ok:
-                    rec['result'] = str(walk_rec.get('result', 'walk_to_mailbox_failed'))
-                    rt.report['mail_equip'] = rec
-
-            if walk_ok:
-                me_res = run_mailbox_equip_zero_chat(
-                    rt,
-                    spec=spec,
-                    level=args.level,
-                    subject_filter=args.subject_filter,
-                    dry_run_audit=bool(args.dry_run_audit),
-                    budget_s=float(getattr(args, 'budget', 75.0)),
-                )
-                rec.update(me_res)
-                rec['result'] = str(me_res.get('reason', 'mail_equip_done'))
-                rt.report['mail_equip'] = rec
-                rt.io.capture(rt.telemetry.capture, 'mail_equip_final.png')
+            rec = exec_mail_equip(
+                rt,
+                mailbox_key=args.mailbox,
+                level=args.level,
+                subject_filter=args.subject_filter,
+                dry_run_audit=bool(args.dry_run_audit),
+                walk_to_mailbox=bool(getattr(args, 'walk_to_mailbox', True)),
+                walk_timeout=float(getattr(args, 'walk_timeout', 90.0)),
+                budget_s=float(getattr(args, 'budget', 75.0)),
+                get_mailbox_profile_fn=get_mailbox_profile,
+                walk_to_mailbox_fn=_walk_to_mailbox_if_needed,
+                run_mailbox_equip_fn=run_mailbox_equip_zero_chat,
+            )
+            rt.report['mail_equip'] = rec
         finally:
             fin = _run_safe_finish(
                 rt,
@@ -4513,10 +3409,10 @@ def build_parser():
 
     p_sell = sub.add_parser('sell-junk', help='Sell Poor (quality==0) grey junk at merchant, then repair & audit')
     p_sell.add_argument('--enter-first', action='store_true', help='Enter world from char-select first')
-    p_sell.add_argument('--merchant', choices=('kurran', 'lewis', 'macgregor', 'tharynn', 'custom', 'bingus', 'chillwind', 'leonard', 'edwina', 'piter', 'theramore', 'krinkle', 'gadgetzan'), default='kurran')
+    p_sell.add_argument('--merchant', choices=list_merchant_presets(), default='kurran')
     p_sell.add_argument('--npc', default='', help='Override merchant NPC exact name')
     p_sell.add_argument('--face-heading', type=float, default=None, help='Optional heading before NPC hover scan')
-    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'western-plaguelands', 'wetlands', 'dustwallow', 'tanaris'), default='', help='Zone context for safe finish')
+    p_sell.add_argument('--zone', choices=('elwynn', 'westfall', 'duskwood', 'western-plaguelands', 'wetlands', 'dustwallow', 'tanaris', 'winterspring'), default='', help='Zone context for safe finish')
     p_sell.add_argument('--walk-to-vendor', action='store_true', help='Walk 3D guarded route from WPL field to Chillwind Camp merchant before selling')
     p_sell.add_argument('--return-via-entry', action='store_true', help='Force reverse-entry return route (patrol -> entry end -> reversed entry with water transit -> Chillwind Camp)')
     p_sell.add_argument('--already-open', action='store_true', help='Skip NPC interact if MerchantFrame is already open')

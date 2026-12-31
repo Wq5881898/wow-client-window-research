@@ -900,7 +900,7 @@ def validate_campaign_stages_parity(
     zones_path: Path | str | None = None,
     field_sessions_path: Path | str | None = None,
     field_profiles: Iterable[str] | None = None,
-    required_verified_level_range: tuple[int, int] = (4, 60),
+    required_verified_level_range: tuple[int, int] = (1, 60),
     full_coverage_level_range: tuple[int, int] = (1, 60),
     raise_on_error: bool = False,
 ) -> dict[str, Any]:
@@ -912,7 +912,7 @@ def validate_campaign_stages_parity(
       3. Every non-null `field_profile` exists in BOTH `field_sessions_v1.json` AND `FIELD_PROFILES`,
          and matches the stage's `zone_key`.
       4. Exact 1-to-1 level coverage: every integer level in `full_coverage_level_range` (1..60)
-         maps to exactly ONE stage, and every integer level in `required_verified_level_range` (4..60)
+         maps to exactly ONE stage, and every integer level in `required_verified_level_range` (1..60)
          maps to a stage with a non-null `field_profile`.
       5. HR-022 compatibility: each stage's `[level_min, level_max]` fits cleanly inside its
          `field_profile`'s resolved `target_levels` range.
