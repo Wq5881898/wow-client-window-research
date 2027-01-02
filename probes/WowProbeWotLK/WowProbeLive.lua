@@ -2,9 +2,9 @@
 -- Positioned at TOP center directly beneath WowProbeTown (TOP, 0, -8) so the
 -- chat frame and central 3D viewport stay unobstructed.
 local CELL = 5
-local PROTOCOL = 22
+local PROTOCOL = 23
 local QUEUE = 4
-local DATA_BYTES = 225
+local DATA_BYTES = 227
 local CELLS = 3 + DATA_BYTES + 1
 
 local frame = CreateFrame("Frame", "WowProbeLiveFrame", UIParent)
@@ -1031,6 +1031,8 @@ local function update()
   number(cs_f_cnt, 1)
   number(cs_slot, 1)
   number(cs_id, 3)
+  -- Protocol v23 (+2 bytes): read-only exact real-time max power (`UnitPowerMax("player")`).
+  number(UnitPowerMax("player"), 2)
   local checksum = 0
   local weighted = 0
   for j = 1, #bytes do

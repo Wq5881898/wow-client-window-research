@@ -2204,6 +2204,17 @@
     "revision": "f8a56eba4d26bd6eb55fe8f2b0b76b48e075091dd3370a594f068f33e7442403",
     "waypoint_count": 419
   },
+  "official_8820_reference": {
+    "service_url": "http://100.116.145.92:8820/api/v1/navigation/line?map=eastern-mainland&plan=%E7%B1%B3%E5%A5%88%E5%B8%8C%E5%B0%94%E6%B8%AF%E8%87%B3%E5%AF%92%E9%A3%8E%E8%90%A5%E5%9C%B0&id=59e01d91f66d72fe1786ccea68d2c6d9&revision=3b560216f624ec562dd9841e8f22de2e31b4bcf633127d4281bc565a19d9bdd6",
+    "plan": "米奈希尔港至寒风营地",
+    "route_id": "59e01d91f66d72fe1786ccea68d2c6d9",
+    "route_name": "米奈希尔港-寒风营地-人工",
+    "revision": "3b560216f624ec562dd9841e8f22de2e31b4bcf633127d4281bc565a19d9bdd6",
+    "waypoint_count": 81,
+    "snapshot_file": "menethil_to_chillwind_8820_ref_v1.json",
+    "detour_failed_segment_count": 8,
+    "notes": "Retains this 419-point Detour+VMAP-audited FM-to-FM corridor as runtime execution SSOT (0 bad edges, 0 VMAP hits, 79.4 yd Horde guard clearance, 0.1/0.0 yd FM offsets); raw 81-point :8820 polyline archived in menethil_to_chillwind_8820_ref_v1.json with 8 documented Detour breaks (Thandol Span Z=103.3 arch & Alterac 999 deg)."
+  },
   "min_waypoint_step_yd": 1.73,
   "max_waypoint_step_yd": 31.07
 }

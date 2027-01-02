@@ -6,6 +6,23 @@
 - Lua：游戏内只读观测与数据记录；普通插件不能因为改用 Lua 就绕过受保护动作限制。
 - 纯网络独立项目：https://github.com/Wq5881898/wow-pure-network-research 。本地 `/pure-network/` 被忽略，不属于本仓库。
 
+## 快速复现与运行环境要求（2027-01-02 更新）
+
+完整复现步骤见 **[环境准备与复现运行指南](docs/环境准备与复现运行指南.md)**，核心硬性条件摘要：
+
+- **系统与会话**：Windows 10/11 x64，交互式 **Session 1**（后台/服务/Agent 终端启动必须经 `scripts/run_session1.py`），**禁止锁屏/熄屏/断开 RDP**，系统 DPI 缩放建议 **100%**，关闭 HDR / 护眼滤色软件。
+- **WoW 3.3.5a (build 12340) `WTF\Config.wtf` 必备配置**：
+  - `SET locale "enUS"`
+  - `SET gxResolution "1920x1080"`、`SET gxRefresh "60"`
+  - `SET gxWindow "1"`、`SET gxMaximize "1"`（**必须窗口化最大化，禁止独占全屏**，顶部 16px 不可遮挡）
+  - `SET useUiScale "1"`、`SET uiScale "0.91"`（对应 `UIParent 1500×843`）
+- **插件与界面**：复制 `probes/WowProbeWotLK/` 至 `<WoWDir>\Interface\AddOns\WowProbeWotLK\` 并勾选 *Load out of date AddOns*；开启 **Auto Loot**、敌对血条（`V`）、BottomLeft/BottomRight/Right 动作条，键位严格对齐 `scripts/wowclient/action_bar_profile.json`。
+- **Python 依赖**（Python 3.11+，实机基线 `3.13.2`）：
+  ```powershell
+  python -m pip install -r requirements.txt
+  ```
+- **可选 3D 避障**：配置 `agent_wow_nav.exe` + AzerothCore `.mmap` 目录（路径见 `scripts/wowclient/nav3d.py`）；未配置时自动降级 2D 路线。
+
 ## 当前状态
 
 更新：2026-11-05。当前操作入口为[客户端实验指导手册](docs/客户端实验指导手册.md)。本地 3.3.5a 已有实时像素观测、外部输入、单目标战斗、低血撤退、正常跑尸、重登复核及练级实机记录；Probehuman 已有升到4级的历史记录，实时等级、生命和位置须重新读取。

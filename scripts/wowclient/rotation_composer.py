@@ -25,12 +25,14 @@ from .constants import (
     ActionBarConfig,
     DEFAULT_ACTION_BAR_PROFILE_PATH,
     SPELL_BLINK,
+    SPELL_COLD_SNAP,
     SPELL_CONE_OF_COLD,
     SPELL_COUNTERSPELL,
     SPELL_EVOCATION,
     SPELL_FIRE_BLAST,
     SPELL_FROSTBOLT,
     SPELL_ICE_BARRIER,
+    SPELL_ICE_BLOCK,
     SPELL_ICY_VEINS,
     SPELL_MAGE_ARMOR,
     SPELL_SUMMON_WATER_ELEMENTAL,
@@ -46,9 +48,12 @@ DEFAULT_LEVEL_TIER_PRESETS: dict[str, dict[str, Any]] = {
         'wand_finisher': {'enabled': False},
         'icy_veins_enabled': False,
         'ice_barrier_enabled': False,
+        'cold_snap_enabled': False,
+        'ice_block_enabled': False,
         'counterspell_enabled': False,
         'fire_blast_shatter_combo_enabled': False,
         'fire_blast_weave_enabled': False,
+        'brain_freeze_fireball_enabled': False,
         'cone_of_cold_single_target_enabled': False,
         'water_elemental_enabled': False,
         'deep_winter_enabled': False,
@@ -65,9 +70,12 @@ DEFAULT_LEVEL_TIER_PRESETS: dict[str, dict[str, Any]] = {
         },
         'icy_veins_enabled': False,
         'ice_barrier_enabled': False,
+        'cold_snap_enabled': False,
+        'ice_block_enabled': False,
         'counterspell_enabled': False,
         'fire_blast_shatter_combo_enabled': False,
         'fire_blast_weave_enabled': False,
+        'brain_freeze_fireball_enabled': False,
         'cone_of_cold_single_target_enabled': False,
         'water_elemental_enabled': False,
         'deep_winter_enabled': False,
@@ -82,9 +90,12 @@ DEFAULT_LEVEL_TIER_PRESETS: dict[str, dict[str, Any]] = {
         },
         'icy_veins_enabled': True,
         'ice_barrier_enabled': False,
+        'cold_snap_enabled': False,
+        'ice_block_enabled': False,
         'counterspell_enabled': False,
         'fire_blast_shatter_combo_enabled': False,
         'fire_blast_weave_enabled': False,
+        'brain_freeze_fireball_enabled': False,
         'cone_of_cold_single_target_enabled': False,
         'water_elemental_enabled': False,
         'deep_winter_enabled': False,
@@ -99,9 +110,12 @@ DEFAULT_LEVEL_TIER_PRESETS: dict[str, dict[str, Any]] = {
         },
         'icy_veins_enabled': True,
         'ice_barrier_enabled': False,
+        'cold_snap_enabled': True,
+        'ice_block_enabled': False,
         'counterspell_enabled': False,
         'fire_blast_shatter_combo_enabled': True,
         'fire_blast_weave_enabled': False,
+        'brain_freeze_fireball_enabled': False,
         'cone_of_cold_single_target_enabled': False,
         'water_elemental_enabled': False,
         'deep_winter_enabled': False,
@@ -116,9 +130,12 @@ DEFAULT_LEVEL_TIER_PRESETS: dict[str, dict[str, Any]] = {
         },
         'icy_veins_enabled': True,
         'ice_barrier_enabled': True,
+        'cold_snap_enabled': True,
+        'ice_block_enabled': False,
         'counterspell_enabled': True,
         'fire_blast_shatter_combo_enabled': True,
         'fire_blast_weave_enabled': False,
+        'brain_freeze_fireball_enabled': False,
         'cone_of_cold_single_target_enabled': False,
         'water_elemental_enabled': False,
         'deep_winter_enabled': False,
@@ -133,9 +150,12 @@ DEFAULT_LEVEL_TIER_PRESETS: dict[str, dict[str, Any]] = {
         },
         'icy_veins_enabled': True,
         'ice_barrier_enabled': True,
+        'cold_snap_enabled': True,
+        'ice_block_enabled': False,
         'counterspell_enabled': True,
         'fire_blast_shatter_combo_enabled': True,
         'fire_blast_weave_enabled': False,
+        'brain_freeze_fireball_enabled': True,
         'cone_of_cold_single_target_enabled': False,
         'water_elemental_enabled': True,
         'deep_winter_enabled': True,
@@ -148,8 +168,13 @@ _BAR_BOOL_FIELDS: tuple[str, ...] = (
     'fire_blast_weave_enabled',
     'fire_blast_weave_require_close',
     'fire_blast_shatter_combo_enabled',
+    'brain_freeze_fireball_enabled',
     'mana_gem_enabled',
     'mana_gem_emergency_only',
+    'cold_snap_enabled',
+    'cold_snap_require_both_cd',
+    'water_elemental_enabled',
+    'ice_block_enabled',
 )
 
 _BAR_INT_FIELDS: tuple[str, ...] = (
@@ -167,6 +192,10 @@ _BAR_INT_FIELDS: tuple[str, ...] = (
     'ice_barrier_min_mana',
     'ice_barrier_ooc_min_mana_pct',
     'ice_barrier_low_hp_pct',
+    'cold_snap_emergency_hp_pct',
+    'water_elemental_min_mana',
+    'water_elemental_min_mana_pct',
+    'ice_block_emergency_hp_pct',
     'mana_shield_hp_pct',
     'mana_shield_min_mana',
     'frost_armor_spell',
@@ -176,8 +205,13 @@ _BAR_INT_FIELDS: tuple[str, ...] = (
 _BAR_FLOAT_FIELDS: tuple[str, ...] = (
     'fire_blast_cooldown_s',
     'fire_blast_execute_hp_pct',
+    'brain_freeze_cooldown_s',
     'ice_barrier_cooldown_s',
     'icy_veins_cooldown_s',
+    'cold_snap_cooldown_s',
+    'water_elemental_cooldown_s',
+    'ice_block_cooldown_s',
+    'ice_block_max_hold_s',
     'mana_gem_cooldown_s',
 )
 
@@ -194,8 +228,11 @@ _LEGACY_ZONE_DIRECT_FLAGS: tuple[str, ...] = (
     'fire_blast_weave_enabled',
     'fire_blast_weave_require_close',
     'fire_blast_shatter_combo_enabled',
+    'brain_freeze_fireball_enabled',
     'icy_veins_enabled',
     'ice_barrier_enabled',
+    'cold_snap_enabled',
+    'ice_block_enabled',
     'counterspell_enabled',
     'water_elemental_enabled',
     'deep_winter_enabled',
@@ -381,6 +418,7 @@ def resolve_combat_rotation_config(
     *,
     level: int | None = None,
     known_spells: Iterable[int] | None = None,
+    known_spells_partial: bool = False,
     zone_profile: dict[str, Any] | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -420,8 +458,11 @@ def resolve_combat_rotation_config(
         'fire_blast_weave_enabled': False,
         'fire_blast_weave_require_close': True,
         'fire_blast_shatter_combo_enabled': True,
+        'brain_freeze_fireball_enabled': False,
         'icy_veins_enabled': True,
         'ice_barrier_enabled': True,
+        'cold_snap_enabled': False,
+        'ice_block_enabled': False,
         'counterspell_enabled': True,
         'water_elemental_enabled': False,
         'deep_winter_enabled': False,
@@ -504,6 +545,8 @@ def resolve_combat_rotation_config(
             merged['icy_veins_enabled'] = False
         if _is_none_key(keys_merged.get('ice_barrier_key')) and 'ice_barrier_enabled' not in (explicit_zone_keys | explicit_override_keys):
             merged['ice_barrier_enabled'] = False
+        if _is_none_key(keys_merged.get('cold_snap_key')) and 'cold_snap_enabled' not in (explicit_zone_keys | explicit_override_keys):
+            merged['cold_snap_enabled'] = False
         if _is_none_key(keys_merged.get('counterspell_key')) and 'counterspell_enabled' not in (explicit_zone_keys | explicit_override_keys):
             merged['counterspell_enabled'] = False
             cs_dict['enabled'] = False
@@ -536,6 +579,15 @@ def resolve_combat_rotation_config(
             else:
                 _restore_baseline_key('ice_barrier_key')
 
+        # Cold Snap (11958)
+        if bool(merged.get('cold_snap_enabled', False)):
+            if SPELL_COLD_SNAP not in known_set:
+                merged['cold_snap_enabled'] = False
+                keys_merged['cold_snap_key'] = None
+                gated_unlearned.append('cold_snap')
+            else:
+                _restore_baseline_key('cold_snap_key')
+
         # Counterspell (2139)
         if bool(cs_dict.get('enabled', False)):
             if SPELL_COUNTERSPELL not in known_set:
@@ -563,10 +615,29 @@ def resolve_combat_rotation_config(
             merged['fire_blast_shatter_combo_enabled'] = False
             gated_unlearned.append('fire_blast')
 
-        # Water Elemental extension slot (31687)
-        if bool(merged.get('water_elemental_enabled', False)) and SPELL_SUMMON_WATER_ELEMENTAL not in known_set:
-            merged['water_elemental_enabled'] = False
-            gated_unlearned.append('water_elemental')
+        # Water Elemental (31687, Shift+3): strictly gated on known_spells when observable.
+        # On live Protocol v22 `spell_bits` (16-bit partial mask), 31687 is unobservable, so
+        # preserve the tier/profile enable flag and restore its bound key instead of falsely
+        # suppressing it as unlearned.
+        if bool(merged.get('water_elemental_enabled', False)):
+            if SPELL_SUMMON_WATER_ELEMENTAL not in known_set and not known_spells_partial:
+                merged['water_elemental_enabled'] = False
+                keys_merged['water_elemental_key'] = None
+                gated_unlearned.append('water_elemental')
+            else:
+                _restore_baseline_key('water_elemental_key')
+        elif SPELL_SUMMON_WATER_ELEMENTAL not in known_set and not known_spells_partial:
+            keys_merged['water_elemental_key'] = None
+
+        # Ice Block (45438, Shift+4): keep key bound when learned (even if auto-trigger stays opt-in False),
+        # and clear key/flag when unlearned.
+        if SPELL_ICE_BLOCK in known_set:
+            _restore_baseline_key('ice_block_key')
+        else:
+            if bool(merged.get('ice_block_enabled', False)):
+                merged['ice_block_enabled'] = False
+                gated_unlearned.append('ice_block')
+            keys_merged['ice_block_key'] = None
 
         # Frostbolt preference (116) when live spells are reported without Frostbolt (e.g. Lv1-3)
         if bool(merged.get('prefer_frostbolt', True)) and known_set and SPELL_FROSTBOLT not in known_set:
@@ -596,6 +667,18 @@ def resolve_combat_rotation_config(
     elif _is_none_key(keys_merged.get('ice_barrier_key')) and not _is_none_key(baseline_keys.get('ice_barrier_key')):
         if resolved_tier is not None or 'ice_barrier_enabled' in (explicit_zone_keys | explicit_override_keys):
             keys_merged['ice_barrier_key'] = baseline_keys['ice_barrier_key']
+
+    if not bool(merged.get('cold_snap_enabled', False)):
+        keys_merged['cold_snap_key'] = None
+    elif _is_none_key(keys_merged.get('cold_snap_key')) and not _is_none_key(baseline_keys.get('cold_snap_key')):
+        if resolved_tier is not None or 'cold_snap_enabled' in (explicit_zone_keys | explicit_override_keys):
+            keys_merged['cold_snap_key'] = baseline_keys['cold_snap_key']
+
+    if not bool(merged.get('water_elemental_enabled', False)):
+        keys_merged['water_elemental_key'] = None
+    elif _is_none_key(keys_merged.get('water_elemental_key')) and not _is_none_key(baseline_keys.get('water_elemental_key')):
+        if resolved_tier is not None or 'water_elemental_enabled' in (explicit_zone_keys | explicit_override_keys):
+            keys_merged['water_elemental_key'] = baseline_keys['water_elemental_key']
 
     if not bool(cs_dict.get('enabled', False)):
         keys_merged['counterspell_key'] = None
@@ -655,14 +738,26 @@ def resolve_combat_rotation_config(
         'fire_blast_weave_enabled': bool(effective_bar.fire_blast_weave_enabled),
         'fire_blast_weave_require_close': bool(effective_bar.fire_blast_weave_require_close),
         'fire_blast_shatter_combo_enabled': bool(effective_bar.fire_blast_shatter_combo_enabled),
+        'brain_freeze_fireball_enabled': (
+            bool(effective_bar.brain_freeze_fireball_enabled)
+            and (effective_bar.fireball_key is not None)
+        ),
         'cone_of_cold_single_target_enabled': bool(effective_bar.cone_of_cold_single_target_enabled),
         'icy_veins_enabled': bool(merged.get('icy_veins_enabled', False)) and (effective_bar.icy_veins_key is not None),
         'icy_veins_cooldown_s': float(effective_bar.icy_veins_cooldown_s),
         'ice_barrier_enabled': bool(merged.get('ice_barrier_enabled', False)) and (effective_bar.ice_barrier_key is not None),
         'ice_barrier_cooldown_s': float(effective_bar.ice_barrier_cooldown_s),
+        'cold_snap_enabled': bool(merged.get('cold_snap_enabled', False)) and (effective_bar.cold_snap_key is not None),
+        'cold_snap_cooldown_s': float(effective_bar.cold_snap_cooldown_s),
+        'ice_block_enabled': bool(merged.get('ice_block_enabled', False)) and (effective_bar.ice_block_key is not None),
+        'ice_block_cooldown_s': float(effective_bar.ice_block_cooldown_s),
         'wand_finisher_enabled': bool(effective_wand_cfg.enabled),
         'counterspell_enabled': bool(effective_counterspell_cfg.enabled) and (effective_bar.counterspell_key is not None),
-        'water_elemental_enabled': bool(merged.get('water_elemental_enabled', False)),
+        'water_elemental_enabled': (
+            bool(merged.get('water_elemental_enabled', False))
+            and (effective_bar.water_elemental_key is not None)
+        ),
+        'water_elemental_cooldown_s': float(effective_bar.water_elemental_cooldown_s),
         'deep_winter_enabled': bool(merged.get('deep_winter_enabled', False)),
     }
 
@@ -692,6 +787,9 @@ def resolve_combat_rotation_config(
         'keys_active': {
             'icy_veins_key': effective_bar.icy_veins_key is not None,
             'ice_barrier_key': effective_bar.ice_barrier_key is not None,
+            'cold_snap_key': effective_bar.cold_snap_key is not None,
+            'water_elemental_key': effective_bar.water_elemental_key is not None,
+            'ice_block_key': effective_bar.ice_block_key is not None,
             'counterspell_key': effective_bar.counterspell_key is not None,
             'cone_of_cold_key': effective_bar.cone_of_cold_key is not None,
             'blink_key': effective_bar.blink_key is not None,

@@ -688,8 +688,10 @@ class TestHR037TransitForwardEscape(unittest.TestCase):
             prefer_heading_fn=lambda _s: dest_heading,
             transit_forward_escape=True,
         )
-        self.assertEqual(src_off, 'transit_forward_escape_offset')
-        self.assertLess(abs(angle_error(h_off, dest_heading)), 0.75)
+        # 2027-01-02 user invariant: transit_forward_escape ONLY allows exact forward (pref_h)
+        # or exact reverse (pref_h + pi) — never arbitrary +-0.35/+-0.70 rad sideways offsets.
+        self.assertEqual(src_off, 'transit_reverse_escape')
+        self.assertLess(abs(angle_error(h_off, (dest_heading + math.pi) % math.tau)), 1e-6)
 
         # Case 3: Default (transit_forward_escape=False, wilderness patrol grinding) MUST keep Winterfall 180° back-off!
         h_grind, src_grind, _ = _two_mob_kite_back_heading(

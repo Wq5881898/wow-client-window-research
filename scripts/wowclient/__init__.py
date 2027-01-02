@@ -11,7 +11,7 @@ Layered modules (no `exec()` patching, fully injectable for offline tests):
   - `targeting`  : TargetPolicy, is_eligible_target, red_name_probes, loot_corpse_by_guid, rest_until_ready.
   - `patrol`     : PatrolConfig, run_patrol.
 """
-from . import auto, combat, config, constants, cursor, deeprun_tram, detour, nav3d, navigation, owner, patrol, recovery, rotation, route_library, spellbook, talents, targeting, telemetry, town, unstuck
+from . import auto, combat, config, constants, cursor, deeprun_tram, detour, nav3d, navigation, owner, patrol, patrol_graph, recovery, rotation, route_library, spellbook, talents, targeting, telemetry, town, unstuck
 from .config import (
     BotPolicyConfig,
     CombatKiteConfig,
@@ -36,9 +36,14 @@ from .detour import (
     pick_detour_side_order,
 )
 from .combat import (
+    AMBUSH_PURE_TRIAD_TURN_PLAN,
+    AMBUSH_TRIAD_TURN_PLAN,
     NovaTracker,
     OPPOSITE_THEN_SIDES,
+    OPPOSITE_THEN_TRIAD,
     QUARTER_THEN_OPPOSITE,
+    TARGET_FACING_TRIAD_STEP_DEG,
+    TRIAD_FACING_OFFSETS,
     acquire_wilderness_attacker,
     cast_instant_hotkey,
     cast_spell_guarded,
@@ -49,9 +54,11 @@ from .combat import (
     handle_ambush,
     has_active_armor,
     is_second_mob_in_execute,
+    next_target_facing_step_deg,
     retreat_with_nova,
     should_cast_ice_barrier,
     should_use_mana_gem,
+    step_back_separate_from_target,
     try_emergency_mana_gem,
     try_hotkey_blink,
     try_hotkey_fire_blast,
@@ -227,6 +234,7 @@ from .field_session import (
 from . import parity_gate
 from .parity_gate import (
     COASTAL_WATER_PROFILES,
+    check_milestone_mail_pending,
     is_coastal_water_profile,
     is_lv20_plus_profile,
     validate_field_session_parity,
@@ -336,6 +344,7 @@ from .route_library import (
     RouteServiceUnavailableError,
     RouteValidationError,
     build_sequential_edges,
+    compute_route_timeout_s,
     detect_library_data_loop,
     extract_v2_patrol_and_escape_paths,
     fetch_route_sources,
@@ -344,6 +353,7 @@ from .route_library import (
     library_data_to_waypoints_world,
     list_routes,
     local_route_to_library_data,
+    order_atlas_waypoints_by_edges,
     pull_route_to_local,
     push_local_route,
     resolve_base_url,
@@ -593,6 +603,7 @@ __all__ = [
     'RouteServiceUnavailableError',
     'RouteValidationError',
     'build_sequential_edges',
+    'compute_route_timeout_s',
     'detect_library_data_loop',
     'extract_v2_patrol_and_escape_paths',
     'fetch_route_sources',
@@ -601,6 +612,7 @@ __all__ = [
     'library_data_to_waypoints_world',
     'list_routes',
     'local_route_to_library_data',
+    'order_atlas_waypoints_by_edges',
     'pull_route_to_local',
     'push_local_route',
     'resolve_base_url',
@@ -678,6 +690,7 @@ __all__ = [
     'save_char_mail_level',
     'parity_gate',
     'COASTAL_WATER_PROFILES',
+    'check_milestone_mail_pending',
     'is_coastal_water_profile',
     'is_lv20_plus_profile',
     'validate_field_session_parity',

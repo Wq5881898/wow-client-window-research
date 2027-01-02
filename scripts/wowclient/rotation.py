@@ -22,6 +22,7 @@ from .constants import (
     ActionBarConfig,
     REASON_FACING,
     REASON_IN_PROGRESS,
+    REASON_LINE_OF_SIGHT,
     REASON_NOT_READY,
     REASON_RANGE,
     SPELL_BLINK,
@@ -164,6 +165,27 @@ def parse_skill_names(spec):
     return tuple(str(x).strip().lower() for x in spec if str(x).strip())
 
 
+# Universal target-facing search geometry (degrees / radians):
+#   - At most one quick 180 deg opposite flip, then precision 3x120 deg triad sweep
+#     (60 deg overlap per 180 deg WoW front spell cone) — never repeated 180 deg flips.
+TRIAD_FACING_OFFSETS = (120, 240, 360)
+OPPOSITE_THEN_TRIAD = (180, 120, 240)
+TARGET_FACING_TRIAD_STEP_DEG = 120
+
+
+def next_target_facing_step_deg(retry_index, *, opposite_turns_done=0):
+    """Return the universal next relative turn angle (degrees) when searching for a target mob.
+
+    - Performs at most a quick 180 deg opposite check if none has been done yet (`retry_index <= 1`
+      and `opposite_turns_done == 0`);
+    - Once opposite check(s) have already been tried (`opposite_turns_done >= 1` or `retry_index >= 2`),
+      switches permanently to precision 120 deg steps (3x120 deg triad sweep).
+    """
+    if int(opposite_turns_done or 0) >= 1 or int(retry_index or 0) >= 2:
+        return TARGET_FACING_TRIAD_STEP_DEG
+    return 180
+
+
 @dataclass
 class CombatContext:
     """Mutable per-fight execution state shared across pluggable combat modules."""
@@ -182,7 +204,11 @@ class CombatContext:
     oor_cast_retries: int = 0
     spell_failed_retries: int = 0
     facing_retries: int = 0
+    los_retries: int = 0
+    backstep_separations: int = 0
     error_0_retries: int = 0
+    error_4_retries: int = 0
+    timeout_retries: int = 0
     last_error_reason: int = 0
     multi_harvest_used: bool = False
     two_mob_kite_used: bool = False
@@ -212,6 +238,12 @@ class CombatContext:
         fire_blast_shatter_combos=0,
         fire_blast_out_of_range=0,
         fire_blast_target_gone=0,
+        brain_freeze_fireball_attempts=0,
+        brain_freeze_fireball_succeeded=0,
+        water_elemental_attempts=0,
+        water_elemental_succeeded=0,
+        ice_block_attempts=0,
+        ice_block_succeeded=0,
         frost_nova_attempts=0,
         frost_nova_succeeded=0,
         overkill_waits=0,
@@ -243,6 +275,8 @@ class CombatContext:
         cast_spell_failed_retries=0,
         cast_facing_retries=0,
         cast_error_0_retries=0,
+        cast_error_4_retries=0,
+        cast_timeout_retries=0,
         out_of_range_recoveries=0,
         out_of_range_close_steps=0,
         combat_frame_read_retries=0,
@@ -276,7 +310,8 @@ class CombatContext:
     def primary_casts_started(self):
         return sum(
             1 for c in self.casts
-            if c.get('spell') not in ('icy_veins', 'fire_blast', 'frost_nova') and c.get('result') == 'started'
+            if c.get('spell') not in ('icy_veins', 'brain_freeze_fireball', 'fire_blast', 'frost_nova')
+            and c.get('result') == 'started'
         )
 
     def tracker_for(self, name, cooldown_s, *, tracker_cls=SkillCooldownTracker, **kwargs):
@@ -620,6 +655,142 @@ class FireBlastCombatSkill(CombatSkillModule):
         return 'fallthrough', state
 
 
+class BrainFreezeFireballCombatSkill(CombatSkillModule):
+    """Instant 0-mana Fireball proc triggered by Brain Freeze (57761, Lv58+ talent).
+
+    Reuses `bar.fireball_key` (SSOT from `action_bar_profile.json`) and strictly gates on:
+      - `brain_freeze_fireball_enabled` (True in `lv50_60` tier) and `fireball_key` bound;
+      - live `state.get('brain_freeze') == True`;
+      - player alive, not casting, no chat/menu, not in low-HP retreat;
+      - target alive, attackable, matching `ctx.guid`, and in spell range (`spell_range != 0`);
+      - per-skill anti-spam cooldown tracker (`brain_freeze_cooldown_s`, default `2.0s`)
+        so telemetry frame lag never causes double-tapping a slow 3.0s normal Fireball!
+    """
+
+    def can_trigger(self, state, ctx, now):
+        sp = self.spec
+        if not sp.enabled or sp.key is None:
+            return False
+        if not state.get('brain_freeze'):
+            return False
+        if (
+            state.get('dead')
+            or state.get('casting')
+            or state.get('chat_open')
+            or state.get('game_menu')
+        ):
+            return False
+        if not state.get('target_exists', True) or state.get('target_dead'):
+            return False
+        if not state.get('target_attackable', True):
+            return False
+        if ctx.guid and state.get('target_guid') not in (None, '', ctx.guid):
+            return False
+        if state.get('spell_range') == 0:
+            return False
+        dist = state.get('target_distance', 0) or 0
+        if 0 < dist < 1000.0 and dist > sp.max_range_yd:
+            return False
+        if below_retreat_health(state):
+            return False
+        tr = ctx.tracker_for(sp.name, sp.cooldown_s)
+        if not tr.ready(state, now, min_mana=0, spell_id=sp.spell_id, require_known=False):
+            return False
+        return True
+
+    def execute(self, state, ctx, executors):
+        sp = self.spec
+        clock = executors['clock']
+        sleep = executors['sleep']
+        read = executors['read']
+        running = executors['running']
+        multiple = executors['multiple']
+        can_act = executors['can_act']
+        retreat_check = executors.get('below_retreat_health') or below_retreat_health
+        bf_exec = executors.get('brain_freeze_fireball')
+
+        now = clock()
+        if bf_exec is None or not self.can_trigger(state, ctx, now) or retreat_check(state) or not can_act(state):
+            return 'fallthrough', state
+
+        tr = ctx.tracker_for(sp.name, sp.cooldown_s)
+        bf_started = clock()
+        bf_res, bf_state = bf_exec(state, sp)
+        ctx.skill_counts['brain_freeze_fireball_attempts'] = (
+            ctx.skill_counts.get('brain_freeze_fireball_attempts', 0) + 1
+        )
+        ctx.casts.append(dict(
+            spell='brain_freeze_fireball',
+            result=bf_res,
+            event_spell=bf_state.get('event_spell', 0),
+            event_kind=bf_state.get('event_kind', 0),
+        ))
+        state = bf_state
+        if bf_res == 'succeeded':
+            tr.record_success(clock())
+            ctx.skill_counts['brain_freeze_fireball_succeeded'] = (
+                ctx.skill_counts.get('brain_freeze_fireball_succeeded', 0) + 1
+            )
+            iv_active = ctx.icy_veins_active(state, bf_started)
+            eff_gcd_s = min(sp.gcd_s, round(sp.gcd_s / 1.2, 2)) if iv_active else sp.gcd_s
+            gcd_until = bf_started + eff_gcd_s
+            saw_gcd_nonzero = int(state.get('gcd_remaining_ms') or 0) > 0
+
+            def _bf_stop(t):
+                return bool(
+                    t.get('dead') or not running() or multiple(t, ctx.guid)
+                    or retreat_check(t)
+                    or (ctx.guid and t.get('target_guid') != ctx.guid)
+                    or t.get('target_dead')
+                    or not t.get('combat')
+                )
+
+            polled = False
+            if not _bf_stop(state):
+                while clock() < gcd_until:
+                    t = read()
+                    state = t
+                    polled = True
+                    if _bf_stop(t):
+                        break
+                    gcd_rem = int(t.get('gcd_remaining_ms') or 0)
+                    if gcd_rem > 0:
+                        saw_gcd_nonzero = True
+                    lead_ms = ctx.cast_timer.lead_ms if ctx.cast_timer is not None else 25.0
+                    if saw_gcd_nonzero and gcd_rem <= lead_ms:
+                        break
+                    sleep(0.015 if (gcd_until - clock()) <= 0.20 else 0.035)
+                if not polled and not _bf_stop(state):
+                    state = read()
+            if (isinstance(state, dict)
+                    and not state.get('dead')
+                    and not state.get('target_dead')
+                    and (not ctx.guid or state.get('target_guid') == ctx.guid)):
+                post_hp = int(state.get('target_health') or 0)
+                if post_hp > 0:
+                    if post_hp < ctx.last_target_hp:
+                        ctx.hit_at = clock()
+                    ctx.last_target_hp = post_hp
+            return 'continue', state
+        if bf_res == 'out_of_range':
+            tr.record_range_backoff(clock(), sp.range_retry_s)
+            return 'fallthrough', state
+        if bf_res == 'facing':
+            tr.record_range_backoff(clock(), 0.4)
+            return 'fallthrough', state
+        if bf_res == 'cooldown':
+            tr.record_backoff(clock(), sp.failed_backoff_s)
+            return 'fallthrough', state
+        if bf_res == 'unconfirmed':
+            tr.record_backoff(clock(), max(1.0, sp.failed_backoff_s))
+            return 'fallthrough', state
+        if bf_res == 'target_gone':
+            return 'continue', state
+        if bf_res == 'player_dead':
+            return 'break:player_dead', state
+        return 'fallthrough', state
+
+
 class FrostNovaCombatSkill(CombatSkillModule):
     """Pluggable melee-control Frost Nova skill for combat rotation (opt-in)."""
 
@@ -778,9 +949,10 @@ class PrimaryCastSkill(CombatSkillModule):
                     return 'continue', read()
                 return f'break:cast_{result}', after
             adjust_facing_fn = executors.get('adjust_facing')
+            step_back_fn = executors.get('step_back_separate')
             if (result == f'error_{REASON_FACING}'
-                    and adjust_facing_fn is not None
-                    and ctx.facing_retries < 4
+                    and (adjust_facing_fn is not None or step_back_fn is not None)
+                    and ctx.facing_retries < 5
                     and running()
                     and not after['dead']
                     and not after.get('chat_open')
@@ -794,13 +966,64 @@ class PrimaryCastSkill(CombatSkillModule):
                     and clock() < (ctx.finish_deadline or ctx.deadline)):
                 ctx.facing_retries += 1
                 ctx.skill_counts['cast_facing_retries'] = ctx.skill_counts.get('cast_facing_retries', 0) + 1
-                deg = 180 if ctx.facing_retries == 1 else 90
-                turned, turn_rec = adjust_facing_fn(after, deg, ctx)
-                if turn_rec is not None:
-                    ctx.facing_turns.append(turn_rec)
-                if turned is not None:
-                    after = turned
-                return 'continue', after
+                opposite_done = sum(
+                    1 for rec in (ctx.facing_turns or ())
+                    if isinstance(rec, dict) and abs(int(rec.get('degrees', 0) or 0)) == 180
+                )
+                # If a mob is standing right inside the player hitbox (`r ~= 0`), spinning in place
+                # never clears `error_5`: step backward ~3 steps (~4 yd) first after initial sweep
+                # (or on retry #2) so the mob pops cleanly into our 180 deg front cast cone.
+                should_backstep = bool(
+                    step_back_fn is not None
+                    and ctx.backstep_separations < 2
+                    and (
+                        (ctx.backstep_separations == 0 and (bool(corrections) or ctx.facing_retries >= 2))
+                        or (ctx.backstep_separations == 1 and ctx.facing_retries >= 4)
+                    )
+                )
+                if should_backstep:
+                    stepped, sep_rec = step_back_fn(after, ctx)
+                    if sep_rec is not None:
+                        ctx.facing_turns.append(sep_rec)
+                    if stepped is not None:
+                        after = stepped
+                        ctx.backstep_separations += 1
+                        ctx.skill_counts['backstep_separations'] = ctx.skill_counts.get('backstep_separations', 0) + 1
+                        return 'continue', after
+                if adjust_facing_fn is not None:
+                    deg = next_target_facing_step_deg(
+                        ctx.facing_retries,
+                        opposite_turns_done=opposite_done,
+                    )
+                    turned, turn_rec = adjust_facing_fn(after, deg, ctx)
+                    if turn_rec is not None:
+                        ctx.facing_turns.append(turn_rec)
+                    if turned is not None:
+                        after = turned
+                    return 'continue', after
+            if (result == f'error_{REASON_LINE_OF_SIGHT}'
+                    and step_back_fn is not None
+                    and ctx.los_retries < 2
+                    and running()
+                    and not after['dead']
+                    and not after.get('chat_open')
+                    and not after.get('game_menu')
+                    and not retreat_check(after)
+                    and not multiple(after, ctx.guid)
+                    and after['target_guid'] == ctx.guid
+                    and not after['target_dead']
+                    and after.get('target_attackable', True)
+                    and after.get('power', 0) >= sp.min_mana
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.los_retries += 1
+                stepped, sep_rec = step_back_fn(after, ctx)
+                if sep_rec is not None:
+                    ctx.facing_turns.append(sep_rec)
+                if stepped is not None:
+                    after = stepped
+                    ctx.backstep_separations += 1
+                    ctx.skill_counts['backstep_separations'] = ctx.skill_counts.get('backstep_separations', 0) + 1
+                    return 'continue', after
             if result == 'spell_failed':
                 max_hp = int(after.get('max_health') or 0)
                 hp_safe = (
@@ -835,7 +1058,14 @@ class PrimaryCastSkill(CombatSkillModule):
                             and not retry_state['target_dead']
                             and not multiple(retry_state, ctx.guid)
                             and clock() < (ctx.finish_deadline or ctx.deadline)):
-                        deg = 180 if ctx.spell_failed_retries == 2 else 90
+                        opposite_done = sum(
+                            1 for rec in (ctx.facing_turns or ())
+                            if isinstance(rec, dict) and abs(int(rec.get('degrees', 0) or 0)) == 180
+                        )
+                        deg = next_target_facing_step_deg(
+                            ctx.spell_failed_retries - 1,
+                            opposite_turns_done=opposite_done,
+                        )
                         turned, turn_rec = adjust_facing(retry_state, deg, ctx)
                         if turn_rec is not None:
                             ctx.facing_turns.append(turn_rec)
@@ -881,6 +1111,49 @@ class PrimaryCastSkill(CombatSkillModule):
                     after = read()
                     if retreat_check(after) or multiple(after, ctx.guid):
                         break
+                    # Stray REASON_NO_TARGET (error_4) from a just-killed Mob #1 in a 2/3-add
+                    # chain can land on cast #1 against a live, valid Mob #2. When fresh
+                    # telemetry confirms ctx.guid is still targeted, alive, and attackable,
+                    # retry up to 2 times instead of aborting `cast_error_4` and fleeing at
+                    # 100% HP / 83% MP!
+                    if (ctx.error_4_retries < 2
+                            and running()
+                            and not after.get('dead')
+                            and not after.get('chat_open')
+                            and not after.get('game_menu')
+                            and after.get('target_exists')
+                            and not after.get('target_dead')
+                            and after.get('target_attackable', True)
+                            and after.get('target_guid') == ctx.guid
+                            and clock() < (ctx.finish_deadline or ctx.deadline)):
+                        ctx.error_4_retries += 1
+                        ctx.skill_counts['cast_error_4_retries'] = ctx.skill_counts.get('cast_error_4_retries', 0) + 1
+                        return 'continue', after
+            # Transient `timeout` recovery (2027-01-02 WPL PAT[4]#3): a single missed/lagged
+            # SPELL_CAST_START confirmation (no UI error, target still alive & in range at
+            # healthy HP) MUST retry up to 2 times instead of breaking `cast_timeout` and
+            # Blink-retreating at 86% HP with Water Elemental alive!
+            if (result == 'timeout'
+                    and ctx.timeout_retries < 2
+                    and running()
+                    and not after['dead']
+                    and after.get('combat')
+                    and not after.get('chat_open')
+                    and not after.get('game_menu')
+                    and not retreat_check(after)
+                    and not multiple(after, ctx.guid)
+                    and after.get('target_exists')
+                    and after.get('target_guid') == ctx.guid
+                    and not after.get('target_dead')
+                    and after.get('target_attackable', True)
+                    and after.get('power', 0) >= sp.min_mana
+                    and clock() < (ctx.finish_deadline or ctx.deadline)):
+                ctx.timeout_retries += 1
+                ctx.skill_counts['cast_timeout_retries'] = ctx.skill_counts.get('cast_timeout_retries', 0) + 1
+                gcd_ms = int(after.get('gcd_remaining_ms') or 0)
+                wait_s = min(0.45, max(0.15, (gcd_ms / 1000.0) + 0.05)) if gcd_ms > 0 else 0.18
+                sleep(wait_s)
+                return 'continue', read()
             return f'break:cast_{result}', after
 
         ctx.not_ready_retries = 0
@@ -889,6 +1162,8 @@ class PrimaryCastSkill(CombatSkillModule):
         ctx.spell_failed_retries = 0
         ctx.facing_retries = 0
         ctx.error_0_retries = 0
+        ctx.error_4_retries = 0
+        ctx.timeout_retries = 0
         count_key = 'frostbolt_started' if sp.name == 'frostbolt' else 'fireball_started'
         if count_key in ctx.skill_counts:
             ctx.skill_counts[count_key] += 1
@@ -1035,6 +1310,7 @@ class PrimaryCastSkill(CombatSkillModule):
 
 COMBAT_SKILL_REGISTRY = {
     'icy_veins': IcyVeinsCombatSkill,
+    'brain_freeze_fireball': BrainFreezeFireballCombatSkill,
     'fire_blast': FireBlastCombatSkill,
     'frost_nova': FrostNovaCombatSkill,
     'frostbolt': PrimaryCastSkill,
@@ -1107,6 +1383,22 @@ def _default_combat_specs(bar):
             min_target_hp_abs=bar.icy_veins_min_target_hp_abs,
             require_known_spell=True,
             failed_backoff_s=15.0,
+        ),
+        'brain_freeze_fireball': SkillSpec(
+            name='brain_freeze_fireball',
+            kind='instant_target',
+            key=bar.fireball_key,
+            spell_id=bar.fireball_spell,
+            slot=1,
+            enabled=(bool(getattr(bar, 'brain_freeze_fireball_enabled', False)) and bar.fireball_key is not None),
+            priority=15,
+            cooldown_s=float(getattr(bar, 'brain_freeze_cooldown_s', 2.0)),
+            gcd_s=1.55,
+            min_mana=0,
+            max_range_yd=35.0,
+            require_known_spell=False,
+            range_retry_s=1.5,
+            failed_backoff_s=1.5,
         ),
         'fire_blast': SkillSpec(
             name='fire_blast',
@@ -1182,7 +1474,7 @@ def build_combat_rotation(action_bar=None, *, skill_names=None, overrides=None):
     names = parse_skill_names(skill_names if skill_names is not None else bar.combat_skills)
     if names is None:
         if bar.prefer_frostbolt:
-            names = ('icy_veins', 'fire_blast', 'frostbolt', 'fireball')
+            names = ('icy_veins', 'brain_freeze_fireball', 'fire_blast', 'frostbolt', 'fireball')
         else:
             names = ('fire_blast', 'fireball')
     modules = []

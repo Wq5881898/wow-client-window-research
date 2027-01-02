@@ -46,7 +46,9 @@ from .constants import (
     VK_W,
     ZERO_GUID,
     ZONE_WORLD_MAP_BOUNDS,
+    world_to_zone_norm,
     yards_to_norm_radius,
+    zone_map_id,
     zone_norm_to_world,
     zone_xy_ratio,
 )
@@ -2125,16 +2127,63 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                         if xy_ratio is not None
                         else (zone_xy_ratio(zh_cur) if zh_cur in ZONE_WORLD_MAP_BOUNDS else ELWYNN_XY_RATIO)
                     )
-                    new_idx = reanchor_transit_waypoint_monotonic(
-                        xy(state),
-                        route,
-                        idx,
-                        lookahead=25,
-                        dist_fn=lambda a, b: world_dist(a, b, eff_ratio),
-                    )
-                    if new_idx > idx:
-                        idx = new_idx
-                        goal = route[idx]
+                    _cur_xy = xy(state)
+                    _dist_cur_idx = world_dist(_cur_xy, route[idx], eff_ratio)
+                    if zh_cur in ZONE_WORLD_MAP_BOUNDS:
+                        _sw_cur = zone_norm_to_world(_cur_xy[0], _cur_xy[1], zh_cur)
+                        _ew_cur = zone_norm_to_world(route[idx][0], route[idx][1], zh_cur)
+                        _dist_cur_idx_yd = math.hypot(_ew_cur[0] - _sw_cur[0], _ew_cur[1] - _sw_cur[1])
+                    else:
+                        _dist_cur_idx_yd = _dist_cur_idx / max(1e-6, yards_to_norm_radius(1.0, zh_cur))
+                    if _dist_cur_idx_yd > 25.0:
+                        # Off-route after combat/escape: pick the TRUE nearest waypoint in a
+                        # bounded window (prevents charging blindly across a canyon toward a far
+                        # forward waypoint while avoiding full-route backtracking loops).
+                        _lo = max(0, idx - 12)
+                        _hi = min(len(route), idx + 26)
+                        new_idx = min(
+                            range(_lo, _hi),
+                            key=lambda _i: world_dist(_cur_xy, route[_i], eff_ratio),
+                        )
+                        if new_idx != idx:
+                            idx = new_idx
+                            goal = route[idx]
+                    else:
+                        new_idx = reanchor_transit_waypoint_monotonic(
+                            _cur_xy,
+                            route,
+                            idx,
+                            lookahead=25,
+                            dist_fn=lambda a, b: world_dist(a, b, eff_ratio),
+                        )
+                        if new_idx > idx:
+                            idx = new_idx
+                            goal = route[idx]
+                    # 3D Detour lead-in back to the nearest waypoint if still off-route
+                    # so we NEVER run straight back into a wall after Nova/Blink disengage.
+                    if (
+                        nav3d is not None
+                        and zh_cur in ZONE_WORLD_MAP_BOUNDS
+                        and world_dist(_cur_xy, route[idx], eff_ratio) > 0.0028
+                    ):
+                        try:
+                            _sw = zone_norm_to_world(_cur_xy[0], _cur_xy[1], zh_cur)
+                            _ew = zone_norm_to_world(route[idx][0], route[idx][1], zh_cur)
+                            _mid_id = zone_map_id(zh_cur)
+                            _det = nav3d.plan_path_world((*_sw, 0.0), (*_ew, 0.0), map_id=_mid_id)
+                            _pts = _det.get('path') if isinstance(_det, dict) else None
+                            if _pts and len(_pts) >= 2:
+                                _rejoin = [world_to_zone_norm(p[0], p[1], zh_cur) for p in _pts[1:-1]]
+                                if _rejoin:
+                                    route[idx:idx] = _rejoin
+                                    goal = route[idx]
+                                    rec.setdefault('detour_rejoins', []).append({
+                                        'from': list(_cur_xy),
+                                        'to_idx': idx,
+                                        'inserted_wps': len(_rejoin),
+                                    })
+                        except Exception:
+                            pass
                 continue
 
             reset_ambush_if_peaceful(state)
@@ -2148,17 +2197,17 @@ def walk_route_guarded(runtime, waypoints, *, action_bar=None, cast_armor=True,
                                    and (leg_guard is None or leg_guard(s, goal))),
                 arrival_radius=arrival_radius,
                 heading_tolerance=0.14,
-                continuous_run=not strict_centerline,
-                steer_while_running=not strict_centerline,
+                continuous_run=True,
+                steer_while_running=True,
                 steer_deadband_rad=0.175,
-                steer_stop_turn_rad=0.95,
+                steer_stop_turn_rad=1.05,
                 stop_if=lambda s: bool(s['combat']) or (stop_if is not None and bool(stop_if(s))),
                 max_stalls=max_stalls,
                 detour_strafe=detour_strafe,
                 downstream_goals=route[idx + 1:],
                 nav3d=nav3d,
                 zone_hash=state.get('zone_hash'),
-                max_step_s=float(max_step_s) if strict_centerline else max(float(max_step_s), 2.5),
+                max_step_s=max(float(max_step_s), 15.0),
                 timeout=max(1.0, deadline - runtime.clock()),
                 ghost=False,
                 clock=runtime.clock,

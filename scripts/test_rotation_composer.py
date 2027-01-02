@@ -200,32 +200,295 @@ class TestHR039LevelTiersAndKnownSpellsGate(unittest.TestCase):
         self.assertFalse(res_full['effective_flags']['deep_winter_enabled'])
 
     def test_tier_lv50_60_enables_all_high_switches_and_extension_slots(self):
+        from wowclient.constants import SPELL_COLD_SNAP, SPELL_ICE_BLOCK
         known_base = [
             SPELL_FIREBALL, SPELL_FROSTBOLT, SPELL_FROST_NOVA, SPELL_FIRE_BLAST,
             SPELL_BLINK, SPELL_EVOCATION, SPELL_ICY_VEINS, SPELL_CONE_OF_COLD,
-            SPELL_ICE_BARRIER, SPELL_COUNTERSPELL,
+            SPELL_ICE_BARRIER, SPELL_COUNTERSPELL, SPELL_COLD_SNAP, SPELL_ICE_BLOCK,
         ]
-        # Without Water Elemental (31687) learned -> water_elemental gated off, deep_winter kept
-        res_no_we = resolve_combat_rotation_config(
-            self.base_profile, level=55, known_spells=known_base,
+        # Lv50-53 before learning Water Elemental (31687): lv50_60 sets water_elemental_enabled=True,
+        # but known_spells gate cleanly disables it and clears water_elemental_key!
+        # Brain Freeze instant Fireball is enabled; Ice Block key Shift+4 stays bound while auto-trigger is off.
+        res_pre_we = resolve_combat_rotation_config(
+            self.base_profile, level=52, known_spells=known_base,
         )
-        self.assertEqual(res_no_we['resolved_tier'], 'lv50_60')
-        self.assertTrue(res_no_we['effective_flags']['icy_veins_enabled'])
-        self.assertTrue(res_no_we['effective_flags']['ice_barrier_enabled'])
-        self.assertTrue(res_no_we['effective_flags']['counterspell_enabled'])
-        self.assertTrue(res_no_we['effective_flags']['fire_blast_shatter_combo_enabled'])
-        self.assertFalse(res_no_we['effective_flags']['water_elemental_enabled'])
-        self.assertIn('water_elemental', res_no_we['gated_unlearned_spells'])
-        self.assertTrue(res_no_we['effective_flags']['deep_winter_enabled'])
+        self.assertEqual(res_pre_we['resolved_tier'], 'lv50_60')
+        self.assertTrue(res_pre_we['effective_flags']['icy_veins_enabled'])
+        self.assertTrue(res_pre_we['effective_flags']['ice_barrier_enabled'])
+        self.assertTrue(res_pre_we['effective_flags']['cold_snap_enabled'])
+        self.assertIsNotNone(res_pre_we['effective_bar'].cold_snap_key)
+        self.assertTrue(res_pre_we['effective_flags']['counterspell_enabled'])
+        self.assertTrue(res_pre_we['effective_flags']['fire_blast_shatter_combo_enabled'])
+        self.assertTrue(res_pre_we['effective_flags']['brain_freeze_fireball_enabled'])
+        self.assertTrue(res_pre_we['effective_bar'].brain_freeze_fireball_enabled)
+        self.assertFalse(res_pre_we['effective_flags']['water_elemental_enabled'])
+        self.assertIsNone(res_pre_we['effective_bar'].water_elemental_key)
+        self.assertIn('water_elemental', res_pre_we['gated_unlearned_spells'])
+        self.assertFalse(res_pre_we['effective_flags']['ice_block_enabled'])
+        self.assertIsNotNone(res_pre_we['effective_bar'].ice_block_key)
+        self.assertTrue(res_pre_we['effective_flags']['deep_winter_enabled'])
 
-        # With Water Elemental (31687) learned -> water_elemental active
+        # Cold Snap (11958) unlearned -> gated off cleanly
+        res_no_cs = resolve_combat_rotation_config(
+            self.base_profile, level=55, known_spells=[s for s in known_base if s != SPELL_COLD_SNAP],
+        )
+        self.assertFalse(res_no_cs['effective_flags']['cold_snap_enabled'])
+        self.assertIsNone(res_no_cs['effective_bar'].cold_snap_key)
+        self.assertIn('cold_snap', res_no_cs['gated_unlearned_spells'])
+
+        # Lv54+ after learning Summon Water Elemental (31687) -> automatically enabled with Shift+3!
         res_we = resolve_combat_rotation_config(
             self.base_profile,
             level=55,
             known_spells=known_base + [SPELL_SUMMON_WATER_ELEMENTAL],
         )
         self.assertTrue(res_we['effective_flags']['water_elemental_enabled'])
+        self.assertTrue(res_we['effective_bar'].water_elemental_enabled)
+        self.assertIsNotNone(res_we['effective_bar'].water_elemental_key)
         self.assertNotIn('water_elemental', res_we['gated_unlearned_spells'])
+
+    def test_water_elemental_summon_policy_strict_known_gate_mana_and_180s_cd(self):
+        from dataclasses import replace as _dc_rep
+        from wowclient.combat_shields import should_summon_water_elemental, try_summon_water_elemental
+        from wowclient.constants import load_live_action_bar_config
+
+        bar_off = load_live_action_bar_config()
+        bar = _dc_rep(bar_off, water_elemental_enabled=True)
+        self.assertIsNotNone(bar.water_elemental_key)
+
+        base_st = dict(
+            combat=True, dead=False, target_dead=False, target_attackable=True,
+            casting=False, chat_open=False, game_menu=False,
+            power=1800, max_power=3000, target_health=1800, target_max_health=2000,
+            known_spells=[116, 122, 11426, 11958], error_count=0,
+        )
+        # Unlearned (31687 missing) -> NEVER presses Shift+3!
+        ok, reason = should_summon_water_elemental(base_st, action_bar=bar)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'not_learned')
+
+        # Learned (31687 present) but low mana -> rejected
+        st_we = dict(base_st, known_spells=base_st['known_spells'] + [31687])
+        ok, reason = should_summon_water_elemental(dict(st_we, power=300), action_bar=bar)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'low_mana_abs')
+        ok, reason = should_summon_water_elemental(dict(st_we, power=900, max_power=3000), action_bar=bar)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'low_mana_pct')
+
+        # Single low-HP target (<50%) -> don't waste 180s CD; multi-ADD still summons
+        ok, reason = should_summon_water_elemental(dict(st_we, target_health=600, target_max_health=2000), is_multi_add=False, action_bar=bar)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'target_low_hp')
+        ok, reason = should_summon_water_elemental(dict(st_we, target_health=600, target_max_health=2000), is_multi_add=True, action_bar=bar)
+        self.assertTrue(ok)
+        self.assertEqual(reason, 'multi_add_summon_water_elemental')
+
+        # Opener summon succeeds and enforces 180s CD
+        cds = {}
+        sent = []
+        now = [200.0]
+        res1 = try_summon_water_elemental(
+            st_we, action_bar=bar, cooldowns=cds,
+            read=lambda: dict(st_we),
+            send=lambda key, down: sent.append((key, down)),
+            clock=lambda: now[0], sleep=lambda _s: None,
+        )
+        self.assertTrue(res1['submitted'])
+        self.assertTrue(res1['succeeded'])
+        self.assertAlmostEqual(cds['water_elemental_ready_at'], 380.0)
+        self.assertTrue(len(sent) >= 2)
+
+        # Within 180s CD -> blocked cleanly
+        now[0] = 320.0
+        res2 = try_summon_water_elemental(
+            st_we, action_bar=bar, cooldowns=cds,
+            read=lambda: dict(st_we),
+            send=lambda key, down: sent.append((key, down)),
+            clock=lambda: now[0], sleep=lambda _s: None,
+        )
+        self.assertFalse(res2['submitted'])
+        self.assertEqual(res2['reason'], 'cooldown')
+
+    def test_brain_freeze_fireball_skill_triggers_once_and_enforces_gates_and_anti_spam_cd(self):
+        from dataclasses import replace as _dc_rep
+        from wowclient.constants import load_live_action_bar_config
+
+        bar = _dc_rep(load_live_action_bar_config(), brain_freeze_fireball_enabled=True)
+        rot = build_combat_rotation(bar)
+        self.assertIn('brain_freeze_fireball', rot.names())
+        bf_mod = rot.get('brain_freeze_fireball')
+        self.assertIsNotNone(bf_mod)
+        self.assertEqual(bf_mod.spec.key, bar.fireball_key)
+
+        ctx = CombatContext(guid='0xMOB1', start_hp=2000, deadline=999.0, last_target_hp=1500)
+        st_proc = dict(
+            combat=True, dead=False, casting=False, chat_open=False, game_menu=False,
+            target_exists=True, target_dead=False, target_attackable=True,
+            target_guid='0xMOB1', target_health=1500, target_max_health=2000,
+            spell_range=1, health=1800, max_health=2000, power=0,  # 0 mana still fires!
+            brain_freeze=True, gcd_remaining_ms=0,
+        )
+        # No proc -> does not trigger
+        self.assertFalse(bf_mod.can_trigger(dict(st_proc, brain_freeze=False), ctx, 100.0))
+        # Out of range -> does not trigger
+        self.assertFalse(bf_mod.can_trigger(dict(st_proc, spell_range=0), ctx, 100.0))
+        # Low-HP retreat -> does not trigger
+        self.assertFalse(bf_mod.can_trigger(dict(st_proc, health=300, max_health=2000), ctx, 100.0))
+        # Valid Brain Freeze proc at 0 mana -> triggers!
+        self.assertTrue(bf_mod.can_trigger(st_proc, ctx, 100.0))
+
+        now = [100.0]
+        calls = []
+
+        def _fake_bf_exec(s, sp):
+            calls.append(sp.key)
+            return 'succeeded', dict(s, brain_freeze=False, gcd_remaining_ms=0, target_health=1100)
+
+        def _adv_bf_sleep(dt):
+            now[0] += dt
+
+        executors = dict(
+            clock=lambda: now[0],
+            sleep=_adv_bf_sleep,
+            read=lambda: dict(st_proc, brain_freeze=False, gcd_remaining_ms=0, target_health=1100),
+            running=lambda: True,
+            multiple=lambda _s, _g: False,
+            below_retreat_health=lambda s: s['health'] * 100 < 30 * s['max_health'],
+            can_act=lambda _s: True,
+            brain_freeze_fireball=_fake_bf_exec,
+        )
+        action, after = bf_mod.execute(st_proc, ctx, executors)
+        self.assertEqual(action, 'continue')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(ctx.skill_counts['brain_freeze_fireball_succeeded'], 1)
+        self.assertEqual(ctx.last_target_hp, 1100)
+
+        # Anti-spam cooldown: even if stale telemetry still shows brain_freeze=True 0.3s after cast,
+        # must NOT double-fire before brain_freeze_cooldown_s (2.0s)!
+        now[0] = 100.3
+        self.assertFalse(bf_mod.can_trigger(st_proc, ctx, now[0]))
+        now[0] = 103.0
+        self.assertTrue(bf_mod.can_trigger(st_proc, ctx, now[0]))
+
+    def test_ice_block_emergency_policy_defaults_off_and_guards_against_statue_stall(self):
+        from dataclasses import replace as _dc_rep
+        from wowclient.combat_shields import should_use_ice_block, try_emergency_ice_block
+        from wowclient.constants import load_live_action_bar_config
+
+        bar_default = load_live_action_bar_config()
+        self.assertFalse(bar_default.ice_block_enabled)
+        self.assertIsNotNone(bar_default.ice_block_key)
+
+        crit_st = dict(
+            combat=True, dead=False, chat_open=False, game_menu=False,
+            ice_barrier=False, mana_shield=False, ice_block=False,
+            health=200, max_health=2000,  # 10% HP < 15%
+            known_spells=[116, 122, 11426, 11958, 45438], error_count=0,
+        )
+        # Default disabled -> never fires
+        ok, reason = should_use_ice_block(crit_st, action_bar=bar_default)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'ineligible')
+
+        bar_on = _dc_rep(bar_default, ice_block_enabled=True)
+        # HP >= 15% -> rejected
+        ok, reason = should_use_ice_block(dict(crit_st, health=400), action_bar=bar_on)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'hp_above_critical_threshold')
+        # Shield available or can disengage -> rejected
+        ok, reason = should_use_ice_block(crit_st, ice_barrier_available=True, action_bar=bar_on)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'shield_available')
+        ok, reason = should_use_ice_block(crit_st, can_immediate_disengage=True, action_bar=bar_on)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'can_disengage')
+
+        # Extreme emergency with all escapes/shields spent -> pops Ice Block AND cancels early after hold window
+        now = [500.0]
+        sent = []
+        cds = {}
+
+        def _adv_sleep(dt):
+            now[0] += dt
+
+        res = try_emergency_ice_block(
+            crit_st,
+            ice_barrier_available=False,
+            mana_shield_available=False,
+            can_immediate_disengage=False,
+            action_bar=bar_on,
+            cooldowns=cds,
+            read=lambda: dict(crit_st),
+            send=lambda key, down: sent.append((key, down)),
+            clock=lambda: now[0],
+            sleep=_adv_sleep,
+        )
+        self.assertTrue(res['submitted'])
+        self.assertTrue(res['succeeded'])
+        self.assertTrue(res['canceled_early'])
+        # Cast press (down+up) + early cancel re-tap (down+up) = 4 key events
+        self.assertEqual(len(sent), 4)
+        self.assertGreaterEqual(cds['ice_block_ready_at'], 800.0)
+
+    def test_cold_snap_emergency_policy_never_wastes_cooldown_and_resets_frost_cds(self):
+        from types import SimpleNamespace
+        from wowclient.combat_shields import should_use_cold_snap, try_emergency_cold_snap
+        from wowclient.constants import load_live_action_bar_config
+
+        bar = load_live_action_bar_config()
+        self.assertTrue(bar.cold_snap_enabled)
+        self.assertIsNotNone(bar.cold_snap_key)
+
+        base_st = dict(
+            combat=True, dead=False, target_dead=False, casting=False,
+            chat_open=False, game_menu=False, ice_barrier=False,
+            health=1800, max_health=2000, known_spells=[11426, 11958, 122],
+        )
+        # Healthy single-mob combat: never waste 6.4-8m CD even if both CDs are spent
+        ok, reason = should_use_cold_snap(base_st, ice_barrier_on_cd=True, frost_nova_on_cd=True, is_multi_add=False, action_bar=bar)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'healthy_combat')
+
+        # Only one CD spent in multi-ADD: still wait until both Ice Barrier & Nova are on CD
+        ok, reason = should_use_cold_snap(base_st, ice_barrier_on_cd=True, frost_nova_on_cd=False, is_multi_add=True, action_bar=bar)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'cds_not_both_spent')
+
+        # Ice Barrier still active: never waste
+        ok, reason = should_use_cold_snap(dict(base_st, ice_barrier=True), ice_barrier_on_cd=True, frost_nova_on_cd=True, is_multi_add=True, action_bar=bar)
+        self.assertFalse(ok)
+        self.assertEqual(reason, 'barrier_active')
+
+        # Both CDs spent + multi-ADD -> approved!
+        ok, reason = should_use_cold_snap(base_st, ice_barrier_on_cd=True, frost_nova_on_cd=True, is_multi_add=True, action_bar=bar)
+        self.assertTrue(ok)
+        self.assertEqual(reason, 'emergency_multi_add_reset_frost_cds')
+
+        # Both CDs spent + low HP (<55%) -> approved and resets Frost CD trackers!
+        low_st = dict(base_st, health=900, max_health=2000, error_count=0)
+        t_ib = SimpleNamespace(ready_at=999.0)
+        t_fn = SimpleNamespace(ready_at=999.0)
+        cds = {'ice_barrier': t_ib, 'frost_nova': t_fn}
+        sent = []
+        res = try_emergency_cold_snap(
+            low_st,
+            ice_barrier_on_cd=True,
+            frost_nova_on_cd=True,
+            is_multi_add=False,
+            action_bar=bar,
+            cooldowns=cds,
+            read=lambda: dict(low_st),
+            send=lambda key, down: sent.append((key, down)),
+            clock=lambda: 100.0,
+            sleep=lambda _s: None,
+        )
+        self.assertTrue(res['submitted'])
+        self.assertTrue(res['succeeded'])
+        self.assertEqual(t_ib.ready_at, 0.0)
+        self.assertEqual(t_fn.ready_at, 0.0)
+        self.assertAlmostEqual(cds['cold_snap_ready_at'], 484.0)
+        self.assertTrue(len(sent) >= 2)
 
 
 class TestHR039ZoneRotationOverridesAndSchemeB(unittest.TestCase):
@@ -314,7 +577,7 @@ class TestHR039ZoneRotationOverridesAndSchemeB(unittest.TestCase):
         self.assertEqual(res_wet['effective_wand_cfg'].target_hp_pct_max, 15.0)
         # Unspecified wand_finisher subfields preserved from Layer 1/2 (deep merge!)
         self.assertEqual(res_wet['effective_wand_cfg'].wand_key, 'Shift+1')
-        self.assertEqual(res_wet['effective_wand_cfg'].finish_extension_shots, 2)
+        self.assertEqual(res_wet['effective_wand_cfg'].finish_extension_shots, 0)
 
         # WPL assertions
         self.assertTrue(res_wpl['effective_flags']['cone_of_cold_single_target_enabled'])
@@ -323,7 +586,7 @@ class TestHR039ZoneRotationOverridesAndSchemeB(unittest.TestCase):
         self.assertEqual(res_wpl['effective_counterspell_cfg'].max_close_range_yd, 34.0)
         self.assertEqual(res_wpl['effective_counterspell_cfg'].cooldown_s, 24.0)
         self.assertEqual(res_wpl['effective_wand_cfg'].finish_extension_shots, 3)
-        self.assertEqual(res_wpl['effective_wand_cfg'].max_shots, 2)
+        self.assertEqual(res_wpl['effective_wand_cfg'].max_shots, 3)
         self.assertIn('layer3_zone_profile:wpl-sorrowhill-custom', res_wpl['applied_layers'])
 
         # Tanaris assertions

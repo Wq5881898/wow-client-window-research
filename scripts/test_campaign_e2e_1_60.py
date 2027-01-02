@@ -376,7 +376,7 @@ class TestCampaignE2ELv1To60Replay(unittest.TestCase):
         guid = '0x000000000000E2E1'
         idx = load_campaign_stages(force_reload=True)
         expected_stage_ids = [s.stage_id for s in idx.stages]
-        self.assertEqual(len(expected_stage_ids), 21)
+        self.assertEqual(len(expected_stage_ids), 22)
 
         with tempfile.TemporaryDirectory() as td:
             ledger_dir = Path(td) / 'ledger'

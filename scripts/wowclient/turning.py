@@ -170,9 +170,9 @@ class MouseRmbTurnBackend(TurnBackend):
         *,
         calibration: TurnCalibration | None = None,
         probe_dx_px: int = 80,
-        chunk_px: int = 45,
-        chunk_sleep_s: float = 0.006,
-        frame_wait_s: float = 0.025,
+        chunk_px: int = 30,
+        chunk_sleep_s: float = 0.015,
+        frame_wait_s: float = 0.04,
         max_drag_steps: int = 3,
         coarse_damping: float = 0.90,
     ):
@@ -282,10 +282,13 @@ class MouseRmbTurnBackend(TurnBackend):
                 err = angle_error(goal, cur['facing'])
                 if abs(err) <= tolerance:
                     return cur, pulses
-                damping = self.coarse_damping if step_idx == 0 and abs(err) > 0.45 else 1.0
-                dx = self.calibration.estimate_dx(err, damping=damping)
+                # Clamp any single drag step strictly to <= 180 deg (`math.pi`) so a
+                # transient calibration spike can NEVER whip the camera 360 deg around.
+                clamped_err = max(-math.pi, min(math.pi, err))
+                damping = self.coarse_damping if step_idx == 0 and abs(clamped_err) > 0.45 else 1.0
+                dx = self.calibration.estimate_dx(clamped_err, damping=damping)
                 if dx == 0:
-                    dx = int(math.copysign(1, self.calibration.sign * err))
+                    dx = int(math.copysign(1, self.calibration.sign * clamped_err))
                 before_f = cur['facing']
                 before_seq = cur.get('sequence', -1)
                 self._send_chunked_dx(dx, sleep=sleep)
@@ -293,7 +296,9 @@ class MouseRmbTurnBackend(TurnBackend):
                     sleep(self.frame_wait_s)
                 cur = self._read_advancing(before_seq, read, clock=clock, sleep=sleep)
                 df = angle_error(cur['facing'], before_f)
-                self.calibration.update(dx, df)
+                # Guard against +/-pi wraparound poisoning `px_per_rad` on large 180-deg turns.
+                if abs(clamped_err) <= 2.4 and abs(df) <= 2.8:
+                    self.calibration.update(dx, df)
                 pulses.append(dict(
                     backend='mouse_rmb',
                     kind='drag',

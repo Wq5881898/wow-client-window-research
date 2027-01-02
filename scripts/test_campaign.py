@@ -446,7 +446,9 @@ class TestCampaignOrchestrator(unittest.TestCase):
             42: ('tanaris', 'tanaris-40-43-loop2'),
             44: ('tanaris', 'tanaris-43-46'),
             47: ('tanaris', 'tanaris-47-49'),
-            50: ('western-plaguelands', 'wpl-sorrowhill2'),
+            50: ('tanaris', 'tanaris-47-49'),
+            51: ('western-plaguelands', 'wpl-sorrowhill3'),
+            53: ('western-plaguelands', 'wpl-sorrowhill3'),
             54: ('western-plaguelands', 'wpl-54-56-new2'),
             56: ('winterspring', 'winterspring-fs-1'),
             58: ('winterspring', 'winterspring-fs-1'),
@@ -557,14 +559,22 @@ class TestCampaignOrchestrator(unittest.TestCase):
         self.assertEqual(out_lv42['field_profile'], 'tanaris-40-43-loop2')
         self.assertEqual(out_lv42['stage_id'], 'tanaris_40_43')
 
-        out_lv50 = _run_cli(50, last_trained_level=50, zone='western-plaguelands')
+        out_lv50 = _run_cli(50, last_trained_level=50, zone='tanaris')
         self.assertEqual(out_lv50['action'], 'town_service')
-        self.assertEqual(out_lv50['stage_id'], 'wpl_50_53')
+        self.assertEqual(out_lv50['stage_id'], 'tanaris_50_51')
 
         out_lv51 = _run_cli(51, last_trained_level=50, zone='western-plaguelands')
         self.assertEqual(out_lv51['action'], 'grind')
-        self.assertEqual(out_lv51['field_profile'], 'wpl-sorrowhill2')
-        self.assertEqual(out_lv51['stage_id'], 'wpl_50_53')
+        self.assertEqual(out_lv51['field_profile'], 'wpl-sorrowhill3')
+        self.assertEqual(out_lv51['stage_id'], 'wpl_51_53')
+
+        st50 = resolve_stage_for_level(50)
+        self.assertEqual(st50.stage_id, 'tanaris_50_51')
+        self.assertEqual(st50.hearth_hub, 'theramore')
+        st51 = resolve_stage_for_level(51)
+        self.assertEqual(st51.stage_id, 'wpl_51_53')
+        self.assertEqual(st51.field_profile, 'wpl-sorrowhill3')
+        self.assertEqual(st51.hearth_hub, 'menethil')
 
         out_lv60_grind = _run_cli(60, target_level=61, last_trained_level=60, zone='winterspring')
         self.assertEqual(out_lv60_grind['action'], 'grind')

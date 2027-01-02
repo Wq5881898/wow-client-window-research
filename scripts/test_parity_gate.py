@@ -2278,6 +2278,39 @@ class TestFourIronLawsAntiRegression(unittest.TestCase):
         live_p3 = validate_live_character_parity(st_lv40, profile_name='duskwood-28-29', action_bar=bar3)
         self.assertEqual(live_p3['checks']['action_bar_known_spells']['status'], 'ok')
 
+        # Case C: Lv39+ knows Cold Snap (11958) while action_bar.cold_snap_key is None -> explicit parity warning!
+        from dataclasses import replace as _dc_rep
+        st_cs = dict(st_lv40, known_spells=st_lv40['known_spells'] + [11958])
+        bar_no_cs = _dc_rep(bar3, cold_snap_key=None)
+        live_cs_warn = validate_live_character_parity(st_cs, profile_name='duskwood-28-29', action_bar=bar_no_cs)
+        self.assertEqual(live_cs_warn['checks']['action_bar_known_spells']['status'], 'warning')
+        self.assertTrue(any('Cold Snap(11958)' in x for x in live_cs_warn['checks']['action_bar_known_spells']['disabled_learned']))
+        bar_cs_ok, act_cs = reconcile_action_bar_with_live_known_spells(bar_no_cs, st_cs, profile=prof)
+        self.assertIn('cold_snap_key', act_cs)
+        self.assertIsNotNone(bar_cs_ok.cold_snap_key)
+        live_cs_ok = validate_live_character_parity(st_cs, profile_name='duskwood-28-29', action_bar=bar_cs_ok)
+        self.assertEqual(live_cs_ok['checks']['action_bar_known_spells']['status'], 'ok')
+
+        # Case D: Water Elemental (31687) & Ice Block (45438) gated strictly by known_spells
+        st_we_ib = dict(st_cs, level=54, known_spells=st_cs['known_spells'] + [31687, 45438])
+        bar_no_we_ib = _dc_rep(bar_cs_ok, water_elemental_key=None, ice_block_key=None)
+        live_we_ib_warn = validate_live_character_parity(st_we_ib, profile_name='duskwood-28-29', action_bar=bar_no_we_ib)
+        self.assertEqual(live_we_ib_warn['checks']['action_bar_known_spells']['status'], 'warning')
+        dis_list = live_we_ib_warn['checks']['action_bar_known_spells']['disabled_learned']
+        self.assertTrue(any('Summon Water Elemental(31687)' in x for x in dis_list))
+        self.assertTrue(any('Ice Block(45438)' in x for x in dis_list))
+        # When 31687 and 45438 are NOT in known_spells, missing keys produce NO warning
+        live_unlearned_ok = validate_live_character_parity(st_cs, profile_name='duskwood-28-29', action_bar=bar_no_we_ib)
+        self.assertEqual(live_unlearned_ok['checks']['action_bar_known_spells']['status'], 'ok')
+        # Reconciling restores both Shift+3 and Shift+4 from baseline action_bar_profile.json
+        bar_we_ib_ok, act_we_ib = reconcile_action_bar_with_live_known_spells(bar_no_we_ib, st_we_ib, profile=prof)
+        self.assertIn('water_elemental_key', act_we_ib)
+        self.assertIn('ice_block_key', act_we_ib)
+        self.assertIsNotNone(bar_we_ib_ok.water_elemental_key)
+        self.assertIsNotNone(bar_we_ib_ok.ice_block_key)
+        live_we_ib_ok = validate_live_character_parity(st_we_ib, profile_name='duskwood-28-29', action_bar=bar_we_ib_ok)
+        self.assertEqual(live_we_ib_ok['checks']['action_bar_known_spells']['status'], 'ok')
+
     def test_iron_law4_nav3d_loads_versioned_bypass_seed_when_cache_enabled_and_isolates_when_none(self):
         import tempfile
         from pathlib import Path

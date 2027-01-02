@@ -49,6 +49,7 @@ from .char_progress import (
 )
 from .constants import (
     ActionBarConfig,
+    HASH_ZONE_ELWYNN_FOREST,
     VK_B,
     VK_ESCAPE,
     VK_RETURN,
@@ -77,6 +78,7 @@ from .recovery import (
     release_spirit_servo,
     walk_route_guarded,
 )
+from .route_library import compute_route_timeout_s
 from .run_context import RunContext
 from .town_executors import build_town_handlers, resolve_zone_escape_context
 from .town_registry import find_town_hub_for_zone, get_town_hub
@@ -498,7 +500,21 @@ def build_live_entry_handlers(
             'flee_only': True,
         }
         if zh is not None:
-            kwargs['expected_zone_hash'] = int(zh)
+            zh_int = int(zh)
+            kwargs['expected_zone_hash'] = zh_int
+            kwargs['ghost_xy_ratio'] = zone_xy_ratio(zh_int)
+            if zh_int != HASH_ZONE_ELWYNN_FOREST:
+                # Never fall back to hardcoded Eastvale (Elwynn) graveyard waypoints outside Elwynn.
+                kwargs['waypoints'] = ()
+                kwargs['exit_waypoints'] = ()
+                kwargs['direct_corpse_approach'] = True
+        try:
+            from .nav3d import Detour3DNavigator
+            _nav = Detour3DNavigator()
+            if _nav.available():
+                kwargs['nav3d'] = _nav
+        except Exception:
+            pass
         if ctx is not None:
             bmh = getattr(ctx, 'baseline_max_health', None)
             if bmh is not None:
@@ -1271,6 +1287,22 @@ def _load_overland_waypoints_norm(
     return tuple(norm_pts)
 
 
+def _compute_overland_timeout_s(
+    world_pts: Sequence[Sequence[float]],
+    *,
+    run_speed_yd_s: float = 7.0,
+    multiplier: float = 2.0,
+    margin_s: float = 60.0,
+) -> float:
+    """Compute overland leg timeout as `multiplier` * actual route run duration (+ margin)."""
+    return compute_route_timeout_s(
+        world_pts,
+        run_speed_yd_s=run_speed_yd_s,
+        multiplier=multiplier,
+        margin_s=margin_s,
+    )
+
+
 def build_live_transit_handlers(
     rt: Any,
     *,
@@ -1503,6 +1535,7 @@ def build_live_transit_handlers(
                 rt,
                 tuple(norm_pts),
                 action_bar=bar,
+                timeout=_compute_overland_timeout_s(world_pts),
                 exit_heading_fn=heading_fn,
                 in_bounds=bounds_fn,
                 allow_water_transit=allow_water,
@@ -1622,6 +1655,8 @@ def build_live_transit_handlers(
                 rt,
                 chunk_norm,
                 action_bar=bar,
+                timeout=_compute_overland_timeout_s(chunk_world),
+                detour_strafe=(leg.route_ref not in ('menethil_to_chillwind_v1.json', 'menethil_to_chillwind_8820_ref_v1.json')),
                 exit_heading_fn=heading_fn,
                 in_bounds=bounds_fn,
                 stop_if=(_stop_on_zone_change if has_more_after_chunk else None),
@@ -1963,11 +1998,21 @@ def build_live_grind_fn(
         deaths_before = int(getattr(rt, 'deaths', 0) or 0)
         bmh = getattr(ctx, 'baseline_max_health', None)
 
+        stage_stop_level = int(target_level)
+        cur_lv = before_snap.get('level') if isinstance(before_snap, Mapping) else None
+        if cur_lv is not None:
+            try:
+                cur_stage = resolve_stage_for_level(int(cur_lv))
+                if cur_stage is not None:
+                    stage_stop_level = min(stage_stop_level, int(cur_stage.level_max) + 1)
+            except Exception:
+                pass
+
         fs_report = field_session_fn(
             rt,
             profile,
             budget_s=leg_budget,
-            stop_at_level=int(target_level),
+            stop_at_level=stage_stop_level,
             after='none',  # Keep single ClientRuntime in-world for multi-step campaign loop
             expected_max_health=(int(bmh) if bmh is not None else None),
         )

@@ -752,6 +752,8 @@
     "wpl-sorrowhill3": {
       "route": "wpl_sorrowhill3_v1.json",
       "zone": "western-plaguelands",
+      "hearth_hub": "menethil",
+      "training_hub": "ironforge",
       "escape_world_xy": [
         952.975,
         -1838.493
@@ -1278,9 +1280,11 @@
       ]
     },
     "tanaris-47-49": {
-      "route": "tanaris_46_50_loop_v1.json",
-      "withheld_route": "tanaris_46_50_user_new_v1.json",
+      "route": "tanaris_46_50_user_new_v1.json",
+      "withheld_route": "tanaris_46_50_loop_v1.json",
+      "skip_vmap_exclusions": true,
       "zone": "tanaris",
+      "hearth_hub": "theramore",
       "target_levels": [
         44,
         51

@@ -188,6 +188,24 @@ def loot_mailbox_attachments_builtin(
             "mode": "builtin_addon",
         }
 
+    def _rewind_to_page_1(cur_status: dict[str, Any]) -> dict[str, Any]:
+        """Rewind WoW MailFrame back to page 1 using `InboxPrevPageButton` (`prev_xy`)."""
+        st_cur = cur_status
+        for _ in range(10):
+            pg = int(st_cur.get("page_num", 1) or 1)
+            prev_xy = _xy(st_cur.get("prev_xy"))
+            if pg <= 1 or not _is_valid_xy(prev_xy):
+                break
+            if not _click_succeeded(click_raw_fn(prev_xy, "InboxPrevPageButton")):
+                break
+            _sleep(sleep_fn, page_settle_s)
+            refreshed = mailbox_probe.read_status()
+            if refreshed is None or not refreshed.get("mail_open"):
+                break
+            st_cur = refreshed
+        return st_cur
+
+    status = _rewind_to_page_1(status)
     last_status: dict[str, Any] = status
     passes: list[dict[str, Any]] = []
     attachments_looted = 0
@@ -399,6 +417,14 @@ def _is_unsafe_ui(status: dict[str, Any] | None) -> bool:
     )
 
 
+def _read_equip_status(equip_probe: BuiltinEquipProbe, *, timeout_s: float = 4.5) -> dict[str, Any] | None:
+    """Read `KIND_EQUIP_STATUS` allowing enough time for full bags+char probe cycles (~25 packets * 0.12s)."""
+    try:
+        return equip_probe.read_status(timeout_s=timeout_s)
+    except TypeError:
+        return equip_probe.read_status()
+
+
 def _handle_popup_and_cursor(
     equip_probe: BuiltinEquipProbe,
     *,
@@ -409,22 +435,37 @@ def _handle_popup_and_cursor(
     sleep_fn: Callable[[float], Any] | None,
     settle_s: float,
 ) -> dict[str, Any] | None:
-    """Confirm optional BoE popup (bounded 2-attempt retry) and return stuck cursor item back to bag slot."""
-    post = equip_probe.read_status()
+    """Confirm optional BoE popup (reusing verified `StaticPopup1Button1` clicker even if probe times out) and return stuck cursor item back to bag slot."""
+    post = _read_equip_status(equip_probe, timeout_s=4.5)
     if post is None:
-        return None
+        if confirm_popup_fn is not None:
+            confirm_popup_fn((0, 0))
+            _sleep(sleep_fn, max(0.35, float(settle_s)))
+            post = _read_equip_status(equip_probe, timeout_s=4.5)
+        if post is None:
+            return None
+    # WoW 3.3.5a may take 0.35-0.8s after right-click before `StaticPopup1` ("Binds when equipped")
+    # renders on screen. Poll briefly so BoE gear (`Dreamweave Circlet`, etc.) is never skipped!
+    if not post.get("popup_shown") and int(post.get("cursor_type", 0) or 0) != CURSOR_TYPE_ITEM:
+        for _poll_wait in (0.35, 0.45):
+            _sleep(sleep_fn, _poll_wait)
+            _poll_st = _read_equip_status(equip_probe, timeout_s=4.5)
+            if _poll_st is not None:
+                post = _poll_st
+            if post.get("popup_shown"):
+                break
     for _popup_try in range(2):
         if not post.get("popup_shown"):
             break
         popup_xy = _xy(post.get("popup_xy"))
-        if not _is_valid_xy(popup_xy):
-            break
         if confirm_popup_fn is not None:
-            confirm_popup_fn(popup_xy)
-        else:
+            confirm_popup_fn(popup_xy if _is_valid_xy(popup_xy) else (0, 0))
+        elif _is_valid_xy(popup_xy):
             click_raw_fn(popup_xy, "StaticPopup1Button1")
-        _sleep(sleep_fn, settle_s)
-        refreshed = equip_probe.read_status()
+        else:
+            break
+        _sleep(sleep_fn, max(0.35, float(settle_s)))
+        refreshed = _read_equip_status(equip_probe, timeout_s=4.5)
         if refreshed is not None:
             post = refreshed
         else:
@@ -432,7 +473,7 @@ def _handle_popup_and_cursor(
     if int(post.get("cursor_type", 0) or 0) == CURSOR_TYPE_ITEM and _is_valid_xy(bag_raw_xy):
         click_raw_fn(bag_raw_xy, bag_widget_label)
         _sleep(sleep_fn, settle_s)
-        refreshed = equip_probe.read_status()
+        refreshed = _read_equip_status(equip_probe, timeout_s=4.5)
         if refreshed is not None:
             post = refreshed
     return post
@@ -551,12 +592,12 @@ def batch_equip_items_builtin(
             escaped_once = True
             escape_fn()
             _sleep(sleep_fn, settle_s)
-            cur_status = equip_probe.read_status()
+            cur_status = _read_equip_status(equip_probe, timeout_s=4.5)
             if not _is_unsafe_ui(cur_status):
                 return True, cur_status
         return False, cur_status
 
-    status = equip_probe.read_status()
+    status = _read_equip_status(equip_probe, timeout_s=4.5)
     safe, status = _ensure_safe_ui(status)
     if not safe:
         return _abort("unsafe_ui_open")
@@ -566,7 +607,7 @@ def batch_equip_items_builtin(
         toggle_char_fn()
         opened_char = True
         _sleep(sleep_fn, settle_s)
-        status = equip_probe.read_status()
+        status = _read_equip_status(equip_probe, timeout_s=4.5)
         safe, status = _ensure_safe_ui(status)
         if not safe:
             return _abort("unsafe_ui_open")
@@ -575,7 +616,7 @@ def batch_equip_items_builtin(
             toggle_char_fn()
             opened_char = True
             _sleep(sleep_fn, settle_s)
-            status = equip_probe.read_status()
+            status = _read_equip_status(equip_probe, timeout_s=4.5)
             if _is_unsafe_ui(status):
                 return _abort("unsafe_ui_open")
             if status is None or not status.get("char_shown"):
@@ -670,7 +711,7 @@ def batch_equip_items_builtin(
                         opened_all_bags_fallback_bag = bag_idx
                         opened_this_bag = False
                         _sleep(sleep_fn, settle_s)
-                        refreshed_st = equip_probe.read_status()
+                        refreshed_st = _read_equip_status(equip_probe, timeout_s=4.5)
                         if refreshed_st is not None:
                             status = refreshed_st
                             open_bags_mask = int(refreshed_st.get("open_bags_mask", 0) or 0)
@@ -761,7 +802,7 @@ def batch_equip_items_builtin(
                             failed_during_equip.append((item_id, target_slot))
                             continue
                         _sleep(sleep_fn, settle_s)
-                        pickup_status = equip_probe.read_status()
+                        pickup_status = _read_equip_status(equip_probe, timeout_s=4.5)
                         if pickup_status is not None:
                             status = pickup_status
                             open_bags_mask = int(pickup_status.get("open_bags_mask", open_bags_mask) or 0)
@@ -875,7 +916,7 @@ def batch_equip_items_builtin(
     }
 
 
-DUAL_SLOT_PARTNERS: dict[int, int] = {11: 12, 12: 11, 13: 14, 14: 13}
+DUAL_SLOT_PARTNERS: dict[int, int] = {11: 12, 12: 11, 13: 14, 14: 13, 16: 17, 17: 16}
 
 
 def build_milestone_mail_subject_filters(
@@ -976,12 +1017,12 @@ def _open_char_frame_for_snapshot(
     settle_s: float,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Ensure `CharacterFrame` is open so `WowProbeTown.lua` emits kinds 12/13/14."""
-    status = equip_probe.read_status()
+    status = _read_equip_status(equip_probe, timeout_s=4.5)
     if status is not None and status.get("char_shown"):
         return False, status
     toggle_char_fn()
     _sleep(sleep_fn, settle_s)
-    status = equip_probe.read_status()
+    status = _read_equip_status(equip_probe, timeout_s=4.5)
     return True, status
 
 
@@ -1104,12 +1145,12 @@ def equip_newly_looted_items_builtin(
     aborted_reason: str | None = None
 
     try:
-        status = equip_probe.read_status()
+        status = _read_equip_status(equip_probe, timeout_s=4.5)
         if _is_unsafe_ui(status):
             if close_ui_first and escape_fn is not None:
                 escape_fn()
                 _sleep(sleep_fn, settle_s)
-                status = equip_probe.read_status()
+                status = _read_equip_status(equip_probe, timeout_s=4.5)
             if _is_unsafe_ui(status):
                 aborted_reason = "unsafe_ui_open"
 
@@ -1117,8 +1158,16 @@ def equip_newly_looted_items_builtin(
             if status is None or not status.get("char_shown"):
                 toggle_char_fn()
                 opened_char_outer = True
-                _sleep(sleep_fn, settle_s)
-                status = equip_probe.read_status()
+                _sleep(sleep_fn, max(0.55, float(settle_s)))
+                status = _read_equip_status(equip_probe, timeout_s=4.5)
+                if status is None:
+                    _sleep(sleep_fn, 0.55)
+                    status = _read_equip_status(equip_probe, timeout_s=4.5)
+                elif not status.get("char_shown"):
+                    _sleep(sleep_fn, 0.45)
+                    toggle_char_fn()
+                    _sleep(sleep_fn, 0.65)
+                    status = _read_equip_status(equip_probe, timeout_s=4.5)
                 if _is_unsafe_ui(status):
                     aborted_reason = "unsafe_ui_open"
                 elif status is None or not status.get("char_shown"):
@@ -1164,7 +1213,7 @@ def equip_newly_looted_items_builtin(
                 placed_slot = next(
                     (
                         sid
-                        for sid in (11, 13, 12, 14)
+                        for sid in (11, 13, 16, 12, 14, 17)
                         if worn_mid.get(sid) == dup_id
                         and DUAL_SLOT_PARTNERS[sid] not in newly_filled_slots
                         and DUAL_SLOT_PARTNERS[sid] not in reserved_partner_slots
@@ -1192,7 +1241,7 @@ def equip_newly_looted_items_builtin(
             # (e.g. Ring B overwrote Ring A in slot 11 while slot 12 still holds old ring).
             open_dual_partners = [
                 partner
-                for primary, partner in ((11, 12), (13, 14))
+                for primary, partner in ((11, 12), (13, 14), (16, 17))
                 if primary in newly_filled_slots and partner not in newly_filled_slots
             ]
             unverified_auto = [
@@ -1423,8 +1472,21 @@ def mail_equip_milestone_builtin(
                 "mode": "builtin_addon",
             }
 
-    # Step 3: Audit inbox rows via BuiltinMailboxProbe.
+    # Step 3: Audit inbox rows via BuiltinMailboxProbe (rewind to page 1 first!).
     mail_status = mailbox_probe.read_status()
+    if mail_status is not None and mail_status.get("mail_open"):
+        for _ in range(10):
+            _pg = int(mail_status.get("page_num", 1) or 1)
+            _prev_xy = _xy(mail_status.get("prev_xy"))
+            if _pg <= 1 or not _is_valid_xy(_prev_xy):
+                break
+            if not _click_succeeded(click_raw_fn(_prev_xy, "InboxPrevPageButton")):
+                break
+            _sleep(sleep_fn, 0.35)
+            _refreshed = mailbox_probe.read_status()
+            if _refreshed is None or not _refreshed.get("mail_open"):
+                break
+            mail_status = _refreshed
     if mail_status is None or not mail_status.get("mail_open"):
         return {
             "ok": False,
@@ -1746,12 +1808,12 @@ def equip_bags_builtin(
     aborted_reason: str | None = None
 
     try:
-        status = equip_probe.read_status()
+        status = _read_equip_status(equip_probe, timeout_s=4.5)
         if _is_unsafe_ui(status):
             if escape_fn is not None:
                 escape_fn()
                 _sleep(sleep_fn, settle_s)
-                status = equip_probe.read_status()
+                status = _read_equip_status(equip_probe, timeout_s=4.5)
             if _is_unsafe_ui(status):
                 aborted_reason = "unsafe_ui_open"
 
@@ -1759,8 +1821,16 @@ def equip_bags_builtin(
             if status is None or not status.get("char_shown"):
                 toggle_char_fn()
                 opened_char_outer = True
-                _sleep(sleep_fn, settle_s)
-                status = equip_probe.read_status()
+                _sleep(sleep_fn, max(0.55, float(settle_s)))
+                status = _read_equip_status(equip_probe, timeout_s=4.5)
+                if status is None:
+                    _sleep(sleep_fn, 0.55)
+                    status = _read_equip_status(equip_probe, timeout_s=4.5)
+                elif not status.get("char_shown"):
+                    _sleep(sleep_fn, 0.45)
+                    toggle_char_fn()
+                    _sleep(sleep_fn, 0.65)
+                    status = _read_equip_status(equip_probe, timeout_s=4.5)
                 if _is_unsafe_ui(status):
                     aborted_reason = "unsafe_ui_open"
                 elif status is None or not status.get("char_shown"):

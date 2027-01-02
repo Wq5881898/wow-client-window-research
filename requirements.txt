@@ -1,0 +1,7 @@
+# WoW 3.3.5a client-window automation driver runtime dependencies
+# Verified on Windows 10/11 x64 + Python 3.13.2 (compatible with Python 3.11+)
+pillow>=10.0.0
+numpy>=1.26.0
+pywin32>=306
+mss>=9.0.0
+psutil>=5.9.0

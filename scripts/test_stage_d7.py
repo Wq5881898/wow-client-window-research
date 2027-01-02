@@ -48,19 +48,19 @@ class TestStageD7(unittest.TestCase):
         frames_a = [
             _frame(
                 sequence=1, game_ms=1000, combat=True, health=1200, max_health=1565, power=2200,
-                ice_barrier=True, attacker_serial=2, attacker_at=500,
+                ice_barrier=True, attacker_serial=2, attacker_at=500, events=(), ui_errors=0,
                 target_guid=mob1, target_health=2400, target_max_health=2400, target_distance=6552.6,
                 spell_range=1, target_attackable=True, target_class=1, target_level=49, level=49,
             ),
             _frame(
                 sequence=2, game_ms=1100, combat=True, health=1140, max_health=1565, power=2200,
-                ice_barrier=True, attacker_serial=2, attacker_at=500,
+                ice_barrier=True, attacker_serial=2, attacker_at=500, events=(), ui_errors=0,
                 target_guid=mob1, target_health=1800, target_max_health=2400, target_distance=6552.6,
                 spell_range=1, target_attackable=True, target_class=1, target_level=49, level=49,
             ),
             _frame(
                 sequence=3, game_ms=1200, combat=False, health=1140, max_health=1565, power=2000,
-                ice_barrier=True, attacker_serial=2, attacker_at=500,
+                ice_barrier=True, attacker_serial=2, attacker_at=500, events=(), ui_errors=0,
                 target_guid=mob1, target_health=0, target_dead=True, target_distance=6552.6,
                 spell_range=1, target_attackable=True, target_class=1, target_level=49, level=49, xp=5000,
             ),
@@ -95,19 +95,19 @@ class TestStageD7(unittest.TestCase):
         frames_b = [
             _frame(
                 sequence=1, game_ms=1000, combat=True, health=1200, max_health=1565, power=2200,
-                ice_barrier=True, attacker_serial=2, attacker_at=500, fire_blast_in_range=0,
+                ice_barrier=True, attacker_serial=2, attacker_at=500, fire_blast_in_range=0, events=(), ui_errors=0,
                 target_guid=mob1, target_health=2400, target_max_health=2400, target_distance=0.0,
                 spell_range=1, target_attackable=True, target_class=1, target_level=49, level=49,
             ),
             _frame(
                 sequence=2, game_ms=1100, combat=True, health=1150, max_health=1565, power=2200,
-                ice_barrier=True, attacker_serial=2, attacker_at=500, fire_blast_in_range=0,
+                ice_barrier=True, attacker_serial=2, attacker_at=500, fire_blast_in_range=0, events=(), ui_errors=0,
                 target_guid=mob1, target_health=1800, target_max_health=2400, target_distance=0.0,
                 spell_range=1, target_attackable=True, target_class=1, target_level=49, level=49,
             ),
             _frame(
                 sequence=3, game_ms=1200, combat=False, health=1150, max_health=1565, power=2000,
-                ice_barrier=True, attacker_serial=2, attacker_at=500, fire_blast_in_range=0,
+                ice_barrier=True, attacker_serial=2, attacker_at=500, fire_blast_in_range=0, events=(), ui_errors=0,
                 target_guid=mob1, target_health=0, target_dead=True, target_distance=0.0,
                 spell_range=1, target_attackable=True, target_class=1, target_level=49, level=49, xp=5000,
             ),

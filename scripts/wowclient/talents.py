@@ -18,6 +18,7 @@ Strictly adheres to the read-only Lua + external keyboard/mouse input boundary:
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import time
 
 from client_live_state import name_hash
 
@@ -54,7 +55,7 @@ UIPARENT_TALENT_CLOSE_CANDIDATES = (
 # WotLK 3.3.5a PlayerTalentFrameTab1..3 sit at the bottom of PlayerTalentFrame
 # (y~540, x~55/130/205); also include top-tab fallbacks just in case of UI tweaks.
 TALENT_TAB_CANDIDATES = {
-    1: ((55, 540), (60, 532), (60, 548), (70, 540), (60, 162)),
+    1: ((55, 555), (50, 558), (65, 555), (55, 540), (60, 532), (60, 548), (70, 540), (60, 162)),
     2: ((130, 540), (135, 532), (135, 548), (120, 540), (140, 162)),
     # Observed Tab3 focus at raw (140, 271) on the current 843-unit UI;
     # the wider fallback points can land on Tab4 instead.
@@ -70,6 +71,8 @@ UIPARENT_TALENT_LEARN_CANDIDATES = (
 )
 
 UIPARENT_TALENT_SCROLL_DOWN_CANDIDATES = (
+    (332, 502),
+    (332, 498),
     (330, 496),
     (328, 488),
     (332, 504),
@@ -136,6 +139,41 @@ class FrostTalentNode:
         )
 
 
+# Complete 30-talent Arcane Mage tree verified against local WotLK 3.3.5a
+# `Talent.dbc` (TalentTab=81) + `Spell.dbc` on 2027-01-01.
+ARCANE_MAGE_TALENT_CATALOG = (
+    FrostTalentNode(74, 1, 1, 'Arcane Subtlety', '奥术精妙', 0, 0, 2, (11210, 12592)),
+    FrostTalentNode(76, 1, 2, 'Arcane Focus', '奥术集中', 0, 1, 3, (11222, 12839, 12840)),
+    FrostTalentNode(80, 1, 3, 'Arcane Stability', '奥术稳定', 0, 2, 5, (11237, 12463, 12464, 16769, 16770)),
+    FrostTalentNode(85, 1, 4, 'Arcane Fortitude', '奥术坚韧', 1, 0, 3, (28574, 54658, 54659)),
+    FrostTalentNode(1650, 1, 5, 'Magic Absorption', '魔法吸收', 1, 1, 2, (29441, 29444)),
+    FrostTalentNode(75, 1, 6, 'Arcane Concentration', '奥术专注', 1, 2, 5, (11213, 12574, 12575, 12576, 12577)),
+    FrostTalentNode(82, 1, 7, 'Magic Attunement', '魔法协调', 2, 0, 2, (11247, 12606)),
+    FrostTalentNode(81, 1, 8, 'Spell Impact', '法术冲撞', 2, 1, 3, (11242, 12467, 12469)),
+    FrostTalentNode(1845, 1, 9, 'Student of the Mind', '心灵学者', 2, 2, 3, (44397, 44398, 44399)),
+    FrostTalentNode(2211, 1, 10, 'Focus Magic', '魔法专注', 2, 3, 1, (54646,)),
+    FrostTalentNode(83, 1, 11, 'Arcane Shielding', '奥术护盾', 3, 0, 2, (11252, 12605)),
+    FrostTalentNode(88, 1, 12, 'Improved Counterspell', '强化法术反制', 3, 1, 2, (11255, 12598)),
+    FrostTalentNode(1142, 1, 13, 'Arcane Meditation', '奥术冥想', 3, 2, 3, (18462, 18463, 18464)),
+    FrostTalentNode(2222, 1, 14, 'Torment the Weak', '欺凌弱小', 3, 3, 3, (29447, 55339, 55340)),
+    FrostTalentNode(1724, 1, 15, 'Improved Blink', '强化闪现术', 4, 0, 2, (31569, 31570)),
+    FrostTalentNode(86, 1, 16, 'Presence of Mind', '气定神闲', 4, 1, 1, (12043,)),
+    FrostTalentNode(77, 1, 17, 'Arcane Mind', '奥术心智', 4, 3, 5, (11232, 12500, 12501, 12502, 12503)),
+    FrostTalentNode(1726, 1, 18, 'Prismatic Cloak', '棱光斗篷', 5, 0, 3, (31574, 31575, 54354)),
+    FrostTalentNode(421, 1, 19, 'Arcane Instability', '奥术增效', 5, 1, 3, (15058, 15059, 15060), prereq_talent_id=86),
+    FrostTalentNode(1725, 1, 20, 'Arcane Potency', '奥术潜能', 5, 2, 2, (31571, 31572), prereq_talent_id=86),
+    FrostTalentNode(1727, 1, 21, 'Arcane Empowerment', '奥术强化', 6, 0, 3, (31579, 31582, 31583)),
+    FrostTalentNode(87, 1, 22, 'Arcane Power', '奥术强化(大招)', 6, 1, 1, (12042,), prereq_talent_id=421),
+    FrostTalentNode(1844, 1, 23, "Incanter's Absorption", '咒术吸收', 6, 2, 3, (44394, 44395, 44396)),
+    FrostTalentNode(1843, 1, 24, 'Arcane Flows', '奥术洪流', 7, 1, 2, (44378, 44379), prereq_talent_id=87),
+    FrostTalentNode(1728, 1, 25, 'Mind Mastery', '心灵掌握', 7, 2, 5, (31584, 31585, 31586, 31587, 31588)),
+    FrostTalentNode(1729, 1, 26, 'Slow', '减速术', 8, 1, 1, (31589,)),
+    FrostTalentNode(2209, 1, 27, 'Missile Barrage', '飞弹速射', 8, 2, 5, (44404, 54486, 54488, 54489, 54490)),
+    FrostTalentNode(1846, 1, 28, 'Netherwind Presence', '灵风气场', 9, 1, 3, (44400, 44402, 44403)),
+    FrostTalentNode(1826, 1, 29, 'Spell Power', '法术能量', 9, 2, 2, (35578, 35581)),
+    FrostTalentNode(1847, 1, 30, 'Arcane Barrage', '奥术弹幕', 10, 1, 1, (44425,)),
+)
+
 # Complete 28-talent Frost Mage tree verified against local WotLK 3.3.5a
 # `Talent.dbc` (TalentTab=61) + `Spell.dbc` on 2026-12-09.
 FROST_MAGE_TALENT_CATALOG = (
@@ -169,11 +207,12 @@ FROST_MAGE_TALENT_CATALOG = (
     FrostTalentNode(1857, 3, 28, 'Deep Freeze', '深度冻结', 10, 1, 1, (44572,)),
 )
 
-TALENT_BY_NAME = {node.name: node for node in FROST_MAGE_TALENT_CATALOG}
-TALENT_BY_ID = {node.talent_id: node for node in FROST_MAGE_TALENT_CATALOG}
+MAGE_TALENT_CATALOG = ARCANE_MAGE_TALENT_CATALOG + FROST_MAGE_TALENT_CATALOG
+TALENT_BY_NAME = {node.name: node for node in MAGE_TALENT_CATALOG}
+TALENT_BY_ID = {node.talent_id: node for node in MAGE_TALENT_CATALOG}
 TALENT_SPELL_ID_INDEX = {
     spell_id: (node, rank_idx + 1)
-    for node in FROST_MAGE_TALENT_CATALOG
+    for node in MAGE_TALENT_CATALOG
     for rank_idx, spell_id in enumerate(node.rank_spell_ids)
 }
 
@@ -317,28 +356,34 @@ def load_talent_build_profile(build_name=None, profile_path=None):
     return plan
 
 
-# DPS-optimal Frost Mage solo leveling tree (Lv10–Lv80, 0/0/71) loaded from
-# `talent_build_profile.json` (with inline fallback if file is absent):
-#   Lv10-40 (31pt): 0/0/31 -> Improved Frostbolt 5/5 (Lv10-14), Frostbite 3/3 (Lv15-17),
-#     Precision 2/3 (Lv18-19), Icy Veins 1/1 (Lv20, 11th pt), Precision 3/3 (Lv21),
-#     Piercing Ice 3/3 (Lv22-24), Permafrost 3/3 (Lv25-27), Ice Shards 3/3 (Lv28-30),
-#     Arctic Reach 2/2, Frost Channeling 3/3, Shatter 3/3, Cold Snap 1/1, Ice Barrier 1/1
-#   Lv41-42: Cold as Ice 2/2 (Icy Veins CD 180s->144s, highest DPS)
-#   Lv43-44: Shattered Barrier 2/2 (35pt tier unlock + free Frost Nova on shield break)
-#   Lv45-46: Fingers of Frost 2/2 (Shatter proc, highest Lv45 DPS)
-#   Lv47-48: Empowered Frostbolt 2/2
-#   Lv49:    Arctic Winds 1/5
-#   Lv50:    Summon Water Elemental 1/1
-#   Lv51-53: Enduring Winter 3/3
-#   Lv54-56: Brain Freeze 3/3
+# Frost-Arcane sustain solo leveling tree (Lv10–Lv80, 21/0/50, no Water Elemental)
+# loaded from `talent_build_profile.json` (with inline fallback if file is absent):
+#   Lv10-49 (40pt): 0/0/40 deep Frost unchanged -> Improved Frostbolt 5/5 (Lv10-14),
+#     Frostbite 3/3 (Lv15-17), Precision 2/3 (Lv18-19), Icy Veins 1/1 (Lv20, 11th pt),
+#     Precision 3/3 (Lv21), Piercing Ice 3/3 (Lv22-24), Permafrost 3/3 (Lv25-27),
+#     Ice Shards 3/3 (Lv28-30), Arctic Reach 2/2, Frost Channeling 3/3, Shatter 3/3,
+#     Cold Snap 1/1 (Lv39), Ice Barrier 1/1 (Lv40), Cold as Ice 2/2 (Lv41-42),
+#     Shattered Barrier 2/2 (Lv43-44), Fingers of Frost 2/2 (Lv45-46),
+#     Empowered Frostbolt 2/2 (Lv47-48), Arctic Winds 1/5 (Lv49)
+#   Lv50-53: Arctic Winds 5/5 (Tab 3: +5% Frost dmg & -5% melee hit taken)
+#   Lv54: Summon Water Elemental 1/1 (Tab 3: spell 31687, Waterbolt DPS & Enduring Winter prereq)
+#   Lv55-57: Enduring Winter 3/3 (Tab 3: Frostbolt passively triggers Replenishment 1% MP/5s)
+#   Lv58-60: Brain Freeze 3/3 (Tab 3: 15% chill proc -> instant 0-mana Fireball; completes 0/0/51)
+#   Lv61-63: Arcane Focus 3/3 (Tab 1: +3% Arcane hit & -3% Arcane mana cost)
+#   Lv64-65: Arcane Subtlety 2/2 (Tab 1: +30% dispel resist, unlocks Tier 1)
+#   Lv66-70: Arcane Concentration 5/5 (Tab 1: 10% Clearcasting free-cast proc)
+#   Lv71-73: Student of the Mind 3/3 (Tab 1: +10% Spirit)
+#   Lv74-75: Magic Absorption 2/2 (Tab 1: +1 all resist/lvl, unlocks Tier 3)
+#   Lv76-78: Arcane Meditation 3/3 (Tab 1: 50% Spirit regen while casting)
+#   Lv79-80: Torment the Weak 2/3 (Tab 1: +8% Frostbolt dmg vs chilled; completes 20/0/51 = 71 pts)
 if DEFAULT_TALENT_BUILD_PROFILE_PATH.is_file():
     FROST_LEVELING_TALENT_TREE = load_talent_build_profile('mage_frost_dps')
 else:
     FROST_LEVELING_TALENT_TREE = TalentTreePlan(
-        name='frost_leveling_dps_optimal_335a',
+        name='frost_water_elem_arcane_sustain_335a',
         class_name='Mage',
         spec='Frost',
-        description='WotLK 3.3.5a Frost Mage DPS-optimal solo leveling build (0/0/71).',
+        description='WotLK 3.3.5a Deep Frost -> Arcane Sustain solo leveling build (20/0/51).',
         steps=(
             TalentAllocationStep('Improved Frostbolt', 5, 3, 'Lv10-14: -0.5s Frostbolt cast time'),
             TalentAllocationStep('Frostbite', 3, 3, 'Lv15-17: 15% chill freeze'),
@@ -353,22 +398,22 @@ else:
             TalentAllocationStep('Shatter', 3, 3, 'Lv36-38: +50% crit vs frozen'),
             TalentAllocationStep('Cold Snap', 1, 3, 'Lv39: Reset Frost CDs'),
             TalentAllocationStep('Ice Barrier', 1, 3, 'Lv40: Absorb shield + zero pushback'),
-            TalentAllocationStep('Cold as Ice', 2, 3, 'Lv41-42: -20% Icy Veins CD'),
+            TalentAllocationStep('Cold as Ice', 2, 3, 'Lv41-42: -20% Icy Veins & Cold Snap CD'),
             TalentAllocationStep('Shattered Barrier', 2, 3, 'Lv43-44: Free Frost Nova on break'),
             TalentAllocationStep('Fingers of Frost', 2, 3, 'Lv45-46: 15% Shatter proc'),
             TalentAllocationStep('Empowered Frostbolt', 2, 3, 'Lv47-48: +10% SP & +4% crit'),
-            TalentAllocationStep('Arctic Winds', 1, 3, 'Lv49: +1% Frost dmg'),
-            TalentAllocationStep('Summon Water Elemental', 1, 3, 'Lv50: Water Elemental'),
-            TalentAllocationStep('Enduring Winter', 3, 3, 'Lv51-53: Replenishment'),
-            TalentAllocationStep('Brain Freeze', 3, 3, 'Lv54-56: Instant Fireball proc'),
-            TalentAllocationStep('Chilled to the Bone', 5, 3, 'Lv57-61: +5% Frostbolt dmg'),
-            TalentAllocationStep('Deep Freeze', 1, 3, 'Lv62: 5s stun'),
-            TalentAllocationStep('Arctic Winds', 5, 3, 'Lv63-66: max +5% Frost dmg'),
-            TalentAllocationStep('Frozen Core', 3, 3, 'Lv67-69: -6% dmg taken'),
-            TalentAllocationStep('Ice Floes', 3, 3, 'Lv70-72: -20% CD'),
-            TalentAllocationStep("Winter's Chill", 3, 3, 'Lv73-75: +5% spell crit debuff'),
-            TalentAllocationStep('Improved Cone of Cold', 3, 3, 'Lv76-78: +35% CoC dmg'),
-            TalentAllocationStep('Frost Warding', 2, 3, 'Lv79-80: +50% armor/resist'),
+            TalentAllocationStep('Arctic Winds', 1, 3, 'Lv49: +1% Frost dmg (completes 0/0/40)'),
+            TalentAllocationStep('Summon Water Elemental', 1, 3, 'Lv50: Water Elemental pet (31687)'),
+            TalentAllocationStep('Arctic Winds', 5, 3, 'Lv51-54: +5% Frost dmg & -5% melee hit taken'),
+            TalentAllocationStep('Enduring Winter', 3, 3, 'Lv55-57: Passive Replenishment (1% MP/5s)'),
+            TalentAllocationStep('Brain Freeze', 3, 3, 'Lv58-60: 15% instant 0-mana Fireball proc'),
+            TalentAllocationStep('Arcane Focus', 3, 1, 'Lv61-63: +3% Arcane hit & -3% Arcane mana cost'),
+            TalentAllocationStep('Arcane Subtlety', 2, 1, 'Lv64-65: +30% dispel resist (unlocks Tier 1)'),
+            TalentAllocationStep('Arcane Concentration', 5, 1, 'Lv66-70: 10% Clearcasting free-cast proc'),
+            TalentAllocationStep('Student of the Mind', 3, 1, 'Lv71-73: +10% Spirit'),
+            TalentAllocationStep('Magic Absorption', 2, 1, 'Lv74-75: +1 all resist/lvl (unlocks Tier 3)'),
+            TalentAllocationStep('Arcane Meditation', 3, 1, 'Lv76-78: 50% Spirit regen while casting'),
+            TalentAllocationStep('Torment the Weak', 2, 1, 'Lv79-80: +8% Frostbolt dmg vs chilled'),
         ),
     )
 
@@ -506,38 +551,61 @@ def talent_button_candidates(row, col, *, scroll_rows=0):
 
     Every click is still strictly gated by live `mouse_focus_hash == name_hash(button_name)`
     so candidate sweeps can never click an adjacent talent button.
+    Prioritizes the exact target cell and visible row centers along `col` so deep-tier
+    scrolled buttons are located within 1-2s instead of sweeping 20 stale points.
     """
-    vis_row = max(0, int(row) - int(scroll_rows))
+    vis_row = max(0, min(TALENT_VISIBLE_ROWS - 1, int(row) - int(scroll_rows)))
     cx = TALENT_GRID_ORIGIN_X + int(col) * TALENT_GRID_STEP_X
     cy = TALENT_GRID_ORIGIN_Y + vis_row * TALENT_GRID_STEP_Y
-    offsets = (
-        (0, 0),
-        (0, -16),
-        (0, 16),
-        (-16, 0),
-        (16, 0),
-        (0, -32),
-        (0, 32),
-        (-28, -16),
-        (28, -16),
-        (-28, 16),
-        (28, 16),
-    )
-    pts = [(cx + dx, cy + dy) for dx, dy in offsets]
-    # Add vertical column sweep across visible talent viewport (y=215..485) so scrolled
-    # deep-tier buttons (rows 5..10) are always discovered regardless of exact scroll offset.
-    for sy in range(215, 490, 32):
+    pts = []
+    # 1. Predicted cell + tight vertical nudges (handles half-row scroll offsets)
+    for dy in (0, -24, 24, -44, 44):
+        cand = (cx, max(205, min(490, cy + dy)))
+        if cand not in pts:
+            pts.append(cand)
+    # 2. Full vertical column sweep across visible talent viewport (y=216..480)
+    for sy in (216, 279, 342, 405, 468, 248, 311, 374, 437):
         cand = (cx, sy)
         if cand not in pts:
             pts.append(cand)
     return tuple(pts)
 
 
-def _click_first_focused(runtime, candidates, button_name, *, budget=3.0, allow_ghost=False):
-    """Try `candidates` in UIParent space until `button_name` focuses and is clicked."""
+def _talent_runtime_unsafe_reason(runtime, state=None, *, allow_ghost=False):
+    """Return abort reason string if combat/death/stop/UI-block makes talent UI unsafe."""
+    if not getattr(runtime, 'running', True):
+        return 'stopped'
+    st = state if isinstance(state, dict) else getattr(runtime, 'latest', None)
+    if isinstance(st, dict):
+        if st.get('combat') or (st.get('dead') and not allow_ghost):
+            return 'aborted_combat_or_dead'
+        if st.get('chat_open') or st.get('game_menu'):
+            return 'ui_blocked'
+    return None
+
+
+def _click_first_focused(runtime, candidates, button_name, *, budget=3.0, allow_ghost=False, deadline=None):
+    """Try `candidates` in UIParent space until `button_name` focuses and is clicked.
+
+    Immediately aborts the candidate sweep on combat, death, stop, or total deadline so
+    field talent spending can NEVER freeze for 60s while mobs attack the player.
+    """
+    clock_fn = getattr(runtime, 'clock', time.monotonic)
     attempts = []
     for pt in candidates:
-        res = click_named_button(runtime, pt, button_name, budget=budget, allow_ghost=allow_ghost)
+        unsafe = _talent_runtime_unsafe_reason(runtime, allow_ghost=allow_ghost)
+        if unsafe is not None:
+            attempts.append(dict(point=list(pt), button_name=button_name, ok=False, reason=unsafe))
+            return None, attempts
+        eff_budget = float(budget)
+        if deadline is not None:
+            rem = float(deadline) - float(clock_fn())
+            if rem <= 0.05:
+                attempts.append(dict(point=list(pt), button_name=button_name, ok=False, reason='total_budget_exceeded'))
+                return None, attempts
+            eff_budget = min(eff_budget, max(0.25, rem))
+        res = click_named_button(runtime, pt, button_name, budget=eff_budget, allow_ghost=allow_ghost)
+        st_after = res.get('state') if isinstance(res, dict) else None
         attempts.append(dict(
             point=list(pt),
             button_name=button_name,
@@ -549,6 +617,18 @@ def _click_first_focused(runtime, candidates, button_name, *, budget=3.0, allow_
         ))
         if res['ok']:
             return res, attempts
+        # Abort immediately if combat/death/stop interrupted click_named_button!
+        abort_reason = _talent_runtime_unsafe_reason(runtime, st_after, allow_ghost=allow_ghost)
+        if abort_reason is not None or res.get('reason') in ('stopped', 'dead_or_combat', 'inactive'):
+            # Re-verify latest live telemetry on 'inactive' so combat exits in <0.15s.
+            if abort_reason is None:
+                try:
+                    live_st = _read_advancing(runtime)
+                    abort_reason = _talent_runtime_unsafe_reason(runtime, live_st, allow_ghost=allow_ghost)
+                except Exception:
+                    abort_reason = 'inactive'
+            if abort_reason is not None:
+                return None, attempts
     return None, attempts
 
 
@@ -558,7 +638,8 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
                   dry_run=False, close_after=True,
                   confirm_preview=False, audit_chat=True,
                   allow_ghost=False,
-                  click_budget=3.0, click_interval_s=0.45):
+                  click_budget=1.2, click_interval_s=0.45,
+                  total_budget_s=None):
     """Open Talent panel (`N`), switch to target tab, allocate planned points, and close.
 
     Safe external-input flow:
@@ -612,85 +693,140 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
         rec['result'] = 'already_up_to_date'
         return rec
 
+    clock_fn = getattr(runtime, 'clock', time.monotonic)
+    overall_deadline = (float(clock_fn()) + float(total_budget_s)) if total_budget_s is not None else None
+
+    def _call_click(candidates, button_name, *, budget=click_budget):
+        kw = dict(budget=budget, allow_ghost=allow_ghost)
+        if overall_deadline is not None:
+            kw['deadline'] = overall_deadline
+        return _click_first_focused(runtime, candidates, button_name, **kw)
+
+    def _abort_if_unsafe():
+        st_chk = _read_advancing(runtime)
+        reason = _talent_runtime_unsafe_reason(runtime, st_chk, allow_ghost=allow_ghost)
+        if reason is not None:
+            rec['result'] = reason
+            rec['final'] = st_chk
+            return True
+        if overall_deadline is not None and float(clock_fn()) >= overall_deadline:
+            rec['result'] = 'talent_budget_exceeded'
+            rec['final'] = st_chk
+            return True
+        return False
+
     runtime.phase('talents_open_frame')
     runtime.tap_key(VK_N)
     runtime.sleep(0.55)
     runtime.io.capture(runtime.telemetry.capture, 'talents_open.png')
 
     active_tab = None
-    scroll_rows = 0
+    scroll_clicks_done = 0
     for step_idx, alloc in enumerate(planned):
-        st = _read_advancing(runtime)
-        if not getattr(runtime, 'running', True):
-            rec['result'] = 'stopped'
-            rec['final'] = st
-            return rec
-        if (st.get('dead') and not allow_ghost) or st.get('combat'):
-            rec['result'] = 'aborted_combat_or_dead'
-            rec['final'] = st
+        if _abort_if_unsafe():
             return rec
 
         tab = int(alloc['tab'])
         if tab != active_tab:
             runtime.phase(f'talents_select_tab_{tab}')
             tab_btn = f'PlayerTalentFrameTab{tab}'
-            tab_res, tab_attempts = _click_first_focused(
-                runtime,
+            tab_res, tab_attempts = _call_click(
                 TALENT_TAB_CANDIDATES.get(tab, ()),
                 tab_btn,
                 budget=click_budget,
-                allow_ghost=allow_ghost,
             )
             if not tab_res:
+                if _abort_if_unsafe():
+                    return rec
                 # Frame may have already been open before initial VK_N toggled it closed; re-open once.
                 runtime.tap_key(VK_N)
                 runtime.sleep(0.55)
-                tab_res, tab_attempts2 = _click_first_focused(
-                    runtime,
+                if _abort_if_unsafe():
+                    return rec
+                tab_res, tab_attempts2 = _call_click(
                     TALENT_TAB_CANDIDATES.get(tab, ()),
                     tab_btn,
                     budget=click_budget,
-                    allow_ghost=allow_ghost,
                 )
                 tab_attempts = tab_attempts + tab_attempts2
             rec['tab_clicks'].append(dict(tab=tab, button_name=tab_btn, ok=bool(tab_res), attempts=tab_attempts))
             if not tab_res:
+                if _abort_if_unsafe():
+                    return rec
                 rec['result'] = f'tab_{tab}_not_focused'
                 rec['final'] = _read_advancing(runtime)
                 if close_after:
-                    rec['close'], _ = _click_first_focused(
-                        runtime, UIPARENT_TALENT_CLOSE_CANDIDATES, 'PlayerTalentFrameCloseButton', budget=2.5,
-                        allow_ghost=allow_ghost,
+                    rec['close'], _ = _call_click(
+                        UIPARENT_TALENT_CLOSE_CANDIDATES, 'PlayerTalentFrameCloseButton', budget=1.5,
                     )
                 return rec
             active_tab = tab
-            scroll_rows = 0
+            scroll_clicks_done = 0
             runtime.sleep(0.35)
             runtime.io.capture(runtime.telemetry.capture, f'talents_tab{tab}.png')
 
-        need_scroll = max(0, int(alloc['row']) - (TALENT_VISIBLE_ROWS - 1))
-        while scroll_rows < need_scroll:
-            sres, s_att = _click_first_focused(
-                runtime,
+        # In WotLK 3.3.5a, each ScrollDownButton click shifts ~31px (~0.5 of a 63px talent row),
+        # so deep-tier rows (>=5) need ~2 scroll clicks per row past row 4 (e.g. Row 6 -> 4 clicks).
+        need_scroll_clicks = min(10, max(0, (int(alloc['row']) - (TALENT_VISIBLE_ROWS - 1)) * 2))
+        while scroll_clicks_done < need_scroll_clicks:
+            if _abort_if_unsafe():
+                return rec
+            sres, s_att = _call_click(
                 UIPARENT_TALENT_SCROLL_DOWN_CANDIDATES,
                 'PlayerTalentFrameScrollFrameScrollBarScrollDownButton',
-                budget=2.0,
+                budget=min(1.5, click_budget),
             )
             rec['scroll_clicks'].append(dict(direction='down', ok=bool(sres), attempts=s_att))
             if not sres:
                 break
-            scroll_rows += 1
-            runtime.sleep(0.20)
+            scroll_clicks_done += 1
+            runtime.sleep(0.15)
+
+        if _abort_if_unsafe():
+            return rec
 
         runtime.phase(f"talents_click_{alloc['talent_name']}")
-        cands = talent_button_candidates(alloc['row'], alloc['col'], scroll_rows=scroll_rows)
-        click_res, attempts = _click_first_focused(
-            runtime,
+        cands = talent_button_candidates(alloc['row'], alloc['col'], scroll_rows=scroll_clicks_done // 2)
+        click_res, attempts = _call_click(
             cands,
             alloc['button_name'],
             budget=click_budget,
-            allow_ghost=allow_ghost,
         )
+        # Adaptive extra scroll fallback for deep-tier talents (rows >= 5): if initial scroll
+        # fell slightly short of bringing the row into viewport, scroll +2 clicks and re-probe
+        # the target column (up to 2 rounds, strictly guarded by combat abort & total_budget_s).
+        if not click_res and int(alloc['row']) >= TALENT_VISIBLE_ROWS:
+            cx = TALENT_GRID_ORIGIN_X + int(alloc['col']) * TALENT_GRID_STEP_X
+            col_probe_pts = tuple((cx, sy) for sy in (468, 405, 342, 279, 216, 437, 374))
+            for _extra_round in range(2):
+                if _abort_if_unsafe():
+                    return rec
+                scrolled_any = False
+                for _ in range(2):
+                    if _abort_if_unsafe():
+                        return rec
+                    sres, s_att = _call_click(
+                        UIPARENT_TALENT_SCROLL_DOWN_CANDIDATES,
+                        'PlayerTalentFrameScrollFrameScrollBarScrollDownButton',
+                        budget=min(1.2, click_budget),
+                    )
+                    rec['scroll_clicks'].append(dict(direction='down_adaptive', ok=bool(sres), attempts=s_att))
+                    if not sres:
+                        break
+                    scroll_clicks_done += 1
+                    scrolled_any = True
+                    runtime.sleep(0.15)
+                if not scrolled_any or _abort_if_unsafe():
+                    break
+                click_res, extra_attempts = _call_click(
+                    col_probe_pts,
+                    alloc['button_name'],
+                    budget=click_budget,
+                )
+                attempts = attempts + extra_attempts
+                if click_res:
+                    break
+
         entry = dict(
             step_index=step_idx,
             talent_name=alloc['talent_name'],
@@ -704,11 +840,13 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
         )
         rec['applied'].append(entry)
         if not click_res:
+            if _abort_if_unsafe():
+                return rec
             rec['result'] = f"talent_button_not_focused:{alloc['button_name']}"
             rec['final'] = _read_advancing(runtime)
             if close_after:
-                rec['close'], _ = _click_first_focused(
-                    runtime, UIPARENT_TALENT_CLOSE_CANDIDATES, 'PlayerTalentFrameCloseButton', budget=2.5
+                rec['close'], _ = _call_click(
+                    UIPARENT_TALENT_CLOSE_CANDIDATES, 'PlayerTalentFrameCloseButton', budget=1.5
                 )
             return rec
         rec['applied_count'] += 1
@@ -741,7 +879,7 @@ def apply_talents(runtime, *, plan=FROST_LEVELING_TALENT_TREE,
         if not st_audit.get('dead') and not st_audit.get('combat'):
             q = send_chat_command(
                 runtime,
-                '/run print("TALENTS",GetUnspentTalentPoints(),select(3,GetTalentTabInfo(3)))',
+                '/run print("TALENTS",GetUnspentTalentPoints(),select(3,GetTalentTabInfo(1)),select(3,GetTalentTabInfo(3)))',
                 wait_after_s=0.35,
             )
             rec['queries'].append(dict(kind='talents_summary', ok=q['ok']))
@@ -775,9 +913,10 @@ def expected_ranks_for_level(level, *, plan=FROST_LEVELING_TALENT_TREE):
 
 def auto_spend_talents_if_safe(runtime, state=None, *, plan=None, build_name=None,
                                current_ranks=None, current_spell_ids=None,
-                               assumed_spent_level=None, min_hp_pct=75,
+                               assumed_spent_level=None, min_hp_pct=85,
                                reason='level_up', close_after=True,
-                               audit_chat=False, max_points=None):
+                               audit_chat=False, max_points=None,
+                               click_budget=0.85, total_budget_s=14.0):
     """Safely auto-allocate unspent talent points out of combat and record to `runtime.report`.
 
     Guards:
@@ -820,6 +959,8 @@ def auto_spend_talents_if_safe(runtime, state=None, *, plan=None, build_name=Non
         max_points=max_points,
         close_after=close_after,
         audit_chat=audit_chat,
+        click_budget=click_budget,
+        total_budget_s=total_budget_s,
     )
     rec['reason'] = reason
     if hasattr(runtime, 'report') and isinstance(runtime.report, dict):

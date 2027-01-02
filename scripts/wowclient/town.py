@@ -6221,6 +6221,26 @@ MAILBOX_PROFILES = {
         max_interact_yd=MAILBOX_INTERACT_MAX_YD,
         description='Theramore Inn front-door mailbox (acore_world.gameobject guid=7555 entry=142095)',
     ),
+    'ironforge': MailboxSpec(
+        key='ironforge',
+        world_xy=(-4913.89, -978.12),
+        stand_world_xy=(-4913.89, -978.12),
+        zone_hash=HASH_ZONE_IRONFORGE,
+        scan_points=(
+            (995, 430),
+            (995, 400),
+            (995, 460),
+            (980, 420),
+            (1010, 420),
+            (990, 380),
+            (1000, 440),
+            (960, 440),
+            (960, 480),
+            (960, 540),
+        ),
+        max_interact_yd=6.0,
+        description='Ironforge Great Forge / Bank entrance mailbox (live registered 2027-01-02)',
+    ),
 }
 
 
@@ -7390,6 +7410,22 @@ def run_equip_bags_zero_chat(
             budget=min(4.0, max(0.8, deadline - runtime.clock())),
         )
 
+    def _confirm_popup(popup_xy):
+        rem = min(3.0, max(0.8, deadline - runtime.clock()))
+        if popup_xy and (float(popup_xy[0]) > 0.0 or float(popup_xy[1]) > 0.0):
+            res = _click_raw_ui_widget_zero_chat(
+                runtime,
+                popup_xy,
+                'StaticPopup1Button1',
+                button='left',
+                budget=rem,
+            )
+            if res.get('ok'):
+                return res
+        # Reuse verified StaticPopup1Button1 focus-gated clicker (same as innkeeper bind & HR-001 destroy).
+        popup_res, _attempts = _click_static_popup_accept(runtime, budget=rem)
+        return popup_res or dict(ok=False, reason='popup_accept_failed')
+
     def _escape():
         _tap_key_unoccluded(runtime, VK_ESCAPE)
         runtime.sleep(0.25)
@@ -7404,6 +7440,7 @@ def run_equip_bags_zero_chat(
         item_ids=item_ids,
         auto_all=bool(auto_all),
         dry_run=bool(dry_run),
+        confirm_popup_fn=_confirm_popup,
         escape_fn=_escape,
         sleep_fn=runtime.sleep,
         item_slot_map=item_slot_map,

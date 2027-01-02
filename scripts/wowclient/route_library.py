@@ -30,6 +30,11 @@ from .nav3d import (
     path_length_2d,
 )
 
+from .patrol_graph import (
+    compute_route_timeout_s as _pg_compute_route_timeout_s,
+    order_waypoints_by_edges as _pg_order_waypoints_by_edges,
+)
+
 DEFAULT_ROUTE_LIBRARY_URL = 'http://100.116.145.92:8817'
 ROUTE_LIBRARY_URL_ENV = 'WOW_ROUTE_LIBRARY_URL'
 ROUTE_SCHEMA_V1 = 'patrol-draft/v1'
@@ -1001,6 +1006,75 @@ def library_data_to_waypoints_world(data):
         return pts
     order, _closed = _traverse_edges(edges, len(pts))
     return [pts[idx] for idx in order]
+
+
+def order_atlas_waypoints_by_edges_with_loop(route_dict, *, allow_cycle=True, start_node=None):
+    """Return ``(ordered_xyz, is_closed)`` for a `:8820` atlas-line route strictly by ``edges``.
+
+    Delegates topology traversal to `patrol_graph.order_waypoints_by_edges` so both
+    open transit lines (`is_closed=False`) and closed patrol loops (`is_closed=True`)
+    share one strict, order-independent directed-graph loader.
+    """
+    if not isinstance(route_dict, dict):
+        raise ValueError(f'Atlas route payload must be a dict, got {type(route_dict).__name__}')
+    route = route_dict
+    if 'waypoints' not in route:
+        if isinstance(route.get('route'), dict) and 'waypoints' in route['route']:
+            route = route['route']
+        elif isinstance(route.get('data'), dict) and 'waypoints' in route['data']:
+            route = route['data']
+
+    raw_wps = route.get('waypoints')
+    if not isinstance(raw_wps, (list, tuple)) or not raw_wps:
+        raise ValueError('Atlas route missing non-empty waypoints list')
+    try:
+        pts = _normalize_xyz_list(raw_wps)
+    except RouteValidationError as exc:
+        raise ValueError(str(exc)) from exc
+
+    effective_allow_cycle = bool(allow_cycle or route.get('loop') is True)
+    return _pg_order_waypoints_by_edges(
+        pts,
+        route.get('edges'),
+        allow_cycle=effective_allow_cycle,
+        start_node=start_node,
+    )
+
+
+def order_atlas_waypoints_by_edges(route_dict, *, allow_cycle=False, start_node=None):
+    """Return ordered ``[[x, y, z], ...]`` waypoints for a `:8820` atlas-line route strictly by ``edges``.
+
+    NEVER blindly indexes the ``waypoints`` array order (the `:8820` editor appends
+    mid-segment inserted vertices to the end of ``waypoints`` and links them via
+    ``edges``, e.g. ``10->12->11->13`` and ``25->27->26->28``).
+
+    Supports both open transit routes (`allow_cycle=False`, default) and closed patrol
+    loops (`allow_cycle=True` or payload ``"loop": true``). Raises explicit ``ValueError``
+    if ``edges`` are missing, out-of-range, branching, disconnected, leave orphan waypoints,
+    or contain a forbidden cycle — never silently falls back to raw array order.
+    """
+    ordered, _is_closed = order_atlas_waypoints_by_edges_with_loop(
+        route_dict,
+        allow_cycle=allow_cycle,
+        start_node=start_node,
+    )
+    return ordered
+
+
+def compute_route_timeout_s(
+    world_pts,
+    run_speed_yd_s=7.0,
+    multiplier=2.0,
+    margin_s=60.0,
+):
+    """Compute overland route timeout: ``max(120.0, (total_yd / run_speed_yd_s) * multiplier + margin_s)``."""
+    return _pg_compute_route_timeout_s(
+        world_pts,
+        run_speed_yd_s=run_speed_yd_s,
+        multiplier=multiplier,
+        margin_s=margin_s,
+        min_timeout_s=120.0,
+    )
 
 
 def _dist_3d(a, b):

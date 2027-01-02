@@ -300,7 +300,12 @@ V22_LAYOUT = V21_LAYOUT[:-2] + [
     ('slot_probe_slot', 1),
     ('slot_probe_id', 3),
 ] + V21_LAYOUT[-2:]
-CURRENT_LAYOUT = V22_LAYOUT
+# Protocol v23: +2 bytes before checksum for exact read-only real-time max power
+# (`UnitPowerMax("player")`), eliminating cold-start `observed_max_power` ceiling traps.
+V23_LAYOUT = V22_LAYOUT[:-2] + [
+    ('max_power', 2),
+] + V22_LAYOUT[-2:]
+CURRENT_LAYOUT = V23_LAYOUT
 
 EXPRESSION_NAMES = {
     'UnitExists("mouseover") and 1 or 0': 'mouseover_exists',
@@ -320,6 +325,7 @@ EXPRESSION_NAMES = {
     'UnitHealth("player")': 'health',
     'UnitHealthMax("player")': 'max_health',
     'UnitPower("player")': 'power',
+    'UnitPowerMax("player")': 'max_power',
     'UnitAffectingCombat("player") and 1 or 0': 'combat',
     'UnitIsDeadOrGhost("player") and 1 or 0': 'dead',
     'UnitHealth("target")': 'target_health',

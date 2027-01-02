@@ -117,7 +117,8 @@ class TestCampaignLiveDryRun(unittest.TestCase):
             (25, 'duskwood_24_26', 'duskwood', 'duskwood-28-30', 'verified'),
             (35, 'stv_34_35', 'stranglethorn', 'stv-nesingwary-34-36', 'verified'),
             (44, 'tanaris_43_46', 'tanaris', 'tanaris-43-46', 'verified'),
-            (52, 'wpl_50_53', 'western-plaguelands', 'wpl-sorrowhill2', 'verified'),
+            (50, 'tanaris_50_51', 'tanaris', 'tanaris-47-49', 'verified'),
+            (52, 'wpl_51_53', 'western-plaguelands', 'wpl-sorrowhill3', 'verified'),
             (58, 'winterspring_56_58', 'winterspring', 'winterspring-fs-1', 'verified'),
         ]
         with mock.patch('wowclient.campaign_live.ClientRuntime.live') as live_mock:

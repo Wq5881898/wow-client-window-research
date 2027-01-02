@@ -40,7 +40,7 @@ class TestKeySlotExpectationsAndProfileParity(unittest.TestCase):
         keys = profile['keys']
         loaded = load_action_bar_slot_expectations()
 
-        self.assertEqual(set(KEY_SLOT_EXPECTATIONS.keys()), {2, 5, 6, 9, 10, 62, 67})
+        self.assertEqual(set(KEY_SLOT_EXPECTATIONS.keys()), {2, 5, 6, 9, 10, 50, 51, 52, 62, 67})
         self.assertEqual(set(loaded.keys()), set(KEY_SLOT_EXPECTATIONS.keys()))
 
         for slot, exp in KEY_SLOT_EXPECTATIONS.items():
@@ -119,6 +119,9 @@ class TestAuditObservedActionSlots(unittest.TestCase):
             62: (ACTION_KIND_SPELL, 168),    # F2 still Frost Armor instead of Ice Armor 7302
             2: (ACTION_KIND_SPELL, 1449),    # 2 still Arcane Explosion instead of Mage Armor 6117
             5: (ACTION_KIND_EMPTY, 0),       # 5 empty (Lv38 < Lv40 -> skipped)
+            50: (ACTION_KIND_EMPTY, 0),      # Shift+2 empty (Lv38 < Lv39 -> skipped)
+            51: (ACTION_KIND_EMPTY, 0),      # Shift+3 empty (Water Elemental unlearned -> skipped)
+            52: (ACTION_KIND_EMPTY, 0),      # Shift+4 empty (Ice Block not in known_spells -> skipped)
             9: (ACTION_KIND_ITEM, 3772),     # 9 outdated Conjured Spring Water
             10: (ACTION_KIND_ITEM, 8075),    # 0 up-to-date Conjured Sourdough
         }
@@ -136,6 +139,9 @@ class TestAuditObservedActionSlots(unittest.TestCase):
             ],
         )
         self.assertIn(5, res['skipped_slots'])
+        self.assertIn(50, res['skipped_slots'])
+        self.assertIn(51, res['skipped_slots'])
+        self.assertIn(52, res['skipped_slots'])
         self.assertEqual(res['ok_slots'], (10,))
         self.assertEqual(res['unobserved_slots'], ())
 
@@ -226,6 +232,69 @@ class TestAuditObservedActionSlots(unittest.TestCase):
         )
         self.assertTrue(r_held_old['ok'])
         self.assertEqual(r_held_old['ok_slots'], (67, 6))
+        self.assertTrue(r_held_old['slot_results'][6]['upgrade_pending'])
+        self.assertEqual(r_held_old['slot_results'][6]['highest_expected_id'], 5513)
+
+    def test_cold_snap_slot50_lv39_audit_and_plan(self):
+        # Lv38 without Cold Snap -> skipped
+        st_38 = {'level': 38, 'known_spells': [116, 122, 12472]}
+        r_38 = audit_observed_action_slots(st_38, {50: (ACTION_KIND_EMPTY, 0)})
+        self.assertTrue(r_38['ok'])
+        self.assertIn(50, r_38['skipped_slots'])
+
+        # Lv39+ with Cold Snap (11958) learned, slot 50 empty -> flagged safe_auto_apply
+        st_49 = {'level': 49, 'known_spells': [116, 122, 11426, 11958, 12472]}
+        r_empty = audit_observed_action_slots(st_49, {50: (ACTION_KIND_EMPTY, 0)})
+        self.assertFalse(r_empty['ok'])
+        self.assertEqual([m['code'] for m in r_empty['mismatches']], ['slot50_missing_cold_snap_lv39'])
+        self.assertTrue(r_empty['mismatches'][0]['safe_auto_apply'])
+        self.assertEqual(r_empty['mismatches'][0]['expected_id'], 11958)
+
+        # Wrong spell on slot 50 -> flagged with safe_auto_apply=False
+        r_wrong = audit_observed_action_slots(st_49, {50: (ACTION_KIND_SPELL, 1449)})
+        self.assertFalse(r_wrong['ok'])
+        self.assertFalse(r_wrong['mismatches'][0]['safe_auto_apply'])
+
+        # Correct Cold Snap (11958) on slot 50 -> ok
+        r_ok = audit_observed_action_slots(st_49, {50: (ACTION_KIND_SPELL, 11958)})
+        self.assertTrue(r_ok['ok'])
+        self.assertEqual(r_ok['ok_slots'], (50,))
+
+    def test_water_elemental_slot51_and_ice_block_slot52_audit(self):
+        # Slot 51 (Shift+3): strictly skipped when 31687 not in known_spells (even at Lv50-53)
+        st_50_no_we = {'level': 50, 'known_spells': [116, 122, 11426, 11958, 12472, 45438]}
+        r_51_skip = audit_observed_action_slots(st_50_no_we, {51: (ACTION_KIND_EMPTY, 0)})
+        self.assertTrue(r_51_skip['ok'])
+        self.assertIn(51, r_51_skip['skipped_slots'])
+
+        # Slot 51 when 31687 IS learned at Lv54 and slot empty -> safe_auto_apply mismatch
+        st_54_we = {'level': 54, 'known_spells': [116, 122, 11426, 11958, 12472, 31687, 45438]}
+        r_51_empty = audit_observed_action_slots(st_54_we, {51: (ACTION_KIND_EMPTY, 0)})
+        self.assertFalse(r_51_empty['ok'])
+        self.assertEqual([m['code'] for m in r_51_empty['mismatches']], ['slot51_missing_water_elemental'])
+        self.assertTrue(r_51_empty['mismatches'][0]['safe_auto_apply'])
+        self.assertEqual(r_51_empty['mismatches'][0]['expected_id'], 31687)
+
+        r_51_ok = audit_observed_action_slots(st_54_we, {51: (ACTION_KIND_SPELL, 31687)})
+        self.assertTrue(r_51_ok['ok'])
+        self.assertEqual(r_51_ok['ok_slots'], (51,))
+
+        # Slot 52 (Shift+4): strictly skipped when 45438 not in known_spells
+        st_29 = {'level': 29, 'known_spells': [116, 122, 12472]}
+        r_52_skip = audit_observed_action_slots(st_29, {52: (ACTION_KIND_EMPTY, 0)})
+        self.assertTrue(r_52_skip['ok'])
+        self.assertIn(52, r_52_skip['skipped_slots'])
+
+        # Slot 52 when 45438 IS learned -> safe_auto_apply mismatch when empty, ok when bound
+        r_52_empty = audit_observed_action_slots(st_50_no_we, {52: (ACTION_KIND_EMPTY, 0)})
+        self.assertFalse(r_52_empty['ok'])
+        self.assertEqual([m['code'] for m in r_52_empty['mismatches']], ['slot52_missing_ice_block_lv30'])
+        self.assertTrue(r_52_empty['mismatches'][0]['safe_auto_apply'])
+        self.assertEqual(r_52_empty['mismatches'][0]['expected_id'], 45438)
+
+        r_52_ok = audit_observed_action_slots(st_50_no_we, {52: (ACTION_KIND_SPELL, 45438)})
+        self.assertTrue(r_52_ok['ok'])
+        self.assertEqual(r_52_ok['ok_slots'], (52,))
 
     def test_consumables_missing_wrong_outdated_and_dual_refreshment(self):
         st = {

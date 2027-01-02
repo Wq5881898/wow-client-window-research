@@ -67,6 +67,7 @@ from .constants import (
     VK_A,
     VK_D,
     VK_ESCAPE,
+    VK_S,
     VK_W,
     world_to_zone_norm,
     yards_to_norm_radius,
@@ -91,13 +92,105 @@ from .navigation import (
 from .rotation import (
     BlinkTracker,
     CombatContext,
+    OPPOSITE_THEN_TRIAD,
     SkillCooldownTracker,
+    TARGET_FACING_TRIAD_STEP_DEG,
+    TRIAD_FACING_OFFSETS,
     build_combat_rotation,
     build_escape_pipeline,
+    next_target_facing_step_deg,
 )
 
 OPPOSITE_THEN_SIDES = (180, 90, 270)
 QUARTER_THEN_OPPOSITE = (90, 180, 270)
+AMBUSH_TRIAD_TURN_PLAN = (
+    (math.pi, 'attacker_bound_after_180'),
+    (math.radians(120.0), 'attacker_bound_after_triad'),
+    (math.radians(240.0), 'attacker_bound_after_triad'),
+)
+AMBUSH_PURE_TRIAD_TURN_PLAN = (
+    (math.radians(120.0), 'attacker_bound_after_triad'),
+    (math.radians(240.0), 'attacker_bound_after_triad'),
+    (0.0, 'attacker_bound_after_triad'),
+)
+BACKSTEP_SEPARATION_HOLD_S = 0.90  # ~4.05 yd (~3 steps) at WoW 3.3.5a 4.5 yd/s backpedal speed
+BACKSTEP_STRAFE_FALLBACK_S = 0.55  # ~3.8 yd lateral strafe if backed against a wall/stump
+
+
+def step_back_separate_from_target(
+    cur_s,
+    *,
+    read,
+    send,
+    running,
+    in_bounds=None,
+    abort_fn=None,
+    step_s=BACKSTEP_SEPARATION_HOLD_S,
+    strafe_s=BACKSTEP_STRAFE_FALLBACK_S,
+    prefer_strafe_key=VK_A,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    lease_type=TimedKey,
+):
+    """Step backward ~3 steps (`VK_S` ~0.90s ≈ 4 yd) to separate from an overlapping/LoS-blocked mob.
+
+    Universal combat & ambush recovery primitive:
+      - Breaks WoW 3.3.5a hitbox overlap (`r ~= 0` causing persistent `error_5` facing loops)
+        and small gravestone/tree-stump LoS blocks (`error_6`) without triggering full-HP retreats.
+      - Continuously guards `in_bounds`, `running`, `dead`, `chat_open`/`game_menu`, and `abort_fn`
+        (e.g. `<30%` HP or `3+` adds).
+      - If backpedal stalls against an obstacle (`speed <= 0` for 0.20s after 0.30s grace),
+        automatically executes a bounded lateral strafe (`VK_A` / `VK_D`) to still separate.
+      - Waits briefly (`<= 0.30s`) for `speed == 0` settle so the next cast can start cleanly.
+    Returns `(state, reason)` where `reason` is `'backstep'`, `'strafe_fallback'`, `'out_of_bounds'`,
+    or `'safety'`.
+    """
+    if in_bounds is not None and not in_bounds(cur_s):
+        return cur_s, 'out_of_bounds'
+    if (cur_s.get('dead') or not running() or cur_s.get('chat_open') or cur_s.get('game_menu')
+            or (abort_fn is not None and abort_fn(cur_s))):
+        return cur_s, 'safety'
+
+    def _run_move_key(vk, hold_s):
+        st_m = cur_s
+        started = clock()
+        zero_since = None
+        abort_reason = None
+        with lease_type(lambda down: send(vk, down), float(hold_s)) as mv_lease:
+            while not mv_lease.expired.wait(0.04):
+                st_m = read()
+                now_t = clock()
+                if (st_m.get('dead') or not running() or st_m.get('chat_open') or st_m.get('game_menu')
+                        or (abort_fn is not None and abort_fn(st_m))):
+                    abort_reason = 'safety'
+                    break
+                if in_bounds is not None and not in_bounds(st_m):
+                    abort_reason = 'out_of_bounds'
+                    break
+                if (now_t - started) >= 0.30 - 1e-9:
+                    if float(st_m.get('speed') or 0.0) <= 0.0:
+                        if zero_since is None:
+                            zero_since = now_t
+                        elif (now_t - zero_since) >= 0.20 - 1e-9:
+                            abort_reason = 'obstacle_stall'
+                            break
+                    else:
+                        zero_since = None
+        return read(), abort_reason
+
+    cur_s, reason = _run_move_key(VK_S, step_s)
+    outcome = 'backstep'
+    if reason == 'obstacle_stall' and strafe_s > 0.0:
+        cur_s, s_reason = _run_move_key(prefer_strafe_key, strafe_s)
+        outcome = 'strafe_fallback' if s_reason not in ('safety', 'out_of_bounds') else s_reason
+    elif reason in ('safety', 'out_of_bounds'):
+        outcome = reason
+
+    settle_end = clock() + 0.30
+    while running() and clock() < settle_end and cur_s.get('speed') and not cur_s.get('dead'):
+        sleep(0.03)
+        cur_s = read()
+    return cur_s, outcome
 
 COMBAT_FRAME_READ_MAX_RETRIES = 3
 COMBAT_FRAME_READ_BACKOFF_S = (0.15, 0.20, 0.25)
@@ -383,8 +476,12 @@ def ensure_arcane_intellect(state, *, read, send, allowed, action_bar=None,
 
 from .combat_shields import (
     should_cast_ice_barrier,
+    should_summon_water_elemental,
+    should_use_ice_block,
     should_use_mana_gem,
+    try_emergency_ice_block,
     try_emergency_mana_gem,
+    try_summon_water_elemental,
 )
 
 
@@ -598,6 +695,78 @@ def try_hotkey_fire_blast(state, guid, *, read, send, can_cast,
         # 4) Target died or vanished (e.g. finished by an in-flight Fireball) without
         #    a Fire Blast cast event: exit immediately without locking 8.5s Fire Blast CD.
         if after['target_guid'] != guid or after['target_dead']:
+            return 'target_gone', after
+
+        sleep(0.03)
+    return 'unconfirmed', after
+
+
+def try_hotkey_brain_freeze_fireball(state, guid, *, read, send, can_cast,
+                                     action_bar=None, tap_s=0.065, confirm_timeout=0.38,
+                                     clock=time.monotonic, sleep=time.sleep,
+                                     lease_type=TimedKey):
+    """Attempt instant 0-mana Brain Freeze Fireball proc via `bar.fireball_key`.
+
+    Strictly requires `state.get('brain_freeze') == True` before tapping `bar.fireball_key`
+    so a stale call can never trigger a slow 3.0s normal Fireball cast. Confirms via
+    explicit `EVENT_CAST_SUCCEEDED` for `bar.fireball_spell` (133) OR `brain_freeze` buff
+    consumption on subsequent telemetry frames.
+    """
+    bar = action_bar or ActionBarConfig()
+    if bar.fireball_key is None:
+        return 'hotkey_unbound', state
+    if not state.get('brain_freeze'):
+        return 'no_proc', state
+    if not can_cast(state):
+        return 'not_ready', state
+
+    before = state
+    before_serial = before.get('event_serial', 0)
+    with lease_type(lambda down: send(bar.fireball_key, down), tap_s):
+        sleep(tap_s)
+
+    end = clock() + confirm_timeout
+    after = before
+    while clock() < end:
+        after = read()
+        if after.get('dead'):
+            return 'player_dead', after
+
+        events = after.get('events', ())
+        new_events = [
+            e for e in events
+            if 0 < (e['serial'] - before_serial) % 65536 < 32768
+        ]
+        if any(
+            e['kind'] == EVENT_CAST_SUCCEEDED and e.get('spell') == bar.fireball_spell
+            for e in new_events
+        ):
+            return 'succeeded', after
+        serial_advanced = 0 < (after.get('event_serial', 0) - before_serial) % 65536 < 32768
+        if (serial_advanced
+                and after.get('event_kind') == EVENT_CAST_SUCCEEDED
+                and after.get('event_spell') == bar.fireball_spell):
+            return 'succeeded', after
+
+        ui_errs = [e['reason'] for e in new_events if e['kind'] == EVENT_UI_ERROR]
+        if REASON_RANGE in ui_errs:
+            return 'out_of_range', after
+        if REASON_FACING in ui_errs:
+            return 'facing', after
+        if REASON_NOT_READY in ui_errs:
+            return 'cooldown', after
+
+        # Brain Freeze buff consumed on frame without UI error -> instant Fireball launched!
+        if not after.get('brain_freeze') and not after.get('casting'):
+            return 'succeeded', after
+
+        if any(
+            e['kind'] == EVENT_CAST_SUCCEEDED and e.get('spell', 0) == 0
+            for e in new_events
+        ):
+            return 'succeeded', after
+
+        if after.get('target_guid') != guid or after.get('target_dead'):
             return 'target_gone', after
 
         sleep(0.03)
@@ -1024,12 +1193,15 @@ def _two_mob_kite_back_heading(state, combat_facing, *, cleared_trail=None, in_b
             pref_h = float(raw_pref) % math.tau
             pref_safe = not _ray_hits_hard_danger(state, pref_h, in_bounds, xy_ratio=xy_ratio)
             if transit_forward_escape:
+                # Strict overland escape rule: ONLY forward along the original route
+                # (`pref_h`) or reverse along the original route (`pref_h + pi`).
+                # Never blink sideways/arbitrarily into walls or cliffs!
                 if pref_safe:
                     return pref_h, 'transit_forward_escape', None
-                for delta in (0.35, -0.35, 0.70, -0.70):
-                    cand_h = (pref_h + delta) % math.tau
-                    if not _ray_hits_hard_danger(state, cand_h, in_bounds, xy_ratio=xy_ratio):
-                        return cand_h, 'transit_forward_escape_offset', None
+                rev_h = (pref_h + math.pi) % math.tau
+                if not _ray_hits_hard_danger(state, rev_h, in_bounds, xy_ratio=xy_ratio):
+                    return rev_h, 'transit_reverse_escape', None
+                return pref_h, 'transit_forward_escape_fallback', None
             elif pref_safe and abs(angle_error(pref_h, combat_f)) >= 1.57:
                 return pref_h, 'prefer_retreat_anchor', None
     if cleared_trail is not None and hasattr(cleared_trail, 'backtrack_candidate'):
@@ -1191,7 +1363,13 @@ def decide_second_mob_action(state, *, remaining_attackers=1, combat_config=None
             and hp * 100 >= c_cfg.second_mob_execute_player_min_hp_pct * max_hp
             and power >= c_cfg.second_mob_execute_min_mana):
         return dict(decision='kite_kill_second', reason='target_in_execute_range', **base)
+    if (int(remaining_attackers) == 0
+            and hp_pct >= 70.0
+            and (mana_pct >= 30.0 or power >= 1200)):
+        return dict(decision='kite_kill_second', reason='no_remaining_attackers_healthy', **base)
     if not mana_pct_ok and (hp_direct_ok or kite_direct_ok):
+        if hp_pct >= 70.0 and (mana_pct >= 30.0 or power >= 1200):
+            return dict(decision='kite_kill_second', reason='hp_healthy_mana_sufficient', **base)
         return dict(decision='safe_retreat', reason='low_mana_pct', **base)
     return dict(decision='safe_retreat', reason='insufficient_hp_or_mana_no_kite', **base)
 
@@ -1566,8 +1744,9 @@ OOR_OBSTACLE_STALL_S = 0.25               # consecutive speed==0 after grace -> 
 
 def engage_single_target(state, guid, *, read, send, running, multiple,
                          action_bar=None, require_attacker=False,
+                         allow_range_combat_opening=False,
                          compact_defense=False,
-                         facing_offsets=OPPOSITE_THEN_SIDES,
+                         facing_offsets=OPPOSITE_THEN_TRIAD,
                          budget_s=34.0, error_grace_s=0.22,
                          rotation=None, nova_tracker=None,
                          blink_tracker=None,
@@ -1677,12 +1856,24 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
     initial_player_hp = int(state.get('health', 0) or 0)
     initial_ice_barrier = bool(state.get('ice_barrier'))
     seen_ice_barrier = initial_ice_barrier
+    melee_hit_guids = set()
+
+    def _record_fresh_attacker_guid(cur_s):
+        ag = cur_s.get('attacker_guid')
+        aser = int(cur_s.get('attacker_serial', 0) or 0)
+        if (aser > 0
+                and ag not in (None, '', ZERO)
+                and (cur_s.get('game_ms', 0) - cur_s.get('attacker_at', 0)) % (1 << 32) <= 2200):
+            melee_hit_guids.add(ag)
+
+    _record_fresh_attacker_guid(state)
     coc_used_on_melee = False
     mana_shield_used = False
     mana_gem_used = False
     ice_barrier_pre_checked = False
     melee_pushback_sidestep_used = False
     two_mob_burst_active = False
+    two_mob_precast_handoffs = 0
     three_add_mode_enabled = bool(
         enable_two_mob_kite
         and c_cfg.enable_two_mob_kite
@@ -1879,6 +2070,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
         if state.get('ice_barrier'):
             seen_ice_barrier = True
         two_mob_defer_kite = False
+        defer_kite_max_adds = max_adds
         if multiple(state, guid):
             total_mobs = _live_attacker_count(state, guid)
             _tm_dist = float(state.get('target_distance', 0.0) or 0.0)
@@ -1894,31 +2086,41 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 and _tm_att_ser > 0
                 and (state.get('game_ms', 0) - state.get('attacker_at', 0)) % (1 << 32) <= 2200
             )
-            _tm_unhit = (
-                _tm_no_heavy_hp_drop
-                and _tm_barrier_intact
-                and not _tm_att_fresh
-            )
+            _record_fresh_attacker_guid(state)
+            _tm_shielded = bool(state.get('ice_barrier'))
             _tm_fb_rng = state.get('fire_blast_in_range')
-            _tm_fb_far = (
+            _tm_primary_far = (
                 isinstance(_tm_fb_rng, int)
                 and not isinstance(_tm_fb_rng, bool)
                 and _tm_fb_rng == 0
-                and not _tm_att_fresh
-                and _tm_barrier_intact
             )
-            _tm_primary_hit = bool(
-                _tm_att_fresh and state.get('attacker_guid') == guid
-            )
-            _tm_two_bolts = bool(
-                int(ctx.skill_counts.get('frostbolt_started', 0) or 0) >= 2
-            )
+            _tm_primary_hit = bool(guid in melee_hit_guids)
+            _tm_both_in_melee = bool(len(melee_hit_guids) >= 2)
+            # On 2-mob ADD: while Ice Barrier is intact and HP has not dropped heavily,
+            # tank any single melee mob and keep nuking primary `guid` without switching
+            # until BOTH mobs are actually in melee (`len(melee_hit_guids) >= 2`):
+            #   1) Never Frost Nova + Blink while primary is still >20yd (`fire_blast_in_range == 0`),
+            #      even if Mob #2 already reached melee and tapped our Ice Barrier (otherwise Blink
+            #      opens 45-50yd gap and leaves primary out of 36yd Frostbolt range).
+            #   2) When target distance > 10yd (incl. 3.3.5a unknown sentinel 6552.6), hold Nova
+            #      until both distinct attackers have swung in melee (or Ice Barrier breaks / heavy
+            #      HP drop, which triggers Nova immediately for safety).
             _tm_wait_for_primary = bool(
-                _tm_fb_far
+                _tm_primary_far
+                and _tm_no_heavy_hp_drop
+                and _tm_barrier_intact
                 and not _tm_primary_hit
-                and not _tm_two_bolts
+                and (_tm_shielded or not _tm_att_fresh)
             )
-            _tm_still_ranged = ((_tm_dist > 12.0) and _tm_unhit) or _tm_wait_for_primary
+            _tm_still_ranged = (
+                (
+                    (_tm_dist > 10.0)
+                    and _tm_no_heavy_hp_drop
+                    and _tm_barrier_intact
+                    and (not _tm_both_in_melee if _tm_shielded else not _tm_att_fresh)
+                )
+                or _tm_wait_for_primary
+            )
             # > max_adds_to_fight (default 3+ mobs):
             # - Default (three_add_nova_kill_one_then_retreat=False): NEVER hard-fight -> immediate safe retreat!
             # - When three_add_nova_kill_one_then_retreat=True and total_mobs <= three_add_max_attackers (default 3):
@@ -1962,6 +2164,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                       and _tm_still_ranged
                       and _three_add_hp_safe_to_start(state)):
                     two_mob_defer_kite = True
+                    defer_kite_max_adds = effective_burst_max_adds
                 elif (not three_add_kite_blocked
                       and c_cfg.kite_nova_enabled
                       and _three_add_hp_safe_to_start(state)
@@ -2076,6 +2279,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                   and _tm_still_ranged):
                 # Do NOT waste Frost Nova at 25-30yd before any mob closes into melee or lands a hit.
                 two_mob_defer_kite = True
+                defer_kite_max_adds = max_adds
             elif (enable_two_mob_kite
                   and c_cfg.enable_two_mob_kite
                   and c_cfg.kite_nova_enabled
@@ -2373,7 +2577,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     break
             outcome = defense_result = 'multiple_attackers'
             break
-        if require_attacker and not two_mob_burst_active and (not state['combat'] or attacker_binding(state) != guid):
+        if require_attacker and not (two_mob_burst_active or two_mob_defer_kite) and (not state['combat'] or attacker_binding(state) != guid):
             outcome = 'attacker_cleared_or_changed'
             break
         def _step_forward_close_in(cur_s, *, step_s=0.75, margin_s=OOR_IN_RANGE_MARGIN_S, force_full_step=False, require_combat=False):
@@ -2440,21 +2644,34 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             return cur_s, abort_reason
 
         if state['spell_range'] != 1:
-            if (two_mob_burst_active or kite_mode) and two_mob_close_steps < 2 and not _effective_below_retreat(state):
-                # Blink may occasionally open >30yd; take one bounded ~4.5yd step toward the target.
+            _kite_single_rem = bool(
+                kite_mode
+                and not two_mob_burst_active
+                and not multiple(state, guid)
+                and (in_bounds is None or in_bounds(state))
+            )
+            _max_kite_close = 4 if _kite_single_rem else 2
+            if (two_mob_burst_active or kite_mode) and two_mob_close_steps < _max_kite_close and not _effective_below_retreat(state):
+                # Blink or low-HP mob flee may open >36yd; take bounded ~4.5yd steps toward the
+                # target (up to 4 when only 1 mob remains & inside bounds, 2 during 2-mob burst),
+                # stopping the instant spell_range==1, out_of_bounds, add, or low HP.
                 two_mob_close_steps += 1
                 ctx.skill_counts['out_of_range_close_steps'] += 1
-                state, _ = _step_forward_close_in(
+                state, _step_ab = _step_forward_close_in(
                     state, step_s=0.65, margin_s=OOR_IN_RANGE_MARGIN_S, force_full_step=False, require_combat=True,
                 )
-                if state['spell_range'] == 1 or _primary_down(state):
+                if _step_ab in ('out_of_bounds', 'obstacle_stall'):
+                    two_mob_close_steps = _max_kite_close
+                if state['spell_range'] == 1 or _primary_down(state) or (state['combat'] and two_mob_close_steps < _max_kite_close and _kite_single_rem):
                     continue
             can_close_single = (
-                state['target_guid'] == guid
+                not two_mob_burst_active
+                and not kite_mode
+                and state['target_guid'] == guid
                 and not state['target_dead']
                 and state['target_attackable']
                 and not _effective_below_retreat(state)
-                and (two_mob_burst_active or not multiple(state, guid))
+                and not multiple(state, guid)
                 and (in_bounds is None or in_bounds(state))
                 and oor_total_close_steps < OOR_MAX_CLOSE_STEPS
             )
@@ -2547,11 +2764,18 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     and state.get('target_attackable', True)):
                 oor_wait_s = 12.0 if (c_cfg.dense_mob_mode or kite_mode) else 4.5
                 oor_wait_until = min(ctx.finish_deadline or ctx.deadline, clock() + oor_wait_s)
+                oor_last_thp = int(state.get('target_health') or 0)
                 while running() and clock() < oor_wait_until:
                     sleep(0.10)
                     state = read()
                     if state['combat']:
                         saw_combat = True
+                    cur_thp = int(state.get('target_health') or 0)
+                    # If our pet (Water Elemental) is actively damaging/finishing the OOR mob,
+                    # allow up to +4s extension (capped by ctx.deadline) instead of fleeing!
+                    if 0 < cur_thp < oor_last_thp:
+                        oor_last_thp = cur_thp
+                        oor_wait_until = min(ctx.finish_deadline or ctx.deadline, max(oor_wait_until, clock() + 4.0))
                     if (state['dead'] or not running()
                             or not state['combat']
                             or _primary_down(state)
@@ -2586,7 +2810,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             outcome = defense_result = 'attacker_changed'
             break
         if state['target_guid'] != guid or state['target_dead']:
-            if two_mob_burst_active and _primary_down(state):
+            if (two_mob_burst_active or two_mob_defer_kite) and _primary_down(state):
                 outcome = _mark_primary_killed_outcome(state)
                 break
             if (state['combat']
@@ -2752,6 +2976,122 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                     outcome = 'player_dead'
                     break
 
+        # Extreme-emergency Ice Block (45438, Shift+4): opt-in OFF by default (`ice_block_enabled=False`).
+        # Only triggers if enabled, HP < 15%, neither Ice Barrier nor Mana Shield is active/available,
+        # and immediate disengage (Nova/Blink) is not ready; includes bounded anti-statue early cancel.
+        if getattr(bar, 'ice_block_enabled', False) and getattr(bar, 'ice_block_key', None) is not None:
+            _ib_ready_for_blk = bool(
+                bar.ice_barrier_key is not None
+                and not state.get('ice_barrier')
+                and state.get('power', 0) >= int(getattr(bar, 'ice_barrier_min_mana', 305) or 305)
+                and (
+                    cooldowns.get('ice_barrier') is None
+                    or cooldowns['ice_barrier'].ready(
+                        state, clock(), min_mana=int(getattr(bar, 'ice_barrier_min_mana', 305) or 305),
+                        spell_id=bar.ice_barrier_spell, require_known=True,
+                    )
+                )
+            )
+            _ms_ready_for_blk = bool(
+                bar.mana_shield_key is not None
+                and not state.get('mana_shield')
+                and state.get('power', 0) >= int(getattr(bar, 'mana_shield_min_mana', 80) or 80)
+            )
+            _can_disengage_blk = bool(
+                combat_blink_tracker.ready(
+                    state, clock(), min_mana=bar.blink_min_mana,
+                    spell_id=bar.blink_spell, require_known=False, min_level=bar.blink_min_level,
+                )
+                or combat_nova_tracker.ready(
+                    state, clock(), min_mana=bar.nova_min_mana,
+                    spell_id=bar.frost_nova_spell, require_known=True,
+                )
+            )
+            _iblk_res = try_emergency_ice_block(
+                state,
+                ice_barrier_available=_ib_ready_for_blk,
+                mana_shield_available=_ms_ready_for_blk,
+                can_immediate_disengage=_can_disengage_blk,
+                action_bar=bar,
+                cooldowns=cooldowns,
+                read=read,
+                send=send,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            if _iblk_res.get('submitted'):
+                state = _iblk_res.get('after', state)
+                ctx.skill_counts['ice_block_attempts'] = ctx.skill_counts.get('ice_block_attempts', 0) + 1
+                if _iblk_res.get('succeeded'):
+                    ctx.skill_counts['ice_block_succeeded'] = ctx.skill_counts.get('ice_block_succeeded', 0) + 1
+                ctx.casts.append(dict(
+                    spell='ice_block',
+                    mode=_iblk_res.get('reason'),
+                    result='succeeded' if _iblk_res.get('succeeded') else 'unconfirmed',
+                    canceled_early=bool(_iblk_res.get('canceled_early')),
+                    state=state,
+                ))
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+
+        # Summon Water Elemental (31687, Shift+3): strictly gated on `water_elemental_enabled`
+        # AND `31687 in known_spells`, non-low mana, and 180s CD. Summons once on combat opener
+        # or multi-ADD so the elemental assists with default Waterbolt (no pet Freeze control).
+        if (
+            getattr(bar, 'water_elemental_enabled', False)
+            and getattr(bar, 'water_elemental_key', None) is not None
+            and not _effective_below_retreat(state)
+        ):
+            _is_multi_add_we = bool(kite_mode or two_mob_burst_active or multiple(state, guid))
+            _we_res = try_summon_water_elemental(
+                state,
+                is_multi_add=_is_multi_add_we,
+                max_power=_eff_max_mp,
+                action_bar=bar,
+                cooldowns=cooldowns,
+                read=read,
+                send=send,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            if _we_res.get('submitted'):
+                state = _we_res.get('after', state)
+                ctx.skill_counts['water_elemental_attempts'] = ctx.skill_counts.get('water_elemental_attempts', 0) + 1
+                if _we_res.get('succeeded'):
+                    ctx.skill_counts['water_elemental_succeeded'] = ctx.skill_counts.get('water_elemental_succeeded', 0) + 1
+                ctx.casts.append(dict(
+                    spell='water_elemental',
+                    mode=_we_res.get('reason'),
+                    result='succeeded' if _we_res.get('succeeded') else 'unconfirmed',
+                    state=state,
+                ))
+                if state.get('dead'):
+                    outcome = 'player_dead'
+                    break
+                if _we_res.get('succeeded'):
+                    we_gcd_until = clock() + 1.55
+                    saw_we_gcd = int(state.get('gcd_remaining_ms') or 0) > 0
+                    while running() and clock() < we_gcd_until:
+                        state = read()
+                        if (state.get('dead') or not state.get('combat')
+                                or _effective_below_retreat(state)
+                                or state.get('target_dead')):
+                            break
+                        grem = int(state.get('gcd_remaining_ms') or 0)
+                        if grem > 0:
+                            saw_we_gcd = True
+                        if saw_we_gcd and grem <= (ctx.cast_timer.lead_ms if ctx.cast_timer else 25.0):
+                            break
+                        sleep(0.02 if (we_gcd_until - clock()) <= 0.20 else 0.03)
+                    if state.get('dead'):
+                        outcome = 'player_dead'
+                        break
+                    need_loop_read = False
+                    continue
+
         # Configurable retreat_low_hp_pct OR normal budget triggers boundary; bounded execute finish
         # allowed — and in `kite_mode` against Mob #2, NEVER abandon a target in execute range
         # (`<= second_mob_execute_target_hp_pct`% or `observed_hit + Fire Blast`) while player HP
@@ -2804,7 +3144,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             if ctx.finish_deadline is None:
                 ctx.finish_deadline = clock() + (6.5 if (exec_commit_now or _single_mob_two_bolt_execute(state)) else 5.0)
             can_finish_execute = bool(
-                (two_mob_burst_active or not multiple(state, guid))
+                (two_mob_burst_active or two_mob_defer_kite or not multiple(state, guid))
                 and (
                     may_finish(
                         state,
@@ -3269,10 +3609,18 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 limit = effective_burst_max_adds if three_add_kill_one_active else max_adds
                 cnt_now = _live_attacker_count(t, g)
                 return bool(cnt_now is not None and cnt_now > limit)
+            if two_mob_defer_kite:
+                cnt_now = _live_attacker_count(t, g)
+                return bool(cnt_now is not None and cnt_now > defer_kite_max_adds)
             return bool(multiple(t, g))
 
         def can_act(t):
             binding = attacker_binding(t)
+            _threat_val = t.get('threat')
+            _opening_threat_ok = isinstance(_threat_val, int) and (
+                2 <= _threat_val <= 3
+                or (allow_range_combat_opening and _threat_val == 255)
+            )
             return (
                 running()
                 and not t['dead']
@@ -3288,10 +3636,10 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 and not _effective_below_retreat(t)
                 and not _multi_abort_for_cast(t, guid)
                 and (
-                    True if two_mob_burst_active
+                    True if (two_mob_burst_active or two_mob_defer_kite)
                     else (
                         binding == guid
-                        if (require_attacker or (opening and t['combat'] and not (isinstance(t.get('threat'), int) and 2 <= t.get('threat') <= 3)))
+                        if (require_attacker or (opening and t['combat'] and not _opening_threat_ok))
                         else binding in (None, guid)
                     )
                 )
@@ -3308,6 +3656,26 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 spell_id=spec.spell_id,
                 min_mana=spec.min_mana,
                 min_level=spec.min_level,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+
+        def exec_brain_freeze_fireball(cur_s, spec):
+            bf_bar = ActionBarConfig(
+                **{
+                    **vars(bar),
+                    'fireball_key': spec.key,
+                    'fireball_spell': spec.spell_id,
+                }
+            )
+            return try_hotkey_brain_freeze_fireball(
+                cur_s,
+                guid,
+                read=read,
+                send=send,
+                can_cast=can_act,
+                action_bar=bf_bar,
                 clock=clock,
                 sleep=sleep,
                 lease_type=lease_type,
@@ -3451,6 +3819,39 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
                 return None
             return after_step
 
+        def exec_step_back_separate(cur_s, c_ctx):
+            if cur_s.get('dead') or not running() or _effective_below_retreat(cur_s):
+                return None, None
+            if in_bounds is not None and not in_bounds(cur_s):
+                return None, None
+            strafe_vk = VK_A if (c_ctx.backstep_separations % 2 == 0) else VK_D
+            after_sep, sep_reason = step_back_separate_from_target(
+                cur_s,
+                read=read,
+                send=send,
+                running=running,
+                in_bounds=in_bounds,
+                abort_fn=lambda s: (
+                    _effective_below_retreat(s)
+                    or _multi_abort_for_cast(s, guid)
+                    or _primary_down(s)
+                ),
+                prefer_strafe_key=strafe_vk,
+                clock=clock,
+                sleep=sleep,
+                lease_type=lease_type,
+            )
+            rec = dict(
+                degrees=0,
+                reason=f'backstep_separate:{sep_reason}',
+                before=cur_s,
+                after=after_sep,
+                confirmed=sep_reason in ('backstep', 'strafe_fallback'),
+            )
+            if sep_reason not in ('backstep', 'strafe_fallback'):
+                return None, rec
+            return after_sep, rec
+
         executors = dict(
             clock=clock,
             sleep=sleep,
@@ -3460,11 +3861,13 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             below_retreat_health=_effective_below_retreat,
             can_act=can_act,
             icy_veins=exec_icy_veins,
+            brain_freeze_fireball=exec_brain_freeze_fireball,
             fire_blast=exec_fire_blast,
             frost_nova=exec_frost_nova,
             primary_cast=exec_primary_cast,
             adjust_facing=exec_adjust_facing,
             step_forward_out_of_range=exec_step_forward_oor,
+            step_back_separate=exec_step_back_separate,
         )
         def _is_fire_blast_ready_for_wand(cur_s):
             fb_mod = rot.get('fire_blast') if hasattr(rot, 'get') else None
@@ -3803,7 +4206,7 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             ctx.wand_projectile_settle_limit = 0
 
         action, state = rot.step(state, ctx, executors)
-        if two_mob_burst_active and _primary_down(state):
+        if (two_mob_burst_active or two_mob_defer_kite) and _primary_down(state):
             outcome = _mark_primary_killed_outcome(state)
             break
         if action == 'continue':
@@ -3814,6 +4217,25 @@ def engage_single_target(state, guid, *, read, send, running, multiple,
             if not state.get('dead') and state.get('target_dead'):
                 outcome = 'target_dead_or_gone'
                 break
+            # If a 2nd mob arrived right inside precast_gate / mid-cast while two_mob_burst_active
+            # was still False, loop back to the top of engage_single_target so the 2-mob defer /
+            # Frost Nova + Blink state machine handles it instead of aborting `cast_precast_gate`
+            # and fleeing at full HP!
+            if (outcome in ('cast_cast_interrupted', 'cast_precast_gate')
+                    and running()
+                    and not state.get('dead')
+                    and state.get('combat')
+                    and not two_mob_burst_active
+                    and not two_mob_defer_kite
+                    and enable_two_mob_kite
+                    and c_cfg.enable_two_mob_kite
+                    and multiple(state, guid)
+                    and not _below_retreat(state)
+                    and (_live_attacker_count(state, guid) or 0) <= max_adds
+                    and two_mob_precast_handoffs < 2):
+                two_mob_precast_handoffs += 1
+                need_loop_read = False
+                continue
             # If a single-mob cast was interrupted solely because HP just crossed below 30%
             # before the loop's bounded execute/execute_kite boundary had a chance to evaluate
             # (ctx.finish_deadline is None, bounded to at most once per fight), loop back once
@@ -6019,6 +6441,7 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                                 max_level_delta=None,
                                 target_max_hp=None,
                                 recently_killed_guids=None,
+                                turn_plan=None, retry_pass=0,
                                 clock=time.monotonic, sleep=time.sleep,
                                 lease_type=TimedKey):
     """Bind a wilderness ambusher for counterattack-first defense, including rear/flank ambushers.
@@ -6040,11 +6463,8 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
     sector_max_tabs = 3
     sector_idx = 0
     start_facing = state.get('facing', 0.0)
-    turn_plan = (
-        (math.pi, 'attacker_bound_after_180'),
-        (math.pi / 2, 'attacker_bound_after_flank'),
-        (-math.pi / 2, 'attacker_bound_after_flank'),
-    )
+    if turn_plan is None:
+        turn_plan = AMBUSH_PURE_TRIAD_TURN_PLAN if int(retry_pass or 0) >= 1 else AMBUSH_TRIAD_TURN_PLAN
     bound_reason = 'attacker_bound'
     last_tab_guid = None
     tab_pending = False
@@ -6207,16 +6627,28 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
             threat_val = state.get('threat', 0)
             max_hp = int(state.get('max_health') or 0)
             hp_high = max_hp > 0 and int(state.get('health') or 0) * 100 >= max_hp * 80
+            hp_healthy_fresh = max_hp > 0 and int(state.get('health') or 0) * 100 >= max_hp * 70
             is_threat_locked = isinstance(threat_val, int) and 2 <= threat_val <= 3
             is_threat_unknown = isinstance(threat_val, int) and threat_val == 255
+            # Freshly spawned aggro fallback: when in combat at >=70% HP with NO other
+            # known live attacker, and we already scanned/retried (`sector_idx >= 1` or
+            # `retry_pass >= 1`) while Tab locked an eligible in-range mob whose threat
+            # table hasn't ticked to 2..3 yet, allow solo fast-bind instead of spinning
+            # to `binding_timeout` and fleeing at full HP!
+            is_fresh_spawn_solo = bool(
+                hp_healthy_fresh
+                and not known_live
+                and not recent
+                and (sector_idx >= 1 or int(retry_pass or 0) >= 1)
+            )
             if (not is_bystander
-                    and hp_high
+                    and (hp_high or is_fresh_spawn_solo)
                     and state.get('target_exists', True)
                     and t_guid != ZERO
                     and t_guid not in killed_set
                     and (not recent or incoming == t_guid or t_guid in known_live)
                     and state.get('spell_range') == 1
-                    and (is_threat_locked or is_threat_unknown)
+                    and (is_threat_locked or is_threat_unknown or is_fresh_spawn_solo)
                     and wilderness_counterattack_target(
                         state,
                         require_in_range=True,
@@ -6232,13 +6664,18 @@ def acquire_wilderness_attacker(state, *, read, send, running, multiple,
                         if not _allow_multi_bind(state, t_guid, killed_guids=killed_set):
                             return state, None, 'multiple_attackers'
                     else:
-                        # For THREAT_UNKNOWN (255) solo fallback, strictly exclude multi-mob.
+                        # For THREAT_UNKNOWN (255) / fresh-spawn solo fallback, strictly exclude multi-mob.
                         is_threat_unknown = False
-                if is_threat_locked or is_threat_unknown:
+                        is_fresh_spawn_solo = False
+                if is_threat_locked or is_threat_unknown or is_fresh_spawn_solo:
                     fast_reason = (
                         'attacker_bound_by_threat'
                         if is_threat_locked
-                        else 'attacker_bound_by_range_combat'
+                        else (
+                            'attacker_bound_by_range_combat'
+                            if is_threat_unknown
+                            else 'attacker_bound_by_fresh_combat'
+                        )
                     )
                     if not state['speed'] and not state['casting']:
                         return state, t_guid, fast_reason
@@ -6311,7 +6748,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                   combat_rotation=None, escape_pipeline=None,
                   session_cooldowns=None,
                   heading_fn=None, in_bounds=None,
-                  action_bar=None, facing_offsets=OPPOSITE_THEN_SIDES,
+                  action_bar=None, facing_offsets=OPPOSITE_THEN_TRIAD,
                   hover_guid=None, select_hovered=None, max_run_s=None,
                   prev_escape_heading=None, max_turn_rad=None,
                   cross_water_to_westfall=True,
@@ -6351,10 +6788,45 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
     if state.get('chat_open') or state.get('game_menu'):
         return dict(state=state, actions=[], origin=origin, decision='ui_busy')
 
+    # Post-retreat fading combat tail settle (2027-01-02): right after `retreat_with_nova`
+    # finishes at an escape endpoint, WoW may keep `combat=True` for 1-2.5s while the
+    # leashed mob runs home. When healthy and taking zero damage/aggro, wait briefly for
+    # combat to clear instead of spinning into a redundant `binding_timeout` retreat #2.
+    if (not force_retreat
+            and isinstance(session_cooldowns, dict)
+            and session_cooldowns.get('last_retreat_completed_mono') is not None
+            and (clock() - float(session_cooldowns['last_retreat_completed_mono'])) <= 10.0
+            and not is_below_retreat_health(state, eff_acq_hp_pct)):
+        max_hp_tail = max(1, int(state.get('max_health') or 1))
+        if int(state.get('health') or 0) * 100 >= 60 * max_hp_tail:
+            tail_start_hp = int(state.get('health') or 0)
+            tail_start_ser = int(state.get('attacker_serial') or 0)
+            tail_deadline = clock() + 2.5
+            s_tail = state
+            while running() and clock() < tail_deadline:
+                if (not s_tail.get('combat')
+                        or s_tail.get('dead')
+                        or int(s_tail.get('health') or 0) < tail_start_hp
+                        or is_below_retreat_health(s_tail, eff_acq_hp_pct)
+                        or int(s_tail.get('attacker_serial') or 0) > tail_start_ser
+                        or s_tail.get('target_attacking_player')
+                        or (s_tail.get('target_exists') and not s_tail.get('target_dead') and s_tail.get('spell_range') == 1)):
+                    break
+                sleep(0.15)
+                s_tail = read()
+            state = s_tail
+            if not running() or state.get('dead') or not state.get('combat'):
+                return dict(
+                    state=state,
+                    actions=[],
+                    origin=origin,
+                    decision='post_retreat_combat_tail_cleared' if not state.get('combat') else 'stopped',
+                )
+
     fast_binding = [None]
 
     def acquire(s):
-        def _run_acq(cur_s, budget_s=3.6):
+        def _run_acq(cur_s, budget_s=3.6, *, retry_pass=0):
             return acquire_wilderness_attacker(
                 cur_s,
                 read=read,
@@ -6373,21 +6845,26 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                 max_level_delta=max_level_delta,
                 target_max_hp=target_max_hp,
                 recently_killed_guids=recently_killed_guids,
+                retry_pass=retry_pass,
                 clock=clock,
                 sleep=sleep,
                 lease_type=lease_type,
             )
-        acquired = _run_acq(s, 3.6)
+        acquired = _run_acq(s, 3.6, retry_pass=0)
         s_post, guid, reason = acquired
-        # If healthy and still in combat after `binding_timeout` (e.g. mob briefly out of range),
-        # wait up to 3.5s for the mob to close in and retry binding once instead of fleeing at full HP.
+        # If healthy and still in combat after `binding_timeout` (e.g. newly spawned mob
+        # overlapping our hitbox or standing just outside Tab cone), step back ~3 steps
+        # (`VK_S` ~0.90s ≈ 4 yd) to pull the mob cleanly into front view, wait briefly for
+        # any new attacker_serial / in-range lock, then retry once with pure 3x120 deg triad
+        # scan (never repeating 180 deg flips) instead of fleeing at full HP!
         if (reason == 'binding_timeout'
                 and running()
                 and s_post.get('combat')
                 and not s_post.get('dead')
                 and not is_below_retreat_health(s_post, eff_acq_hp_pct)):
-            wait_end = clock() + 3.5
+            wait_end = clock() + 2.0
             prev_ser = int(s_post.get('attacker_serial') or 0)
+            got_fresh_attacker = False
             while running() and clock() < wait_end:
                 sleep(0.15)
                 s_post = read()
@@ -6397,12 +6874,48 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
                     break
                 cur_ser = int(s_post.get('attacker_serial') or 0)
                 if cur_ser > prev_ser and s_post.get('attacker_guid') not in (None, '', ZERO_GUID):
+                    got_fresh_attacker = True
                     break
                 if s_post.get('target_exists') and not s_post.get('target_dead') and s_post.get('spell_range') == 1:
                     break
+            # If no fresh attacker GUID just arrived (e.g. newly spawned mob overlapping our
+            # hitbox or hidden behind our pivot), step back ~3 steps (`VK_S` ~0.90s ≈ 4 yd)
+            # before retrying with pure 3x120 deg triad scan!
+            if (not got_fresh_attacker
+                    and running()
+                    and s_post.get('combat')
+                    and not s_post.get('dead')
+                    and not is_below_retreat_health(s_post, eff_acq_hp_pct)):
+                s_post, _sep_reason = step_back_separate_from_target(
+                    s_post,
+                    read=read,
+                    send=send,
+                    running=running,
+                    in_bounds=in_bounds,
+                    abort_fn=lambda cur_t: (
+                        not cur_t.get('combat')
+                        or is_below_retreat_health(cur_t, eff_acq_hp_pct)
+                    ),
+                    clock=clock,
+                    sleep=sleep,
+                    lease_type=lease_type,
+                )
             if running() and s_post.get('combat') and not s_post.get('dead') and not is_below_retreat_health(s_post, eff_acq_hp_pct):
-                acquired = _run_acq(s_post, 2.8)
+                acquired = _run_acq(s_post, 2.8, retry_pass=1)
                 _, guid, reason = acquired
+            else:
+                # Never return stale pre-wait `acquired` (`combat=True, 'binding_timeout'`) when
+                # combat already cleared (or state changed) during the 2.0s settle / backstep!
+                if not running():
+                    reason = 'stopped'
+                elif s_post.get('dead'):
+                    reason = 'dead'
+                elif not s_post.get('combat'):
+                    reason = 'out_of_combat'
+                else:
+                    reason = 'low_health'
+                guid = None
+                acquired = (s_post, None, reason)
         fast_binding[0] = guid if (guid and str(reason or '').startswith('attacker_bound')) else None
         return acquired
 
@@ -6439,6 +6952,7 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             multiple=multiple,
             action_bar=bar,
             require_attacker=guid != fast_binding[0],
+            allow_range_combat_opening=(guid == fast_binding[0]),
             compact_defense=True,
             facing_offsets=facing_offsets,
             rotation=combat_rotation,
@@ -6498,6 +7012,8 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             lease_type=lease_type,
         )
         last_retreat[0] = res
+        if isinstance(session_cooldowns, dict):
+            session_cooldowns['last_retreat_completed_mono'] = clock()
         return res['after']
 
     if force_retreat:
@@ -6531,13 +7047,28 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
             combat_config=c_cfg,
         ),
         defer_retreat=lambda _s: bool(
-            enable_two_mob_kite
-            and last_fight[0] is not None
-            and (
-                getattr(last_fight[0], 'outcome', None) in ('two_mob_primary_killed', 'multi_harvest_kill')
-                or (
-                    c_cfg.three_add_continue_if_healthy
-                    and getattr(last_fight[0], 'outcome', None) == 'three_add_primary_killed'
+            (
+                transit_forward_escape
+                and not _s.get('dead')
+                and int(_s.get('target_level') or 0) > 0
+                and int(_s.get('level') or 0) > 0
+                and int(_s.get('target_level') or 0) <= int(_s.get('level') or 0) - 2
+                and not _has_multiple_live_attackers(
+                    _s, _s.get('target_guid'), multiple, attacker_count, recently_killed_guids=recently_killed_guids
+                )
+                and int(_s.get('health') or 0) * 100 >= 50 * max(1, int(_s.get('max_health') or 1))
+                and last_fight[0] is not None
+                and getattr(last_fight[0], 'outcome', None) in ('facing_budget', 'facing_failed', 'no_progress')
+            )
+            or (
+                enable_two_mob_kite
+                and last_fight[0] is not None
+                and (
+                    getattr(last_fight[0], 'outcome', None) in ('two_mob_primary_killed', 'multi_harvest_kill')
+                    or (
+                        c_cfg.three_add_continue_if_healthy
+                        and getattr(last_fight[0], 'outcome', None) == 'three_add_primary_killed'
+                    )
                 )
             )
         ),
@@ -6564,3 +7095,82 @@ def handle_ambush(state, origin, *, ambush_state, read, send, running,
 def _tap(send, vk, sleep, lease_type):
     with lease_type(lambda down: send(vk, down), 0.065):
         sleep(0.065)
+
+
+_SUSPICIOUS_RETREAT_FIGHT_OUTCOMES = frozenset({
+    'binding_timeout',
+    'cast_timeout',
+    'facing_failed',
+    'facing_budget',
+    'out_of_range',
+    'no_progress',
+    'cast_precast_gate',
+    'cast_cast_interrupted',
+})
+
+
+def classify_retreat_anomaly(
+    *,
+    actions,
+    decision=None,
+    fight_outcome=None,
+    source='',
+    hp=None,
+    max_health=None,
+    power=None,
+    max_power=None,
+    frostbolt_started=0,
+    since_prev_retreat_s=None,
+):
+    """Automatically flag suspicious / bug-driven retreats vs legitimate safety retreats.
+
+    Returns `dict(retreated, suspicious, flags, hp_pct, mp_pct, summary)`.
+    Used live in `patrol.py` (emitting `runtime.alert('suspicious_retreat:...')`) and
+    offline in post-run audits so full-HP `cast_error_*` / `binding_timeout` / back-to-back
+    retreats are NEVER misclassified as "normal safety retreats".
+    """
+    retreated = any('retreat' in str(a) for a in (actions or ()))
+    hp_pct = round(100.0 * float(hp) / max(1.0, float(max_health)), 1) if (hp is not None and max_health) else None
+    mp_pct = round(100.0 * float(power) / max(1.0, float(max_power)), 1) if (power is not None and max_power) else None
+    if not retreated:
+        return dict(retreated=False, suspicious=False, flags=[], hp_pct=hp_pct, mp_pct=mp_pct, summary='no_retreat')
+
+    dec = str(decision or '')
+    fout = str(fight_outcome or '')
+    src = str(source or '')
+    flags = []
+
+    if fout.startswith('cast_error_') or fout in _SUSPICIOUS_RETREAT_FIGHT_OUTCOMES:
+        flags.append(f'technical_fight_abort:{fout}')
+    if dec == 'binding_timeout':
+        flags.append('binding_timeout')
+    if since_prev_retreat_s is not None and float(since_prev_retreat_s) <= 15.0:
+        flags.append(f'rapid_back_to_back_retreat:{float(since_prev_retreat_s):.1f}s')
+
+    # Legitimate explicit safety reasons (3+ add / forced post-primary low HP/MP / elite/overlevel)
+    explicit_safety = (
+        dec in ('forced_safe_retreat', 'multiple_attackers_3plus', 'multiple_attackers', 'elite_or_overlevel', 'low_health')
+        or '3plus' in src
+        or 'after_primary_retreat' in src
+        or '3add_after_kill_one_retreat' in src
+    )
+    if (not explicit_safety
+            and hp_pct is not None and hp_pct >= 65.0
+            and (mp_pct is None or mp_pct >= 30.0)):
+        flags.append(f'healthy_hp_mp_retreat:{hp_pct:.0f}%hp')
+    if (not explicit_safety
+            and int(frostbolt_started or 0) == 0
+            and 'zero_casts_retreat' not in flags
+            and (hp_pct is None or hp_pct >= 60.0)):
+        flags.append('zero_frostbolt_retreat')
+
+    suspicious = bool(flags)
+    summary = ('suspicious:' + ','.join(flags)) if suspicious else 'expected_safety_retreat'
+    return dict(
+        retreated=True,
+        suspicious=suspicious,
+        flags=flags,
+        hp_pct=hp_pct,
+        mp_pct=mp_pct,
+        summary=summary,
+    )

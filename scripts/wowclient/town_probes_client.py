@@ -582,7 +582,7 @@ class BuiltinEquipProbe(_BaseBuiltinProbe):
         )
 
     def read_paperdoll(
-        self, *, timeout_s: float = 8.0, max_packets: int = 90
+        self, *, timeout_s: float = 12.0, max_packets: int = 120
     ) -> dict[int, dict[str, Any]]:
         """Collect `KIND_PAPERDOLL_PAGE (13)` pages 1..3 into `{slot_id: slot_dict}`."""
         deadline = self._clock() + max(0.0, float(timeout_s))
@@ -627,7 +627,7 @@ class BuiltinEquipProbe(_BaseBuiltinProbe):
         return dict(sorted(slots.items()))
 
     def read_equippable_bag_items(
-        self, *, timeout_s: float = 8.0, max_packets: int = 90
+        self, *, timeout_s: float = 14.0, max_packets: int = 140
     ) -> list[dict[str, Any]]:
         """Collect `KIND_EQUIP_BAG_PAGE (14)` pages `1..total_pages`.
 

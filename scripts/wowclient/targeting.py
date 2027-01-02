@@ -1014,16 +1014,18 @@ def loot_corpse_by_guid(runtime, guid, *, candidate_points=DEFAULT_LOOT_SCREEN_P
 
 
 def estimated_mage_max_power_floor(player_level):
-    """Conservative cold-start max-mana floor when v19 telemetry omits `max_power`.
+    """Conservative cold-start max-mana floor when legacy telemetry (<v23) omits `max_power`.
 
-    Prevents low-mana logins (e.g. power=165..350 at Lv22) from treating the initial
-    power reading as 100% max mana, which would suppress Evocation and exit rest early.
+    Prevents low-mana logins (e.g. power=165..350 at Lv22, or mid-grind restart at Lv51)
+    from treating the initial power reading as 100% max mana, which would suppress Evocation
+    and lock rest stand-up below 90% of true max mana.
     """
     lvl = int(player_level or 0)
     if lvl <= 0:
         return 0
     if lvl >= 30:
-        return 1800
+        # Lv30: 1800, Lv40: 2400, Lv50: 3000, Lv51: 3060, Lv60: 3600 (stays safely below unbuffed max mana)
+        return 1800 + (min(lvl, 60) - 30) * 60
     if lvl >= 20:
         # Lv20: 1100, Lv21: 1160, Lv22: 1220, ..., Lv29: 1640
         return 1100 + (lvl - 20) * 60
@@ -1033,12 +1035,14 @@ def estimated_mage_max_power_floor(player_level):
 
 
 def effective_max_power(runtime, state):
-    """Return effective max mana, applying a level-based floor when telemetry omits `max_power`."""
+    """Return effective max mana, trusting exact `max_power` telemetry (v23+) directly when present."""
     explicit_max = int(state.get('max_power') or 0)
-    obs_max = int(getattr(runtime, 'observed_max_power', 0) or 0)
     cur_mp = int(state.get('power') or 0)
     if explicit_max > 0:
-        return max(explicit_max, obs_max, cur_mp)
+        # Exact UnitPowerMax("player") from v23+ tracks Arcane Intellect / gear changes live
+        # without ever being pinned by a stale high-water `observed_max_power`.
+        return max(explicit_max, cur_mp)
+    obs_max = int(getattr(runtime, 'observed_max_power', 0) or 0)
     floor_mp = estimated_mage_max_power_floor(state.get('level', 0))
     return max(obs_max, cur_mp, floor_mp)
 

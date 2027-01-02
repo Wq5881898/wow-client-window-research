@@ -6,7 +6,7 @@ from client_live_layout import (V3_LAYOUT, V4_LAYOUT, V5_LAYOUT, V6_LAYOUT,
                                  V10_LAYOUT, V11_LAYOUT, V12_LAYOUT,
                                  V13_LAYOUT, V14_LAYOUT, V15_LAYOUT, V16_LAYOUT,
                                  V17_LAYOUT, V18_LAYOUT, V19_LAYOUT, V20_LAYOUT,
-                                 V21_LAYOUT, V22_LAYOUT, offsets)
+                                 V21_LAYOUT, V22_LAYOUT, V23_LAYOUT, offsets)
 
 UI_BASE_HEIGHT = 768
 LEGACY_CELL_UNITS = 12
@@ -34,6 +34,7 @@ V19_OFFSETS, V19_TOTAL = offsets(V19_LAYOUT)
 V20_OFFSETS, V20_TOTAL = offsets(V20_LAYOUT)
 V21_OFFSETS, V21_TOTAL = offsets(V21_LAYOUT)
 V22_OFFSETS, V22_TOTAL = offsets(V22_LAYOUT)
+V23_OFFSETS, V23_TOTAL = offsets(V23_LAYOUT)
 V3_CELLS = 107            # 3 markers + payload + end marker
 V4_CELLS = 110
 V5_CELLS = 111
@@ -533,9 +534,10 @@ def _attempt(pixels, image, y, x, pitch):
         if data is None or not _checksum_ok(data, V13_DATA_BYTES):
             return None
         return version, _decode_v13(data)
-    if version in (16, 17, 18, 19, 20, 21, 22):
+    if version in (16, 17, 18, 19, 20, 21, 22, 23):
         total = {16: V16_TOTAL, 17: V17_TOTAL, 18: V18_TOTAL,
-                 19: V19_TOTAL, 20: V20_TOTAL, 21: V21_TOTAL, 22: V22_TOTAL}[version]
+                 19: V19_TOTAL, 20: V20_TOTAL, 21: V21_TOTAL,
+                 22: V22_TOTAL, 23: V23_TOTAL}[version]
         if header[1] != total:
             return None
         data = _read_cells(pixels, y, x, pitch, total, image.width)
@@ -655,6 +657,9 @@ def _attempt(pixels, image, y, x, pitch):
             result['action_slot_probe_slot'] = data[V22_OFFSETS['slot_probe_slot'][0]]
             sp_off, sp_sz = V22_OFFSETS['slot_probe_id']
             result['action_slot_probe_id'] = int.from_bytes(data[sp_off:sp_off + sp_sz], 'little')
+        if version >= 23:
+            mp_off, mp_sz = V23_OFFSETS['max_power']
+            result['max_power'] = int.from_bytes(data[mp_off:mp_off + mp_sz], 'little')
         return version, result
     if version == 15:
         if header[1] != V15_DATA_BYTES:
@@ -680,7 +685,7 @@ def decode(image, rows=None):
         trio_pitch = (blue - x) / 2
         # The trailing marker fixes the exact cell pitch for the whole strip.
         for trailer_left in _yellow_runs(pixels, y, blue, image.width):
-            for offset in (V22_TOTAL + 3, V21_TOTAL + 3, V20_TOTAL + 3, V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
+            for offset in (V23_TOTAL + 3, V22_TOTAL + 3, V21_TOTAL + 3, V20_TOTAL + 3, V19_TOTAL + 3, V18_TOTAL + 3, V17_TOTAL + 3, V16_TOTAL + 3, V15_TRAILER_OFFSET, V14_TRAILER_OFFSET, V13_TRAILER_OFFSET,
                            V12_TRAILER_OFFSET,
                            V11_TRAILER_OFFSET,
                            V10_TRAILER_OFFSET,

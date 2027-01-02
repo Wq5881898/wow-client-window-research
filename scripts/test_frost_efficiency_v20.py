@@ -280,9 +280,10 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         self.assertTrue(ActionBarConfig().mana_gem_emergency_only)
         self.assertTrue(live_bar.mana_gem_enabled)
         self.assertTrue(live_bar.mana_gem_emergency_only)
-        self.assertEqual(live_bar.mana_gem_add_mp_pct, 28)
-        self.assertEqual(live_bar.mana_gem_add_mp_abs, 650)
-        self.assertEqual(live_bar.mana_gem_oom_mp_pct, 18)
+        self.assertEqual(live_bar.mana_gem_add_mp_pct, 10)
+        self.assertEqual(live_bar.mana_gem_add_mp_abs, 0)
+        self.assertEqual(live_bar.mana_gem_oom_mp_pct, 10)
+        self.assertEqual(live_bar.mana_gem_no_barrier_mp_pct, 10)
 
         # (1) Startup prep: conjures 1 backup gem when missing, spell 759 known, bag has free slot.
         clk = _Clock(100.0)
@@ -385,9 +386,17 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         self.assertEqual(res_routine.skill_stats.get('mana_gem_attempts', 0), 0)
         self.assertNotIn((VK_6, True), sent_routine)
 
-        # (3a) 2-mob ADD combat at low mana (<28% MP = 900/3400): pops 0-GCD gem immediately!
-        ok_add, reason_add = should_use_mana_gem(
+        # (3a) 2-mob ADD combat: at 26% MP (900/3400) does NOT waste gem (global 10% threshold!);
+        #      below 10% MP (320/3400 = 9.4%) pops 0-GCD gem immediately!
+        ok_add_mid, reason_add_mid = should_use_mana_gem(
             _state(power=900, max_power=3400, combat=True, has_mana_gem=True),
+            max_power=3400, is_multi_add=True, action_bar=bar_combat,
+        )
+        self.assertFalse(ok_add_mid)
+        self.assertEqual(reason_add_mid, 'healthy_combat')
+
+        ok_add, reason_add = should_use_mana_gem(
+            _state(power=320, max_power=3400, combat=True, has_mana_gem=True),
             max_power=3400, is_multi_add=True, action_bar=bar_combat,
         )
         self.assertTrue(ok_add)
@@ -399,13 +408,13 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         def read_add():
             step_a[0] += 1
             if step_a[0] == 1:
-                return _state(sequence=2, power=900, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True)
+                return _state(sequence=2, power=320, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True)
             if step_a[0] == 2:
-                return _state(sequence=3, power=1650, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=False)
-            return _state(sequence=4, power=1650, max_power=3400, combat=False, target_dead=True, target_health=0)
+                return _state(sequence=3, power=1070, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=False)
+            return _state(sequence=4, power=1070, max_power=3400, combat=False, target_dead=True, target_health=0)
 
         res_add = engage_single_target(
-            _state(power=900, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True),
+            _state(power=320, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True),
             guid, read=read_add, send=lambda k, d: sent_add.append((k, d)),
             running=lambda: True, multiple=lambda _s, _g: False, kite_mode=True,
             action_bar=bar_combat, session_cooldowns={'observed_max_power': 3400},
@@ -415,20 +424,20 @@ class TestDynamicOverkillAndCombatOptimizations(unittest.TestCase):
         self.assertEqual(res_add.skill_stats.get('mana_gem_succeeded'), 1)
         self.assertIn((VK_6, True), sent_add)
 
-        # (3b) Single-mob OOM crisis (<18% MP = 580/3400): pops 0-GCD gem immediately!
+        # (3b) Single-mob OOM crisis (<10% MP = 320/3400): pops 0-GCD gem immediately!
         sent_oom = []
         step_o = [0]
 
         def read_oom():
             step_o[0] += 1
             if step_o[0] == 1:
-                return _state(sequence=2, power=580, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True)
+                return _state(sequence=2, power=320, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True)
             if step_o[0] == 2:
-                return _state(sequence=3, power=1330, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=False)
-            return _state(sequence=4, power=1330, max_power=3400, combat=False, target_dead=True, target_health=0)
+                return _state(sequence=3, power=1070, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=False)
+            return _state(sequence=4, power=1070, max_power=3400, combat=False, target_dead=True, target_health=0)
 
         res_oom = engage_single_target(
-            _state(power=580, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True),
+            _state(power=320, max_power=3400, combat=True, ice_barrier=True, has_mana_gem=True),
             guid, read=read_oom, send=lambda k, d: sent_oom.append((k, d)),
             running=lambda: True, multiple=lambda _s, _g: False, action_bar=bar_combat,
             session_cooldowns={'observed_max_power': 3400}, clock=clk, sleep=clk.sleep, lease_type=_FakeLease,
@@ -776,26 +785,32 @@ class TestTalentBuildProfileAndRestDefaults(unittest.TestCase):
 
         plan = load_talent_build_profile('mage_frost_dps')
         self.assertEqual(plan.validate(), 71)
-        # Exact user-specified Lv41-56 DPS order:
+        # Exact Lv41-60 Deep Frost order (Lv41-49 unchanged; Lv50-53 Arctic Winds 5/5 -> Lv54 Water Elemental -> Lv55-57 Enduring Winter -> Lv58-60 Brain Freeze):
         allocs_40 = compute_next_talent_allocations(current_ranks={}, level=40, plan=plan)
         self.assertEqual(len(allocs_40), 31)
         self.assertEqual(allocs_40[-1]['talent_name'], 'Ice Barrier')
 
-        allocs_56 = compute_next_talent_allocations(current_ranks={}, level=56, plan=plan)
-        names_41_56 = [a['talent_name'] for a in allocs_56[31:]]
+        allocs_60 = compute_next_talent_allocations(current_ranks={}, level=60, plan=plan)
+        self.assertEqual(len(allocs_60), 51)
+        names_41_60 = [a['talent_name'] for a in allocs_60[31:]]
         self.assertEqual(
-            names_41_56,
+            names_41_60,
             [
                 'Cold as Ice', 'Cold as Ice',
                 'Shattered Barrier', 'Shattered Barrier',
                 'Fingers of Frost', 'Fingers of Frost',
                 'Empowered Frostbolt', 'Empowered Frostbolt',
                 'Arctic Winds',
+                'Arctic Winds', 'Arctic Winds', 'Arctic Winds', 'Arctic Winds',
                 'Summon Water Elemental',
                 'Enduring Winter', 'Enduring Winter', 'Enduring Winter',
                 'Brain Freeze', 'Brain Freeze', 'Brain Freeze',
             ],
         )
+        all_80 = compute_next_talent_allocations(current_ranks={}, level=80, plan=plan)
+        self.assertEqual(len(all_80), 71)
+        self.assertIn('Summon Water Elemental', [a['talent_name'] for a in all_80])
+        self.assertEqual(all_80[51]['talent_name'], 'Arcane Focus')
 
     def test_auto_spend_talents_guards_combat_and_v20_unspent_bit(self):
         from wowclient.talents import auto_spend_talents_if_safe

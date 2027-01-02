@@ -248,7 +248,8 @@ SPELL_ICE_BARRIER = 11426
 SPELL_COLD_SNAP = 11958
 SPELL_EVOCATION = 12051   # Channeled 8s mana restore (60% max mana, 240s CD, Lv20 Mage).
 SPELL_ICY_VEINS = 12472   # Instant 0-GCD +20% spell haste for 20s (180s CD, Lv20 Frost Mage).
-SPELL_SUMMON_WATER_ELEMENTAL = 31687  # Summon Water Elemental (Lv50 Frost talent extension slot).
+SPELL_SUMMON_WATER_ELEMENTAL = 31687  # Summon Water Elemental (Lv54 Frost talent, Shift+3 / Slot 51).
+SPELL_ICE_BLOCK = 45438               # Ice Block (Lv30 Mage emergency immunity, Shift+4 / Slot 52).
 
 # Probe event kinds.
 EVENT_CAST_START = 1
@@ -650,6 +651,26 @@ class ActionBarConfig:
     ice_barrier_min_mana: int = 305
     ice_barrier_ooc_min_mana_pct: int = 80
     ice_barrier_low_hp_pct: int = 80
+    cold_snap_key: Any = None
+    cold_snap_spell: int = SPELL_COLD_SNAP
+    cold_snap_enabled: bool = False
+    cold_snap_cooldown_s: float = 384.0
+    cold_snap_emergency_hp_pct: int = 55
+    cold_snap_require_both_cd: bool = True
+    water_elemental_key: Any = None
+    water_elemental_spell: int = SPELL_SUMMON_WATER_ELEMENTAL
+    water_elemental_enabled: bool = False
+    water_elemental_cooldown_s: float = 180.0
+    water_elemental_min_mana: int = 450
+    water_elemental_min_mana_pct: int = 35
+    brain_freeze_fireball_enabled: bool = False
+    brain_freeze_cooldown_s: float = 2.0
+    ice_block_key: Any = None
+    ice_block_spell: int = SPELL_ICE_BLOCK
+    ice_block_enabled: bool = False
+    ice_block_cooldown_s: float = 300.0
+    ice_block_emergency_hp_pct: int = 15
+    ice_block_max_hold_s: float = 4.0
     mana_shield_key: Any = None
     mana_shield_spell: int = SPELL_MANA_SHIELD
     mana_shield_hp_pct: int = 20
@@ -660,11 +681,12 @@ class ActionBarConfig:
     conjure_mana_gem_spell: int = SPELL_CONJURE_MANA_GEM
     conjure_mana_gem_min_mana: int = 350
     mana_gem_key: Any = None
-    mana_gem_mp_pct: int = 65
+    mana_gem_mp_pct: int = 10
     mana_gem_min_deficit: int = 450
-    mana_gem_add_mp_pct: int = 28
-    mana_gem_add_mp_abs: int = 650
-    mana_gem_oom_mp_pct: int = 18
+    mana_gem_add_mp_pct: int = 10
+    mana_gem_add_mp_abs: int = 0
+    mana_gem_oom_mp_pct: int = 10
+    mana_gem_no_barrier_mp_pct: int = 10
     mana_gem_cooldown_s: float = 120.0
     spell_timing_profile: str = 'mage_frost_lv40'
     counterspell_key: Any = None
@@ -714,6 +736,11 @@ def load_live_action_bar_config(profile_path=None, **overrides):
             'fire_blast_shatter_combo_enabled',
             'mana_gem_enabled',
             'mana_gem_emergency_only',
+            'cold_snap_enabled',
+            'cold_snap_require_both_cd',
+            'water_elemental_enabled',
+            'brain_freeze_fireball_enabled',
+            'ice_block_enabled',
         ):
             if bool_field in data:
                 kwargs[bool_field] = bool(data[bool_field])
@@ -723,10 +750,15 @@ def load_live_action_bar_config(profile_path=None, **overrides):
             'mana_gem_add_mp_pct',
             'mana_gem_add_mp_abs',
             'mana_gem_oom_mp_pct',
+            'mana_gem_no_barrier_mp_pct',
             'conjure_mana_gem_min_mana',
             'ice_barrier_min_mana',
             'ice_barrier_ooc_min_mana_pct',
             'ice_barrier_low_hp_pct',
+            'cold_snap_emergency_hp_pct',
+            'water_elemental_min_mana',
+            'water_elemental_min_mana_pct',
+            'ice_block_emergency_hp_pct',
             'mana_shield_hp_pct',
             'mana_shield_min_mana',
             'frost_armor_spell',
@@ -737,6 +769,11 @@ def load_live_action_bar_config(profile_path=None, **overrides):
         for float_field in (
             'ice_barrier_cooldown_s',
             'icy_veins_cooldown_s',
+            'cold_snap_cooldown_s',
+            'water_elemental_cooldown_s',
+            'brain_freeze_cooldown_s',
+            'ice_block_cooldown_s',
+            'ice_block_max_hold_s',
             'mana_gem_cooldown_s',
         ):
             if float_field in data:
@@ -792,6 +829,9 @@ _KNOWN_SPELL_BAR_FIELDS = (
     (SPELL_ICY_VEINS, 'icy_veins_key'),
     (SPELL_EVOCATION, 'evocation_key'),
     (SPELL_CONE_OF_COLD, 'cone_of_cold_key'),
+    (SPELL_COLD_SNAP, 'cold_snap_key'),
+    (SPELL_SUMMON_WATER_ELEMENTAL, 'water_elemental_key'),
+    (SPELL_ICE_BLOCK, 'ice_block_key'),
     (SPELL_ICE_BARRIER, 'ice_barrier_key'),
     (SPELL_MAGE_ARMOR, 'mage_armor_key'),
 )

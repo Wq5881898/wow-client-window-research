@@ -363,6 +363,205 @@ HR028_LIVE_MAX_HEALTH_DROP_RATIO = 0.18
 HR028_LIVE_WARN_HEALTH_DROP_RATIO = 0.10
 HR035_MAIL_MILESTONE_LEVELS = (10, 20, 30, 40, 50)
 _DEFAULT_BASELINE_STORE = object()
+_DEFAULT_CHAR_PROGRESS_STORE = object()
+
+
+def _load_char_progress_mail_level(
+    player_guid: Any,
+    char_progress_path: Path | str | None,
+) -> tuple[int | None, bool]:
+    """Read ``milestones.last_mail_level`` from ``char_progress_v1.json`` without crashing."""
+    if char_progress_path is None:
+        return None, False
+    try:
+        from .char_progress import CharacterProgressStore, normalize_player_guid
+
+        norm_guid = normalize_player_guid(player_guid)
+        if norm_guid is None:
+            return None, False
+        p = Path(char_progress_path)
+        if not p.is_file():
+            return None, False
+        store = CharacterProgressStore.load(p)
+        bucket = store.get(norm_guid, create=False)
+        if not isinstance(bucket, dict):
+            return None, False
+        raw = (bucket.get('milestones') or {}).get('last_mail_level')
+        if raw is None or isinstance(raw, bool):
+            return None, True
+        return max(0, int(raw)), True
+    except Exception:
+        return None, False
+
+
+def check_milestone_mail_pending(
+    level: Any,
+    *,
+    last_mail_level: int | None = None,
+    player_guid: Any = None,
+    char_progress_path: Any = _DEFAULT_CHAR_PROGRESS_STORE,
+    baseline_store_path: Any = _DEFAULT_BASELINE_STORE,
+) -> dict[str, Any]:
+    """Evaluate the HR-035 every-10-level milestone mail/gear gate.
+
+    Inspects ``last_mail_level`` (explicit argument, ``.cache/wowclient/char_progress_v1.json``,
+    and/or ``.cache/wowclient/char_baselines.json``). Whenever
+    ``level >= (int(last_mail_level) // 10 + 1) * 10`` (up to ``max(HR035_MAIL_MILESTONE_LEVELS)``),
+    emits an explicit structured finding ``lv{milestone}_mail_pending`` (e.g.
+    ``lv50_mail_pending``) alongside legacy ``milestone_mail_unclaimed_lv{milestone}``.
+    Non-crashing when ``last_mail_level`` or ``player_guid`` is unknown / ``None``.
+    """
+    if level is None or isinstance(level, bool):
+        return dict(
+            ok=True,
+            status='skipped',
+            pending=False,
+            code=None,
+            finding_code=None,
+            reason='unknown_level',
+        )
+    try:
+        lvl = int(level)
+    except (TypeError, ValueError):
+        return dict(
+            ok=True,
+            status='skipped',
+            pending=False,
+            code=None,
+            finding_code=None,
+            reason='invalid_level',
+        )
+
+    if lvl < 10:
+        return dict(
+            ok=True,
+            status='skipped',
+            pending=False,
+            code=None,
+            finding_code=None,
+            reason='below_level_10',
+        )
+
+    max_milestone = max(HR035_MAIL_MILESTONE_LEVELS)
+    due_milestone = min((lvl // 10) * 10, max_milestone)
+
+    from .char_progress import DEFAULT_CHAR_PROGRESS_PATH
+    from .field_session import (
+        DEFAULT_CHAR_BASELINES_PATH,
+        _normalize_player_guid,
+        load_char_mail_level,
+    )
+
+    norm_guid = _normalize_player_guid(player_guid)
+
+    if char_progress_path is _DEFAULT_CHAR_PROGRESS_STORE:
+        if baseline_store_path is _DEFAULT_BASELINE_STORE:
+            eff_progress_path = DEFAULT_CHAR_PROGRESS_PATH
+        elif baseline_store_path is not None:
+            eff_progress_path = Path(baseline_store_path).with_name('char_progress_v1.json')
+        else:
+            eff_progress_path = None
+    else:
+        eff_progress_path = char_progress_path
+
+    if baseline_store_path is _DEFAULT_BASELINE_STORE:
+        if char_progress_path is _DEFAULT_CHAR_PROGRESS_STORE:
+            eff_baseline_path = DEFAULT_CHAR_BASELINES_PATH
+        elif char_progress_path is not None:
+            eff_baseline_path = Path(char_progress_path).with_name('char_baselines.json')
+        else:
+            eff_baseline_path = None
+    else:
+        eff_baseline_path = baseline_store_path
+
+    eff_mail_level: int | None = None
+    mail_source: str | None = None
+    if last_mail_level is not None and not isinstance(last_mail_level, bool):
+        try:
+            eff_mail_level = max(0, int(last_mail_level))
+            mail_source = 'explicit'
+        except (TypeError, ValueError):
+            eff_mail_level = None
+    elif norm_guid is not None:
+        prog_mail, prog_bucket_found = _load_char_progress_mail_level(norm_guid, eff_progress_path)
+        base_mail = (
+            load_char_mail_level(norm_guid, baseline_store_path=eff_baseline_path)
+            if eff_baseline_path is not None
+            else None
+        )
+        candidates: list[tuple[int, str]] = []
+        if prog_mail is not None:
+            candidates.append((int(prog_mail), 'char_progress_v1'))
+        if base_mail is not None:
+            candidates.append((int(base_mail), 'char_baselines'))
+        if candidates:
+            eff_mail_level, mail_source = max(candidates, key=lambda item: item[0])
+        elif eff_baseline_path is not None and not prog_bucket_found:
+            eff_mail_level = 0
+            mail_source = 'unclaimed_default'
+        elif prog_bucket_found:
+            eff_mail_level = None
+            mail_source = 'char_progress_v1_unknown'
+
+    if eff_mail_level is None:
+        reason = (
+            'unknown_last_mail_level'
+            if mail_source == 'char_progress_v1_unknown'
+            else (
+                'baseline_store_disabled'
+                if norm_guid is not None and eff_progress_path is None and eff_baseline_path is None
+                else 'no_player_guid_or_mail_state'
+            )
+        )
+        return dict(
+            ok=True,
+            status='skipped',
+            pending=False,
+            code=None,
+            finding_code=None,
+            due_milestone=due_milestone,
+            last_mail_level=None,
+            mail_source=mail_source,
+            player_guid=norm_guid,
+            reason=reason,
+        )
+
+    next_milestone = (int(eff_mail_level) // 10 + 1) * 10
+    if next_milestone <= max_milestone and lvl >= next_milestone:
+        pending_code = f'lv{due_milestone}_mail_pending'
+        warn_code = f'milestone_mail_unclaimed_lv{due_milestone}'
+        return dict(
+            ok=True,
+            status='warning',
+            pending=True,
+            code=warn_code,
+            finding_code=pending_code,
+            due_milestone=due_milestone,
+            next_milestone=next_milestone,
+            last_mail_level=eff_mail_level,
+            mail_source=mail_source,
+            player_guid=norm_guid,
+            rule='HR-035',
+            message=(
+                f'HR-035 milestone mail pending ({pending_code}): Lv{lvl} character has unclaimed '
+                f'Lv{due_milestone} milestone gear mail (last_mail_level={eff_mail_level}, '
+                f'next_milestone={next_milestone}; run `python scripts/wow_cli.py mail-equip '
+                f'--enter-first --mailbox goldshire --level {due_milestone}`)'
+            ),
+        )
+
+    return dict(
+        ok=True,
+        status='ok',
+        pending=False,
+        code=None,
+        finding_code=None,
+        due_milestone=due_milestone,
+        next_milestone=next_milestone,
+        last_mail_level=eff_mail_level,
+        mail_source=mail_source,
+        player_guid=norm_guid,
+    )
 
 # Core Mage buff & survival spell families (base + higher ranks)
 CORE_ARMOR_SPELL_IDS = frozenset({
@@ -391,6 +590,7 @@ def validate_live_character_parity(
     action_bar: Any = None,
     last_mail_level: int | None = None,
     baseline_store_path: Any = _DEFAULT_BASELINE_STORE,
+    char_progress_path: Any = _DEFAULT_CHAR_PROGRESS_STORE,
     observed_action_slots: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Pure live-character parity audit against the Probehuman operational baseline.
@@ -407,9 +607,11 @@ def validate_live_character_parity(
           Arcane Intellect/Brilliance at Lv4+, Mana Shield `1463` at Lv20+ when full
           spellbook telemetry is available rather than the 15-bit `spell_bits` subset).
       (f) Iron Law #2: Live learned milestone spells vs resolved ActionBarConfig alignment.
-      (g) HR-035 milestone gear mail check: when `level >= 10` and persisted
-          `last_mail_level < (level // 10) * 10` (capped at Lv50), emits explicit
-          non-blocking warning `milestone_mail_unclaimed_lvXX`.
+      (g) HR-035 milestone gear mail check: inspects `char_progress_v1.json`,
+          `char_baselines.json`, or passed `last_mail_level`; whenever
+          `level >= (int(last_mail_level) // 10 + 1) * 10` (capped at Lv50), emits
+          explicit structured finding `lv{milestone}_mail_pending` (and legacy
+          `milestone_mail_unclaimed_lv{milestone}`) — never silently skipped.
       (h) HR-029 live action bar slot audit (`action_bar_slot_audit`): when
           `observed_action_slots` is provided (or `state` carries a Protocol v22
           `action_slot_probe_slot`), audits actual action-slot contents via
@@ -648,7 +850,10 @@ def validate_live_character_parity(
             (1953, 'blink_key', 'Blink'),
             (12051, 'evocation_key', 'Evocation'),
             (120, 'cone_of_cold_key', 'Cone of Cold'),
+            (11958, 'cold_snap_key', 'Cold Snap'),
             (11426, 'ice_barrier_key', 'Ice Barrier'),
+            (31687, 'water_elemental_key', 'Summon Water Elemental'),
+            (45438, 'ice_block_key', 'Ice Block'),
         )
         for sid, key_attr, label in milestone_checks:
             if sid in known_set and getattr(action_bar, key_attr, None) is None:
@@ -688,74 +893,51 @@ def validate_live_character_parity(
         )
 
     # (g) HR-035 Milestone Gear Mail Check (Lv10/20/30/40/50)
-    if level >= 10:
-        due_milestone = min((level // 10) * 10, max(HR035_MAIL_MILESTONE_LEVELS))
-        from .field_session import (
-            DEFAULT_CHAR_BASELINES_PATH,
-            _normalize_player_guid,
-            load_char_mail_level,
-        )
-        norm_guid = _normalize_player_guid(st.get('player_guid'))
-        eff_store = (
-            DEFAULT_CHAR_BASELINES_PATH
-            if baseline_store_path is _DEFAULT_BASELINE_STORE
-            else baseline_store_path
-        )
-        eff_mail_level: int | None = None
-        if last_mail_level is not None and not isinstance(last_mail_level, bool):
-            try:
-                eff_mail_level = max(0, int(last_mail_level))
-            except (TypeError, ValueError):
-                eff_mail_level = 0
-        elif norm_guid is not None and eff_store is not None:
-            loaded_mail = load_char_mail_level(norm_guid, baseline_store_path=eff_store)
-            eff_mail_level = int(loaded_mail) if loaded_mail is not None else 0
-
-        if eff_mail_level is None:
-            checks['milestone_mail'] = dict(
-                ok=True,
-                status='skipped',
-                due_milestone=due_milestone,
-                reason=('baseline_store_disabled' if norm_guid is not None else 'no_player_guid_or_mail_state'),
-            )
-        elif eff_mail_level < due_milestone:
-            warn_code = f'milestone_mail_unclaimed_lv{due_milestone}'
-            checks['milestone_mail'] = dict(
-                ok=True,
-                status='warning',
-                code=warn_code,
-                due_milestone=due_milestone,
-                last_mail_level=eff_mail_level,
-                player_guid=norm_guid,
-            )
-            warnings.append(dict(
-                code=warn_code,
-                rule='HR-035',
-                level=level,
-                due_milestone=due_milestone,
-                last_mail_level=eff_mail_level,
-                player_guid=norm_guid,
-                message=(
-                    f'HR-035 warning: Lv{level} character has unclaimed Lv{due_milestone} '
-                    f'milestone gear mail (last_mail_level={eff_mail_level} < {due_milestone}; '
-                    f'run `python scripts/wow_cli.py mail-equip --enter-first --mailbox goldshire '
-                    f'--level {due_milestone}`)'
-                ),
-            ))
-        else:
-            checks['milestone_mail'] = dict(
-                ok=True,
-                status='ok',
-                due_milestone=due_milestone,
-                last_mail_level=eff_mail_level,
-                player_guid=norm_guid,
-            )
-    else:
-        checks['milestone_mail'] = dict(
-            ok=True,
-            status='skipped',
-            reason='below_level_10',
-        )
+    mail_gate = check_milestone_mail_pending(
+        level,
+        last_mail_level=last_mail_level,
+        player_guid=st.get('player_guid'),
+        char_progress_path=char_progress_path,
+        baseline_store_path=baseline_store_path,
+    )
+    checks['milestone_mail'] = mail_gate
+    if mail_gate.get('pending'):
+        due_milestone = int(mail_gate['due_milestone'])
+        next_milestone = int(mail_gate['next_milestone'])
+        eff_mail_level = int(mail_gate['last_mail_level'])
+        pending_code = str(mail_gate['finding_code'])
+        warn_code = str(mail_gate['code'])
+        norm_guid = mail_gate.get('player_guid')
+        mail_source = mail_gate.get('mail_source')
+        warnings.append(dict(
+            code=pending_code,
+            legacy_code=warn_code,
+            rule='HR-035',
+            level=level,
+            due_milestone=due_milestone,
+            next_milestone=next_milestone,
+            last_mail_level=eff_mail_level,
+            mail_source=mail_source,
+            player_guid=norm_guid,
+            message=str(mail_gate['message']),
+        ))
+        warnings.append(dict(
+            code=warn_code,
+            finding_code=pending_code,
+            rule='HR-035',
+            level=level,
+            due_milestone=due_milestone,
+            next_milestone=next_milestone,
+            last_mail_level=eff_mail_level,
+            mail_source=mail_source,
+            player_guid=norm_guid,
+            message=(
+                f'HR-035 warning: Lv{level} character has unclaimed Lv{due_milestone} '
+                f'milestone gear mail (last_mail_level={eff_mail_level} < {due_milestone}; '
+                f'run `python scripts/wow_cli.py mail-equip --enter-first --mailbox goldshire '
+                f'--level {due_milestone}`)'
+            ),
+        ))
 
     # (h) HR-029 Live Action Bar Slot Audit (never hard-blocks emergency rescue, never silent)
     from .action_bar_sync import (
@@ -1188,6 +1370,7 @@ __all__ = [
     'HR028_LIVE_WARN_HEALTH_DROP_RATIO',
     'HR035_MAIL_MILESTONE_LEVELS',
     'MANA_SHIELD_SPELL_IDS',
+    'check_milestone_mail_pending',
     'is_coastal_water_profile',
     'is_lv20_plus_profile',
     'validate_campaign_stages_parity',

@@ -582,23 +582,24 @@ class TestWandFinisherLiveConfigAndCombatHook(unittest.TestCase):
     def test_hr034_two_wand_shot_dynamic_threshold_and_observed_damage(self):
         from wowclient.constants import load_live_wand_finisher_config
 
-        # Baseline action_bar_profile.json enables auto_two_shot_threshold & 12% pct cap
+        # Baseline action_bar_profile.json enables auto_two_shot_threshold, strict 3-shot adaptive cap & 12% pct floor
         cfg = load_live_wand_finisher_config(enabled=True)
         self.assertTrue(cfg.auto_two_shot_threshold)
-        self.assertEqual(cfg.max_shots, 2)
+        self.assertTrue(cfg.strict_shot_budget_cap)
+        self.assertEqual(cfg.max_shots, 3)
         self.assertGreaterEqual(cfg.target_hp_pct_max, 12.0)
 
-        # Lv32 mob at 120 / 950 HP (12.6% > 12.0% pct, but <= 2 * 61 = 122 HP -> 2 wand shots killable!)
+        # Lv32 mob at 120 / 950 HP (12.6% > 12.0% pct, <= 3 * 46 = 138 HP -> within 3-shot adaptive budget!)
         st_killable = _base_state(level=32, health=650, max_health=712, target_health=120, target_max_health=950)
         ok, reason = should_use_wand_finisher(st_killable, cfg, fire_blast_ready=False, attacker_count=1)
         self.assertTrue(ok, reason)
         self.assertEqual(reason, 'wand_execute_ok')
 
-        # Mob at 250 / 950 HP (26.3% > 20% cap & > 2 shots) -> must NOT wand, cast Frostbolt instead
+        # Mob at 250 / 950 HP (> 3 shots = 138 HP) -> strict 3-shot cap rejects, cast Frostbolt instead
         st_too_high = _base_state(level=32, health=650, max_health=712, target_health=250, target_max_health=950)
         ok2, reason2 = should_use_wand_finisher(st_too_high, cfg, fire_blast_ready=False, attacker_count=1)
         self.assertFalse(ok2)
-        self.assertEqual(reason2, 'target_hp_pct_too_high')
+        self.assertEqual(reason2, 'target_hp_exceeds_shot_budget')
 
         # Observed wand damage of 75/shot allows 2-shot kill up to 150 HP (15.8% <= 20% cap)
         st_obs = _base_state(level=32, health=650, max_health=712, target_health=145, target_max_health=950)

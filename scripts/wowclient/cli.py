@@ -1858,9 +1858,26 @@ def _parse_csv_item_ids(raw):
     return out or None
 
 
+def _parse_slot_map(raw):
+    """Parse CSV `item_id:slot_id` pairs (e.g. `30422:12,10634:11`) into `dict[int, int]`."""
+    out = {}
+    if not raw:
+        return out
+    for part in str(raw).split(','):
+        tok = part.strip()
+        if not tok:
+            continue
+        if ':' not in tok:
+            raise ValueError(f'invalid --slot-map entry {tok!r}; expected item_id:slot_id')
+        iid_s, slot_s = tok.split(':', 1)
+        out[int(iid_s.strip())] = int(slot_s.strip())
+    return out
+
+
 def cmd_equip_bags(args):
     """Canonical zero-chat in-place bag gear equip subcommand (`wow_cli.py equip-bags`)."""
     parsed_item_ids = _parse_csv_item_ids(getattr(args, 'item_ids', None))
+    parsed_slot_map = _parse_slot_map(getattr(args, 'slot_map', None))
 
     with ClientRuntime.live(
         run_prefix='equip_bags',
@@ -1872,6 +1889,7 @@ def cmd_equip_bags(args):
             ok=False,
             result='init',
             requested_item_ids=list(parsed_item_ids or ()),
+            slot_map={str(k): v for k, v in parsed_slot_map.items()},
             auto_all=bool(getattr(args, 'auto_all', False)),
             dry_run=bool(getattr(args, 'dry_run', False)),
             paperdoll_before={},
@@ -1892,6 +1910,7 @@ def cmd_equip_bags(args):
                 item_ids=parsed_item_ids,
                 auto_all=bool(getattr(args, 'auto_all', False)),
                 dry_run=bool(getattr(args, 'dry_run', False)),
+                item_slot_map=parsed_slot_map or None,
                 budget_s=float(getattr(args, 'budget', 60.0)),
             )
             rec.update(eb_res)
@@ -3460,6 +3479,11 @@ def build_parser():
         '--item-ids',
         default=None,
         help='Comma-separated item IDs to equip from bags 0..4 (e.g. 7691,7731,9491,7709)',
+    )
+    p_equip_bags.add_argument(
+        '--slot-map',
+        default=None,
+        help='Optional explicit paperdoll placement CSV item_id:slot_id (e.g. 30422:12,10634:11 for dual rings/trinkets/weapons)',
     )
     p_equip_bags.add_argument(
         '--auto-all',

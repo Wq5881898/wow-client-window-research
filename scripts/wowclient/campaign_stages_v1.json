@@ -167,17 +167,29 @@
       "level_max": 49,
       "zone_key": "tanaris",
       "field_profile": "tanaris-47-49",
+      "hearth_hub": "theramore",
       "status": "verified",
-      "notes": "Tanaris south desert loop (Lv47-49) before Lv50 Western Plaguelands handoff."
+      "notes": "Tanaris south desert patrol-1 loop (Lv47-49) before Lv50 Theramore training/mail/Water Elemental prep."
     },
     {
-      "stage_id": "wpl_50_53",
+      "stage_id": "tanaris_50_51",
       "level_min": 50,
+      "level_max": 50,
+      "zone_key": "tanaris",
+      "field_profile": "tanaris-47-49",
+      "hearth_hub": "theramore",
+      "status": "verified",
+      "notes": "Lv50->Lv51 Tanaris patrol-1 Water Elemental (31687, Shift+3) KPM benchmark stage after Theramore Lv50 spells/mail/action-bar sync; hands off to Western Plaguelands Sorrow Hill 3 at Lv51."
+    },
+    {
+      "stage_id": "wpl_51_53",
+      "level_min": 51,
       "level_max": 53,
       "zone_key": "western-plaguelands",
-      "field_profile": "wpl-sorrowhill2",
+      "field_profile": "wpl-sorrowhill3",
+      "hearth_hub": "menethil",
       "status": "verified",
-      "notes": "Western Plaguelands Sorrow Hill loop (Lv50-53; prevents Lv50 jumping straight to Lv54-56)."
+      "notes": "Western Plaguelands Sorrow Hill 3 (Lv51->Lv54 via wpl-sorrowhill3, 3 nearest escape_paths, hearth_hub=menethil for Ironforge flight training, Chillwind Camp FM #66 & Leonard Porter repair)."
     },
     {
       "stage_id": "wpl_54_55",
@@ -185,8 +197,9 @@
       "level_max": 55,
       "zone_key": "western-plaguelands",
       "field_profile": "wpl-54-56-new2",
+      "hearth_hub": "menethil",
       "status": "verified",
-      "notes": "Western Plaguelands Northridge/Gahrron loop (Lv54-55) before Lv56 Winterspring transition."
+      "notes": "Western Plaguelands Northridge/Gahrron loop (Lv54-55; hearth_hub=menethil for Ironforge training) before Lv56 Winterspring transition."
     },
     {
       "stage_id": "winterspring_56_58",

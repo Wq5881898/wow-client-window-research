@@ -18,7 +18,9 @@ from client_timed_key import TimedKey
 from .combat import (
     NovaTracker,
     OPPOSITE_THEN_SIDES,
+    OPPOSITE_THEN_TRIAD,
     _plan_escape_paths_3d,
+    classify_retreat_anomaly,
     cast_spell_guarded,
     decide_second_mob_action,
     engage_single_target,
@@ -1092,7 +1094,7 @@ class PatrolConfig:
     loot_budget_s: float = 2.0
     auto_loot: bool = False
     use_consumables: bool = True
-    facing_offsets: tuple = OPPOSITE_THEN_SIDES
+    facing_offsets: tuple = OPPOSITE_THEN_TRIAD
     target_policy: TargetPolicy = field(default_factory=TargetPolicy)
     action_bar: ActionBarConfig = field(default_factory=ActionBarConfig)
     wand_finisher_config: object = None
@@ -1834,6 +1836,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     _sync_hazard_summary(started)
     pending_talent_spend_level = None
     last_talent_spend_attempt_mono = -1e9
+    talent_spend_failures_by_level = {}
     prev_level = None
     pending_action_bar_reconcile_level = None
     start_xp = None
@@ -1845,6 +1848,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
     route_leg_stalls = 0
     route_leg_total_stalls = 0
     turn_retries = 0
+    post_combat_skip_pending = False
     smooth_cruise_active = False
     weave_side = 1
     out_of_combat_since = started
@@ -1999,21 +2003,44 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         nonlocal pending_talent_spend_level, last_talent_spend_attempt_mono, pending_action_bar_reconcile_level
         if not cfg.auto_spend_talents or cur_state.get('combat') or cur_state.get('dead') or not runtime.running:
             return cur_state
+        cur_lvl = int(cur_state.get('level') or 0)
+        fails_at_lvl = int(talent_spend_failures_by_level.get(cur_lvl, 0))
+        # Hard per-level retry cap (max 2 UI failures) so a deep-tier UI mismatch can NEVER loop-stall!
+        if fails_at_lvl >= 2:
+            return cur_state
         now_t = runtime.clock()
-        if (now_t - last_talent_spend_attempt_mono) < 20.0:
+        cooldown_s = 60.0 if fails_at_lvl > 0 else 20.0
+        if (now_t - last_talent_spend_attempt_mono) < cooldown_s:
             return cur_state
         if not (pending_talent_spend_level is not None or (cur_state.get('extra_buff_telemetry') and cur_state.get('has_unspent_talents'))):
             return cur_state
         max_hp = int(cur_state.get('max_health') or 0)
-        if max_hp > 0 and int(cur_state.get('health') or 0) * 100 < 75 * max_hp:
+        if max_hp > 0 and int(cur_state.get('health') or 0) * 100 < 85 * max_hp:
             return cur_state
         last_talent_spend_attempt_mono = now_t
         from .talents import auto_spend_talents_if_safe
-        rec = auto_spend_talents_if_safe(runtime, cur_state, build_name=cfg.talent_build_name, reason=reason, close_after=True, audit_chat=False)
-        summary['talent_allocations'].append(dict(reason=reason, level=rec.get('level'), result=rec.get('result'), planned_count=rec.get('planned_count', 0), applied_count=rec.get('applied_count', 0), elapsed_s=round(runtime.clock() - started, 2)))
-        if rec.get('result') in ('applied', 'already_up_to_date', 'no_unspent_talents'):
+        rec = auto_spend_talents_if_safe(
+            runtime,
+            cur_state,
+            build_name=cfg.talent_build_name,
+            reason=reason,
+            close_after=True,
+            audit_chat=False,
+            min_hp_pct=85,
+            click_budget=0.85,
+            total_budget_s=14.0,
+        )
+        res_code = rec.get('result')
+        summary['talent_allocations'].append(dict(reason=reason, level=rec.get('level'), result=res_code, planned_count=rec.get('planned_count', 0), applied_count=rec.get('applied_count', 0), elapsed_s=round(runtime.clock() - started, 2)))
+        if res_code in ('applied', 'already_up_to_date', 'no_unspent_talents'):
             pending_talent_spend_level = None
-        if rec.get('result') == 'applied':
+            talent_spend_failures_by_level.pop(cur_lvl, None)
+        elif res_code not in ('aborted_combat_or_dead', 'dead_or_combat', 'unsafe_state', 'low_hp', 'stopped'):
+            talent_spend_failures_by_level[cur_lvl] = fails_at_lvl + 1
+            if talent_spend_failures_by_level[cur_lvl] >= 2:
+                pending_talent_spend_level = None
+                runtime.alert(f'talent_spend_deferred_lvl_{cur_lvl}:{res_code}')
+        if res_code == 'applied':
             pending_action_bar_reconcile_level = int(rec.get('level') or cur_state.get('level') or 0) or 1
         runtime.persist(force=True)
         return rec.get('final') or runtime.read()
@@ -2918,7 +2945,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             return 'loot_error_recovered', runtime.wait_ready()
 
     def handle_combat(cur_state, source, *, force_retreat=False, kite_mode=False, _kill_chain_depth=0):
-        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx, last_cautious_activity_mono, consecutive_hazard_retreats, hazard_corridor_blocked_reason, post_retreat_reattach_pending, last_retreat_origin_pos
+        nonlocal quiet_since, no_gain_deadline, hazard_pos, hazard_avoid_until, corner_idx, last_cautious_activity_mono, consecutive_hazard_retreats, hazard_corridor_blocked_reason, post_retreat_reattach_pending, last_retreat_origin_pos, post_combat_skip_pending
+        post_combat_skip_pending = True
         began = runtime.clock()
         before_xp = cur_state.get('xp', 0)
         before_lvl = cur_state.get('level', 0)
@@ -3007,12 +3035,37 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             xp_gain = max(0, after.get('xp', 0) - before_xp)
         else:
             xp_gain = max(0, before_max - before_xp + after.get('xp', 0))
+        _prev_ret_mono = session_cooldowns.get('last_retreat_audit_mono')
+        _ret_audit = classify_retreat_anomaly(
+            actions=out.get('actions', []),
+            decision=out.get('decision'),
+            fight_outcome=getattr(ambush_fight, 'outcome', None),
+            source=source,
+            hp=cur_state.get('health'),
+            max_health=cur_state.get('max_health'),
+            power=cur_state.get('power'),
+            max_power=effective_max_power(runtime, cur_state),
+            frostbolt_started=int((getattr(ambush_fight, 'skill_stats', None) or {}).get('frostbolt_started', 0) or 0) if ambush_fight is not None else 0,
+            since_prev_retreat_s=(
+                (began - float(_prev_ret_mono))
+                if _prev_ret_mono is not None
+                else None
+            ),
+        )
+        if _ret_audit['retreated']:
+            session_cooldowns['last_retreat_audit_mono'] = runtime.clock()
+            if _ret_audit['suspicious'] and hasattr(runtime, 'alert'):
+                runtime.alert(
+                    f"suspicious_retreat:{','.join(_ret_audit['flags'])}:{source}:"
+                    f"{getattr(ambush_fight, 'outcome', None) or out.get('decision')}"
+                )
         summary['incidents'].append(dict(
             kind='ambush',
             source=source,
             actions=out.get('actions', []),
             decision=out.get('decision'),
             fight_outcome=getattr(ambush_fight, 'outcome', None),
+            retreat_audit=_ret_audit,
             last_error_reason=int(
                 out.get('last_error_reason', 0)
                 or (getattr(ambush_fight, 'last_error_reason', 0) if ambush_fight is not None else 0)
@@ -3382,7 +3435,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         return after
 
     def do_engage_and_loot(cur_state):
-        nonlocal quiet_since, no_gain_deadline, last_cautious_activity_mono, consecutive_hazard_retreats
+        nonlocal quiet_since, no_gain_deadline, last_cautious_activity_mono, consecutive_hazard_retreats, post_combat_skip_pending
+        post_combat_skip_pending = True
         # A brand-new intentional out-of-combat pull must never inherit stale retreat/fight
         # budget or prior dead-mob attacker GUIDs from an earlier unrelated fight.
         reset_ambush_if_peaceful(cur_state, force=True)
@@ -3757,6 +3811,8 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 continue
 
         rest_started_mono = runtime.clock()
+        from .mana_gem import observe_verified_mana_gem_slot6, should_trigger_post_rest_mana_gem_sync
+        observe_verified_mana_gem_slot6(state, session_cooldowns)
         gem_before_rest = state.get('has_mana_gem')
         rest_timeout = 95.0 if (cfg.use_consumables and not state.get('has_water') and state.get('consumables_telemetry')) else 45.0
         state = rest_until_ready(
@@ -3769,13 +3825,24 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             action_bar=cfg.action_bar,
             timeout=min(rest_timeout, max(1.0, deadline() - runtime.clock())),
         )
-        if (cfg.mana_gem_sync and gem_before_rest is False
-                and state.get('has_mana_gem') and not state.get('combat') and not state.get('dead')):
+        _need_slot_gem_sync = bool(cfg.mana_gem_sync) and should_trigger_post_rest_mana_gem_sync(
+            state,
+            gem_before_rest=gem_before_rest,
+            session_cooldowns=session_cooldowns,
+            now=runtime.clock(),
+        )
+        if _need_slot_gem_sync:
             from .mana_gem import sync_mana_gem
             try:
                 gem = sync_mana_gem(runtime, action_bar=cfg.action_bar)
             except (ValueError, RuntimeError) as exc:
                 gem = dict(ok=False, result='gem_sync_error', error=str(exc))
+            if not gem.get('ok'):
+                session_cooldowns['mana_gem_slot_sync_backoff_until'] = runtime.clock() + 120.0
+            else:
+                session_cooldowns.pop('mana_gem_slot_sync_backoff_until', None)
+                if gem.get('item_id'):
+                    session_cooldowns['mana_gem_verified_slot6_item_id'] = int(gem['item_id'])
             summary.setdefault('mana_gem_sync', []).append(gem)
             state = read_patrol_resilient('mana_gem_sync')
         summary['evocation']['attempts'] = evocation_tracker.attempts
@@ -3877,18 +3944,62 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
             dest = detour_queue[0]
             walking_detour = True
         else:
-            dest = corners[corner_idx]
-            if world_dist(cur_xy_now, dest, patrol_xy_ratio) <= cfg.arrival_radius:
-                corner_idx = (corner_idx + 1) % len(corners)
-                advances += 1
+            from .patrol_graph import advance_patrol_cursor_forward, compute_completed_laps
+            _skip_margin = yards_to_norm_radius(0.5, cfg.zone_hash) if cfg.zone_hash else 0.0002
+
+            def _forward_skip_leg_safe(a_pt, b_pt):
+                if cfg.route_leg_allowed is not None and not cfg.route_leg_allowed(a_pt, b_pt):
+                    return False
+                if dynamic_hazards and (
+                    point_in_any_hazard(b_pt, dynamic_hazards, patrol_xy_ratio)
+                    or segment_blocking_hazards(a_pt, b_pt, dynamic_hazards, patrol_xy_ratio)
+                ):
+                    return False
+                if cfg.bounds_exclusions and _segment_hits_exclusion_boxes(a_pt, b_pt, cfg.bounds_exclusions):
+                    return False
+                return True
+
+            _allow_fwd_skip = bool(post_combat_skip_pending and len(corners) >= 4 and advances >= 1)
+            post_combat_skip_pending = False
+            prev_corner_idx = corner_idx
+            adv_res = advance_patrol_cursor_forward(
+                cur_xy_now,
+                corners,
+                corner_idx,
+                dist_fn=lambda a_pt, b_pt: world_dist(a_pt, b_pt, patrol_xy_ratio),
+                arrival_radius=cfg.arrival_radius,
+                margin=_skip_margin,
+                leg_allowed_fn=_forward_skip_leg_safe,
+                point_blocked_fn=(
+                    (lambda pt: point_in_any_hazard(pt, dynamic_hazards, patrol_xy_ratio))
+                    if dynamic_hazards
+                    else None
+                ),
+                max_skip_hops=(min(4, len(corners) - 2) if _allow_fwd_skip else 0),
+            )
+            if adv_res.total_advances > 0:
+                single_pt_done = bool(cfg.slow_push_clear and len(corners) == 1 and cfg.max_laps == 1)
+                prev_laps = compute_completed_laps(advances, len(corners), single_point_done=single_pt_done)
+                corner_idx = adv_res.new_idx
+                advances += adv_res.total_advances
+                new_laps = compute_completed_laps(advances, len(corners), single_point_done=single_pt_done)
+                laps_gained = max(0, new_laps - prev_laps)
                 route_leg_stall_key = None
                 route_leg_stalls = 0
                 route_leg_total_stalls = 0
-                single_pt_done = bool(cfg.slow_push_clear and len(corners) == 1 and cfg.max_laps == 1)
-                if single_pt_done or (advances > 1 and (advances - 1) % len(corners) == 0):
-                    summary['laps'] += 1
+                if adv_res.skipped_count > 0:
+                    summary['incidents'].append(dict(
+                        kind='patrol_forward_skip',
+                        from_corner=int(prev_corner_idx),
+                        to_corner=int(corner_idx),
+                        skipped_indices=list(adv_res.skipped_indices),
+                        pos=[round(cur_xy_now[0], 6), round(cur_xy_now[1], 6)],
+                        at_elapsed_s=round(runtime.clock() - started, 2),
+                    ))
+                if laps_gained > 0:
+                    summary['laps'] += laps_gained
                     if hasattr(runtime, 'record_live_metrics'):
-                        runtime.record_live_metrics(laps=1)
+                        runtime.record_live_metrics(laps=laps_gained)
                     lap_el = max(1e-3, runtime.clock() - started)
                     lap_kills = len(summary['gains'])
                     summary['lap_milestones'].append(dict(
@@ -3901,7 +4012,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                     if cfg.max_laps > 0 and summary['laps'] >= cfg.max_laps:
                         summary['result'] = 'max_laps_complete'
                         return finalize_metrics(state)
-                dest = corners[corner_idx]
+            dest = corners[corner_idx]
             if dynamic_hazards:
                 hz_plan = _apply_hazard_plan(cur_xy_now, trigger='pre_leg')
                 if hz_plan is not None and hz_plan.get('action') == 'blocked':
@@ -3923,6 +4034,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
         # Off-route 3D Detour rejoin: if retreated/kited far off the main patrol segment,
         # proactively plan a tree/slope-free 3D polyline back to `corners[corner_idx]` instead
         # of cutting a 2D straight line through forests.
+        offroute_replan_failed_here = False
         if (not detour_queue
                 and len(corners) >= 2
                 and (cfg.route_leg_replan is not None or cfg.nav3d is not None)):
@@ -3936,6 +4048,7 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                 off_key = f'{corner_idx}:{int(bool(dynamic_hazards))}:{round(cur_xy_now[0], 3)}:{round(cur_xy_now[1], 3)}'
                 if off_attempts.get(off_key, 0) < 1 and sum(off_attempts.values()) < 20:
                     off_attempts[off_key] = off_attempts.get(off_key, 0) + 1
+                    runtime.phase('patrol_replan')
                     rejoin_pts = _plan_3d_rejoin_waypoints(cur_xy_now, corners[corner_idx])
                     state = read_patrol_resilient('patrol_offroute_replan')
                     if state['dead'] or state['combat'] or not runtime.running:
@@ -3953,15 +4066,18 @@ def _run_patrol_impl(runtime, cfg, *, summary, started, finalize_metrics,
                             detour_waypoints=[[round(p[0], 6), round(p[1], 6)] for p in rejoin_pts],
                             at_elapsed_s=round(runtime.clock() - started, 2),
                         ))
+                    else:
+                        offroute_replan_failed_here = True
 
         if cfg.route_leg_allowed is not None and not cfg.route_leg_allowed(cur_xy_now, dest):
-            if cfg.route_leg_replan is not None:
+            if cfg.route_leg_replan is not None and not offroute_replan_failed_here:
                 # Rejoin the original corner through a validated polyline, not
                 # by restarting the patrol at an arbitrary nearest edge.
                 attempts = summary.setdefault('static_replan_attempts', {})
                 key = f'{corner_idx}:{round(cur_xy_now[0], 3)}:{round(cur_xy_now[1], 3)}'
                 if attempts.get(key, 0) < 2 and sum(attempts.values()) < 20:
                     attempts[key] = attempts.get(key, 0) + 1
+                    runtime.phase('patrol_replan')
                     points = cfg.route_leg_replan(cur_xy_now, corners[corner_idx])
                     state = read_patrol_resilient('patrol_static_replan')
                     if state['dead'] or state['combat'] or not runtime.running:

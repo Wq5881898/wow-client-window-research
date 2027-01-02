@@ -1201,6 +1201,15 @@ class ClientRuntime:
             wand_finisher_kills=wand_finisher_kills,
         )
 
+    def alert(self, message):
+        """Record an operator-visible alert exposed immediately via `/status.alerts` and `report.json`."""
+        text = str(message)
+        with self._state_lock:
+            self.alerts.append(text)
+            if len(self.alerts) > 100:
+                del self.alerts[:-100]
+        return text
+
     def status(self):
         now = self.clock()
         durations = dict(self.phase_seconds)

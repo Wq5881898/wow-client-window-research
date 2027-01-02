@@ -1,7 +1,12 @@
 """Audit and refresh both normal and legacy mana-gem action slots."""
 from .constants import load_live_action_bar_config
 from .consumable_sync import collect_action_slots_v22
-from .town import ReadOnlyLuaMerchantScanner, _read_advancing, send_chat_command
+from .town import (
+    ReadOnlyLuaMerchantScanner,
+    _read_advancing,
+    is_chat_typing_disabled,
+    send_chat_command,
+)
 
 # Highest first: Sapphire, Emerald, Ruby, Citrine, Jade, Agate.
 GEMS = ((42985, 33312), (27101, 22044), (10054, 8008),
@@ -15,6 +20,100 @@ GEM_CHAT_CHUNK_SIZE = 10
 
 def highest_learned_gem(known):
     return next(((spell, item) for spell, item in GEMS if spell in known), None)
+
+
+def highest_gem_from_mask(gem_known_mask):
+    """Decode Protocol v22 `gem_known_mask` (bits 0..5) into highest `(spell_id, item_id)`."""
+    mask = int(gem_known_mask or 0)
+    for idx, pair in enumerate(GEMS):
+        if mask & (1 << idx):
+            return pair
+    return None
+
+
+def held_gem_from_mask(gem_stock_mask):
+    """Decode Protocol v22 `gem_stock_mask` (bits 0..5) into currently held `item_id`."""
+    mask = int(gem_stock_mask or 0)
+    for idx, (_, item) in enumerate(GEMS):
+        if mask & (1 << idx):
+            return item
+    return None
+
+
+def mana_gem_slot_needs_sync(state):
+    """Return True when Protocol v22 live telemetry proves Slot 6 can safely upgrade/rebind.
+
+    Strictly honors HR-009 (never wastes a still-held older gem):
+      - If bags hold a gem (`held`), Slot 6 needs sync iff Slot 6 shows a different gem item ID
+        (e.g. bags now hold Mana Citrine 8007 while Slot 6 still points to Mana Jade 5513).
+      - If bags hold NO gem (`held is None`), Slot 6 needs sync iff Slot 6 still holds an
+        outdated gem rank strictly below `highest_gem_from_mask(gem_known_mask)` (safe to
+        conjure highest rank and rebind Slot 6 with zero waste).
+    """
+    if not isinstance(state, dict) or not state.get('consumable_sync_telemetry'):
+        return False
+    if int(state.get('action_slot_probe_slot') or 0) != 6:
+        return False
+    if int(state.get('action_slot_probe_kind') or 0) != 1:
+        return False
+    slot6_id = int(state.get('action_slot_probe_id') or 0)
+    if slot6_id not in GEM_IDS:
+        return False
+    held = held_gem_from_mask(state.get('gem_stock_mask', 0))
+    if held is not None:
+        return slot6_id != held
+    highest = highest_gem_from_mask(state.get('gem_known_mask', 0))
+    if highest is None:
+        return False
+    return slot6_id != highest[1]
+
+
+def observe_verified_mana_gem_slot6(state, session_cooldowns):
+    """Passively cache Slot 6's gem item ID whenever v22 carousel samples Slot 6."""
+    if not isinstance(state, dict) or not isinstance(session_cooldowns, dict):
+        return None
+    if not state.get('consumable_sync_telemetry'):
+        return None
+    if int(state.get('action_slot_probe_slot') or 0) != 6:
+        return None
+    kind = int(state.get('action_slot_probe_kind') or 0)
+    aid = int(state.get('action_slot_probe_id') or 0)
+    if kind == 1 and aid in GEM_IDS:
+        session_cooldowns['mana_gem_verified_slot6_item_id'] = aid
+        return aid
+    # Slot 6 was observed empty or non-gem; clear any stale cached gem ID.
+    session_cooldowns.pop('mana_gem_verified_slot6_item_id', None)
+    return None
+
+
+def should_trigger_post_rest_mana_gem_sync(
+    state,
+    *,
+    gem_before_rest,
+    session_cooldowns=None,
+    now=0.0,
+):
+    """Return True iff post-rest state genuinely warrants running `sync_mana_gem`.
+
+    Prevents redundant 3-5s carousel audits every time a mage uses a gem in combat and
+    re-conjures the *same* already-verified gem rank during rest, while still immediately
+    triggering when a newly trained higher rank is conjured or Slot 6 is observed out of sync.
+    """
+    if not isinstance(state, dict) or state.get('combat') or state.get('dead'):
+        return False
+    cooldowns = session_cooldowns if isinstance(session_cooldowns, dict) else {}
+    observe_verified_mana_gem_slot6(state, cooldowns)
+    backoff_until = float(cooldowns.get('mana_gem_slot_sync_backoff_until', -1e9))
+    if float(now) >= backoff_until and mana_gem_slot_needs_sync(state):
+        return True
+    if gem_before_rest is False and bool(state.get('has_mana_gem')):
+        if state.get('consumable_sync_telemetry'):
+            held = held_gem_from_mask(state.get('gem_stock_mask', 0))
+            verified = cooldowns.get('mana_gem_verified_slot6_item_id')
+            if held is not None and verified == held:
+                return False
+        return True
+    return False
 
 
 class GemProbe(ReadOnlyLuaMerchantScanner):
@@ -114,18 +213,81 @@ def sync_mana_gem(runtime, *, scanner=None, submit=send_chat_command, action_bar
         rank = highest_learned_gem(before['known'])
         if rank is None:
             return dict(ok=False, result='no_learned_gem', before=before)
-        spell, item = rank
+        spell, highest_item = rank
         held = next((i for _, i in GEMS if before['stock'].get(i)), None)
-        # The realm permits only one mana gem, even across ranks. Keep the old
-        # gem usable for emergencies; migrate after its normal consumption.
-        pending = held is not None and held != item
-        if pending:
-            item = held
-        rec = dict(ok=False, result='init', spell_id=spell, item_id=item, before=before,
-                   upgrade_pending=pending)
+        # The realm permits only one mana gem, even across ranks (HR-009). Keep the old
+        # gem usable for emergencies; migrate automatically after its normal consumption.
+        pending = held is not None and held != highest_item
+        item = held if pending else highest_item
+        conjure_slot_outdated = bool(before.get('conjure_id') != spell)
+        rec = dict(
+            ok=False,
+            result='init',
+            spell_id=spell,
+            item_id=item,
+            highest_spell_id=spell,
+            highest_item_id=highest_item,
+            held_item_id=held,
+            conjure_id=before.get('conjure_id'),
+            conjure_slot_outdated=conjure_slot_outdated,
+            before=before,
+            upgrade_pending=pending,
+            upgrade_hint=(
+                'preserve_old_gem_until_emergency_use_then_ooc_conjure_auto_upgrades'
+                if pending
+                else None
+            ),
+        )
         if before['cursor_busy'] or any(kind and (kind != 1 or old not in GEM_IDS)
                                             for kind, old in before['slots'].values()):
             return dict(rec, result='unsafe_slot_or_cursor')
+
+        # HR-004 Zero-Chat path: when Protocol v22 is active and chat typing is disabled
+        # (default production mode), delegate conjuring / slot 67 / slot 6 rebinding to
+        # `action_bar_sync.execute_action_bar_alignment` instead of blocked `/run` chat.
+        if use_v22 and submit is send_chat_command and is_chat_typing_disabled():
+            need_slot6_rebind = before['slots'].get(6) != (1, item)
+            need_conjure = not before['stock'].get(item)
+            if conjure_slot_outdated or need_slot6_rebind or need_conjure:
+                from .action_bar_sync import execute_action_bar_alignment
+
+                target_slots = (67, 6) if (need_slot6_rebind or need_conjure) else (67,)
+                align = execute_action_bar_alignment(
+                    runtime,
+                    target_slots=target_slots,
+                    allow_overwrite_non_empty=True,
+                    action_bar=action_bar,
+                )
+                post_seq = _read_advancing(runtime).get('sequence')
+                after = sc.audit(min_sequence=post_seq)
+                ok = bool(
+                    after['stock'].get(item)
+                    and after['slots'].get(6) == (1, item)
+                    and (not conjure_slot_outdated or after.get('conjure_id') == spell)
+                )
+                return dict(
+                    rec,
+                    ok=ok,
+                    result=(
+                        ('gem_verified_upgrade_pending' if pending else 'gem_verified')
+                        if ok
+                        else 'gem_zero_chat_alignment_incomplete'
+                    ),
+                    after=after,
+                    zero_chat_alignment=align,
+                )
+            ok = bool(before['stock'].get(item) and before['slots'].get(6) == (1, item))
+            return dict(
+                rec,
+                ok=ok,
+                result=('gem_verified_upgrade_pending' if pending else 'gem_verified')
+                if ok
+                else 'gem_readback_mismatch',
+                after=before,
+                legacy_slot68_skipped=(before['slots'].get(68) != (1, item)),
+            )
+
+        conjured = False
         if not before['stock'].get(item):
             # The configured action is already trained and bound. Verify what it
             # actually produces; never fall back to a lower gem silently.
@@ -146,6 +308,7 @@ def sync_mana_gem(runtime, *, scanner=None, submit=send_chat_command, action_bar
             else:
                 return dict(rec, result='highest_gem_missing', final=runtime.latest,
                             ui_error=sc.ui_error() if hasattr(sc, 'ui_error') else None)
+            conjured = True
         rebound = False
         for slot, (kind, old) in before['slots'].items():
             if (kind, old) == (1, item):
@@ -157,7 +320,9 @@ def sync_mana_gem(runtime, *, scanner=None, submit=send_chat_command, action_bar
             if not submit(runtime, cmd, chunk_size=GEM_CHAT_CHUNK_SIZE).get('ok'):
                 return dict(rec, result='bind_not_submitted', slot=slot)
             rebound = True
-        if use_v22 and rebound:
+        if not conjured and not rebound:
+            after = before
+        elif use_v22 and rebound:
             post_seq = _read_advancing(runtime).get('sequence')
             after = sc.audit(min_sequence=post_seq)
         else:

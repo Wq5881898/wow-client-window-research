@@ -134,6 +134,24 @@ ICE_BARRIER_RANKS: tuple[tuple[int, str], ...] = (
 ICE_BARRIER_SPELL_IDS: tuple[int, ...] = tuple(s for s, _ in ICE_BARRIER_RANKS)
 ICE_BARRIER_SPELL_SET: frozenset[int] = frozenset(ICE_BARRIER_SPELL_IDS)
 
+COLD_SNAP_RANKS: tuple[tuple[int, str], ...] = (
+    (11958, 'Cold Snap'),
+)
+COLD_SNAP_SPELL_IDS: tuple[int, ...] = tuple(s for s, _ in COLD_SNAP_RANKS)
+COLD_SNAP_SPELL_SET: frozenset[int] = frozenset(COLD_SNAP_SPELL_IDS)
+
+WATER_ELEMENTAL_RANKS: tuple[tuple[int, str], ...] = (
+    (31687, 'Summon Water Elemental'),
+)
+WATER_ELEMENTAL_SPELL_IDS: tuple[int, ...] = tuple(s for s, _ in WATER_ELEMENTAL_RANKS)
+WATER_ELEMENTAL_SPELL_SET: frozenset[int] = frozenset(WATER_ELEMENTAL_SPELL_IDS)
+
+ICE_BLOCK_RANKS: tuple[tuple[int, str], ...] = (
+    (45438, 'Ice Block'),
+)
+ICE_BLOCK_SPELL_IDS: tuple[int, ...] = tuple(s for s, _ in ICE_BLOCK_RANKS)
+ICE_BLOCK_SPELL_SET: frozenset[int] = frozenset(ICE_BLOCK_SPELL_IDS)
+
 # Dual-restore Mana refreshments (Strudel / Pie / Biscuit) accepted on both water and food slots.
 DUAL_REFRESHMENT_ITEM_IDS: frozenset[int] = frozenset({43523, 43518, 34062})
 ALL_WATER_ITEM_IDS: frozenset[int] = WATER_ITEM_IDS | DUAL_REFRESHMENT_ITEM_IDS
@@ -264,6 +282,45 @@ KEY_SLOT_EXPECTATIONS: dict[int, SlotExpectation] = {
         target_frame=_slot_frame_name(5),
         spellbook_tab=SPELLBOOK_TAB_FROST,
     ),
+    50: SlotExpectation(
+        slot=50,
+        key_label='Shift+2',
+        action_bar_field='cold_snap_key',
+        name='cold_snap',
+        label='Cold Snap',
+        expected_kind=ACTION_KIND_SPELL,
+        min_level=39,
+        accepted_ids=COLD_SNAP_SPELL_IDS,
+        remediation_primitive='spellbook_drag',
+        target_frame=_slot_frame_name(50),
+        spellbook_tab=SPELLBOOK_TAB_FROST,
+    ),
+    51: SlotExpectation(
+        slot=51,
+        key_label='Shift+3',
+        action_bar_field='water_elemental_key',
+        name='water_elemental',
+        label='Summon Water Elemental',
+        expected_kind=ACTION_KIND_SPELL,
+        min_level=54,
+        accepted_ids=WATER_ELEMENTAL_SPELL_IDS,
+        remediation_primitive='spellbook_drag',
+        target_frame=_slot_frame_name(51),
+        spellbook_tab=SPELLBOOK_TAB_FROST,
+    ),
+    52: SlotExpectation(
+        slot=52,
+        key_label='Shift+4',
+        action_bar_field='ice_block_key',
+        name='ice_block',
+        label='Ice Block',
+        expected_kind=ACTION_KIND_SPELL,
+        min_level=30,
+        accepted_ids=ICE_BLOCK_SPELL_IDS,
+        remediation_primitive='spellbook_drag',
+        target_frame=_slot_frame_name(52),
+        spellbook_tab=SPELLBOOK_TAB_FROST,
+    ),
     DEFAULT_WATER_SLOT: SlotExpectation(
         slot=DEFAULT_WATER_SLOT,
         key_label='9',
@@ -297,7 +354,7 @@ KEY_SLOT_EXPECTATIONS: dict[int, SlotExpectation] = {
 }
 
 # Deterministic audit & planning priority (conjure slot 67 before item slot 6).
-_SLOT_AUDIT_ORDER: tuple[int, ...] = (67, 6, 62, 2, 5, DEFAULT_WATER_SLOT, DEFAULT_FOOD_SLOT)
+_SLOT_AUDIT_ORDER: tuple[int, ...] = (67, 6, 62, 2, 5, 50, 51, 52, DEFAULT_WATER_SLOT, DEFAULT_FOOD_SLOT)
 
 
 def load_action_bar_slot_expectations(
@@ -1059,6 +1116,165 @@ def audit_observed_action_slots(
                             ),
                         )
 
+        # --- Slot 50 (Shift+2): Cold Snap (Lv39+, spell 11958) ---
+        elif exp.name == 'cold_snap':
+            known_cs = next(
+                ((sid, lbl) for sid, lbl in COLD_SNAP_RANKS if sid in known_set),
+                None,
+            )
+            bar_cs_enabled = _action_bar_key_enabled(action_bar, 'cold_snap_key')
+            cs_applicable = (
+                known_cs is not None
+                or (
+                    level >= exp.min_level
+                    and not spell_telemetry_available
+                    and bar_cs_enabled is True
+                )
+            )
+            if not cs_applicable:
+                skip_reason = 'cold_snap_not_learned_or_below_lv39'
+            else:
+                expected_spell_id, expected_spell_name = (
+                    known_cs if known_cs is not None else (11958, 'Cold Snap')
+                )
+                checked_slots.append(slot)
+                if obs_kind == ACTION_KIND_EMPTY:
+                    mismatch = _make_mismatch(
+                        exp,
+                        code='slot50_missing_cold_snap_lv39',
+                        issue='empty_slot',
+                        obs_kind=obs_kind,
+                        obs_id=obs_id,
+                        expected_id=expected_spell_id,
+                        expected_name=expected_spell_name,
+                        safe_auto_apply=True,
+                        message=(
+                            f'Slot {slot} ({exp.key_label}) is empty at Lv{level}; expected '
+                            f'{expected_spell_name} ({expected_spell_id})'
+                        ),
+                    )
+                elif obs_kind != ACTION_KIND_SPELL or obs_id not in COLD_SNAP_SPELL_SET:
+                    mismatch = _make_mismatch(
+                        exp,
+                        code='slot50_missing_cold_snap_lv39',
+                        issue='wrong_spell' if obs_kind == ACTION_KIND_SPELL else 'wrong_action',
+                        obs_kind=obs_kind,
+                        obs_id=obs_id,
+                        expected_id=expected_spell_id,
+                        expected_name=expected_spell_name,
+                        safe_auto_apply=False,
+                        message=(
+                            f'Slot {slot} ({exp.key_label}) holds {obs_kind_name}:{obs_id} at '
+                            f'Lv{level} instead of {expected_spell_name} ({expected_spell_id})'
+                        ),
+                    )
+
+        # --- Slot 51 (Shift+3): Summon Water Elemental (Lv54+, spell 31687, gated by known_spells) ---
+        elif exp.name == 'water_elemental':
+            known_we = next(
+                ((sid, lbl) for sid, lbl in WATER_ELEMENTAL_RANKS if sid in known_set),
+                None,
+            )
+            bar_we_enabled = _action_bar_key_enabled(action_bar, 'water_elemental_key')
+            we_applicable = (
+                known_we is not None
+                or (
+                    level >= exp.min_level
+                    and not spell_telemetry_available
+                    and bar_we_enabled is True
+                )
+            )
+            if not we_applicable:
+                skip_reason = 'water_elemental_not_learned'
+            else:
+                expected_spell_id, expected_spell_name = (
+                    known_we if known_we is not None else (31687, 'Summon Water Elemental')
+                )
+                checked_slots.append(slot)
+                if obs_kind == ACTION_KIND_EMPTY:
+                    mismatch = _make_mismatch(
+                        exp,
+                        code='slot51_missing_water_elemental',
+                        issue='empty_slot',
+                        obs_kind=obs_kind,
+                        obs_id=obs_id,
+                        expected_id=expected_spell_id,
+                        expected_name=expected_spell_name,
+                        safe_auto_apply=True,
+                        message=(
+                            f'Slot {slot} ({exp.key_label}) is empty at Lv{level}; expected '
+                            f'{expected_spell_name} ({expected_spell_id})'
+                        ),
+                    )
+                elif obs_kind != ACTION_KIND_SPELL or obs_id not in WATER_ELEMENTAL_SPELL_SET:
+                    mismatch = _make_mismatch(
+                        exp,
+                        code='slot51_missing_water_elemental',
+                        issue='wrong_spell' if obs_kind == ACTION_KIND_SPELL else 'wrong_action',
+                        obs_kind=obs_kind,
+                        obs_id=obs_id,
+                        expected_id=expected_spell_id,
+                        expected_name=expected_spell_name,
+                        safe_auto_apply=False,
+                        message=(
+                            f'Slot {slot} ({exp.key_label}) holds {obs_kind_name}:{obs_id} at '
+                            f'Lv{level} instead of {expected_spell_name} ({expected_spell_id})'
+                        ),
+                    )
+
+        # --- Slot 52 (Shift+4): Ice Block (Lv30+, spell 45438, gated by known_spells) ---
+        elif exp.name == 'ice_block':
+            known_iblk = next(
+                ((sid, lbl) for sid, lbl in ICE_BLOCK_RANKS if sid in known_set),
+                None,
+            )
+            bar_iblk_enabled = _action_bar_key_enabled(action_bar, 'ice_block_key')
+            iblk_applicable = (
+                known_iblk is not None
+                or (
+                    level >= exp.min_level
+                    and not spell_telemetry_available
+                    and bar_iblk_enabled is True
+                )
+            )
+            if not iblk_applicable:
+                skip_reason = 'ice_block_not_learned'
+            else:
+                expected_spell_id, expected_spell_name = (
+                    known_iblk if known_iblk is not None else (45438, 'Ice Block')
+                )
+                checked_slots.append(slot)
+                if obs_kind == ACTION_KIND_EMPTY:
+                    mismatch = _make_mismatch(
+                        exp,
+                        code='slot52_missing_ice_block_lv30',
+                        issue='empty_slot',
+                        obs_kind=obs_kind,
+                        obs_id=obs_id,
+                        expected_id=expected_spell_id,
+                        expected_name=expected_spell_name,
+                        safe_auto_apply=True,
+                        message=(
+                            f'Slot {slot} ({exp.key_label}) is empty at Lv{level}; expected '
+                            f'{expected_spell_name} ({expected_spell_id})'
+                        ),
+                    )
+                elif obs_kind != ACTION_KIND_SPELL or obs_id not in ICE_BLOCK_SPELL_SET:
+                    mismatch = _make_mismatch(
+                        exp,
+                        code='slot52_missing_ice_block_lv30',
+                        issue='wrong_spell' if obs_kind == ACTION_KIND_SPELL else 'wrong_action',
+                        obs_kind=obs_kind,
+                        obs_id=obs_id,
+                        expected_id=expected_spell_id,
+                        expected_name=expected_spell_name,
+                        safe_auto_apply=False,
+                        message=(
+                            f'Slot {slot} ({exp.key_label}) holds {obs_kind_name}:{obs_id} at '
+                            f'Lv{level} instead of {expected_spell_name} ({expected_spell_id})'
+                        ),
+                    )
+
         # --- Slot 9 (9): Highest Conjured Water ---
         elif exp.name == 'water':
             if highest_water is None:
@@ -1222,13 +1438,24 @@ def audit_observed_action_slots(
             }
         else:
             ok_slots.append(slot)
-            slot_results[slot] = {
+            entry_ok: dict[str, Any] = {
                 'slot': slot,
                 'key': exp.key_label,
                 'name': exp.name,
                 'status': 'ok',
                 'observed': (obs_kind, obs_id),
             }
+            if (
+                exp.name == 'mana_gem'
+                and held_gem is not None
+                and highest_gem is not None
+                and held_gem[1] != highest_gem[1]
+            ):
+                entry_ok['upgrade_pending'] = True
+                entry_ok['highest_expected_id'] = highest_gem[1]
+                entry_ok['highest_expected_name'] = highest_gem[3]
+                entry_ok['upgrade_note'] = 'old_gem_preserved_per_hr009_until_consumed'
+            slot_results[slot] = entry_ok
 
     plan = plan_action_bar_alignment(mismatches, state=st)
     return {
@@ -1276,8 +1503,8 @@ PROTECTED_COMBAT_SPELL_IDS: frozenset[int] = frozenset((
     120, 8492, 10159, 10160, 10161, 27087, 42930, 42931,
     # Mana Shield (all ranks)
     1463, 8494, 8495, 10191, 10192, 10193, 27131, 43020,
-    # Blink, Icy Veins, Evocation, Counterspell, Ice Block, Cold Snap, Shoot, Attack
-    1953, 12472, 12051, 2139, 45438, 11958, 5019, 6603,
+    # Blink, Icy Veins, Evocation, Counterspell, Ice Block, Cold Snap, Summon Water Elemental, Shoot, Attack
+    1953, 12472, 12051, 2139, 45438, 11958, 31687, 5019, 6603,
 ))
 
 # Known benign Mage utility / conjuration / armor spells safe to replace ONLY when

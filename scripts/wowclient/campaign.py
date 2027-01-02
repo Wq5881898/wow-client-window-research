@@ -44,6 +44,7 @@ class CampaignStage:
     field_profile: str | None
     status: str
     notes: str = ''
+    hearth_hub: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ def load_campaign_stages(
     stages: list[CampaignStage] = []
     for item in raw.get('stages') or ():
         fp = item.get('field_profile')
+        hh = item.get('hearth_hub')
         stages.append(CampaignStage(
             stage_id=str(item['stage_id']).strip(),
             level_min=int(item['level_min']),
@@ -97,6 +99,7 @@ def load_campaign_stages(
             field_profile=(str(fp).strip() if fp is not None else None),
             status=str(item.get('status') or 'verified').strip(),
             notes=str(item.get('notes') or ''),
+            hearth_hub=(str(hh).strip().lower() if hh else None),
         ))
 
     milestones: list[OptionalRidingMilestone] = []
@@ -326,6 +329,7 @@ class CampaignDecision:
     optional_riding: dict | None = None
     return_to_hub_required: bool = False
     transit_plan: TransitPlan | None = None
+    milestone_mail_finding: str | None = None
 
 
 def evaluate_zone_transition_alignment(
@@ -513,6 +517,7 @@ def plan_next_campaign_action(
     *,
     last_trained_level: int | None = None,
     last_mail_level: int | None = None,
+    char_progress_path: Path | str | None = None,
     unlocked_flights: FlightUnlockTracker | set[str] | frozenset[str] | Iterable[str] | None = None,
     current_flight_hub_key: str | None = None,
     current_zone_viable_mobs: int | bool | None = None,
@@ -624,12 +629,30 @@ def plan_next_campaign_action(
         else dict(unlock_required=False, flight_master_key=None, spec=None, reason='untracked')
     )
 
+    # HR-035: Resolve last_mail_level (explicit arg or optional char_progress_v1.json) and
+    # evaluate milestone mail pending finding without crashing when unknown/None.
+    from .parity_gate import check_milestone_mail_pending
+
+    eff_last_mail_level = last_mail_level
+    mail_gate = check_milestone_mail_pending(
+        level,
+        last_mail_level=eff_last_mail_level,
+        player_guid=snapshot.get('player_guid'),
+        char_progress_path=char_progress_path,
+        baseline_store_path=None,
+    )
+    if eff_last_mail_level is None and mail_gate.get('last_mail_level') is not None:
+        eff_last_mail_level = int(mail_gate['last_mail_level'])
+    milestone_mail_finding: str | None = (
+        str(mail_gate['finding_code']) if mail_gate.get('pending') and mail_gate.get('finding_code') else None
+    )
+
     # Check if town maintenance (sell/repair/train/mail-gear) is required before grinding more.
     service = should_visit_town(
         snapshot,
         config.town_policy,
         last_trained_level=last_trained_level,
-        last_mail_level=last_mail_level,
+        last_mail_level=eff_last_mail_level,
         zone_transition=zone_transition_ready,
     )
 
@@ -723,6 +746,8 @@ def plan_next_campaign_action(
             mail_milestone_level=service.get('mail_milestone_level'),
         )
         reasons = list(service['reasons'])
+        if milestone_mail_finding and milestone_mail_finding not in reasons:
+            reasons.append(milestone_mail_finding)
         if fm_gate['unlock_required']:
             reasons.insert(0, fm_gate['reason'])
         need_return, hub_tplan = _plan_hub_return_if_needed(
@@ -748,6 +773,7 @@ def plan_next_campaign_action(
             optional_riding=optional_riding,
             return_to_hub_required=need_return,
             transit_plan=hub_tplan,
+            milestone_mail_finding=milestone_mail_finding,
         )
 
     # HR-026: No other town service needed, yet local Flight Master is NOT unlocked ->

@@ -28,9 +28,13 @@ DEFAULT_PROJECTILE_POLL_S: float = 0.05
 
 
 def estimate_wand_shot_damage(level: int) -> int:
-    """Conservative level-scaled single wand shot damage estimate for 2-shot execute gating."""
+    """Conservative level-scaled single wand shot damage estimate before live observation.
+
+    At Lv52, yields ~75 dmg/shot (~150 HP for 2 shots, ~225 HP for 3 shots), matching a
+    mid-tier Lv45-52 wand (e.g. 56-104 avg 80) before live `observed_wand_dmg` EMA takes over.
+    """
     lvl = max(1, int(level or 1))
-    return max(15, int(round(lvl * 1.9)))
+    return max(15, int(round(lvl * 1.45)))
 
 
 def estimate_primary_bolt_damage(level: int) -> int:
@@ -48,6 +52,7 @@ class WandFinisherConfig:
     target_hp_pct_max: float = 5.0
     target_hp_abs_max: int | None = None
     auto_two_shot_threshold: bool = False
+    strict_shot_budget_cap: bool = False
     two_shot_hp_pct_cap: float = 20.0
     min_player_hp_pct: float = 50.0
     max_attackers: int = 1
@@ -97,6 +102,9 @@ class WandFinisherConfig:
             target_hp_abs_max=target_hp_abs_max,
             auto_two_shot_threshold=bool(
                 data.get('auto_two_shot_threshold', defaults.auto_two_shot_threshold)
+            ),
+            strict_shot_budget_cap=bool(
+                data.get('strict_shot_budget_cap', defaults.strict_shot_budget_cap)
             ),
             two_shot_hp_pct_cap=max(
                 0.0, min(100.0, float(data.get('two_shot_hp_pct_cap', defaults.two_shot_hp_pct_cap)))
@@ -337,13 +345,16 @@ def should_use_wand_finisher(
     if target_hp_pct is None:
         return False, 'unknown_target_hp'
     two_shot_killable = False
-    if cfg.auto_two_shot_threshold or cfg.prefer_wand_over_fire_blast_in_two_shot:
+    if cfg.auto_two_shot_threshold or cfg.prefer_wand_over_fire_blast_in_two_shot or cfg.strict_shot_budget_cap:
         two_shot_killable, _ = is_wand_two_shot_killable(
             state,
             cfg,
             shots_used=shots_used,
             observed_wand_dmg=observed_wand_dmg,
         )
+
+    if cfg.strict_shot_budget_cap and not two_shot_killable:
+        return False, 'target_hp_exceeds_shot_budget'
 
     if cfg.fire_blast_on_cd and fire_blast_ready:
         if not (cfg.prefer_wand_over_fire_blast_in_two_shot and two_shot_killable):
@@ -438,7 +449,17 @@ def estimate_wand_finisher_budget_hp(
         raw_two_shot = int(round(rem_shots * est_shot))
         cap_two_shot = int(round(t_max * float(cfg.two_shot_hp_pct_cap) / 100.0)) if t_max > 0 else raw_two_shot
         two_shot_hp = min(raw_two_shot, cap_two_shot)
-    budget = max(pct_cap_hp, two_shot_hp)
+    if cfg.strict_shot_budget_cap:
+        if observed_wand_dmg is not None and float(observed_wand_dmg) > 0:
+            est_shot = max(12.0, float(observed_wand_dmg))
+        else:
+            lvl = int(state.get('level') or 0) if isinstance(state, dict) else 0
+            est_shot = float(estimate_wand_shot_damage(lvl))
+        raw_shot_cap = int(round(rem_shots * est_shot))
+        cap_two_shot = int(round(t_max * float(cfg.two_shot_hp_pct_cap) / 100.0)) if t_max > 0 else raw_shot_cap
+        budget = min(raw_shot_cap, cap_two_shot)
+    else:
+        budget = max(pct_cap_hp, two_shot_hp)
     if cfg.target_hp_abs_max is not None:
         budget = min(budget, int(cfg.target_hp_abs_max))
     return max(0, budget)

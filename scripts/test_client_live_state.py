@@ -495,6 +495,43 @@ class LiveStateTests(unittest.TestCase):
         self.assertFalse(st_v21['target_casting_telemetry'])
         self.assertFalse(st_v21['target_casting'])
 
+    def test_v23_max_power_decode_and_v22_backward_compat(self):
+        from client_live_layout import V22_LAYOUT, V23_LAYOUT, offsets as layout_offsets
+        v22_pos, v22_total = layout_offsets(V22_LAYOUT)
+        v23_pos, v23_total = layout_offsets(V23_LAYOUT)
+        self.assertEqual(v22_total, 225)
+        self.assertEqual(v23_total, 227)
+        self.assertEqual(v23_pos['max_power'], (223, 2))
+        for field_name, (off, sz) in v22_pos.items():
+            if field_name in ('checksum', 'weighted'):
+                continue
+            self.assertEqual(v23_pos[field_name], (off, sz), f'v22 field shifted: {field_name}')
+
+        st_v23 = decode(build_strip(build_payload(V23_LAYOUT, {
+            'protocol': 23, 'length': 227, 'sequence': 91, 'game_ms': 123456,
+            'health': 1718, 'max_health': 1718, 'power': 3120, 'max_power': 3879,
+            'spell_range': 1, 'spell_learned': 1, 'frost_armor': 1,
+            'extra_buff_bits': 128 | 64, 'fire_blast_in_range': 2 | 8,
+            'frostbolt_cast_time_20ms': 115, 'taxi_flags': 128,
+            'cons_flags': 128 | 16, 'highest_water_count': 12, 'highest_food_count': 14,
+        }), pitch=6.5, trailer=True))
+        self.assertEqual(st_v23['protocol'], 23)
+        self.assertEqual(st_v23['power'], 3120)
+        self.assertEqual(st_v23['max_power'], 3879)
+        self.assertEqual(st_v23['highest_water_count'], 12)
+
+        # v22 frame must still decode cleanly with max_power omitted (no regression)
+        st_v22 = decode(build_strip(build_payload(V22_LAYOUT, {
+            'protocol': 22, 'length': 225, 'sequence': 92, 'game_ms': 123500,
+            'health': 1718, 'max_health': 1718, 'power': 3120,
+            'spell_range': 1, 'spell_learned': 1, 'frost_armor': 1,
+            'extra_buff_bits': 128 | 64, 'fire_blast_in_range': 2 | 8,
+            'frostbolt_cast_time_20ms': 115, 'taxi_flags': 128,
+            'cons_flags': 128 | 16, 'highest_water_count': 12,
+        }), pitch=6.5, trailer=True))
+        self.assertEqual(st_v22['protocol'], 22)
+        self.assertNotIn('max_power', st_v22)
+
 
 if __name__ == '__main__':
     unittest.main()

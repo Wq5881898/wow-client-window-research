@@ -22,7 +22,7 @@ from .constants import (
     world_to_zone_norm, yards_to_norm_radius, zone_map_id, zone_norm_to_world, zone_xy_ratio,
 )
 from .nav3d import (
-    DEFAULT_MMAPS_DIR, Detour3DNavigator, compute_max_uphill_slope,
+    DEFAULT_MMAPS_DIR, Detour3DNavigator, compute_max_uphill_slope, enforce_min_spacing_3d,
     path_exclusion_hits, path_length_2d, validate_execution_path,
 )
 from .navigation import ClearedTrail, heading_to, world_dist, xy
@@ -192,24 +192,46 @@ def save_char_baseline(player_guid, max_health, *, baseline_store_path=DEFAULT_C
         return False
 
 
-def load_char_mail_level(player_guid, *, baseline_store_path=DEFAULT_CHAR_BASELINES_PATH):
-    """Load persisted ``last_mail_level`` (HR-035) for ``player_guid``; returns ``int`` or ``None``."""
+def load_char_mail_level(
+    player_guid,
+    *,
+    baseline_store_path=DEFAULT_CHAR_BASELINES_PATH,
+    char_progress_path=None,
+):
+    """Load persisted ``last_mail_level`` (HR-035) for ``player_guid``; returns ``int`` or ``None``.
+
+    Checks ``char_baselines.json`` and (when supplied) ``char_progress_v1.json``, returning
+    the highest valid claimed milestone level without crashing on missing or corrupt files.
+    """
     guid_key = _normalize_player_guid(player_guid)
-    if not guid_key or baseline_store_path is None:
+    if not guid_key:
         return None
-    try:
-        path = Path(baseline_store_path)
-        if not path.is_file():
-            return None
-        data = json.loads(path.read_text(encoding='utf-8'))
-        chars = data.get('characters') if isinstance(data, dict) else None
-        entry = chars.get(guid_key) if isinstance(chars, dict) else None
-        raw = entry.get('last_mail_level') if isinstance(entry, dict) else None
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
-            return int(raw)
-    except Exception:
-        return None
-    return None
+    found: list[int] = []
+    if baseline_store_path is not None:
+        try:
+            path = Path(baseline_store_path)
+            if path.is_file():
+                data = json.loads(path.read_text(encoding='utf-8'))
+                chars = data.get('characters') if isinstance(data, dict) else None
+                entry = chars.get(guid_key) if isinstance(chars, dict) else None
+                raw = entry.get('last_mail_level') if isinstance(entry, dict) else None
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
+                    found.append(int(raw))
+        except Exception:
+            pass
+    if char_progress_path is not None:
+        try:
+            from .char_progress import CharacterProgressStore
+
+            p_prog = Path(char_progress_path)
+            if p_prog.is_file():
+                bucket = CharacterProgressStore.load(p_prog).get(guid_key, create=False)
+                raw = ((bucket or {}).get('milestones') or {}).get('last_mail_level')
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and int(raw) > 0:
+                    found.append(int(raw))
+        except Exception:
+            pass
+    return max(found) if found else None
 
 
 def save_char_mail_level(player_guid, mail_level, *, baseline_store_path=DEFAULT_CHAR_BASELINES_PATH, updated_at=None):
@@ -652,6 +674,22 @@ def _find_graveyard_exit_3d_path(
     return (), 'no_graveyard_exit_3d_path'
 
 
+def min_spacing_executable_waypoints(start, points, zone, *, min_spacing_yd=4.0):
+    """Apply the global 4-yd waypoint spacing rule (`nav3d.enforce_min_spacing_3d`) to an executable plan.
+
+    Drops leading/interior points closer than `min_spacing_yd` to the previous kept point (counting the
+    live `start`), so a planner snap vertex 1-3 yd from the player is never popped instantly and the leg
+    that is actually executed (`start -> first kept point`) is the one that gets validated.
+    """
+    pts = tuple(points)
+    if len(pts) <= 1:
+        return pts
+    world = [(*zone_norm_to_world(*start, zone)[:2], -1)]
+    world += [(*zone_norm_to_world(*p, zone)[:2], i) for i, p in enumerate(pts)]
+    kept = enforce_min_spacing_3d(world, min_spacing_yd=min_spacing_yd)
+    return tuple(pts[int(w[2])] for w in kept if int(w[2]) >= 0)
+
+
 def executable_waypoints(plan):
     """Strip the planner's start point only after both readiness flags pass."""
     if plan.get('ok') is not True or plan.get('slope_ok') is not True:
@@ -1072,7 +1110,7 @@ def load_field_profile(name):
             vmap_box,
             **({'z_range': vmap_z_range} if vmap_z_range is not None else {}),
         ))
-    elif elwynn or westfall or duskwood or wetlands or stv:
+    elif elwynn or westfall or duskwood or wetlands or stv or profile.get('skip_vmap_exclusions'):
         exclusions = []
     else:
         exclusions = _json(table)['exclusions']
@@ -1084,7 +1122,7 @@ def load_field_profile(name):
             p_b = world_to_zone_norm(x1, y1, zone)
             boxes.append((min(p_a[0], p_b[0]), max(p_a[0], p_b[0]), min(p_a[1], p_b[1]), max(p_a[1], p_b[1])))
     boxes = tuple(boxes)
-    if (not (elwynn or westfall or duskwood or wetlands or stv) and not exclusions) or (tanaris and not boxes) or route['map_id'] != zone_map_id(zone):
+    if (not (elwynn or westfall or duskwood or wetlands or stv or profile.get('skip_vmap_exclusions')) and not exclusions) or (tanaris and not boxes) or route['map_id'] != zone_map_id(zone):
         raise ValueError('route map or exclusion data unavailable')
     skip_points = {int(i) for i in (profile.get('skip_points') or ())}
     world = []
@@ -2134,8 +2172,10 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         result = nav.plan_path_norm(start, target, zone, max_slope_deg=eff_slope,
                                     epsilon_yd=0.55 if anchors else 2.0,
                                     allow_lateral_bypass=bypass or ghost or not anchors or bool(stall_ex),
-                                    extra_exclusions=extra_ex)
-        points = executable_waypoints(result)
+                                    extra_exclusions=extra_ex,
+                                    exclusions_override=([] if profile.get('skip_vmap_exclusions') else None),
+                                    time_budget_s=(3.5 if bypass and not ghost else None))
+        points = min_spacing_executable_waypoints(start, executable_waypoints(result), zone)
         # Verify actual endpoint connectors too, including Detour's initial snap.
         # On `bypass=True` (off-navmesh tree-root/rock rejoin), allow up to 4.5 yd initial snap
         # onto the adjacent walkable navmesh polygon instead of deadlocking in `guard_standby`.
@@ -2699,7 +2739,15 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             retreat_reattach_dist_yd=float(
                 profile.get('retreat_reattach_dist_yd', 30.0 if profile.get('road_join') else 0.0)
             ),
-            mana_gem_sync=profile.get('sync_mana_gem', False),
+            mana_gem_sync=(
+                bool(profile['sync_mana_gem'])
+                if 'sync_mana_gem' in profile
+                else bool(
+                    getattr(bar, 'mana_gem_enabled', False)
+                    and getattr(bar, 'mana_gem_key', None) is not None
+                    and getattr(bar, 'conjure_mana_gem_key', None) is not None
+                )
+            ),
             policy_config=BotPolicyConfig(
                 rest=_rest_cfg,
                 combat=combat_kite_cfg,
@@ -2742,10 +2790,22 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
         has_known = ('known_spells' in cur_st and cur_st.get('known_spells') is not None)
         cur_known = cur_st.get('known_spells') if has_known else None
 
+        from .parity_gate import SPELL_BITS_OBSERVABLE_IDS as _SPELL_BITS_OBS
+        _known_set = {
+            int(x)
+            for x in (cur_known or ())
+            if isinstance(x, (int, float)) and not isinstance(x, bool)
+        }
+        _known_partial = (
+            cur_st.get('spell_bits') is not None
+            and not bool(_known_set - _SPELL_BITS_OBS)
+        )
+
         prev_bar = bar
         new_resolved = resolve_combat_rotation_config(
             level=cur_lvl,
             known_spells=cur_known,
+            known_spells_partial=_known_partial,
             zone_profile=profile,
             overrides=cli_rotation_overrides or None,
         )
@@ -2760,6 +2820,10 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
             _bar_fix['icy_veins_key'] = None
         if not _flags.get('ice_barrier_enabled', False) and new_bar.ice_barrier_key is not None:
             _bar_fix['ice_barrier_key'] = None
+        if not _flags.get('cold_snap_enabled', False) and new_bar.cold_snap_key is not None:
+            _bar_fix['cold_snap_key'] = None
+        if not _flags.get('water_elemental_enabled', False) and new_bar.water_elemental_key is not None:
+            _bar_fix['water_elemental_key'] = None
         if not _flags.get('counterspell_enabled', False) and new_bar.counterspell_key is not None:
             _bar_fix['counterspell_key'] = None
         if _bar_fix:
@@ -2773,6 +2837,9 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 'icy_veins_key',
                 'evocation_key',
                 'cone_of_cold_key',
+                'cold_snap_key',
+                'water_elemental_key',
+                'ice_block_key',
                 'ice_barrier_key',
                 'mage_armor_key',
                 'counterspell_key',
@@ -2970,6 +3037,8 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 observed_action_slots=_observed_action_slots,
             )
             report['live_char_parity'] = live_parity
+            if isinstance(live_parity, dict):
+                report['milestone_mail_gate'] = (live_parity.get('checks') or {}).get('milestone_mail')
             if _under_attack_initial:
                 guard_rec = finish('guard', transition=True)
                 report['initial_combat_guard'] = guard_rec
@@ -4092,7 +4161,13 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                                 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in sp[:2])):
                             ref_pos = (float(sp[0]), float(sp[1]))
                     if ref_pos is not None:
-                        resume_route_idx = min(range(len(route)), key=lambda i: world_dist(ref_pos, route[i], ratio))
+                        from .patrol_graph import select_forward_reanchor_idx
+                        resume_route_idx = select_forward_reanchor_idx(
+                            ref_pos,
+                            route,
+                            idx,
+                            dist_fn=lambda a, b: world_dist(a, b, ratio),
+                        )
                     else:
                         resume_route_idx = idx
                 continue
@@ -4148,8 +4223,20 @@ def run_field_session(runtime, profile, *, budget_s, stop_at_level=None, max_lap
                 continue
             if result['result'] in ('outside_patrol_bounds', 'out_of_bounds'):
                 if (pat_final and 'pos_x' in pat_final and 'pos_y' in pat_final and route):
+                    from .patrol_graph import select_forward_reanchor_idx
                     fin_pos = xy(pat_final)
-                    resume_route_idx = min(range(len(route)), key=lambda i: world_dist(fin_pos, route[i], ratio))
+                    last_c = result.get('last_corner_idx')
+                    cur_route_idx = (
+                        (idx + int(last_c)) % len(route)
+                        if isinstance(last_c, (int, float)) and not isinstance(last_c, bool)
+                        else idx
+                    )
+                    resume_route_idx = select_forward_reanchor_idx(
+                        fin_pos,
+                        route,
+                        cur_route_idx,
+                        dist_fn=lambda a, b: world_dist(a, b, ratio),
+                    )
                 continue
             if result['result'] in ('player_dead', 'combat_pause', 'observation_retry'):
                 continue
